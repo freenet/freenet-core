@@ -42,12 +42,15 @@
 //!
 //! ```text
 //! # one-time, in crates/core/tests/playwright/:
-//! npm ci && npx playwright install --with-deps chromium
+//! npm ci && npx playwright install --with-deps chromium firefox webkit
 //! # then, from the workspace root:
 //! cargo build --bin fdev
 //! FREENET_PLAYWRIGHT=1 cargo nextest run -p freenet \
-//!   --features testing --test playwright_shell
+//!   --features testing --test playwright_shell --no-capture
 //! ```
+//!
+//! `--no-capture` also makes nextest run the passes one after another. Side by
+//! side they slow each other down and delete each other's `test-results/`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
