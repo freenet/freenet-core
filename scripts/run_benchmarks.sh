@@ -37,7 +37,7 @@ validate_environment() {
         if [ "$governor" != "performance" ]; then
             echo -e "${YELLOW}WARNING: CPU governor is '$governor' (should be 'performance')${NC}"
             echo "         Fix with: echo performance | sudo tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"
-            ((warnings++))
+            warnings=$((warnings + 1))
         else
             echo -e "${GREEN}✓ CPU governor: performance${NC}"
         fi
@@ -49,7 +49,7 @@ validate_environment() {
         if [ "$turbo" = "0" ]; then
             echo -e "${YELLOW}WARNING: Turbo boost is enabled (adds variance)${NC}"
             echo "         Fix with: echo 1 | sudo tee /sys/devices/system/cpu/intel_pstate/no_turbo"
-            ((warnings++))
+            warnings=$((warnings + 1))
         else
             echo -e "${GREEN}✓ Turbo boost: disabled${NC}"
         fi
@@ -61,7 +61,7 @@ validate_environment() {
         if [ -z "$isolated" ]; then
             echo -e "${YELLOW}WARNING: No isolated CPUs (Level 2+ will have variance)${NC}"
             echo "         Fix with kernel parameter: isolcpus=2,3 nohz_full=2,3"
-            ((warnings++))
+            warnings=$((warnings + 1))
         else
             echo -e "${GREEN}✓ Isolated CPUs: $isolated${NC}"
         fi
@@ -71,10 +71,10 @@ validate_environment() {
     if [ -f /sys/hypervisor/type ]; then
         hypervisor=$(cat /sys/hypervisor/type 2>/dev/null || echo "unknown")
         echo -e "${YELLOW}WARNING: Running in VM ($hypervisor) - results may vary${NC}"
-        ((warnings++))
+        warnings=$((warnings + 1))
     elif [ -f /.dockerenv ]; then
         echo -e "${YELLOW}WARNING: Running in Docker container${NC}"
-        ((warnings++))
+        warnings=$((warnings + 1))
     else
         echo -e "${GREEN}✓ Running on bare metal${NC}"
     fi
@@ -89,7 +89,7 @@ validate_environment() {
         # Check if at max
         if [ "$cur_freq" -lt $((max_freq * 95 / 100)) ]; then
             echo -e "${YELLOW}  (not at max frequency)${NC}"
-            ((warnings++))
+            warnings=$((warnings + 1))
         fi
     fi
 
@@ -122,12 +122,12 @@ run_benchmarks() {
         done
     fi
 
-    echo "Building benchmarks (without tracing)..."
+    echo "Building benchmarks..."
     echo ""
 
-    # Key: disable default features to turn off tracing
-    # Then re-enable only what we need (redb for storage, websocket for API)
-    local features="redb,websocket"
+    # The two features the transport_full target requires. Default features stay
+    # on: they include `wasmtime-backend`, which the crate needs to compile.
+    local features="bench,bench_full"
 
     cd "$REPO_ROOT"
 
@@ -135,16 +135,14 @@ run_benchmarks() {
         echo "Running benchmarks matching: $filter"
         echo ""
         cargo bench \
-            --bench transport_perf \
-            --no-default-features \
+            --bench transport_full \
             --features "$features" \
             -- "$filter"
     else
         echo "Running all benchmarks..."
         echo ""
         cargo bench \
-            --bench transport_perf \
-            --no-default-features \
+            --bench transport_full \
             --features "$features"
     fi
 }
@@ -175,23 +173,14 @@ for arg in "$@"; do
             echo "  level2          Loopback benchmarks (real sockets, kernel involved)"
             echo "  level3          Stress tests (high load, environment sensitive)"
             echo ""
-            echo "Experimental (hypothesis testing):"
-            echo "  experimental_packet     Packet size vs throughput (same syscalls)"
-            echo "  experimental_tokio      Tokio vs std vs crossbeam overhead"
-            echo "  experimental_combined   Full pipeline with varying packet sizes"
-            echo "  experimental_batching   sendmmsg syscall batching (Linux only)"
-            echo "  experimental_size_batch Packet size × batch size interaction (Linux only)"
-            echo ""
             echo "Examples:"
             echo "  $0                           # Run all levels"
             echo "  $0 level0                    # Run only Level 0"
             echo "  $0 --validate level0         # Validate env, then run Level 0"
             echo "  $0 level0 level1             # Run Level 0 and Level 1"
-            echo "  $0 experimental_packet       # Run packet size experiments"
-            echo "  $0 experimental_tokio        # Run Tokio overhead experiments"
             exit 0
             ;;
-        level*|experimental*)
+        level*)
             LEVELS="$LEVELS $arg"
             ;;
         *)

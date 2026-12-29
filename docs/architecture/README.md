@@ -226,7 +226,7 @@ cargo fmt
 cargo clippy --all-targets --all-features
 
 # Benchmark
-cargo bench --bench transport_perf -- level0
+cargo bench --bench transport_extended --features bench -- level0
 ```
 
 ## Documentation Index

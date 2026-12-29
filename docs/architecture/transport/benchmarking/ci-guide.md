@@ -12,41 +12,27 @@ This guide explains how to interpret CI benchmark results and handle regression 
 
 The `transport_ci` benchmark suite includes:
 
-1. **allocation_ci** (2% noise threshold)
-   - Packet allocation
-   - Fragmentation
-   - Packet preparation
+1. **cold_throughput_ci** (20% noise threshold)
+   - Connect, then transfer 16 KB
 
-2. **level0_ci** (2% noise threshold)
-   - AES-GCM encryption/decryption
-   - Nonce generation
-   - Serialization
-   - Packet creation
+2. **warm_throughput_ci** (20% noise threshold)
+   - Connect, send three 1000-byte warm-up messages, then transfer 16 KB (the time covers all of it)
 
-3. **level1_ci** (5% noise threshold)
-   - Channel throughput with async runtime
-
-4. **transport_ci** (10% noise threshold)
+3. **connection_setup_ci** (15% noise threshold)
    - Connection establishment
-   - Message throughput (full pipeline)
 
-5. **streaming_buffer_ci** (2% noise threshold)
+4. **streaming_buffer_ci** (3% noise threshold)
    - Sequential insert
    - Assembly
-   - Iteration
    - First fragment latency
-   - Duplicate insert
-   - Buffer creation
 
-6. **streaming_buffer_concurrent_ci** (5% noise threshold)
-   - Concurrent insert operations
+The allocation, `level0` and `level1` micro-benchmarks are in `transport_extended`, which has its own workflow (`benchmarks-extended.yml`).
 
 ### Noise Thresholds
 
 Different benchmarks have different expected variance:
-- **2%**: Deterministic operations (crypto, serialization, lock-free data structures)
-- **5%**: Async operations with some runtime variance
-- **10%**: Full transport pipeline with mock I/O
+- **3%**: CPU-only operations (the lock-free streaming buffer)
+- **15-20%**: Full transport pipeline with mock I/O
 
 **For running benchmarks locally, see [methodology.md](methodology.md).**
 
@@ -77,9 +63,9 @@ Common causes of false benchmark regressions:
 - **Mitigation**: Noise thresholds are set conservatively; significance level is 0.01-0.05
 
 #### 3. **Async Runtime Variance**
-- **Symptom**: `level1_ci` or `transport_ci` benchmarks show small regressions (~5%)
+- **Symptom**: Throughput or connection setup benchmarks show small regressions (~5%)
 - **Cause**: Tokio scheduling variance on shared hardware
-- **Mitigation**: These benchmarks have higher noise thresholds (5-10%)
+- **Mitigation**: These benchmarks have higher noise thresholds (15-20%)
 
 ### Verifying Real Regressions
 
@@ -87,7 +73,7 @@ If you suspect a real regression:
 
 1. **Check baseline age**: Look at "Baseline Information" in the workflow summary
 2. **Merge main**: Bring your branch up-to-date with main
-3. **Run locally**: Use `cargo bench` to establish a local baseline and verify
+3. **Run locally**: Use `cargo bench --bench transport_ci --features bench` to establish a local baseline and verify
 4. **Profile**: Use `cargo flamegraph` or `perf` to identify hotspots
 
 ## Benchmark Results Format
@@ -146,7 +132,7 @@ PR comment text (posted automatically if regressions detected)
 
 **Cause**: GitHub-hosted `ubuntu-latest` runners have variable CPU resources
 
-**Impact**: Noise thresholds are set conservatively (2-10%) to account for this
+**Impact**: Noise thresholds are set conservatively (3-20%) to account for this
 
 **Action**: Re-run workflow if results seem suspicious; check baseline age
 
