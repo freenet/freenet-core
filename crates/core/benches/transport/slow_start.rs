@@ -1,9 +1,15 @@
 //! Slow Start Validation - Benchmarks to measure cold-start throughput
 //!
 //! **VirtualTime Mode:**
-//! All benchmarks use VirtualTime for instant execution of high-RTT scenarios.
-//! A 100ms RTT simulation completes in ~1ms wall time while accurately
-//! measuring virtual throughput.
+//! The transport stack runs on VirtualTime, so high-RTT scenarios need no real
+//! delays: a 100ms RTT simulation completes in ~1ms wall time.
+//!
+//! **Which clock is reported:** the cold and warm benchmarks simulate no network
+//! delay, so they report wall-clock time. `spawn_auto_advance_task` moves
+//! VirtualTime in 10ms steps at least 1ms of real time apart, and in an
+//! optimized build a whole iteration is shorter than that: a virtual reading is
+//! 0 or 10ms depending on when a step lands. Criterion drops a benchmark if any sample reads zero.
+//! The benchmarks that simulate an RTT report virtual time.
 //!
 //! Expected runtime: ~1-2 minutes (vs 30+ minutes with real-time delays)
 //!
@@ -21,17 +27,17 @@ use freenet::transport::mock_transport::{
 };
 use std::hint::black_box as std_black_box;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::common::{
     create_connected_peers_with_configurable_congestion, get_congestion_config,
     print_congestion_config, spawn_auto_advance_task,
 };
 
-/// Benchmark fresh connection cold-start throughput with VirtualTime
+/// Benchmark fresh connection cold-start throughput
 ///
-/// Uses VirtualTime for instant execution - 100ms RTT completes in ~1ms wall time.
-/// Measures the actual slow start benefit by tracking virtual time elapsed.
+/// Times connect + 16KB transfer in wall-clock time, with no simulated network
+/// delay (see the module docs for why not VirtualTime).
 ///
 /// Congestion control algorithm is configurable via `FREENET_CONGESTION_ALGO` env var.
 /// Defaults to the production default (FixedRate).
@@ -60,7 +66,7 @@ pub fn bench_cold_start_throughput(c: &mut Criterion) {
         b.to_async(&rt).iter_custom(|iters| {
             let config = config.clone();
             async move {
-                let mut total_virtual_time = Duration::ZERO;
+                let mut total_time = Duration::ZERO;
 
                 for _ in 0..iters {
                     // Create fresh VirtualTime for each iteration to avoid time accumulation
@@ -107,7 +113,7 @@ pub fn bench_cold_start_throughput(c: &mut Criterion) {
                             }
                         };
 
-                    let start_virtual = ts.now_nanos();
+                    let start = Instant::now();
 
                     // Connect both peers concurrently
                     let (conn_a_future, conn_b_future) = futures::join!(
@@ -172,14 +178,12 @@ pub fn bench_cold_start_throughput(c: &mut Criterion) {
                         0
                     };
 
+                    total_time += start.elapsed();
+
                     drop(conn_a);
                     drop(conn_b);
                     drop(peer_a);
                     drop(peer_b);
-
-                    let end_virtual = ts.now_nanos();
-                    total_virtual_time +=
-                        Duration::from_nanos(end_virtual.saturating_sub(start_virtual));
 
                     if !sent_ok || received_len == 0 {
                         eprintln!(
@@ -192,17 +196,18 @@ pub fn bench_cold_start_throughput(c: &mut Criterion) {
                     drop(channels);
                 }
 
-                total_virtual_time
+                total_time
             }
         });
     });
     group.finish();
 }
 
-/// Benchmark warm connection throughput with VirtualTime
+/// Benchmark warm connection throughput
 ///
-/// Creates fresh connections, performs warmup transfers, then measures.
-/// Uses VirtualTime for instant execution.
+/// Creates a fresh connection and performs warmup transfers, then times only the
+/// 16KB transfer that follows, in wall-clock time with no simulated network
+/// delay (see the module docs for why not VirtualTime).
 ///
 /// Congestion control algorithm is configurable via `FREENET_CONGESTION_ALGO` env var.
 /// Defaults to the production default (FixedRate).
@@ -229,7 +234,7 @@ pub fn bench_warm_connection_throughput(c: &mut Criterion) {
         b.to_async(&rt).iter_custom(|iters| {
             let config = config.clone();
             async move {
-                let mut total_virtual_time = Duration::ZERO;
+                let mut total_time = Duration::ZERO;
 
                 for _ in 0..iters {
                     // Create fresh VirtualTime for each iteration
@@ -277,8 +282,6 @@ pub fn bench_warm_connection_throughput(c: &mut Criterion) {
 
                     const WARMUP_COUNT: usize = 3;
                     let warmup_size = 1000; // < MAX_DATA_SIZE
-
-                    let start_virtual = ts.now_nanos();
 
                     // Connect both peers concurrently (like cold_start pattern)
                     let (conn_a_future, conn_b_future) = futures::join!(
@@ -358,8 +361,10 @@ pub fn bench_warm_connection_throughput(c: &mut Criterion) {
 
                     // Send measured transfer with bidirectional handling
                     let message = vec![0xABu8; transfer_size];
+                    let start = Instant::now();
                     let (sent_ok, received) =
                         bidirectional_transfer(&mut conn_a, &mut conn_b, message).await;
+                    total_time += start.elapsed();
                     let received_len = if sent_ok && !received.is_empty() {
                         std_black_box(&received);
                         received.len()
@@ -378,10 +383,6 @@ pub fn bench_warm_connection_throughput(c: &mut Criterion) {
                     drop(peer_a);
                     drop(peer_b);
 
-                    let end_virtual = ts.now_nanos();
-                    total_virtual_time +=
-                        Duration::from_nanos(end_virtual.saturating_sub(start_virtual));
-
                     if !sent_ok || received_len == 0 {
                         eprintln!("warm failed: sent={}, received={}", sent_ok, received_len);
                     }
@@ -390,7 +391,7 @@ pub fn bench_warm_connection_throughput(c: &mut Criterion) {
                     drop(channels);
                 }
 
-                total_virtual_time
+                total_time
             }
         });
     });
