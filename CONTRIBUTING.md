@@ -60,7 +60,7 @@ release binaries.
 - PR titles must follow [Conventional Commits](https://www.conventionalcommits.org/) format (`feat:`, `fix:`, `docs:`, etc.) — CI enforces this.
 - PRs should explain **why**, not just what. See [AGENTS.md](AGENTS.md) for description structure.
 - Bug fixes should include a regression test that fails without the fix.
-- Run `cargo fmt`, `cargo clippy --all-targets`, and `cargo test` before pushing.
+- Run `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, and the tests for what you changed before pushing. Before asking for review, also do the once-per-branch checks described in [git-workflow.md](.claude/rules/git-workflow.md#once-per-branch-when-the-code-is-ready-for-review). CI runs the full suites on every PR.
 - Keep PRs focused — one logical change per PR.
 
 ## AI-Assisted Contributions

@@ -7,7 +7,7 @@
 //!
 //! ## Running Manually
 //! ```text
-//! cargo test -p freenet --test large_network -- --ignored
+//! cargo test -p freenet --features test-network --test large_network -- --ignored
 //! ```
 //! Environment overrides:
 //! - `SOAK_PEER_COUNT` – number of non-gateway peers (default: 38).

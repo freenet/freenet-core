@@ -45,9 +45,13 @@ When unsure which bucket a change is in, open an issue first.
 ### BEFORE committing
 
 ```
-1. Run: cargo fmt && cargo clippy -- -D warnings && cargo test
-2. Check: Does commit message follow conventional commits?
-3. Check .claude/rules/git-workflow.md for PR requirements
+1. Run: cargo fmt && cargo clippy -- -D warnings
+2. Run the tests for what you changed, not the whole suite, such as:
+   cargo test -p freenet --lib <module or test name>
+   (.claude/rules/git-workflow.md has the commands for other targets, and the
+   checks to run once per branch before review)
+3. Check: Does commit message follow conventional commits?
+4. Check .claude/rules/git-workflow.md for PR requirements
 ```
 
 ### AFTER opening a PR — and before you stop

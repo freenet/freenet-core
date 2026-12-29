@@ -176,7 +176,9 @@ Running all tests?
   → Some integration tests run the fdev binary, and `-p freenet` does not build it
 
 Running specific integration test?
-  → Use: cargo test -p freenet --test simulation_integration
+  → Use: cargo test -p freenet --test <file> <test name>, plus --features for the
+    `cfg(feature = "...")` gates on the tests you need. Without them those
+    tests are left out silently, and the rest still pass.
 
 Running loopback `test-network` integration tests?
   → Use: cargo nextest run -p freenet --features test-network --test gateway_inbound_identity --test test_network_integration
@@ -195,8 +197,9 @@ below), but it means **no CI job can observe a bug in which one test
 interferes with another through process-global state** — there is no shared
 process for the interference to happen in. `ci.yml` says "process isolation
 handles it (#3051)", which is true of the symptom and false of the coverage:
-it is blindness, not a guard. `AGENTS.md` tells you to run `cargo test` before
-committing, and that is the only runner that can expose this class.
+it is blindness, not a guard. Plain `cargo test` is the only runner that can
+expose this class, which is why `git-workflow.md` asks for one full run of it
+per branch.
 
 The mechanism generalises past any one library: **any process-global cache
 whose value is decided by whichever thread arrives first** is order-dependent,

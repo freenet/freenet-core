@@ -11,13 +11,13 @@
 //!
 //! ### Phase 1: Connect Protocol Validation (Docker NAT)
 //! ```text
-//! FREENET_TEST_DOCKER_NAT=1 cargo test -p freenet --test twenty_peer_validation \
+//! FREENET_TEST_DOCKER_NAT=1 cargo test -p freenet --features test-network --test twenty_peer_validation \
 //!     twenty_peer_connect_validation -- --ignored
 //! ```
 //!
 //! ### Phase 2: Operations Validation (Local, faster)
 //! ```text
-//! cargo test -p freenet --test twenty_peer_validation \
+//! cargo test -p freenet --features test-network --test twenty_peer_validation \
 //!     twenty_peer_operations_validation -- --ignored
 //! ```
 //!
