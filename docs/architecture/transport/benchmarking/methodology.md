@@ -586,6 +586,6 @@ cargo bench --bench transport_full --features bench,bench_full -- transport   # 
 cargo bench --bench transport_full --features bench,bench_full -- level2      # Loopback
 ```
 
-The `transport` and `transport/streaming` groups use the same VirtualTime setup as the groups that are disabled in `transport_extended` because they hang ([#5932](https://github.com/freenet/freenet-core/issues/5932)), so they may hang here too. The `level0` to `level3` groups do not use it.
+The command without a filter also runs the `ledbat` and `slow_start` groups. Those two and `transport` use VirtualTime mock peers, like the groups that are disabled in `transport_extended` because they hang ([#5932](https://github.com/freenet/freenet-core/issues/5932)), so they may hang here too, and they run before the levels. The `level0` to `level3` groups do not use VirtualTime.
 
 For syscall optimization work specifically, you need Level 2+ benchmarks on controlled hardware, but the improvement targets can be validated with mock I/O first.

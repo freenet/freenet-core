@@ -16,7 +16,7 @@ The `transport_ci` benchmark suite includes:
    - Connect, then transfer 16 KB
 
 2. **warm_throughput_ci** (20% noise threshold)
-   - Transfer 16 KB on a connection that is already warmed up
+   - Connect, send three 1000-byte warm-up messages, then transfer 16 KB (the time covers all of it)
 
 3. **connection_setup_ci** (15% noise threshold)
    - Connection establishment
