@@ -484,7 +484,7 @@ if [ -f /sys/devices/system/cpu/intel_pstate/no_turbo ]; then
 fi
 
 # Check governor
-governor=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor)
+governor=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo "unknown")
 if [ "$governor" != "performance" ]; then
     echo "WARNING: CPU governor is '$governor', should be 'performance'"
 fi
@@ -574,7 +574,7 @@ echo "=== Results in target/criterion/ ==="
 
 **Key insight**: The `transport` benchmark group tests the **actual Freenet transport code** (PeerConnection, connection_handler, encryption) with mock I/O. This catches real regressions in the transport pipeline without kernel noise.
 
-To run all benchmark groups (~78 minutes):
+To run all the groups in this table (~78 minutes):
 ```bash
 cargo bench --bench transport_full --features bench,bench_full
 ```
@@ -585,5 +585,7 @@ cargo bench --bench transport_extended --features bench -- level0             # 
 cargo bench --bench transport_full --features bench,bench_full -- transport   # Actual transport with mock I/O
 cargo bench --bench transport_full --features bench,bench_full -- level2      # Loopback
 ```
+
+The `transport` and `transport/streaming` groups use the same VirtualTime setup as the groups that are disabled in `transport_extended` because they hang ([#5932](https://github.com/freenet/freenet-core/issues/5932)), so they may hang here too. The `level0` to `level3` groups do not use it.
 
 For syscall optimization work specifically, you need Level 2+ benchmarks on controlled hardware, but the improvement targets can be validated with mock I/O first.
