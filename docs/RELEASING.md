@@ -2187,12 +2187,19 @@ failed before concluding anything.
   not by itself an auto-update fault. Two facts decide the recovery:
   - *Is the release public?* After a failed first run it is normally still an
     unpublished draft and needs a decision. A re-run for a release that is
-    already public can fail too. No draft is stuck then, but the run may have
-    replaced files that nodes and installers are downloading: "Upload binaries to
-    release" overwrites the release's assets before anything verifies them. If
-    the run got as far as that step, check at once that every asset is there and
-    matches `SHA256SUMS.txt` and its signatures. If it failed earlier, the public
-    release is untouched.
+    already public can fail too. No draft is stuck then, and the files that
+    nodes and installers are downloading are intact: on a public release,
+    "Upload binaries to release" replaces nothing. It adds a missing asset if it
+    matches the published `SHA256SUMS.txt`, and otherwise fails before uploading
+    anything. If that is the step that failed, see "A published release is
+    missing assets" in `scripts/RELEASE_RECOVERY.md`. (Only a release published
+    without a `SHA256SUMS.txt`, which nodes refuse anyway, gets a full upload.)
+
+    The exception is v1.0.0 and older, or any other tag cut without #6998: a tag
+    runs its own copy of the workflow, and theirs overwrites the public assets
+    before anything verifies them. If such a run got as far as that step, check
+    at once that every asset is there and matches `SHA256SUMS.txt` and its
+    signatures. If it failed earlier, the public release is untouched.
   - *Did the crates.io upload run?* It is the one step that cannot be undone. It
     comes after the pre-flight canary and before the un-draft. "If Gate A fails"
     below has the command to check.
