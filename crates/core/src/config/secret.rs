@@ -480,11 +480,12 @@ fn read_transport_keypair(path_to_key: impl AsRef<Path>) -> std::io::Result<Tran
                     // Derive the public key path from the private key filename:
                     //   "gw1_private_key.pem" → "gw1_public_key.pem"
                     //   "private_key.pem" → "public_key.pem"
+                    // A name without "private" has no companion.
                     if let Some(parent) = path.parent() {
                         let filename = path.file_name().and_then(|f| f.to_str()).unwrap_or("");
                         let public_filename = filename.replace("private", "public");
                         let public_key_path = parent.join(&public_filename);
-                        if public_key_path.exists() {
+                        if public_filename != filename && public_key_path.exists() {
                             if let Err(e) = keypair.public().save(&public_key_path) {
                                 tracing::warn!(
                                     path = %public_key_path.display(),
@@ -753,6 +754,60 @@ mod tests {
             loaded.transport_keypair.public(),
             seeded.transport_keypair.public(),
             "explicit path should override auto-persisted keypair"
+        );
+    }
+
+    /// Placeholder for a transport key file in the pre-X25519 PEM format. Only
+    /// the `-----BEGIN` prefix is inspected.
+    const LEGACY_PEM: &str = "-----BEGIN PLACEHOLDER-----\nAAAA\n-----END PLACEHOLDER-----\n";
+
+    /// The upgrade works for a range of key file names.
+    #[test]
+    fn test_legacy_pem_upgrade_file_names() {
+        for name in [
+            "transport-keypair.pem",
+            "transport_keypair",
+            "gw2.x25519.pem",
+            "gw1_public_key.pem",
+            "gw1_private_key.pem",
+        ] {
+            let tmp_dir = tempfile::tempdir().unwrap();
+            let path = tmp_dir.path().join(name);
+            std::fs::write(&path, LEGACY_PEM).unwrap();
+
+            let upgraded = read_transport_keypair(&path).unwrap();
+            let reloaded = read_transport_keypair(&path).unwrap();
+            assert_eq!(upgraded.public(), reloaded.public(), "{name}");
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{name}: must be 0o600, got {mode:o}");
+            }
+
+            let files = std::fs::read_dir(tmp_dir.path()).unwrap().count();
+            assert_eq!(files, 1, "{name}: upgrade must not create other files");
+        }
+    }
+
+    /// An existing `*public*` companion of a `*private*` key file is still
+    /// rewritten to match the upgraded keypair.
+    #[test]
+    fn test_legacy_pem_upgrade_updates_existing_public_companion() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let private_path = tmp_dir.path().join("gw1_private_key.pem");
+        let public_path = tmp_dir.path().join("gw1_public_key.pem");
+        std::fs::write(&private_path, LEGACY_PEM).unwrap();
+        std::fs::write(&public_path, LEGACY_PEM).unwrap();
+
+        let upgraded = read_transport_keypair(&private_path).unwrap();
+        let reloaded = read_transport_keypair(&private_path).unwrap();
+        assert_eq!(upgraded.public(), reloaded.public());
+        assert_eq!(
+            std::fs::read_to_string(&public_path).unwrap(),
+            hex::encode(upgraded.public().as_bytes()),
+            "companion file must hold the upgraded public key"
         );
     }
 }
