@@ -3045,6 +3045,15 @@ for how in FREENET_NO_SERVICE=1 "answer n" "user service install fails"; do
         *) fail "main ($how): advises no command that overrides a packaged service" "got: $svc_out" ;;
     esac
 done
+# systemd also reports the file of a unit that this installer wrote, in
+# /etc/systemd/system. That one is not from elsewhere: keep the usual commands.
+run_main_service "FAKE_BIN_FAIL=none; $REAL_SETUP; OTHER_UNIT='$OTHER_UNIT'; SYS_RC=3; $PACKAGED
+    has_system_unit() { return 0; }" inactive 0 n
+case "$svc_out" in
+    *"did not set up:"*) fail "main (answer n): a stopped service of ours is not called someone else's" "got: $svc_out" ;;
+    *"service install --system"*) pass "main (answer n): a stopped service of ours is not called someone else's" ;;
+    *) fail "main (answer n): a stopped service of ours is not called someone else's" "got: $svc_out" ;;
+esac
 # shellcheck disable=SC2016
 run_main_service "FAKE_BIN_FAIL=none; $REAL_SETUP"'
     has_user_unit() { return 1; }
