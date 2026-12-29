@@ -271,7 +271,9 @@ archive normally differs, so expect that failure. Then either:
   against the published `SHA256SUMS.txt`. `freenet.exe` and the `.dmg` files are
   in the first run's workflow artifacts while GitHub keeps them (`Freenet.dmg` is
   a copy of `Freenet-X.Y.Z.dmg`). The `.tar.gz` and `.zip` archives and the
-  signatures are not kept there, so they need a copy someone downloaded.
+  signatures are not kept there, so they need a copy someone downloaded. If the
+  upload says the asset already exists, an earlier upload of it broke off: delete
+  that entry with `gh release delete-asset` first.
 - Cut a patch release.
 
 If the published release has no `SHA256SUMS.txt` at all, a second run uploads the

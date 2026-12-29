@@ -46,10 +46,11 @@ check() {
 #              filter itself (e.g. dropping prereleases) is under test
 #   COMBINED_RC: exit code of a `release edit` that both un-drafts and sets --latest=
 #   LATEST_RC: exit code of a bare `release edit ... --latest`
-#   API_OUT: `gh api` output
+#   API_OUT / API_RC: `gh api` output and exit code
 #   VIEW_JSON / VIEW_RC: raw `gh release view --json` answer, filtered with the
 #              step's own --jq (default: a draft with no assets), and exit code
 #   MANIFEST: content served for a downloaded SHA256SUMS.txt
+#   DOWNLOAD_RC: exit code of `gh release download`
 STUBS="$TEST_TMP/bin"
 mkdir -p "$STUBS"
 cat > "$STUBS/gh" <<'EOF'
@@ -82,8 +83,11 @@ case "$1 $2" in
             *" --draft=false --latest="*) exit "${COMBINED_RC:-0}" ;;
             *" --latest ") exit "${LATEST_RC:-0}" ;;
         esac ;;
-    "api *"|api*) printf '%s\n' "${API_OUT:-notes}" ;;
+    "api *"|api*)
+        [ "${API_RC:-0}" = 0 ] || exit "$API_RC"
+        printf '%s\n' "${API_OUT:-notes}" ;;
     "release download")
+        [ "${DOWNLOAD_RC:-0}" = 0 ] || exit "$DOWNLOAD_RC"
         # DOWNLOAD_FILES: space-separated names written into --dir, each with
         # a line of content, standing in for the draft's assets.
         dir=""
@@ -196,6 +200,9 @@ if load_step "$CROSS_YML" attach-to-release "Publish release" "$PUB"; then
     republish_case "already published, latest moved to an older release: no edit" v0.2.98 0 \
         "rc=0 edits=0 made_latest=false"
     republish_case "a failed release lookup fails before any edit" v0.2.99 1 "rc=1 edits=0 "
+    rc=$(run_step "$PUB" GITHUB_REF=refs/tags/v0.2.99 VIEW_JSON='{"isDraft":false}' API_RC=1)
+    check "Publish release: already published, a failed latest lookup fails without an edit" \
+        "rc=$rc edits=$(grep -c '^release edit' "$PUB/calls") $(cat "$PUB/github_output")" "rc=1 edits=0 "
 fi
 
 # shellcheck disable=SC2016  # a literal $MAKE_LATEST is the text being matched
@@ -314,6 +321,14 @@ if load_step "$CROSS_YML" attach-to-release "Upload binaries to release" "$UPLOA
     upload_case "a missing asset the published manifest names is added, replacing nothing" \
         "rc=0 uploads=release upload v0.2.99 c.exe" \
         VIEW_JSON="$(view_json false a.tar.gz b.zip d.dmg $UP_SIGS)" MANIFEST="$(up_sha c.exe)  c.exe"
+    # shellcheck disable=SC2086
+    upload_case "two missing assets the published manifest names are both added" \
+        "rc=0 uploads=release upload v0.2.99 c.exe d.dmg" \
+        VIEW_JSON="$(view_json false a.tar.gz b.zip $UP_SIGS)" MANIFEST="$(up_sha c.exe)  c.exe
+$(up_sha d.dmg)  d.dmg"
+    # shellcheck disable=SC2086
+    upload_case "a failed manifest download uploads nothing" "rc=1 uploads=" DOWNLOAD_RC=1 \
+        VIEW_JSON="$(view_json false a.tar.gz b.zip d.dmg $UP_SIGS)"
     # shellcheck disable=SC2086
     upload_case "one missing asset with another hash stops the whole upload" "rc=1 uploads=" \
         VIEW_JSON="$(view_json false a.tar.gz b.zip $UP_SIGS)" MANIFEST="$(up_sha c.exe)  c.exe
