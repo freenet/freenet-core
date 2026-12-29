@@ -73,6 +73,8 @@ test.describe("dashboard responsive layout", () => {
       waitUntil: "domcontentloaded",
     });
     await expect(page.locator("#dash-panel-diagnostics")).toBeVisible();
+    // A refresh would replace <main>, and with it the grid added below.
+    await page.route(dashboardUrl!, (route) => route.abort());
 
     await page.evaluate(() => {
       if (document.querySelector(".g-norms")) return;
@@ -129,6 +131,8 @@ test.describe("dashboard responsive layout", () => {
       waitUntil: "domcontentloaded",
     });
     await expect(page.locator("#dash-panel-diagnostics")).toBeVisible();
+    // A refresh would replace <main>, and with it the grid added below.
+    await page.route(dashboardUrl!, (route) => route.abort());
 
     /* Build the structure rather than depending on the node having hosting
        data. The hosting card only renders these rows once the node is hosting

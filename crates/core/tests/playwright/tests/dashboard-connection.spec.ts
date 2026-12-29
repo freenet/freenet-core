@@ -322,6 +322,9 @@ test.describe("dashboard when the node stops answering", () => {
     const link = await openWithLink(page);
     link.then = "refuse";
     const start = await page.evaluate(() => Date.now());
+    // The first refresh is a minute away. Skip most of that: at 1 s of page time
+    // per poll, a busy machine needs all of the 20 s for it.
+    await page.clock.runFor(50_000);
     await untilBanner(page);
     const took = (await page.evaluate(() => Date.now())) - start;
     expect(took).toBeGreaterThan(55_000); // it really was on the slow cadence
