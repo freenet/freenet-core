@@ -401,6 +401,7 @@ function check(name, cond) {
       'sendToIframe',
       'notifyRegistrationReady',
       'location',
+      'CLEAN_URLS',
       'window',
       // Stubbed so the (expected) mobile-path constructor throw doesn't spray
       // the diagnostic log over the test output.
@@ -419,7 +420,8 @@ function check(name, cond) {
           : Promise.resolve(
               ctl.swAvailable ? { showNotification: swShow } : null,
             ),
-      { href: 'https://gw.example/v2/contract/web/KEY/' },
+      { href: ctl.href || 'https://gw.example/v2/contract/web/KEY/' },
+      ctl.cleanUrls === true,
       { focus() {} },
       { debug() {} },
     );
@@ -487,6 +489,26 @@ function check(name, cond) {
         h.statuses[0] === 'granted' &&
         h.shown.length === 1 &&
         h.shown[0].via === 'sw',
+    );
+  }
+  // The worker cannot tell a custom domain from the node's own origin by URL,
+  // so the shell says which one it is (notify_sw.js, pickNotifyClient).
+  for (const cleanUrls of [true, false]) {
+    const h = makeShowHarness({
+      permission: 'granted',
+      constructorThrows: true,
+      swAvailable: true,
+      cleanUrls,
+      href: 'https://app.example/about',
+    });
+    h.fn({ title: 't', tag: 'room-1' });
+    await new Promise((r) => setTimeout(r, 0));
+    const data = h.shown.length === 1 ? h.shown[0].opts.data : {};
+    check(
+      `notification data carries the clean-URL mode (${cleanUrls})`,
+      data.fnCleanUrls === cleanUrls &&
+        data.fnTag === 'room-1' &&
+        data.fnUrl === 'https://app.example/about',
     );
   }
   // Genuine failures still report 'undeliverable', and only once.

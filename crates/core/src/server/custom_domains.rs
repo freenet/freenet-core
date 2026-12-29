@@ -142,12 +142,6 @@
 //! * The approved set is capped at 50,000 names with no ageing.
 //! * A previously approved name can still cause serving lookups, bounded by
 //!   the serving pool (32) and the 15 s cache of a failed lookup.
-//! * The notification service worker (`notify_sw.js`) finds an app's open
-//!   tab by its `/v1/contract/web/<id>/` prefix. A custom domain's address bar
-//!   shows clean paths, so clicking a notification there opens the app in a
-//!   new window instead of focusing the existing tab, and the room tag in the
-//!   notification is not used to select the room. Nothing leaks between tabs
-//!   or origins.
 
 use std::collections::{HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};

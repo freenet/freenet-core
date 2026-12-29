@@ -146,6 +146,11 @@ only its own contract). They are unit-tested by
 `tests/playwright/tests/custom-domain.spec.ts`. Outside clean-URL mode every
 helper returns what the shell produced before.
 
+The notification worker (`notify_sw.js`) sees only tab URLs, and a URL with no
+prefix is the app on a custom domain but the dashboard on a node's own origin.
+So the shell tells it which with `fnCleanUrls` in the notification data; never
+infer it from the URL.
+
 ### 8. Geolocation goes through the shell, never through `allow=`
 
 The app frame's opaque origin makes every engine refuse geolocation, whatever
