@@ -9,8 +9,6 @@
 #   FREENET_NO_SERVICE   - Set to 1 to skip service installation prompt
 #   FREENET_VERSION      - Specific version to install (default: latest)
 
-$ErrorActionPreference = "Stop"
-
 # Ed25519 public key that signs every release's SHA256SUMS.txt, as 64 lowercase
 # hex characters (raw 32-byte key). MUST equal FREENET_RELEASE_PUBKEY in
 # crates/core/src/bin/commands/update.rs, docker/freenet-node/release-signing-key.der,
@@ -24,7 +22,10 @@ $releasePubkeyHex = "eb2986604e34a3f985279a7e70852f3764d3347fe82074d92b1e4bc6336
 function Write-Info($msg) { Write-Host "info: $msg" -ForegroundColor Blue }
 function Write-Success($msg) { Write-Host "success: $msg" -ForegroundColor Green }
 function Write-Warn($msg) { Write-Host "warning: $msg" -ForegroundColor Yellow }
-function Write-Err($msg) { Write-Host "error: $msg" -ForegroundColor Red; exit 1 }
+# Fail the install. Throws rather than exits: under `irm ... | iex`, `exit` would
+# close the user's window before the message can be read. The entry point at the
+# end of this file prints the message.
+function Write-Err($msg) { throw $msg }
 
 # Run a native executable without PowerShell 5.1 converting benign stderr lines
 # into terminating NativeCommandError exceptions under $ErrorActionPreference="Stop",
@@ -331,6 +332,12 @@ function Invoke-DownloadFile {
 }
 
 function Invoke-FreenetInstall {
+# Set here, not at the top of the file, so that `irm ... | iex` does not change
+# the caller's session. The helpers above inherit it, but functions from script
+# modules (Expand-Archive, and Get-FileHash in PowerShell 5.1) do not, so those
+# calls need -ErrorAction Stop.
+$ErrorActionPreference = "Stop"
+
 # Suppress the PowerShell 5.1 progress bar for downloads and Expand-Archive
 # within this function scope only (does not leak into the caller's session).
 $ProgressPreference = "SilentlyContinue"
@@ -435,7 +442,7 @@ try {
     Invoke-DownloadFile -Uri "$baseUrl/$freenetZip" -OutFile $freenetZipPath
 
     Write-Info "Verifying freenet checksum..."
-    $actual = (Get-FileHash -Path $freenetZipPath -Algorithm SHA256).Hash.ToLower()
+    $actual = (Get-FileHash -Path $freenetZipPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLower()
     $expected = $checksums[$freenetZip]
     if ($actual -ne $expected) {
         Write-Err "Checksum verification failed for $freenetZip`nExpected: $expected`nGot:      $actual"
@@ -457,7 +464,7 @@ try {
             Write-Err "No SHA256 checksum found for $fdevZip in SHA256SUMS.txt; refusing to install an unverified binary."
         }
         Write-Info "Verifying fdev checksum..."
-        $actual = (Get-FileHash -Path $fdevZipPath -Algorithm SHA256).Hash.ToLower()
+        $actual = (Get-FileHash -Path $fdevZipPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLower()
         $expected = $checksums[$fdevZip]
         if ($actual -ne $expected) {
             Write-Err "Checksum verification failed for $fdevZip`nExpected: $expected`nGot:      $actual"
@@ -471,7 +478,7 @@ try {
 
     # Extract and verify freenet before copying into installDir
     $freenetExtract = Join-Path $tempDir "freenet-extract"
-    Expand-Archive -Path $freenetZipPath -DestinationPath $freenetExtract -Force
+    Expand-Archive -Path $freenetZipPath -DestinationPath $freenetExtract -Force -ErrorAction Stop
     $freenetExe = Get-ChildItem -Path $freenetExtract -Filter "freenet.exe" -File -Recurse | Select-Object -First 1
     if (-not $freenetExe) {
         Write-Err "freenet.exe not found in archive"
@@ -483,7 +490,7 @@ try {
     # Extract and verify fdev before copying into installDir
     if ($fdevZipPath -and (Test-Path $fdevZipPath)) {
         $fdevExtract = Join-Path $tempDir "fdev-extract"
-        Expand-Archive -Path $fdevZipPath -DestinationPath $fdevExtract -Force
+        Expand-Archive -Path $fdevZipPath -DestinationPath $fdevExtract -Force -ErrorAction Stop
         $fdevExe = Get-ChildItem -Path $fdevExtract -Filter "fdev.exe" -File -Recurse | Select-Object -First 1
         if ($fdevExe) {
             Verify-AuthenticodeBinary -FilePath $fdevExe.FullName -Version $version -ExplicitVersionOverride $explicitVersionOverride -ManifestSigVerified $manifestSigVerified
@@ -623,5 +630,17 @@ try {
 # Run installer entrypoint unless dot-sourced by scripts/test-install-ps1.ps1
 # with FREENET_INSTALL_PS1_LIB=1 to load helper functions for unit testing.
 if ($env:FREENET_INSTALL_PS1_LIB -ne "1") {
-    Invoke-FreenetInstall
+    try {
+        Invoke-FreenetInstall
+    } catch {
+        Write-Host "error: $_" -ForegroundColor Red
+        # `exit` is safe only when this script runs as a file: under iex it would
+        # end the caller's session. $PSCommandPath is empty under iex, even when a
+        # script file calls iex.
+        if ($PSCommandPath) {
+            exit 1
+        }
+        # Keeps the window open, and still fails `powershell -Command "irm ... | iex"`.
+        throw
+    }
 }

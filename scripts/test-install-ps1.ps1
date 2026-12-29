@@ -77,6 +77,15 @@ function Assert-ErrContains($name, $expectedSubstr, [scriptblock]$block) {
 $psExe = if ($PSVersionTable.PSEdition -eq "Core") { "pwsh" } else { "powershell.exe" }
 $escapedInstallPs1 = $installPs1 -replace "'", "''"
 
+# Run a child PowerShell and return its exit code and combined output. Windows
+# PowerShell 5.1 turns redirected stderr of a native command into a terminating
+# error under "Stop", so relax that here.
+function Invoke-PsChild([string[]]$ChildArgs) {
+    $ErrorActionPreference = "Continue"
+    $out = (& $psExe -NoProfile -ExecutionPolicy Bypass @ChildArgs 2>&1) | Out-String
+    return @{ ExitCode = $LASTEXITCODE; Output = $out }
+}
+
 # -- 0. Library guard, no-BOM, and pure-ASCII check ------------------
 
 $rawBytes = [System.IO.File]::ReadAllBytes($installPs1)
@@ -103,8 +112,9 @@ try {
         Fail "dot-sourcing install.ps1 with FREENET_INSTALL_PS1_LIB=1 does not run main" "exit=$LASTEXITCODE out='$($srcOut.Trim())'"
     }
 
-    $errChildOut = (& $psExe -NoProfile -ExecutionPolicy Bypass -Command ". '$escapedInstallPs1'; Resolve-ValidatedVersion 'bad/../ver'" 2>&1) | Out-String
-    Assert-Eq "real Write-Err exits with code 1 in child process" 1 $LASTEXITCODE
+    $errChild = Invoke-PsChild @("-Command", ". '$escapedInstallPs1'; Resolve-ValidatedVersion 'bad/../ver'")
+    $errChildOut = $errChild.Output
+    Assert-Eq "real Write-Err exits with code 1 in child process" 1 $errChild.ExitCode
     if ($errChildOut -like "*Invalid version*") {
         Pass "real Write-Err emits expected error message in child process"
     } else {
@@ -118,8 +128,47 @@ try {
     }
 }
 
-# Dot-source install.ps1 into this test process and override Write-Err to throw
-# so negative cases can be asserted cleanly without terminating the test runner.
+# -- 0b. A failed install must not end the caller's session ----------
+#
+# `irm ... | iex` runs the installer inside the user's own session, where `exit`
+# closes the window before the error can be read. An invalid FREENET_VERSION
+# makes the real entry point fail before it touches the network or the disk.
+
+$prevLibEnv = $env:FREENET_INSTALL_PS1_LIB
+$prevVersionEnv = $env:FREENET_VERSION
+$iexScript = Join-Path ([System.IO.Path]::GetTempPath()) "freenet-iex-$([Guid]::NewGuid().ToString('N')).ps1"
+try {
+    Remove-Item Env:FREENET_INSTALL_PS1_LIB -ErrorAction SilentlyContinue
+    $env:FREENET_VERSION = "bad"
+    $iex = "[System.IO.File]::ReadAllText('$escapedInstallPs1') | Invoke-Expression"
+    $iexCaught = "`$ErrorActionPreference = 'Continue'; try { $iex } catch { Write-Host ""CAUGHT <`$_>"" }; Write-Host ""SESSION_ALIVE EAP=`$ErrorActionPreference"""
+
+    # Through a file, so that quotes in the command need no escaping.
+    [System.IO.File]::WriteAllText($iexScript, $iexCaught)
+    $r = Invoke-PsChild @("-Command", "Invoke-Expression ([System.IO.File]::ReadAllText('$($iexScript -replace "'", "''")'))")
+    Assert-Eq "failed install under iex: prints the error" $true ($r.Output -like "*error: Invalid version 'bad'*")
+    Assert-Eq "failed install under iex: caller can catch it" $true ($r.Output -like "*CAUGHT <Invalid version 'bad'*")
+    Assert-Eq "failed install under iex: session goes on with its own ErrorActionPreference" $true ($r.Output -like "*SESSION_ALIVE EAP=Continue*")
+
+    # A script file that runs the documented command must keep running too.
+    $r = Invoke-PsChild @("-File", $iexScript)
+    Assert-Eq "failed install under iex in a script: the script goes on" $true ($r.Output -like "*SESSION_ALIVE EAP=Continue*")
+
+    # Automation that runs `powershell -Command "irm ... | iex"` must see a failure.
+    $r = Invoke-PsChild @("-Command", $iex)
+    Assert-Eq "failed install under -Command iex: exit code 1" 1 $r.ExitCode
+
+    $r = Invoke-PsChild @("-File", $installPs1)
+    Assert-Eq "failed install as a file: exit code 1" 1 $r.ExitCode
+    Assert-Eq "failed install as a file: prints only the error" "error: Invalid version 'bad': expected strict semver X.Y.Z." $r.Output.Trim()
+} finally {
+    Remove-Item -LiteralPath $iexScript -Force -ErrorAction SilentlyContinue
+    $env:FREENET_INSTALL_PS1_LIB = $prevLibEnv
+    $env:FREENET_VERSION = $prevVersionEnv
+}
+
+# Dot-source install.ps1 into this test process and override Write-Err to mark
+# its errors, so negative cases can tell them from unexpected exceptions.
 $env:FREENET_INSTALL_PS1_LIB = "1"
 . $installPs1
 Remove-Item Env:FREENET_INSTALL_PS1_LIB -ErrorAction SilentlyContinue
@@ -660,6 +709,15 @@ try {
         $ProgressPreference = $savedProgress
         Remove-Item Function:\Invoke-WebRequest -ErrorAction SilentlyContinue
     }
+
+    # Invoke-FreenetInstall must stop on errors whatever the caller's preference.
+    $script:installEap = $null
+    & {
+        function Enable-Tls12IfLegacy { $script:installEap = $ErrorActionPreference; throw "end of test" }
+        $ErrorActionPreference = "Continue"
+        try { Invoke-FreenetInstall } catch { }
+    }
+    Assert-Eq "Invoke-FreenetInstall runs its helpers with ErrorActionPreference=Stop" "Stop" ([string]$script:installEap)
 
     # (c) Get-LatestFreenetVersion API fallback runs Invoke-RestMethod with
     #     $ProgressPreference=SilentlyContinue without leaking to the caller.
