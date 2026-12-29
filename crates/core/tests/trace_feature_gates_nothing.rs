@@ -20,6 +20,12 @@ fn read(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_else(|e| panic!("failed to read {path:?}: {e}"))
 }
 
+fn manifest() -> toml::Table {
+    read(&crate_root().join("Cargo.toml"))
+        .parse()
+        .expect("parse crates/core/Cargo.toml")
+}
+
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let entries = std::fs::read_dir(dir).unwrap_or_else(|e| panic!("failed to list {dir:?}: {e}"));
     for entry in entries {
@@ -38,8 +44,8 @@ fn no_source_file_is_gated_on_the_trace_feature() {
     // keeps the real `trace-ot` feature out of it.
     let gate = format!("feature={:?}", "trace");
 
-    let mut files = Vec::new();
-    for dir in ["src", "tests", "benches"] {
+    let mut files = vec![crate_root().join("build.rs")];
+    for dir in ["src", "tests", "benches", "examples", "build"] {
         rust_files(&crate_root().join(dir), &mut files);
     }
     assert!(
@@ -68,9 +74,39 @@ fn no_source_file_is_gated_on_the_trace_feature() {
 /// declared; it must also stay empty, or it is a switch again.
 #[test]
 fn the_trace_feature_is_declared_and_empty() {
-    let manifest = read(&crate_root().join("Cargo.toml"));
-    assert!(
-        manifest.lines().any(|l| l.trim() == "trace = []"),
+    let declared = manifest()
+        .get("features")
+        .and_then(|features| features.get("trace"))
+        .and_then(|trace| trace.as_array().cloned());
+    assert_eq!(
+        declared,
+        Some(Vec::new()),
         "crates/core/Cargo.toml must declare `trace = []`"
+    );
+}
+
+/// A target that requires `trace` is skipped by a default build, as silently as
+/// code behind a `cfg`.
+#[test]
+fn no_target_requires_the_trace_feature() {
+    let manifest = manifest();
+    let mut checked = 0;
+    for kind in ["bin", "test", "bench", "example"] {
+        let targets = manifest.get(kind).and_then(|t| t.as_array());
+        for target in targets.into_iter().flatten() {
+            let Some(required) = target.get("required-features") else {
+                continue;
+            };
+            let required = required.as_array().expect("an array of features");
+            assert!(
+                !required.iter().any(|f| f.as_str() == Some("trace")),
+                "drop `trace` from the required features of this {kind}: {target}"
+            );
+            checked += 1;
+        }
+    }
+    assert!(
+        checked > 0,
+        "found no required-features, so this proves nothing"
     );
 }
