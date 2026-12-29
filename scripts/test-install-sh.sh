@@ -2626,6 +2626,12 @@ START_FAILS='systemctl() {
     esac
 }'
 
+# An active system service that runs the binary being installed.
+# shellcheck disable=SC2016
+SYSTEM_ACTIVE='linux_service_is_active() { [ "$1" = system ]; }
+    existing_system_unit_binary() { echo "$install_dir/freenet"; }
+    existing_system_unit_user() { echo alice; }'
+
 for how in FREENET_NO_SERVICE=1 "answer n"; do
     if [ "$how" = "answer n" ]; then no_service=0; else no_service=1; fi
 
@@ -2649,6 +2655,46 @@ for how in FREENET_NO_SERVICE=1 "answer n"; do
         *"systemctl --user start freenet"*) pass "main ($how): a failed restart prints the start command" ;;
         *) fail "main ($how): a failed restart prints the start command" "got: $svc_out" ;;
     esac
+
+    # An active system service was never stopped: say how to move it to the new
+    # binary, not that nothing supervises the node.
+    run_main_service "$SYSTEM_ACTIVE" inactive "$no_service" n
+    check_eq "main ($how): an active system service is left alone" " rc=0" "$svc_calls rc=$svc_rc"
+    case "$svc_out" in
+        *"NOT running under a service manager"*|*"service install --system"*|*"To run Freenet manually"*|*"Freenet service started."*)
+            fail "main ($how): says how to restart the active system service" "got: $svc_out" ;;
+        *"  sudo systemctl restart freenet"*"installed as a system service"*)
+            pass "main ($how): says how to restart the active system service" ;;
+        *) fail "main ($how): says how to restart the active system service" "got: $svc_out" ;;
+    esac
+
+    # That service runs another binary, so restarting it would change nothing.
+    run_main_service "$SYSTEM_ACTIVE
+        existing_system_unit_binary() { echo '/srv/alice/bin/freenet'; }" inactive "$no_service" n
+    check_eq "main ($how): a system service with another binary is left alone" " rc=0" "$svc_calls rc=$svc_rc"
+    case "$svc_out" in
+        *"NOT running under a service manager"*|*"systemctl restart"*|*"To run Freenet manually"*)
+            fail "main ($how): says the system service runs another binary" "got: $svc_out" ;;
+        *"/srv/alice/bin/freenet"*"'alice'"*"FREENET_INSTALL_DIR=/srv/alice/bin"*"installed as a system service"*)
+            pass "main ($how): says the system service runs another binary" ;;
+        *) fail "main ($how): says the system service runs another binary" "got: $svc_out" ;;
+    esac
+
+    # Its unit is not where `service install` writes it: claim nothing about it.
+    run_main_service "$SYSTEM_ACTIVE
+        existing_system_unit_binary() { :; }" inactive "$no_service" n
+    check_eq "main ($how): a system service from elsewhere is left alone" " rc=0" "$svc_calls rc=$svc_rc"
+    case "$svc_out" in
+        *"NOT running under a service manager"*|*"To run Freenet manually"*)
+            fail "main ($how): admits it cannot tell which binary the system service runs" "got: $svc_out" ;;
+        *"could not tell which binary"*"sudo systemctl restart freenet"*)
+            pass "main ($how): admits it cannot tell which binary the system service runs" ;;
+        *) fail "main ($how): admits it cannot tell which binary the system service runs" "got: $svc_out" ;;
+    esac
+
+    # Both active: the user service this run stopped must still come back.
+    run_main_service "$SYSTEM_ACTIVE" active "$no_service" n
+    check_eq "main ($how): an active system service does not stop the user service restart" "stop,start rc=0" "$svc_calls rc=$svc_rc"
 
     # Nothing was running as a user service: start nothing, keep the warning.
     run_main_service '' inactive "$no_service" n
@@ -2785,6 +2831,23 @@ for sudo_stub in 'return 1' 'shift; "$@"'; do
         *"Service restarted!"*"Freenet service started."*"installed as a system service"*)
             pass "main: says so, and how to uninstall the system unit (sudo: $sudo_stub)" ;;
         *) fail "main: says so, and how to uninstall the system unit (sudo: $sudo_stub)" "got: $svc_out" ;;
+    esac
+done
+# setup_service gives up or leaves the unit alone while a system service runs:
+# a root login without SUDO_USER, then a unit that belongs to another user.
+for give_up in 'existing_system_unit_user() { :; }; is_root() { return 0; }; unset SUDO_USER' \
+    'SUDO_USER=bob'; do
+    run_main_service "FAKE_BIN_FAIL=none; $REAL_SETUP
+        $SYSTEM_ACTIVE
+        has_system_unit() { return 0; }
+        $give_up" inactive 0 y
+    check_eq "main: setup leaves the active system service alone ($give_up)" " rc=0" "$svc_calls rc=$svc_rc"
+    case "$svc_out" in
+        *"NOT running under a service manager"*|*"To run Freenet manually"*)
+            fail "main: setup does not call the active system service unsupervised ($give_up)" "got: $svc_out" ;;
+        *"restart"*"installed as a system service"*)
+            pass "main: setup does not call the active system service unsupervised ($give_up)" ;;
+        *) fail "main: setup does not call the active system service unsupervised ($give_up)" "got: $svc_out" ;;
     esac
 done
 run_main_service 'setup_service() { print_service_running system start; }' active 0 y
