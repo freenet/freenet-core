@@ -48,10 +48,13 @@ assert_present() {
     fi
 }
 
-# The real systemctl would talk to the systemd of whoever runs this suite.
+# The real systemctl would talk to the systemd of whoever runs this suite, and
+# stop their own Freenet. This one has no service loaded, for every case below.
 stubs=$(mktemp -d)
-printf '#!/bin/sh\nexit 0\n' >"$stubs/systemctl"
+# shellcheck disable=SC2016  # expanded by the stub
+printf '#!/bin/sh\n[ "$2" != status ]\n' >"$stubs/systemctl"
 chmod +x "$stubs/systemctl"
+PATH="$stubs:$PATH"
 
 run_case() {
     # $1: test name, rest: args passed to uninstall.sh
@@ -71,7 +74,7 @@ run_case() {
     # Plant a sibling file so we can verify shared XDG parents survive.
     echo "other app" > "$home/.local/share/other-app.txt"
 
-    PATH="$stubs:$PATH" HOME="$home" XDG_DATA_HOME="$home/.local/share" XDG_CONFIG_HOME="$home/.config" FREENET_ALLOW_ROOT=1 sh "$UNINSTALL" "$@" </dev/null \
+    HOME="$home" XDG_DATA_HOME="$home/.local/share" XDG_CONFIG_HOME="$home/.config" FREENET_ALLOW_ROOT=1 sh "$UNINSTALL" "$@" </dev/null \
         >"$home/out.log" 2>&1
     status=$?
 
@@ -116,6 +119,108 @@ else
 fi
 finish_case
 cleanup_case
+
+# ── Case 1b: --purge keeps the data of a running node ──────────────────────
+#
+# A node holds a lock on its database: db/db, or db/local/db for `freenet local`.
+
+if [ "$(uname -s)" = "Linux" ] && command -v flock >/dev/null 2>&1; then
+    for db in db/db db/local/db; do
+        case_name="--purge keeps the data of a running node ($db)"
+        case_fails_before=$fails
+        home=$(mktemp -d)
+        data="$home/.local/share/freenet"
+        mkdir -p "$data/db/local" "$home/.config/freenet"
+        touch "$data/$db"
+        (flock -x 9 && touch "$home/locked" && exec sleep 60) 9<"$data/$db" &
+        node=$!
+        while [ ! -e "$home/locked" ] && kill -0 "$node" 2>/dev/null; do sleep 0.1; done
+        for running in yes no; do
+            if [ "$running" = no ]; then
+                kill "$node"
+                wait "$node" 2>/dev/null
+            fi
+            HOME="$home" XDG_DATA_HOME="$home/.local/share" XDG_CONFIG_HOME="$home/.config" FREENET_ALLOW_ROOT=1 \
+                sh "$UNINSTALL" --purge --yes </dev/null >"$home/out.log" 2>&1
+            st=$?
+            if [ "$running" = yes ]; then
+                [ "$st" -ne 0 ] || fail "$case_name" "exited 0 while the node ran"
+                grep -q "The data was not removed" "$home/out.log" ||
+                    fail "$case_name" "output: $(cat "$home/out.log")"
+                assert_present "$case_name" "$data/$db"
+                assert_present "$case_name" "$home/.config/freenet"
+            else
+                [ "$st" -eq 0 ] || fail "$case_name" "exited $st after the node stopped"
+                assert_absent "$case_name" "$data"
+            fi
+        done
+        if [ "$fails" -eq "$case_fails_before" ]; then
+            pass "$case_name"
+        fi
+        rm -rf "$home"
+    done
+
+    # $1: test name, $2: exit status, $3: "kept" or "gone", $4: PATH prefix. Uses $home.
+    lock_case() {
+        case_fails_before=$fails
+        PATH="${4:-}$PATH" HOME="$home" XDG_DATA_HOME="$home/.local/share" XDG_CONFIG_HOME="$home/.config" \
+            FREENET_ALLOW_ROOT=1 sh "$UNINSTALL" --purge --yes </dev/null >"$home/out.log" 2>&1
+        st=$?
+        [ "$st" -eq "$2" ] || fail "$1" "exit $st, output: $(cat "$home/out.log")"
+        if [ "$3" = kept ]; then
+            assert_present "$1" "$home/.local/share/freenet/db/db"
+        else
+            assert_absent "$1" "$home/.local/share/freenet"
+        fi
+        if [ "$fails" -eq "$case_fails_before" ]; then pass "$1"; fi
+        rm -rf "$home"
+    }
+    lock_home() {
+        home=$(mktemp -d)
+        mkdir -p "$home/.local/share/freenet/db"
+        touch "$home/.local/share/freenet/db/db"
+    }
+
+    lock_home
+    (flock -x 9 && touch "$home/locked" && exec sleep 2) 9<"$home/.local/share/freenet/db/db" &
+    node=$!
+    while [ ! -e "$home/locked" ] && kill -0 "$node" 2>/dev/null; do sleep 0.1; done
+    lock_case "--purge waits for a node that is shutting down" 0 gone
+
+    lock_home
+    mkdir -p "$home/shims" "$home/.config/systemd/user"
+    touch "$home/.config/systemd/user/freenet.service"
+    (flock -x 9 && touch "$home/locked" && exec sleep 60) 9<"$home/.local/share/freenet/db/db" &
+    node=$!
+    while [ ! -e "$home/locked" ] && kill -0 "$node" 2>/dev/null; do sleep 0.1; done
+    # shellcheck disable=SC2016  # expanded by the stub
+    printf '#!/bin/sh\n[ "$2" != stop ] || kill %s\n' "$node" >"$home/shims/systemctl"
+    chmod +x "$home/shims/systemctl"
+    lock_case "--purge stops the service before it looks for a running node" 0 gone "$home/shims:"
+    kill "$node" 2>/dev/null
+
+    lock_home
+    mkdir "$home/shims"
+    printf '#!/bin/sh\necho "flock: : No locks available" >&2\nexit 1\n' >"$home/shims/flock"
+    chmod +x "$home/shims/flock"
+    lock_case "--purge goes ahead on a file system without locks (BusyBox flock)" 0 gone "$home/shims:"
+
+    lock_home
+    mkdir "$home/shims"
+    printf '#!/bin/sh\necho "ERROR: ld.so: object cannot be preloaded: ignored." >&2\nexit 1\n' >"$home/shims/flock"
+    chmod +x "$home/shims/flock"
+    lock_case "--purge is refused if the database is locked and the loader prints a warning" 1 kept "$home/shims:"
+
+    lock_home
+    chmod 000 "$home/.local/share/freenet/db/db"
+    if [ -r "$home/.local/share/freenet/db/db" ]; then # root
+        rm -rf "$home"
+    else
+        lock_case "--purge is refused if the database may not be read" 1 kept
+    fi
+else
+    echo "SKIP  --purge keeps the data of a running node (needs Linux and flock)"
+fi
 
 # ── Case 2: --keep-data removes binaries but leaves data in place ─────────
 
