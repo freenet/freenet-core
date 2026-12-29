@@ -459,14 +459,14 @@ fi
 #    self-test is rejected for having none) while every other assertion in this
 #    file stays green. Found by review, not by the author's own battery.
 if grep -qE '\[ "\$NEW_SHELL_TESTS" -eq 0 \]' "$CI_YML" \
-   && grep -qE 'if \[ "\$NEW_TESTS" -eq 0 \].*NEW_SHELL_TESTS.*NEW_JS_TESTS' "$CI_YML"; then
+   && grep -qE 'if \[ "\$NEW_TESTS" -eq 0 \].*NEW_SHELL_TESTS.*NEW_JS_TESTS.*NEW_PS_TESTS' "$CI_YML"; then
     echo "ok   - the fix: gate still consumes NEW_SHELL_TESTS"
 else
     echo "FAIL - ci.yml's fix:-needs-a-test condition no longer reads NEW_SHELL_TESTS." >&2
     echo "       The count would be computed and thrown away, so a fix: PR whose only" >&2
     echo "       regression test is a shell self-test is rejected for having none --" >&2
-    echo "       PR #4958's failure, restored. Expected all three counters in one" >&2
-    echo "       condition: NEW_TESTS, NEW_SHELL_TESTS, NEW_JS_TESTS." >&2
+    echo "       PR #4958's failure, restored. Expected all four counters in one" >&2
+    echo "       condition: NEW_TESTS, NEW_SHELL_TESTS, NEW_JS_TESTS, NEW_PS_TESTS." >&2
     FAILURES=$((FAILURES + 1))
 fi
 

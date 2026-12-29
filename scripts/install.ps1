@@ -337,15 +337,14 @@ function Invoke-DownloadFile {
 function Stop-Freenet {
     param([Parameter(Mandatory=$true)][string]$FilePath)
 
-    # Releases up to 0.2.180 list processes through Windows PowerShell 5.1
-    # without dropping the module path of a PowerShell 7 session, which 5.1 may
-    # not be able to use. They then find no process and stop nothing.
+    # Releases up to 0.2.180 (see FREENET_VERSION) list processes through Windows
+    # PowerShell 5.1 without dropping the module path of a PowerShell 7 session,
+    # which 5.1 may not be able to use. They then find and stop nothing.
     $modulePath = $env:PSModulePath
     try {
         Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue
         return ((Invoke-NativeCommand -FilePath $FilePath -Arguments @('service', 'stop')).ExitCode -eq 0)
     } catch {
-        # The installed binary does not run, so it has no node to stop either.
         return $false
     } finally {
         $env:PSModulePath = $modulePath
@@ -364,7 +363,10 @@ function Start-Freenet {
     param([Parameter(Mandatory=$true)][string]$FilePath)
 
     $problem = "it did not finish in 30 seconds"
+    # A node that inherited this would keep ignoring the setting in config.toml.
+    $telemetryEnv = $env:FREENET_TELEMETRY_ENABLED
     try {
+        Remove-Item Env:FREENET_TELEMETRY_ENABLED -ErrorAction SilentlyContinue
         $proc = Start-Process -FilePath $FilePath -ArgumentList 'service', 'start' -WindowStyle Hidden -PassThru
         $null = $proc.Handle # without this, ExitCode is empty after WaitForExit
         if ($proc.WaitForExit(30000)) {
@@ -376,33 +378,47 @@ function Start-Freenet {
         }
     } catch {
         $problem = "$_"
+    } finally {
+        $env:FREENET_TELEMETRY_ENABLED = $telemetryEnv
     }
     Write-Warn "Freenet was running before this installer stopped it, and could not be started again: $problem"
     Write-Warn "Start it with: freenet service start"
     return $false
 }
 
-# Move $StagedPath to $DestPath (same directory, absolute paths) in one step, so
-# that a failure leaves the old file whole. Retries because Windows can hold the
-# lock on an exe briefly after its process is gone.
+# Put $StagedPath in place of $DestPath (same directory, absolute paths). The old
+# file is moved aside, as `freenet update` does, and moved back if the new one
+# cannot take its place. Retries because Windows can hold the lock on an exe
+# briefly after its process is gone, and a virus scanner on a new file.
 function Install-StagedBinary {
     param(
         [Parameter(Mandatory=$true)][string]$StagedPath,
         [Parameter(Mandatory=$true)][string]$DestPath
     )
 
+    # The name `freenet update` gives such files: it deletes any left behind.
+    $oldPath = [System.IO.Path]::ChangeExtension($DestPath, "old.$PID")
     for ($try = 1; ; $try++) {
         try {
             if (Test-Path -LiteralPath $DestPath) {
-                [System.IO.File]::Replace($StagedPath, $DestPath, [NullString]::Value, $true)
-            } else {
-                [System.IO.File]::Move($StagedPath, $DestPath)
+                [System.IO.File]::Move($DestPath, $oldPath)
             }
-            return
+            try {
+                [System.IO.File]::Move($StagedPath, $DestPath)
+            } finally {
+                if (-not (Test-Path -LiteralPath $DestPath) -and (Test-Path -LiteralPath $oldPath)) {
+                    [System.IO.File]::Move($oldPath, $DestPath)
+                }
+            }
+            break
         } catch {
             if ($try -ge 10) { throw }
             Start-Sleep -Seconds 1
         }
+    }
+    Remove-Item -LiteralPath $oldPath -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $oldPath) {
+        Write-Warn "The previous version may still be running. To switch to the new one, run: freenet service restart"
     }
 }
 
@@ -579,6 +595,61 @@ try {
         }
     }
 
+    # -- Telemetry opt-in ---------------------------------------------
+
+    # Before the node is stopped, because the question may wait for an answer
+    # that never comes, and because the node reads the answer when it starts.
+    if ($env:FREENET_TELEMETRY_ENABLED) {
+        if ($env:FREENET_TELEMETRY_ENABLED -match "^(true|1|yes)$") {
+            & $freenetExe.FullName set-telemetry-preference --enabled=true
+            if ($LASTEXITCODE -eq 0) {
+                Write-Info "Telemetry enabled (FREENET_TELEMETRY_ENABLED=$($env:FREENET_TELEMETRY_ENABLED))."
+            } else {
+                Write-Warn "Could not save telemetry preference; you can enable it in the node dashboard or config.toml."
+            }
+        } else {
+            & $freenetExe.FullName set-telemetry-preference --enabled=false
+            if ($LASTEXITCODE -eq 0) {
+                Write-Info "Telemetry kept off (FREENET_TELEMETRY_ENABLED=$($env:FREENET_TELEMETRY_ENABLED))."
+            } else {
+                Write-Warn "Could not save telemetry preference; telemetry remains off by default."
+            }
+        }
+    } elseif ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+        & $freenetExe.FullName set-telemetry-preference --check-prompted 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host ""
+            Write-Host "Freenet can send node telemetry to the public dashboard at https://telemetry.freenet.org to help improve the network."
+            Write-Host "This includes your node's public IP address and port, public key, peer connections, contract keys, OS/architecture, version, and operation timings. Contract content is never sent."
+            $shareTelemetry = ""
+            try {
+                $shareTelemetry = Read-Host "Share node telemetry? [y/N]"
+            } catch {
+                Write-Info "Telemetry is off by default. You can turn it on anytime in the node dashboard or config.toml."
+                $shareTelemetry = $null
+            }
+            if ($null -ne $shareTelemetry) {
+                if ($shareTelemetry -match "^[Yy](es)?$") {
+                    & $freenetExe.FullName set-telemetry-preference --enabled=true
+                    if ($LASTEXITCODE -eq 0) {
+                        Write-Info "Telemetry enabled. You can change this anytime in the node dashboard or config.toml."
+                    } else {
+                        Write-Warn "Could not save telemetry preference; you can enable it in the node dashboard or config.toml."
+                    }
+                } else {
+                    & $freenetExe.FullName set-telemetry-preference --enabled=false
+                    if ($LASTEXITCODE -eq 0) {
+                        Write-Info "Telemetry kept off. You can turn it on anytime in the node dashboard or config.toml."
+                    } else {
+                        Write-Warn "Could not save telemetry preference; telemetry remains off by default."
+                    }
+                }
+            }
+        }
+    } else {
+        Write-Info "Telemetry is off by default. You can turn it on anytime in the node dashboard or config.toml."
+    }
+
     # -- Replace freenet.exe ------------------------------------------
 
     # Stop a running node only now that everything is downloaded, verified and
@@ -586,7 +657,9 @@ try {
     Copy-Item -Path $freenetExe.FullName -Destination $stagedFreenet -Force
     if (Test-Path -LiteralPath $installedFreenet) {
         Write-Info "Existing installation found. Stopping Freenet if running..."
-        $restartFreenet = Stop-Freenet -FilePath $installedFreenet
+        # With the new version, which finds a node whatever its version, even if
+        # the installed freenet.exe is too old for that or damaged.
+        $restartFreenet = Stop-Freenet -FilePath $freenetExe.FullName
         if ($restartFreenet) {
             Start-Sleep -Seconds 2
         }
@@ -606,71 +679,16 @@ try {
         Write-Err "Installation failed - freenet.exe does not execute correctly."
     }
 
+    # -- Start Freenet again if it was running ------------------------
+
+    if ($restartFreenet) {
+        $restartFreenet = $false
+        $restarted = Start-Freenet -FilePath $installedFreenet
+    }
+
     # -- Update PATH --------------------------------------------------
 
     Add-InstallDirToPath -InstallDir $installDir
-
-    # -- Telemetry opt-in ---------------------------------------------
-
-    if ($env:FREENET_TELEMETRY_ENABLED) {
-        if ($env:FREENET_TELEMETRY_ENABLED -match "^(true|1|yes)$") {
-            & $installedFreenet set-telemetry-preference --enabled=true
-            if ($LASTEXITCODE -eq 0) {
-                Write-Info "Telemetry enabled (FREENET_TELEMETRY_ENABLED=$($env:FREENET_TELEMETRY_ENABLED))."
-            } else {
-                Write-Warn "Could not save telemetry preference; you can enable it in the node dashboard or config.toml."
-            }
-        } else {
-            & $installedFreenet set-telemetry-preference --enabled=false
-            if ($LASTEXITCODE -eq 0) {
-                Write-Info "Telemetry kept off (FREENET_TELEMETRY_ENABLED=$($env:FREENET_TELEMETRY_ENABLED))."
-            } else {
-                Write-Warn "Could not save telemetry preference; telemetry remains off by default."
-            }
-        }
-    } elseif ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
-        & $installedFreenet set-telemetry-preference --check-prompted 2>$null
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host ""
-            Write-Host "Freenet can send node telemetry to the public dashboard at https://telemetry.freenet.org to help improve the network."
-            Write-Host "This includes your node's public IP address and port, public key, peer connections, contract keys, OS/architecture, version, and operation timings. Contract content is never sent."
-            $shareTelemetry = ""
-            try {
-                $shareTelemetry = Read-Host "Share node telemetry? [y/N]"
-            } catch {
-                Write-Info "Telemetry is off by default. You can turn it on anytime in the node dashboard or config.toml."
-                $shareTelemetry = $null
-            }
-            if ($null -ne $shareTelemetry) {
-                if ($shareTelemetry -match "^[Yy](es)?$") {
-                    & $installedFreenet set-telemetry-preference --enabled=true
-                    if ($LASTEXITCODE -eq 0) {
-                        Write-Info "Telemetry enabled. You can change this anytime in the node dashboard or config.toml."
-                    } else {
-                        Write-Warn "Could not save telemetry preference; you can enable it in the node dashboard or config.toml."
-                    }
-                } else {
-                    & $installedFreenet set-telemetry-preference --enabled=false
-                    if ($LASTEXITCODE -eq 0) {
-                        Write-Info "Telemetry kept off. You can turn it on anytime in the node dashboard or config.toml."
-                    } else {
-                        Write-Warn "Could not save telemetry preference; telemetry remains off by default."
-                    }
-                }
-            }
-        }
-    } else {
-        Write-Info "Telemetry is off by default. You can turn it on anytime in the node dashboard or config.toml."
-    }
-
-    # -- Start Freenet again if it was running ------------------------
-
-    # After the telemetry answer, which the node reads when it starts, and
-    # before the next prompt, which may wait for an answer that never comes.
-    if ($restartFreenet) {
-        $restarted = Start-Freenet -FilePath $installedFreenet
-        $restartFreenet = $false
-    }
 
     # -- Service installation -----------------------------------------
 

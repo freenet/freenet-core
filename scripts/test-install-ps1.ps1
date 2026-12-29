@@ -758,12 +758,18 @@ class FakeFreenet {
             [int]$StartExit = 0,
             [string]$FailDownload,
             [string]$RejectBinary,
-            [switch]$LockInstalled
+            [switch]$LockInstalled,
+            [switch]$Damaged,
+            [switch]$Fresh
         )
         $dir = Join-Path $flowRoot "bin-$([Guid]::NewGuid().ToString('N'))"
         New-Item -ItemType Directory -Path $dir | Out-Null
         $installed = Join-Path $dir "freenet.exe"
-        Copy-Item $fakeOld $installed
+        if ($Damaged) {
+            [System.IO.File]::WriteAllText($installed, "not a program")
+        } elseif (-not $Fresh) {
+            Copy-Item $fakeOld $installed
+        }
         $log = "$dir.log"
         [System.IO.File]::WriteAllText($log, "")
         $script:failDownload = $FailDownload
@@ -807,13 +813,14 @@ class FakeFreenet {
             Files     = (@(Get-ChildItem $dir | Sort-Object Name | ForEach-Object { $_.Name }) -join " ")
         }
     }
-    $replaced = "0.2.200 --version; 0.2.100 service stop; 0.2.200 --version; 0.2.200 set-telemetry-preference --enabled=false"
+    $prepared = "0.2.200 --version; 0.2.200 set-telemetry-preference --enabled=false"
+    $replaced = "$prepared; 0.2.200 service stop; 0.2.200 --version"
 
     $r = Invoke-TestUpgrade
     Assert-Eq "upgrade, node running: succeeds" "" $r.Error
     Assert-Eq "upgrade, node running: stops it late and starts the new version" "$replaced; 0.2.200 service start" $r.Calls
     Assert-Eq "upgrade, node running: new version installed" "new" $r.Installed
-    Assert-Eq "upgrade, node running: no staged file left" "fdev.exe freenet.exe" $r.Files
+    Assert-Eq "upgrade, node running: only the new files left" "fdev.exe freenet.exe" $r.Files
 
     $r = Invoke-TestUpgrade -StopExit 1
     Assert-Eq "upgrade, node not running: succeeds" "" $r.Error
@@ -832,20 +839,53 @@ class FakeFreenet {
 
     $r = Invoke-TestUpgrade -LockInstalled
     Assert-Eq "upgrade, replacement fails: reports it" $true ($r.Error -like "*Could not replace*")
-    Assert-Eq "upgrade, replacement fails: old version started again" "0.2.200 --version; 0.2.100 service stop; 0.2.100 service start" $r.Calls
+    Assert-Eq "upgrade, replacement fails: old version started again" "$prepared; 0.2.200 service stop; 0.2.100 service start" $r.Calls
     Assert-Eq "upgrade, replacement fails: old version kept" "old" $r.Installed
-    Assert-Eq "upgrade, replacement fails: no staged file left" "fdev.exe freenet.exe" $r.Files
+    Assert-Eq "upgrade, replacement fails: no other files left" "fdev.exe freenet.exe" $r.Files
 
     $r = Invoke-TestUpgrade -StartExit 1
     Assert-Eq "upgrade, restart fails: still succeeds" "" $r.Error
     Assert-Eq "upgrade, restart fails: tried once" "$replaced; 0.2.200 service start" $r.Calls
     Assert-Eq "upgrade, restart fails: warns" $true (($script:flowWarnings -join " ") -like "*could not be started again: exit code 1*")
 
-    # The restart relies on finally blocks running programs after the real
-    # Write-Err, which the tests above replace.
-    $finallyScript = '$env:FREENET_INSTALL_PS1_LIB = "1"; . ''{0}''; try {{ Write-Err ''x'' }} finally {{ $p = Start-Process -FilePath ''{1}'' -ArgumentList ''-Version'' -PassThru; if ($p) {{ Write-Host ''ran in finally'' }} }}' -f $escapedInstallPs1, $psExe
-    $finallyOut = (& $psExe -NoProfile -ExecutionPolicy Bypass -Command $finallyScript 2>&1) | Out-String
-    Assert-Eq "finally block starts a program after the real Write-Err" $true ($finallyOut -match "ran in finally")
+    $r = Invoke-TestUpgrade -Damaged
+    Assert-Eq "upgrade, installed version damaged: succeeds" "" $r.Error
+    Assert-Eq "upgrade, installed version damaged: restarts the node" "$replaced; 0.2.200 service start" $r.Calls
+
+    $r = Invoke-TestUpgrade -Fresh
+    Assert-Eq "first install: succeeds" "" $r.Error
+    Assert-Eq "first install: stops and starts nothing" "$prepared; 0.2.200 --version" $r.Calls
+    Assert-Eq "first install: only the new files left" "fdev.exe freenet.exe" $r.Files
+
+    # The new file can be held or removed by a virus scanner after the old one
+    # was moved aside.
+    $swapDir = Join-Path $flowRoot "swap"
+    New-Item -ItemType Directory -Path $swapDir | Out-Null
+    $swapDest = Join-Path $swapDir "freenet.exe"
+    [System.IO.File]::WriteAllText($swapDest, "old")
+    $swapFailed = $false
+    try {
+        Install-StagedBinary -StagedPath (Join-Path $swapDir "missing.new") -DestPath $swapDest
+    } catch {
+        $swapFailed = $true
+    }
+    Assert-Eq "new file cannot be moved into place: fails" $true $swapFailed
+    Assert-Eq "new file cannot be moved into place: old file is back" "old" ([System.IO.File]::ReadAllText($swapDest))
+    Assert-Eq "new file cannot be moved into place: no other files left" 1 @(Get-ChildItem $swapDir).Count
+
+    # The restart after a failure relies on a finally block being able to run
+    # programs after the real Write-Err, which the tests above replace.
+    $finallyLog = Join-Path $flowRoot "finally.log"
+    $finallyScript = @'
+$env:FREENET_INSTALL_PS1_LIB = '1'
+. '{0}'
+$env:FAKE_FREENET_LOG = '{1}'
+$env:FAKE_FREENET_START_EXIT = '0'
+try {{ try {{ Write-Err 'x' }} finally {{ $null = Start-Freenet -FilePath '{2}' }} }} catch {{ }}
+'@ -f $escapedInstallPs1, ($finallyLog -replace "'", "''"), ($fakeOld -replace "'", "''")
+    & $psExe -NoProfile -ExecutionPolicy Bypass -Command $finallyScript | Out-Null
+    $finallyCalls = if (Test-Path $finallyLog) { (Get-Content $finallyLog) -join "; " } else { "" }
+    Assert-Eq "a finally block can start Freenet after the real Write-Err" "0.2.100 service start" $finallyCalls
 
 } finally {
     if (Test-Path $tempRoot) {
