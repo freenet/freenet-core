@@ -1429,10 +1429,10 @@ mod tests {
                 .filter_map(|i| waiting_since[i as usize].map(|since| (since, i)))
                 .min()
             {
+                longest = longest.max(step - since);
                 let BudgetDecision::Ready(mut claim) =
                     budget.try_acquire_idle(room.id(), ROOM_STATE, &notify, &notify)
                 else {
-                    longest = longest.max(step - since);
                     break;
                 };
                 let slot = claim.take_idle_slot();
