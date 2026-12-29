@@ -283,7 +283,8 @@ const WATCHDOG: Duration = Duration::from_secs(120);
 /// How long a QUIC test may run in all, in real time, however busy its main
 /// future is. Only a test that loops without finishing should get here: it is
 /// far above what the slowest one needs on a machine with many times more work
-/// than cores.
+/// than cores. It serves plain `cargo test`: in CI, nextest ends any test
+/// sooner (`slow-timeout` in `.config/nextest.toml`), without this message.
 const WATCHDOG_TOTAL: Duration = Duration::from_secs(20 * 60);
 
 /// Run an async test on its own thread and current-thread runtime, failing
@@ -361,14 +362,15 @@ where
         assert!(
             quiet < STALL_STEPS,
             "the test's main future was not polled for {stall:?} ({seen} polls in all, \
-             {waited:?} into the test): a QUIC driver is spinning without yielding, or \
-             the test waits for something that never comes"
+             {waited:?} into the test): a QUIC driver or the test is spinning without \
+             yielding, or the test waits for something that never comes"
         );
         assert!(
             waited < total,
-            "the test did not finish within {total:?}, though its main future was still \
-             being polled ({seen} polls in all): it loops without getting anywhere, or \
-             this machine is extremely slow"
+            "the test did not finish within {total:?} ({seen} polls of its main future in \
+             all, none in the last {:?}): it loops without getting anywhere, or this \
+             machine is extremely slow",
+            quiet * step
         );
     }
 }
@@ -394,16 +396,16 @@ where
 /// spinning driver.
 #[test]
 fn the_watchdog_lets_a_slow_test_that_progresses_finish() {
-    let stall = Duration::from_secs(1);
+    let stall = Duration::from_secs(2);
     bounded_within(stall, 60 * stall, || async {
-        for _ in 0..300 {
+        for _ in 0..600 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     });
 }
 
-/// A task that never yields keeps the main future from being polled, and the
-/// failure says so.
+/// A task that never yields keeps the main future from being polled, though it
+/// is ready to run all the while, and the failure says so.
 #[test]
 fn the_watchdog_fails_a_test_whose_driver_spins_without_yielding() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -413,16 +415,19 @@ fn the_watchdog_fails_a_test_whose_driver_spins_without_yielding() {
         Duration::from_millis(500),
         Duration::from_secs(60),
         || async move {
+            let spinning = stopped.clone();
             tokio::spawn(async move {
-                while !stopped.load(Ordering::Relaxed) {
+                while !spinning.load(Ordering::Relaxed) {
                     std::thread::yield_now();
                 }
             });
-            std::future::pending::<()>().await;
+            while !stopped.load(Ordering::Relaxed) {
+                tokio::task::yield_now().await;
+            }
         },
     );
-    // Lets the thread left behind go idle instead of using a core until the
-    // test process ends.
+    // Lets the thread left behind end instead of using a core until the test
+    // process does.
     stop.store(true, Ordering::Relaxed);
     // Not the count itself: on a busy machine the test's thread may not have
     // started within the limit.
@@ -432,25 +437,25 @@ fn the_watchdog_fails_a_test_whose_driver_spins_without_yielding() {
 }
 
 /// A test that yields for ever is polled all the while, so only the limit on
-/// the whole run ends it, and the failure does not blame a stalled driver.
+/// the whole run ends it, and the failure does not blame a stalled driver. The
+/// stall limit is the shorter one, so it would come first if polls stopped.
 #[test]
 fn the_watchdog_ends_a_test_that_yields_for_ever() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = stop.clone();
     let message = watchdog_failure(
-        Duration::from_secs(10),
-        Duration::from_secs(1),
+        Duration::from_secs(2),
+        Duration::from_secs(4),
         || async move {
             while !stopped.load(Ordering::Relaxed) {
                 tokio::task::yield_now().await;
             }
-            std::future::pending::<()>().await;
         },
     );
     stop.store(true, Ordering::Relaxed);
-    assert!(message.contains("did not finish within 1s"), "{message}");
-    assert!(message.contains("still being polled"), "{message}");
+    assert!(message.contains("did not finish within 4s"), "{message}");
+    assert!(message.contains("loops without getting"), "{message}");
 }
 
 /// A failed assertion in the test reaches the caller as it was raised.
