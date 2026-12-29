@@ -802,11 +802,12 @@ sudo_user_has_unit() {
     [ -n "$sudo_user_home" ] && [ -f "$sudo_user_home/.config/systemd/user/freenet.service" ]
 }
 
-# True if this is root by way of sudo and the user who ran sudo cannot run the
-# installed binary $1. sudo usually sets HOME=/root, so it is under root's home.
-sudo_user_cannot_run() {
+# True if this is root by way of sudo and `test $1 $2` (such as -x and a path) fails
+# for the user who ran sudo. sudo usually sets HOME=/root, so the binary is under
+# root's home, where that user cannot run it.
+sudo_user_lacks() {
     is_root && [ "${SUDO_USER:-root}" != "root" ] &&
-        ! sudo -u "$SUDO_USER" sh -c 'test -x "$1"' sh "$1" 2>/dev/null
+        ! sudo -u "$SUDO_USER" sh -c "test $1 \"\$1\"" sh "$2" 2>/dev/null
 }
 
 # Echo the `User=` value of the existing system unit (empty if none/unset).
@@ -1282,7 +1283,7 @@ root_cmd() {
 warn_no_systemd() {
     cmd=$(freenet_cmd "$1")
     echo ""
-    if sudo_user_cannot_run "$1"; then
+    if sudo_user_lacks -x "$1"; then
         warn "This run used sudo, so it put Freenet where '$SUDO_USER' cannot run it, and"
         warn "set up or updated no service."
         explain_rerun_without_root
@@ -1472,16 +1473,21 @@ register_linux_url_handler() {
 # installed, so uninstalling needs sudo. The first lines say whether the service
 # started Freenet and where the dashboard is, then the PATH fix (if needed), then
 # how to uninstall. After `curl ... | sudo sh` the user who ran sudo may be unable
-# to run this binary: then no command to run it, no PATH fix, and how to remove just
-# this copy (uninstall.sh without sudo would remove that user's own install).
+# to run this binary: then no command to run it and no PATH fix. If that user cannot
+# run or delete it, say how to remove just this copy with sudo (uninstall.sh without
+# sudo would remove that user's own install), or the service that runs it.
 # No command line carries a trailing
 # `# ...` comment, so a pasted line runs as is (zsh does not treat `#` as a
 # comment in an interactive shell unless `interactivecomments` is set).
 print_closing_hints() {
     freenet_bin=$(freenet_cmd "$1/freenet")
     cannot_run=0
-    if sudo_user_cannot_run "$1/freenet"; then
+    if sudo_user_lacks -x "$1/freenet"; then
         cannot_run=1
+    fi
+    needs_sudo=$cannot_run
+    if sudo_user_lacks -w "$1"; then
+        needs_sudo=1
     fi
     # printf, not echo: dash's echo would expand backslashes in the path.
     echo ""
@@ -1503,7 +1509,9 @@ print_closing_hints() {
     if [ "$cannot_run" = "0" ] && ! check_path "$1"; then
         print_path_instructions "$1"
     fi
-    if [ "${4:-}" = "system" ]; then
+    if [ "${4:-}" = "system" ] || {
+        [ "$needs_sudo" = "1" ] && [ "$(existing_system_unit_binary)" = "$1/freenet" ]
+    }; then
         # A system service: without sudo, `freenet uninstall` fails with
         # "Permission denied". Always the full path, even when `freenet` is on
         # the user's PATH: sudo's secure_path typically excludes the install
@@ -1513,9 +1521,9 @@ print_closing_hints() {
         printf '  sudo %s uninstall\n' "$(shell_word "$1/freenet")"
         return
     fi
-    if [ "$cannot_run" = "1" ]; then
-        printf '%s\n' "This run used sudo, so it put Freenet in $1, where"
-        printf '%s\n' "'$SUDO_USER' cannot run it. To remove this copy, run:"
+    if [ "$needs_sudo" = "1" ]; then
+        printf '%s\n' "This run used sudo, so '$SUDO_USER' cannot uninstall this copy of Freenet"
+        echo "without it. To remove this copy, run:"
         printf '  sudo rm %s %s\n' "$(shell_word "$1/freenet")" "$(shell_word "$1/fdev")"
         return
     fi
@@ -1717,7 +1725,7 @@ setup_service() {
                 # the unit would install but fail to start. Verify the service
                 # user can actually execute the binary before creating a unit
                 # that points at it. (As root, `sudo -u` needs no password.)
-                if sudo_user_cannot_run "$bin"; then
+                if sudo_user_lacks -x "$bin"; then
                     warn "The installed binary at '$bin' is not accessible to user"
                     warn "'$SUDO_USER' (it looks like it was installed under root's"
                     warn "home). A system service pointing there would fail to start."
@@ -1741,7 +1749,7 @@ setup_service() {
                 # this installer exists to prevent. Refuse to set up a service
                 # that cannot update itself.
                 bindir=$(dirname "$bin")
-                if ! sudo -u "$SUDO_USER" sh -c 'test -w "$1"' sh "$bindir" 2>/dev/null; then
+                if sudo_user_lacks -w "$bindir"; then
                     warn "The install directory '$bindir' is not writable by the"
                     warn "service user '$SUDO_USER', so the node could not replace its"
                     warn "own binary when auto-updating (it would silently stop"

@@ -41,6 +41,9 @@ check_eq() {
     fi
 }
 
+# This may itself run under sudo; the tests that need the variable set it.
+unset SUDO_USER
+
 # Scratch space of this run alone: two runs at once must not share a path.
 TEST_TMP=$(mktemp -d) || exit 2
 trap 'rm -rf "$TEST_TMP"' EXIT
@@ -2406,6 +2409,7 @@ check_eq "warn_no_systemd (runit, installed): records a system service for the c
 # shellcheck disable=SC2016
 runit_sp_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '
     . "$INSTALL"
+    is_root() { return 1; }
     has_runit_service() { return 0; }
     warn_no_systemd "/opt/My Apps/freenet" runit
     has_runit_service() { return 1; }
@@ -2483,6 +2487,7 @@ check_eq "warn_no_systemd (openrc, installed): records a system service for the 
 # shellcheck disable=SC2016
 openrc_sp_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '
     . "$INSTALL"
+    is_root() { return 1; }
     has_openrc_service() { return 0; }
     warn_no_systemd "/opt/My Apps/freenet" openrc
     has_openrc_service() { return 1; }
@@ -2496,6 +2501,7 @@ esac
 # shellcheck disable=SC2016
 openrc_doas_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '
     . "$INSTALL"
+    is_root() { return 1; }
     has_cmd() { [ "$1" = doas ]; }
     has_openrc_service() { return 1; }
     warn_no_systemd /opt/fn/freenet openrc
@@ -3181,6 +3187,47 @@ case "$svc_out" in
     *"  sudo $svc_dir/inst/freenet uninstall"*) pass "main (sudo sh, root's binary): closing hints beside a system service" ;;
     *) fail "main (sudo sh, root's binary): closing hints beside a system service" "got: $svc_out" ;;
 esac
+# alice can run the binary but not delete it (/usr/local/bin, say), or not even run
+# it: uninstalling needs sudo. A stopped system service that runs this very binary
+# must go with it; any other service must not.
+for lacks in -x -w; do
+    for unit_case in "no service|:|rm" \
+        "service with this binary|existing_system_unit_binary() { echo \"\$INST/freenet\"; }|uninstall" \
+        "service with another binary|existing_system_unit_binary() { echo /srv/alice/bin/freenet; }|rm"; do
+        unit_name=${unit_case%%|*} unit_rest=${unit_case#*|}
+        # shellcheck disable=SC2016
+        lacks_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" LACKS="$lacks" INST="/opt/My Apps" sh -eu -c '
+            . "$INSTALL"
+            SUDO_USER=alice
+            is_root() { return 0; }
+            sudo() { case "$*" in *"test $LACKS"*) return 1 ;; esac; }
+            existing_system_unit_binary() { :; }
+            eval "$1"
+            print_closing_hints "$INST" 0 0 ""
+        ' _ "${unit_rest%%|*}" 2>&1)
+        case "$lacks $lacks_out" in
+            *"Do NOT prefix"*|*uninstall.sh*|"-x "*"freenet' network"*) got="wrong advice" ;;
+            *"  sudo rm '/opt/My Apps/freenet' '/opt/My Apps/fdev'"*) got="rm" ;;
+            *"  sudo '/opt/My Apps/freenet' uninstall"*) got=uninstall ;;
+            *) got=neither ;;
+        esac
+        check_eq "print_closing_hints (sudo sh, user lacks $lacks): how to uninstall ($unit_name)" "${unit_rest#*|}" "$got"
+    done
+done
+# Not root, whatever SUDO_USER says: the usual hints, and no call of sudo.
+# shellcheck disable=SC2016
+lacks_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
+    . "$INSTALL"
+    SUDO_USER=bob
+    is_root() { return 1; }
+    sudo() { echo "called sudo"; return 1; }
+    print_closing_hints /opt/fn 0 0 ""
+' 2>&1)
+case "$lacks_out" in
+    *"called sudo"*|*"sudo rm"*) fail "print_closing_hints (not root, SUDO_USER set): usual hints" "got: $lacks_out" ;;
+    *"/opt/fn/freenet network"*"/opt/fn/freenet uninstall"*"Do NOT prefix"*) pass "print_closing_hints (not root, SUDO_USER set): usual hints" ;;
+    *) fail "print_closing_hints (not root, SUDO_USER set): usual hints" "got: $lacks_out" ;;
+esac
 # As root, no runit or OpenRC `service install` command even if alice can run the
 # binary (she may not be able to update it), and none from a root login, where the
 # binary refuses it.
@@ -3205,7 +3252,7 @@ done
 run_main_service "FAKE_BIN_FAIL=none; $REAL_SETUP; SYS_RC=3; $PACKAGED; $SUDO_SH; $ROOT_BIN"'
     SUDO_USER="DOM\nick"' inactive 1 n
 case "$svc_out" in
-    *"re-run the installer as"*"'DOM\nick' WITHOUT sudo:"*"'DOM\nick' cannot run"*) pass "main (sudo sh): prints a user name with a backslash as it is" ;;
+    *"re-run the installer as"*"'DOM\nick' WITHOUT sudo:"*"'DOM\nick' cannot uninstall"*) pass "main (sudo sh): prints a user name with a backslash as it is" ;;
     *) fail "main (sudo sh): prints a user name with a backslash as it is" "got: $svc_out" ;;
 esac
 # A first install of the user service that fails after writing its unit: that is
