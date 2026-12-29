@@ -802,6 +802,13 @@ sudo_user_has_unit() {
     [ -n "$sudo_user_home" ] && [ -f "$sudo_user_home/.config/systemd/user/freenet.service" ]
 }
 
+# True if this is root by way of sudo and the user who ran sudo cannot run the
+# installed binary $1. sudo usually sets HOME=/root, so it is under root's home.
+sudo_user_cannot_run() {
+    is_root && [ "${SUDO_USER:-root}" != "root" ] &&
+        ! sudo -u "$SUDO_USER" sh -c 'test -x "$1"' sh "$1" 2>/dev/null
+}
+
 # Echo the `User=` value of the existing system unit (empty if none/unset).
 existing_system_unit_user() {
     [ -f /etc/systemd/system/freenet.service ] || return 0
@@ -1071,15 +1078,7 @@ warn_unsupervised() {
         fi
     fi
     if is_root; then
-        if [ "${SUDO_USER:-root}" = "root" ]; then
-            echo "To set up auto-updating supervision later, log in as the non-root user the"
-            echo "node should run as, and re-run the installer there:"
-        else
-            echo "To set up auto-updating supervision later, re-run the installer as"
-            echo "'$SUDO_USER' WITHOUT sudo:"
-        fi
-        echo "  curl -fsSL https://freenet.org/install.sh | sh"
-        echo ""
+        explain_rerun_without_root
         return 0
     fi
     echo "To set up auto-updating supervision later, run ONE of these."
@@ -1087,6 +1086,20 @@ warn_unsupervised() {
     printf '  sudo %s service install --system\n' "$(shell_word "$bin")"
     echo "A user service (enables lingering):"
     printf '  %s service install\n' "$(shell_word "$bin")"
+    echo ""
+}
+
+# Say how to get a service after a run as root that set up none.
+explain_rerun_without_root() {
+    if [ "${SUDO_USER:-root}" = "root" ]; then
+        echo "To set up auto-updating supervision later, log in as the non-root user the"
+        echo "node should run as, and re-run the installer there:"
+    else
+        echo "To set up auto-updating supervision later, re-run the installer as"
+        # printf, not echo: dash's echo expands the backslash in DOMAIN\name.
+        printf "'%s' WITHOUT sudo:\n" "$SUDO_USER"
+    fi
+    echo "  curl -fsSL https://freenet.org/install.sh | sh"
     echo ""
 }
 
@@ -1239,6 +1252,9 @@ root_cmd() {
 # installer does not run it itself because it needs root and must run the node
 # as the invoking user. The full binary path is printed because sudo's PATH
 # usually lacks ~/.local/bin. Every other init system gets the loop below.
+# After `curl ... | sudo sh` none of that works if the user who ran sudo cannot run
+# this binary, and a service that is already there runs another one. As root, no
+# `service install` command is printed either, as in warn_unsupervised.
 #   $1 = installed binary, $2 = detected init system (detect_init_system)
 # The printed loop follows the same contract as the systemd unit and
 # nix/freenet-node.sh: FREENET_SUPERVISED=1 tells the node a supervisor will
@@ -1266,6 +1282,12 @@ root_cmd() {
 warn_no_systemd() {
     cmd=$(freenet_cmd "$1")
     echo ""
+    if sudo_user_cannot_run "$1"; then
+        warn "This run used sudo, so it put Freenet where '$SUDO_USER' cannot run it, and"
+        warn "set up or updated no service."
+        explain_rerun_without_root
+        return 0
+    fi
     case "$2" in
         systemd)
             # systemd is booted but systemctl is not on PATH (a restricted
@@ -1294,6 +1316,10 @@ warn_no_systemd() {
             warn "manager. A node started by hand exits when a new release is out"
             warn "and does not restart on its own."
             echo ""
+            if is_root; then
+                explain_rerun_without_root
+                return 0
+            fi
             echo "To run Freenet as a runit service that restarts and updates it, run:"
             printf '  sudo %s service install --system\n' "$(shell_word "$1")"
             echo ""
@@ -1312,6 +1338,10 @@ warn_no_systemd() {
             warn "manager. A node started by hand exits when a new release is out"
             warn "and does not restart on its own."
             echo ""
+            if is_root; then
+                explain_rerun_without_root
+                return 0
+            fi
             echo "To run Freenet as an OpenRC service that restarts and updates it, run:"
             printf '  %s %s service install --system\n' "$(root_cmd)" "$(shell_word "$1")"
             echo ""
@@ -1441,17 +1471,24 @@ register_linux_url_handler() {
 # the node (see loop_hint_shown); $4 is "system" when a system service was
 # installed, so uninstalling needs sudo. The first lines say whether the service
 # started Freenet and where the dashboard is, then the PATH fix (if needed), then
-# how to uninstall. No command line carries a trailing
+# how to uninstall. After `curl ... | sudo sh` the user who ran sudo may be unable
+# to run this binary: then no command to run it, no PATH fix, and how to remove just
+# this copy (uninstall.sh without sudo would remove that user's own install).
+# No command line carries a trailing
 # `# ...` comment, so a pasted line runs as is (zsh does not treat `#` as a
 # comment in an interactive shell unless `interactivecomments` is set).
 print_closing_hints() {
     freenet_bin=$(freenet_cmd "$1/freenet")
+    cannot_run=0
+    if sudo_user_cannot_run "$1/freenet"; then
+        cannot_run=1
+    fi
     # printf, not echo: dash's echo would expand backslashes in the path.
     echo ""
     if [ "${2:-0}" = "1" ]; then
         success "Freenet service started. Open http://127.0.0.1:7509/ to see your dashboard."
         echo "  (The dashboard can take a few seconds to come up.)"
-    elif [ "${3:-0}" = "1" ]; then
+    elif [ "${3:-0}" = "1" ] || [ "$cannot_run" = "1" ]; then
         # The advice just printed (a restart loop, or how to restart the macOS
         # agent) would be contradicted by a bare `freenet network` (#5125).
         # Beside a running system service it would start a second node.
@@ -1463,7 +1500,7 @@ print_closing_hints() {
         echo "Once running, open http://127.0.0.1:7509/ to view your Freenet dashboard."
     fi
     echo ""
-    if ! check_path "$1"; then
+    if [ "$cannot_run" = "0" ] && ! check_path "$1"; then
         print_path_instructions "$1"
     fi
     if [ "${4:-}" = "system" ]; then
@@ -1474,6 +1511,12 @@ print_closing_hints() {
         echo "Freenet is installed as a system service, so uninstalling it needs sudo."
         echo "To uninstall Freenet completely, run:"
         printf '  sudo %s uninstall\n' "$(shell_word "$1/freenet")"
+        return
+    fi
+    if [ "$cannot_run" = "1" ]; then
+        printf '%s\n' "This run used sudo, so it put Freenet in $1, where"
+        printf '%s\n' "'$SUDO_USER' cannot run it. To remove this copy, run:"
+        printf '  sudo rm %s %s\n' "$(shell_word "$1/freenet")" "$(shell_word "$1/fdev")"
         return
     fi
     echo "To uninstall Freenet completely, run:"
@@ -1654,16 +1697,17 @@ setup_service() {
             if is_root; then
                 # `curl ... | sudo sh` sets SUDO_USER, which the binary uses as
                 # the non-root service user; a pure-root login has no such user
-                # and the binary refuses to run the node as root.
-                if [ -z "${SUDO_USER:-}" ]; then
+                # (root running sudo has SUDO_USER=root) and the binary refuses
+                # to run the node as root.
+                if [ "${SUDO_USER:-root}" = "root" ]; then
                     # Name the curl command, not a local file: someone who ran
                     # `curl ... | sh` has no install.sh on disk.
-                    warn "Running as root with no SUDO_USER set: the service must"
+                    warn "Running as root, not through sudo from a user: the service must"
                     warn "run as a non-root user. Log in as that user (for example"
                     warn "with 'su - <user>') and re-run the installer there:"
                     warn "  curl -fsSL https://freenet.org/install.sh | sh"
                     # Both `service install` commands fail from a root login
-                    # with no SUDO_USER, so print only the warning.
+                    # with no other SUDO_USER, so print only the warning.
                     warn_unsupervised "$bin" warn-only
                     return
                 fi
@@ -1673,7 +1717,7 @@ setup_service() {
                 # the unit would install but fail to start. Verify the service
                 # user can actually execute the binary before creating a unit
                 # that points at it. (As root, `sudo -u` needs no password.)
-                if ! sudo -u "$SUDO_USER" sh -c 'test -x "$1"' sh "$bin" 2>/dev/null; then
+                if sudo_user_cannot_run "$bin"; then
                     warn "The installed binary at '$bin' is not accessible to user"
                     warn "'$SUDO_USER' (it looks like it was installed under root's"
                     warn "home). A system service pointing there would fail to start."
