@@ -230,6 +230,54 @@ check_eq "resolve: existing user unit -> user" "user" \
         has_user_unit() { return 0; }
     ' 0)"
 
+# ── other_system_unit: a unit outside /etc/systemd/system ──────────────────
+
+OTHER_UNIT="$TEST_TMP/packaged-freenet.service"
+printf '[Service]\nUser=freenet\nExecStart=/usr/bin/freenet network\n' > "$OTHER_UNIT"
+other_unit_with() {
+    FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" OTHER_UNIT="$OTHER_UNIT" sh -eu -c '
+        . "$INSTALL"
+        eval "$1"
+        other_system_unit || echo "failed: $?"
+    ' _ "$1" 2>&1
+}
+# shellcheck disable=SC2016
+SHOW_UNIT='has_cmd() { [ "$1" = systemctl ]; }
+    systemctl() { [ "$*" = "show -p FragmentPath freenet" ] && echo "FragmentPath=$FRAGMENT"; }'
+check_eq "other_system_unit: echoes the file systemd loads" "$OTHER_UNIT" \
+    "$(other_unit_with "$SHOW_UNIT; FRAGMENT=\$OTHER_UNIT")"
+check_eq "other_system_unit: empty when systemd knows no unit" "" \
+    "$(other_unit_with "$SHOW_UNIT; FRAGMENT=")"
+# Masked: systemd names the link or the empty file itself.
+ln -s /dev/null "$TEST_TMP/masked-link.service"
+: > "$TEST_TMP/masked-empty.service"
+for masked in masked-link masked-empty; do
+    check_eq "other_system_unit: empty for a masked unit ($masked)" "" \
+        "$(other_unit_with "$SHOW_UNIT; FRAGMENT='$TEST_TMP/$masked.service'")"
+done
+check_eq "other_system_unit: empty when systemctl fails" "" \
+    "$(other_unit_with 'has_cmd() { return 0; }; systemctl() { return 1; }')"
+# shellcheck disable=SC2016
+check_eq "other_system_unit: empty without systemctl" "" \
+    "$(other_unit_with 'has_cmd() { return 1; }; systemctl() { echo "FragmentPath=$OTHER_UNIT"; }')"
+
+# Neither overridden nor given a second service beside it, however much access
+# this run has. An /etc unit or an existing user unit is still refreshed.
+for resolve_case in 'keep|1|1|0' 'keep|1|1|1' 'system|0|1|0' 'user|1|0|0'; do
+    IFS='|' read -r want sys_rc user_rc sudo_rc <<EOF
+$resolve_case
+EOF
+    check_eq "resolve: packaged unit (/etc unit: $sys_rc, user unit: $user_rc, sudo: $sudo_rc; 0 = yes) -> $want" "$want" \
+        "$(resolve_with "
+            is_root() { return 1; }
+            sudo_noninteractive_ok() { return $sudo_rc; }
+            has_cmd() { return 1; }
+            has_system_unit() { return $sys_rc; }
+            has_user_unit() { return $user_rc; }
+            other_system_unit() { echo /usr/lib/systemd/system/freenet.service; }
+        " 0 /usr/local/bin)"
+done
+
 # ── resolve_service_action: fresh install, elevation detection ─────────────
 
 check_eq "resolve: fresh + root + system dir -> system" "system" \
@@ -1789,8 +1837,8 @@ calls=$(run_setup_scenario '
 expected=$(printf 'SUDO:-- %s service install --system\nBIN:service install --system\nSUDO:-- %s service restart --system\nBIN:service restart --system' "$FAKE_SVC_BIN" "$FAKE_SVC_BIN")
 check_eq "setup_service: upgrade active system service restarts" "$expected" "$calls"
 
-# 3b. ACTIVE system service whose unit is not in /etc/systemd/system (a
-# distribution package's, say): `start` would do nothing to it.
+# 3b. ACTIVE system service without a unit file (deleted while it ran, say):
+# `start` would do nothing to it.
 # shellcheck disable=SC2016
 calls=$(run_setup_scenario '
     is_root() { return 1; }
@@ -1799,7 +1847,7 @@ calls=$(run_setup_scenario '
     has_user_unit() { return 1; }
     has_cmd() { case "$1" in sudo) return 0 ;; *) return 1 ;; esac; }
 ' 1 0)
-check_eq "setup_service: active system service with a unit elsewhere restarts" "$expected" "$calls"
+check_eq "setup_service: active system service without a unit file restarts" "$expected" "$calls"
 
 # 4. Upgrade of STOPPED system service: refreshes unit and leaves stopped
 # shellcheck disable=SC2016
@@ -2944,6 +2992,42 @@ EOF
         esac
     done
 done
+# A system service whose unit is outside /etc/systemd/system (a distribution
+# package's, say): neither override it nor add a user service, whether or not
+# sudo works, as root too.
+# shellcheck disable=SC2016
+PACKAGED='has_user_unit() { return 1; }
+    systemctl() {
+        case "$*" in
+            "show -p FragmentPath freenet") echo "FragmentPath=$OTHER_UNIT" ;;
+            "is-active --quiet freenet") return "$SYS_RC" ;;
+            "--user is-active"*) return 3 ;;
+            *) echo "unexpected: $*" >> "$SVC_DIR/calls"; return 1 ;;
+        esac
+    }'
+# shellcheck disable=SC2016
+for who in 'sudo() { [ "$1" != -n ] || return 0; shift; "$@"; }' 'sudo() { return 1; }' \
+    'SUDO_USER=alice; is_root() { return 0; }; sudo() { return 0; }'; do
+    for sys_rc in 0 3; do
+        run_main_service "FAKE_BIN_FAIL=none; $REAL_SETUP; OTHER_UNIT='$OTHER_UNIT'; SYS_RC=$sys_rc; $PACKAGED; $who" inactive 0 y
+        check_eq "main: a packaged system service is left alone (is-active: $sys_rc, $who)" " rc=0" "$svc_calls rc=$svc_rc"
+        if [ "$sys_rc" = 0 ]; then verb=restart; else verb=start; fi
+        case "$svc_out" in
+            # No `service install` command: nothing has checked that the service
+            # user can run and update this binary (under /root after `sudo sh`).
+            *"NOT running under a service manager"*|*"installed as a system service"*|*"Freenet service started."*|*"/freenet service install"*|*"/freenet' service install"*)
+                fail "main: says so, and how to replace it (is-active: $sys_rc, $who)" "got: $svc_out" ;;
+            *"did not set up:"*"$OTHER_UNIT"*"sudo systemctl $verb freenet"*"remove that one"*"re-run the installer without sudo"*)
+                pass "main: says so, and how to replace it (is-active: $sys_rc, $who)" ;;
+            *) fail "main: says so, and how to replace it (is-active: $sys_rc, $who)" "got: $svc_out" ;;
+        esac
+    done
+done
+# shellcheck disable=SC2016
+run_main_service "FAKE_BIN_FAIL=none; $REAL_SETUP"'
+    has_user_unit() { return 1; }
+    other_system_unit() { echo /usr/lib/systemd/system/freenet.service; }' active 0 y
+check_eq "main: a stopped user service is started again beside a packaged system service" "stop,start rc=0" "$svc_calls rc=$svc_rc"
 run_main_service 'setup_service() { print_service_running system start; }' active 0 y
 check_eq "main: no user service start beside a system service that was started" "stop rc=0" "$svc_calls rc=$svc_rc"
 
