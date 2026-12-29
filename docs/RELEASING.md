@@ -2181,31 +2181,38 @@ two messages. River refuses a message over 1000 bytes, so they are short
 **🚨 "RELEASE RUN did not pass"** names the result of both jobs. Read which step
 failed before concluding anything.
 
-- **The publish job (`attach-to-release`) failed.** It also downloads artifacts,
-  checksums, signs and uploads to crates.io, so this is not by itself an
-  auto-update fault. Two facts decide the recovery:
-  - *Is the release public?* In a first run it is still an unpublished draft and
-    needs a decision. A re-run for a release that is already public can fail too,
-    and then nothing is stuck.
+- **The publish job (`attach-to-release`) failed or was cancelled.** It
+  also downloads artifacts, checksums, signs and uploads to crates.io, so this is
+  not by itself an auto-update fault. Two facts decide the recovery:
+  - *Is the release public?* After a failed first run it is normally still an
+    unpublished draft and needs a decision. A re-run for a release that is
+    already public can fail too. No draft is stuck then, but the run may have
+    replaced files that nodes and installers are downloading: "Upload binaries to
+    release" overwrites the release's assets before anything verifies them. If
+    the run got as far as that step, check at once that every asset is there and
+    matches `SHA256SUMS.txt` and its signatures. If it failed earlier, the public
+    release is untouched.
   - *Did the crates.io upload run?* It is the one step that cannot be undone. It
     comes after the pre-flight canary and before the un-draft. "If Gate A fails"
     below has the command to check.
-- **The self-update canary failed.** A node on the previous release may not be
-  able to auto-update to this one (the #5221 failure mode), and the fleet would
-  need `freenet update` by hand. The exception is a log that says GitHub never
-  reported this release as latest, or reports a newer one: the canary node never
-  ran, and `freenet update` would not help because it reads the same endpoint.
+- **The self-update canary failed or was cancelled.** A node on the previous
+  release may not be able to auto-update to this one (the #5221 failure mode), and
+  the fleet would need `freenet update` by hand. The exception is a log that says GitHub never
+  reported this release as latest, or reports a newer one: the updater was not
+  tested, and `freenet update` would not help because it reads the same endpoint.
   Fix which release GitHub marks latest. See "If Gate B fails" below.
 
 **⚠️ "auto-update to it is UNVERIFIED"** means the release is public but the
-self-update canary never reached a verdict (exit 75). The job log's
-`UNVERIFIED (ENVIRONMENTAL)` line says which of three causes it was:
+self-update canary never reached a verdict (exit 75). The job log's `UNVERIFIED`
+line says which cause it was:
 
 - the previous release's binary could not reach GitHub, and neither could the
   runner;
 - every attempt hit a port collision on the runner;
 - the runner lost its connection to GitHub while waiting for this release to be
-  served as latest.
+  served as latest;
+- GitHub rate-limited the runner while the previous release was downloading this
+  one.
 
 Re-run the job. If it happens on consecutive releases, something is persistently
 stopping the gate from running, and nothing has been verified since the last
@@ -2307,7 +2314,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' -A 'freenet-release-driver' \
 
 ### If Gate B fails
 
-**A red Gate B is not by itself a fleet problem, and the Matrix message is not
+**A red Gate B is not by itself a fleet problem, and the dev-room message is not
 enough to tell.** Several distinct outcomes end in a red job. Only the ones that
 name a specific detection or install failure mean a node on the previous release
 genuinely cannot reach this one; the rows that say GitHub never served this
@@ -2318,7 +2325,7 @@ whether that is a re-run or a real problem. **Read the
 The wording below is generated from the code, so match on the quoted phrases
 rather than on the shape of the alarm.
 
-| What the log says | Exit | Matrix | What it means | Response |
+| What the log says | Exit | Dev room | What it means | Response |
 |---|---|---|---|---|
 | `UNVERIFIED (ENVIRONMENTAL): … could not reach GitHub … and this runner cannot reach it either` | 75 | ⚠️ quiet | The network was down for both the node and the runner. Nothing learned. | Re-run the job. |
 | `UNVERIFIED (ENVIRONMENTAL): every attempt hit a port collision on this host` | 75 | ⚠️ quiet | Something else on the runner held the ports; the node never started. | Re-run the job. |
@@ -2537,7 +2544,7 @@ verification skill if you have it):
    is green — a node on the previous release reached this one on its own. If
    it is red, read the job log before concluding anything: a red job can mean
    the fleet is stranded OR that the run was environmental (exit 75, quiet ⚠️
-   Matrix message, re-run it). See "If Gate B fails" above.
+   dev-room message, re-run it). See "If Gate B fails" above.
 7. Run the standing cold-install check against the new tag
    (`gh workflow run install-e2e.yml --repo freenet/freenet-core --ref main --field freenet_release_tag=vX.Y.Z`)
    and confirm both `macOS cold install E2E` and `Windows cold install E2E` pass.

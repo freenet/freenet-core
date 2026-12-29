@@ -1540,7 +1540,7 @@ jobs:
       # learned about the updater in either direction. The step still FAILS on
       # it: unverified is not verified, and a green job here would be the
       # vacuous pass the canary exists to remove. What the classification buys
-      # is the WORDING of the Matrix message below, which otherwise tells the
+      # is the WORDING of the dev-room message below, which otherwise tells the
       # dev room a node on the previous release may not be able to auto-update
       # -- the #5221 alarm -- because a socket did not open.
       #
@@ -1620,9 +1620,8 @@ jobs:
           needs.auto-update-selfupdate-canary.outputs.classification == 'environmental'
         uses: ./.github/actions/river-dev-notify
         with:
-          # Does not single out one cause: exit 75 covers three, listed at the
-          # docs link, and the job log's `UNVERIFIED (ENVIRONMENTAL)` line says
-          # which. An earlier version blamed the network, so a self-hosted runner
+          # Does not single out one cause: exit 75 covers several, listed at the
+          # docs link, and the job log's `UNVERIFIED` line says which. An earlier version blamed the network, so a self-hosted runner
           # with something holding the ports sent the operator after DNS.
           # At most 900 bytes, or the room refuses it: detail goes in the docs.
           message: "⚠️ ${{ github.ref_name }} is published, but auto-update to it is **UNVERIFIED**: the self-update canary could not reach a verdict because of a network or port problem around the runner. This is not evidence in either direction, and no fleet action is indicated. Re-run the failed job to get an answer. If you see this on consecutive releases, do not ignore it: the check is not working, and nothing has been verified since its last green run. Causes: https://github.com/freenet/freenet-core/blob/main/docs/RELEASING.md#the-dev-room-alert-for-a-failed-release-run Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"

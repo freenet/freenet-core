@@ -83,7 +83,7 @@ runs:
         max_bytes=900
         bytes="$(printf '%s' "$MESSAGE" | wc -c)"
         if [ "$bytes" -gt "$max_bytes" ]; then
-          echo "::warning::Dev-room message is $bytes bytes, over the $max_bytes-byte limit; sending it cut short. Shorten it in the workflow."
+          echo "::warning::Dev-room message is $bytes bytes, over the $max_bytes-byte limit; sending it cut short."
           link="${MESSAGE##*[[:space:]]}"
           if [[ "$link" != https://* || "${#link}" -gt 200 ]]; then
             link="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

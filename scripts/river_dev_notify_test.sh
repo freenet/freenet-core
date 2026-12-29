@@ -134,6 +134,7 @@ for filler in 'word ' 'é' '🚨'; do
         check "over-long ('$filler', $pad): sent on the first attempt" "$CALLS:$RC" 1:0
         check "  and at most the limit" "$([[ -n "$SENT" && "$(bytes "$SENT")" -le "$LIMIT" ]] && echo yes)" yes
         check "  and it starts with the original text" "${SENT:0:$((${#pad} + 1))}" "$pad${filler:0:1}"
+        check "  and it says it was cut" "$(grep -c ' \[cut\] ' <<<"$SENT")" 1
         check "  and it ends with the original link" "${SENT##* }" "$pr_url"
     done
 done

@@ -472,7 +472,7 @@ gh release edit "$TAG" --repo "$REPO" --draft=false --latest="$MAKE_LATEST"
 **Symptoms:**
 - Draft release with all assets attached
 - `attach-to-release` red at the "Auto-update pre-flight canary" step
-- Matrix notification saying the pre-flight did not pass
+- Dev-room (River) message "RELEASE RUN did not pass"
 
 **This is the gate working.** The binary about to ship cannot read GitHub's
 release tags, or the run could not prove that it can. Do not un-draft.
