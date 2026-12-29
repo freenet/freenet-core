@@ -2,7 +2,7 @@
 # Usage: irm https://freenet.org/install.ps1 | iex
 #
 # This script installs Freenet to %LOCALAPPDATA%\Freenet\bin\ and optionally
-# sets up the system service (Task Scheduler + tray icon).
+# starts it at login (per-user registry entry + tray icon).
 #
 # Options (via environment variables):
 #   FREENET_INSTALL_DIR  - Installation directory (default: %LOCALAPPDATA%\Freenet\bin)
@@ -352,6 +352,16 @@ function Stop-Freenet {
     }
 }
 
+# Whether this window runs as Administrator, which is always so if UAC is off.
+function Test-IsElevated {
+    try {
+        $user = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+        return $user.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch {
+        return $false
+    }
+}
+
 # Start Freenet again after Stop-Freenet. Returns whether that worked, and only
 # warns if not, so it is safe to call from a finally block.
 #
@@ -373,6 +383,9 @@ function Start-Freenet {
         if ($proc.WaitForExit(30000)) {
             if ($proc.ExitCode -eq 0) {
                 Write-Success "Started Freenet again."
+                if (Test-IsElevated) {
+                    Write-Warn "Freenet now runs as Administrator, because this window does. To undo that, run 'freenet service stop' here, then 'freenet service start' in a normal PowerShell window."
+                }
                 return $true
             }
             $problem = "exit code $($proc.ExitCode)"
@@ -486,6 +499,16 @@ if ($arch -ne "X64") {
 
 if ($PSVersionTable.PSVersion.Major -lt 5) {
     Write-Err "PowerShell 5.1 or later is required. Current: $($PSVersionTable.PSVersion)"
+}
+
+# -- Administrator check ----------------------------------------------
+
+# Only a warning: with UAC off, every window is elevated.
+$elevated = Test-IsElevated
+if ($elevated) {
+    Write-Warn "This window is running as Administrator. Freenet does not need that: it installs only for the current user, $env:USERNAME."
+    Write-Warn "If Freenet is started from this window, it runs as Administrator too, and a normal window cannot stop, restart or uninstall it."
+    Write-Warn "To avoid that, press Ctrl+C now and run this installer in a normal PowerShell window."
 }
 
 # -- Version resolution -----------------------------------------------
@@ -728,7 +751,7 @@ try {
             Write-Info "Installing service..."
             & $installedFreenet service install
             if ($LASTEXITCODE -ne 0) {
-                Write-Warn "Service installation failed (exit code $LASTEXITCODE). You may need to run as Administrator."
+                Write-Warn "Service installation failed (exit code $LASTEXITCODE)."
                 Write-Warn "You can retry later with: freenet service install"
             }
         } else {
@@ -740,7 +763,7 @@ try {
         Write-Info "Installing service..."
         & $installedFreenet service install
         if ($LASTEXITCODE -ne 0) {
-            Write-Warn "Service installation failed (exit code $LASTEXITCODE). You may need to run as Administrator."
+            Write-Warn "Service installation failed (exit code $LASTEXITCODE)."
             Write-Warn "You can retry later with: freenet service install"
         }
     }
@@ -753,7 +776,11 @@ try {
     if ($restarted) {
         Write-Host "Freenet was running before, so it was started again."
     } else {
-        Write-Host "To start Freenet now:"
+        if ($elevated) {
+            Write-Host "To start Freenet now, in a normal PowerShell window (not as Administrator):"
+        } else {
+            Write-Host "To start Freenet now:"
+        }
         Write-Host "  freenet service start"
         Write-Host ""
         Write-Host "Or run manually:"
