@@ -47,6 +47,7 @@ on:
       - "scripts/install-e2e-linux.sh"
       - "scripts/service-commands-systemd-e2e.sh"
       - "scripts/service-disable-systemd-e2e.sh"
+      - "scripts/update-past-rate-limit.sh"
       - "scripts/install.sh"
       - "scripts/uninstall.sh"
       - "crates/core/src/bin/commands/daemon_control.rs"
@@ -165,7 +166,9 @@ jobs:
     name: service commands (systemd ${{ matrix.mode }} service)
     needs: build-freenet
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # The test takes about 5 minutes, and up to 65 more when it has to wait for
+    # GitHub's rate limit (scripts/update-past-rate-limit.sh).
+    timeout-minutes: 85
     strategy:
       fail-fast: false
       matrix:
