@@ -1535,6 +1535,7 @@ done
 # shellcheck disable=SC2016
 unsup=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
     . "$INSTALL"
+    is_root() { return 1; }
     has_system_unit() { return 1; }
     has_user_unit() { return 1; }
     other_system_unit() { :; }
@@ -2647,6 +2648,7 @@ run_main_service() {
         FREENET_VERSION=0.2.177 FREENET_NO_SERVICE="$3" SVC_DIR="$svc_dir" $MAINSVC_SHELL -c '
         . "$INSTALL"
         detect_os() { echo linux; }
+        is_root() { return 1; }
         download() { echo x > "$2"; }
         try_download() { echo x > "$2"; }
         verify_manifest_signature() { :; }
@@ -3092,6 +3094,50 @@ for how in FREENET_NO_SERVICE=1 "answer n" "user service install fails"; do
             *"did not set up:"*) fail "main ($how): says which service exists ($unit_name)" "got: $svc_out" ;;
             *"NOT running under a service manager"*$unit_want*) pass "main ($how): says which service exists ($unit_name)" ;;
             *) fail "main ($how): says which service exists ($unit_name)" "got: $svc_out" ;;
+        esac
+    done
+done
+# `curl | sudo sh`, where sudo usually sets HOME=/root. $ALICE_HOME is the home of
+# the user who ran sudo, with a user service unless a case removes it. sudo always
+# works, so nothing but that unit keeps setup from installing a system service.
+# Fields: name, stubs, the calls that answer y makes, a pattern the output must
+# match if no service is set up.
+# shellcheck disable=SC2016
+SUDO_SH='SUDO_USER=alice; is_root() { return 0; }; sudo() { return 0; }
+    ALICE_HOME="$SVC_DIR/alice"; ALICE_UNIT_FILE="$ALICE_HOME/.config/systemd/user/freenet.service"
+    mkdir -p "${ALICE_UNIT_FILE%/*}"; : > "$ALICE_UNIT_FILE"
+    has_user_unit() { [ -f "$HOME/.config/systemd/user/freenet.service" ]; }
+    getent() { [ "$*" = "passwd alice" ] && echo "alice:x:1000:1000:Alice:$ALICE_HOME:/bin/sh"; }'
+rerun_as_alice="'alice' WITHOUT sudo:*curl -fsSL https://freenet.org/install.sh | sh"
+for how in FREENET_NO_SERVICE=1 "answer n" "answer y"; do
+    no_service=0 answer=${how#answer }
+    [ "$how" != FREENET_NO_SERVICE=1 ] || no_service=1
+    # shellcheck disable=SC2016
+    for sudo_case in \
+        "user service|OTHER_UNIT=||'alice' already has a Freenet user service*$rerun_as_alice" \
+        "user service, packaged system service|:||'alice' already has a Freenet user service*$rerun_as_alice" \
+        'user service, sudo keeps HOME|OTHER_UNIT=; HOME=$ALICE_HOME||'"'alice' already has a Freenet user service*$rerun_as_alice" \
+        'no service|OTHER_UNIT=; rm "$ALICE_UNIT_FILE"|bin-install,bin-start|NOT running under a service manager*'"$rerun_as_alice" \
+        'root login|OTHER_UNIT=; unset SUDO_USER||og in as *curl -fsSL https://freenet.org/install.sh | sh' \
+        'root ran sudo|OTHER_UNIT=; SUDO_USER=root||NOT running under a service manager*log in as the non-root user*curl -fsSL https://freenet.org/install.sh | sh'; do
+        sudo_name=${sudo_case%%|*} sudo_rest=${sudo_case#*|}
+        sudo_stubs=${sudo_rest%%|*} sudo_rest=${sudo_rest#*|}
+        sudo_calls=${sudo_rest%%|*} sudo_want=${sudo_rest#*|}
+        if [ "$answer" = y ]; then
+            [ "$sudo_name" != "root ran sudo" ] || continue
+        else
+            sudo_calls=""
+        fi
+        run_main_service "FAKE_BIN_FAIL=none; $REAL_SETUP; OTHER_UNIT='$OTHER_UNIT'; SYS_RC=3; $PACKAGED
+            $SUDO_SH; $sudo_stubs" inactive "$no_service" "$answer"
+        check_eq "main ($how, sudo sh): sets up no service beside an existing one ($sudo_name)" "$sudo_calls rc=0" "$svc_calls rc=$svc_rc"
+        [ -z "$sudo_calls" ] || continue
+        # shellcheck disable=SC2254  # sudo_want is a pattern
+        case "$svc_out" in
+            *"/freenet service install"*) fail "main ($how, sudo sh): says what to do instead ($sudo_name)" "names root's binary: $svc_out" ;;
+            *"already has"*"To run Freenet manually"*) fail "main ($how, sudo sh): says what to do instead ($sudo_name)" "advises a second node: $svc_out" ;;
+            *$sudo_want*) pass "main ($how, sudo sh): says what to do instead ($sudo_name)" ;;
+            *) fail "main ($how, sudo sh): says what to do instead ($sudo_name)" "got: $svc_out" ;;
         esac
     done
 done

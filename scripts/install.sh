@@ -790,6 +790,18 @@ has_user_unit() {
     [ -f "${HOME:-}/.config/systemd/user/freenet.service" ]
 }
 
+# True if this is root by way of sudo (`curl ... | sudo sh`) and the user who ran
+# sudo has a user systemd unit. sudo usually sets HOME=/root, so has_user_unit
+# does not see it. Root cannot refresh that service: `systemctl --user` would talk
+# to root's service manager.
+sudo_user_has_unit() {
+    if ! is_root || [ "${SUDO_USER:-root}" = "root" ] || ! has_cmd getent; then
+        return 1
+    fi
+    sudo_user_home=$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6)
+    [ -n "$sudo_user_home" ] && [ -f "$sudo_user_home/.config/systemd/user/freenet.service" ]
+}
+
 # Echo the `User=` value of the existing system unit (empty if none/unset).
 existing_system_unit_user() {
     [ -f /etc/systemd/system/freenet.service ] || return 0
@@ -822,13 +834,18 @@ should_refresh_system_unit() {
     fi
 }
 
-# Set had_system_unit and had_user_unit ("1"/"0") to the services that exist now.
+# Set had_system_unit, had_sudo_user_unit and had_user_unit ("1"/"0") to the
+# services that exist now.
 # setup_service does so before it installs one: an install that fails may leave a
 # unit file behind, which is not an existing service.
 note_existing_units() {
     had_system_unit=0
     if has_system_unit; then
         had_system_unit=1
+    fi
+    had_sudo_user_unit=0
+    if sudo_user_has_unit; then
+        had_sudo_user_unit=1
     fi
     had_user_unit=0
     if has_user_unit; then
@@ -936,8 +953,9 @@ restore_install_context() {
 # a re-run refreshes it instead of creating a duplicate of the other type.
 #   $1 = interactive ("1"/"0")
 #   $2 = install_dir (path to the install directory)
-# Echoes "system", "user", or "keep" (a system service this installer did not set
-# up exists: install nothing over or beside it).
+# Echoes "system", "user", "keep" (a system service this installer did not set
+# up exists: install nothing over or beside it), or "sudo-user" (the user who ran
+# sudo has a user service: likewise).
 resolve_service_action() {
     interactive=$1
     install_dir=${2:-"$HOME/.local/bin"}
@@ -953,6 +971,10 @@ resolve_service_action() {
         # `setup_service` explains it to the user — NOT here: `warn` writes to
         # stdout, and this function's stdout IS its return value.
         echo "system"
+        return
+    fi
+    if sudo_user_has_unit; then
+        echo "sudo-user"
         return
     fi
     if has_user_unit; then
@@ -992,6 +1014,8 @@ resolve_service_action() {
 # are they printed beside a stopped system service: they could re-point its unit
 # to another user or to a binary its user cannot run, override it, or add a second
 # service. Beside a user service, only the command that refreshes it is printed.
+# As root they are not printed either: they would name a binary that is usually
+# under /root, where the user the service runs as cannot run it.
 # The order of these checks is that of resolve_service_action.
 # No command line carries a trailing `# ...` comment (see print_closing_hints).
 # If this run stopped a user service, the node need not end up unsupervised:
@@ -1014,6 +1038,13 @@ warn_unsupervised() {
         explain_system_service "$bin"
         return 0
     fi
+    if [ -z "${had_user_unit:-}" ]; then
+        note_existing_units
+    fi
+    if [ "$had_system_unit" != "1" ] && [ "$had_sudo_user_unit" = "1" ]; then
+        explain_sudo_user_unit
+        return 0
+    fi
     echo ""
     warn "Freenet is installed but NOT running under a service manager."
     warn "An unsupervised node detects new releases, exits to update, and does"
@@ -1021,9 +1052,6 @@ warn_unsupervised() {
     echo ""
     if [ "${2:-}" = "warn-only" ]; then
         return 0
-    fi
-    if [ -z "${had_user_unit:-}" ]; then
-        note_existing_units
     fi
     if [ "$had_system_unit" = "1" ]; then
         explain_system_service "$bin" 0
@@ -1042,11 +1070,38 @@ warn_unsupervised() {
             return 0
         fi
     fi
+    if is_root; then
+        if [ "${SUDO_USER:-root}" = "root" ]; then
+            echo "To set up auto-updating supervision later, log in as the non-root user the"
+            echo "node should run as, and re-run the installer there:"
+        else
+            echo "To set up auto-updating supervision later, re-run the installer as"
+            echo "'$SUDO_USER' WITHOUT sudo:"
+        fi
+        echo "  curl -fsSL https://freenet.org/install.sh | sh"
+        echo ""
+        return 0
+    fi
     echo "To set up auto-updating supervision later, run ONE of these."
     echo "A system service (best on servers):"
     printf '  sudo %s service install --system\n' "$(shell_word "$bin")"
     echo "A user service (enables lingering):"
     printf '  %s service install\n' "$(shell_word "$bin")"
+    echo ""
+}
+
+# Say that the user who ran sudo has a user service (see sudo_user_has_unit), which
+# this run left alone, and how to update it. No hint to run a node by hand after
+# this: it would be a second one if that service runs.
+explain_sudo_user_unit() {
+    # Read by main.
+    # shellcheck disable=SC2034
+    loop_hint_shown=1
+    echo ""
+    warn "'$SUDO_USER' already has a Freenet user service. This run used sudo, so it left"
+    warn "that service as it is, and set up no other. To make it run this version,"
+    warn "re-run the installer as '$SUDO_USER' WITHOUT sudo:"
+    warn "  curl -fsSL https://freenet.org/install.sh | sh"
     echo ""
 }
 
@@ -1711,6 +1766,9 @@ setup_service() {
             ;;
         keep)
             explain_other_system_unit "$(other_system_unit)" "$system_was_active"
+            ;;
+        sudo-user)
+            explain_sudo_user_unit
             ;;
         *)
             # Unreachable by construction — but a `case` with no default arm
