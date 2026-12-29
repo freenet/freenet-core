@@ -2559,6 +2559,238 @@ else
     esac
 fi
 
+# ── main(): a user service the installer stopped is started again ──
+# main() stops an active systemd user service before replacing the binary. Every
+# way out of the script after that must start it again, not just setup_service.
+# Drives the real main() with the network, tar and systemctl stubbed.
+#   $1: stubs evaluated before main (shell code)
+#   $2: "active" or "inactive", the user service's state before the run
+#   $3: FREENET_NO_SERVICE value, $4: stdin (the answer to the service prompt)
+# Leaves the output in $svc_out, the exit status in $svc_rc, and the
+# state-changing systemctl calls, comma-separated, in $svc_calls.
+run_main_service() {
+    svc_dir="$MAINSVC_TMP/run"
+    rm -rf "$svc_dir"
+    mkdir -p "$svc_dir/home" "$svc_dir/inst"
+    printf '#!/bin/sh\necho "Freenet 0.2.176"\n' > "$svc_dir/inst/freenet"
+    chmod +x "$svc_dir/inst/freenet"
+    printf '%s\n' "$2" > "$svc_dir/state"
+    : > "$svc_dir/calls"
+    # shellcheck disable=SC2016  # the script is for the inner shell
+    svc_out=$(printf '%s\n' "$4" | FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" \
+        HOME="$svc_dir/home" FREENET_INSTALL_DIR="$svc_dir/inst" \
+        FREENET_VERSION=0.2.177 FREENET_NO_SERVICE="$3" SVC_DIR="$svc_dir" $MAINSVC_SHELL -c '
+        . "$INSTALL"
+        detect_os() { echo linux; }
+        download() { echo x > "$2"; }
+        try_download() { echo x > "$2"; }
+        verify_manifest_signature() { :; }
+        verify_checksum() { :; }
+        get_expected_checksum() { echo abc; }
+        restore_install_context() { :; }
+        configure_telemetry() { :; }
+        systemd_running() { return 0; }
+        pgrep() { return 0; }
+        tar() {
+            for b in freenet fdev; do
+                printf "#!/bin/sh\necho \"Freenet 0.2.177\"\n" > "$tmp_dir/$b"
+            done
+        }
+        systemctl() {
+            case "$*" in
+                "--user is-active"*) [ "$(cat "$SVC_DIR/state")" = active ] ;;
+                "--user stop freenet")
+                    echo stop >> "$SVC_DIR/calls"; echo inactive > "$SVC_DIR/state" ;;
+                "--user start freenet")
+                    echo start >> "$SVC_DIR/calls"; echo active > "$SVC_DIR/state" ;;
+                is-active*) return 3 ;;
+                *) echo "unexpected: $*" >> "$SVC_DIR/calls"; return 1 ;;
+            esac
+        }
+        eval "$1"
+        main
+    ' _ "$1" 2>&1)
+    svc_rc=$?
+    svc_calls=$(paste -sd, "$svc_dir/calls")
+}
+MAINSVC_TMP=$(mktemp -d)
+MAINSVC_SHELL="sh" # may hold an argument, so it is expanded unquoted
+# A start that fails, as when the user manager cannot start the unit.
+# shellcheck disable=SC2016
+START_FAILS='systemctl() {
+    case "$*" in
+        "--user is-active"*) [ "$(cat "$SVC_DIR/state")" = active ] ;;
+        "--user stop freenet") echo stop >> "$SVC_DIR/calls"; echo inactive > "$SVC_DIR/state" ;;
+        "--user start freenet") echo start >> "$SVC_DIR/calls"; return 1 ;;
+        *) return 3 ;;
+    esac
+}'
+
+for how in FREENET_NO_SERVICE=1 "answer n"; do
+    if [ "$how" = "answer n" ]; then no_service=0; else no_service=1; fi
+
+    run_main_service '' active "$no_service" n
+    check_eq "main ($how): an active user service is stopped, then started again" "stop,start rc=0" "$svc_calls rc=$svc_rc"
+    case "$svc_out" in
+        *"NOT running under a service manager"*|*"To run Freenet manually"*)
+            fail "main ($how): does not call the restarted service unsupervised" "got: $svc_out" ;;
+        *"Service restarted!"*"Freenet service started."*)
+            pass "main ($how): reports that the existing service was restarted" ;;
+        *) fail "main ($how): reports that the existing service was restarted" "got: $svc_out" ;;
+    esac
+
+    # One failed start: say how to start it, claim nothing, and do not fail the
+    # install or try again from the exit trap.
+    run_main_service "$START_FAILS" active "$no_service" n
+    check_eq "main ($how): a failed restart does not fail the install" "stop,start rc=0" "$svc_calls rc=$svc_rc"
+    case "$svc_out" in
+        *"Service restarted!"*|*"Freenet service started."*)
+            fail "main ($how): a failed restart is not reported as success" "got: $svc_out" ;;
+        *"systemctl --user start freenet"*) pass "main ($how): a failed restart prints the start command" ;;
+        *) fail "main ($how): a failed restart prints the start command" "got: $svc_out" ;;
+    esac
+
+    # Nothing was running as a user service: start nothing, keep the warning.
+    run_main_service '' inactive "$no_service" n
+    check_eq "main ($how): a service that was not active is not started" " rc=0" "$svc_calls rc=$svc_rc"
+    case "$svc_out" in
+        *"NOT running under a service manager"*) pass "main ($how): still warns when there is no active service" ;;
+        *) fail "main ($how): still warns when there is no active service" "got: $svc_out" ;;
+    esac
+done
+
+# Failures after the stop: the exit trap starts the service and the installer
+# still reports its own exit status.
+run_main_service 'mv() { return 1; }' active 0 y
+check_eq "main: a failed mv starts the stopped service again" "stop,start rc=1" "$svc_calls rc=$svc_rc"
+# shellcheck disable=SC2016
+run_main_service 'verify_extracted_version() { :; }
+    tar() { for b in freenet fdev; do printf "#!/bin/sh\nexit 1\n" > "$tmp_dir/$b"; done; }' active 0 y
+check_eq "main: a failing --version check starts the stopped service again" "stop,start rc=1" "$svc_calls rc=$svc_rc"
+case "$svc_out" in
+    *"Service restarted!"*) fail "main: after a failure, does not claim the node is running" "got: $svc_out" ;;
+    *"systemctl --user status freenet"*) pass "main: after a failure, says how to check the service" ;;
+    *) fail "main: after a failure, says how to check the service" "got: $svc_out" ;;
+esac
+run_main_service "mv() { return 1; }
+$START_FAILS" active 0 y
+check_eq "main: a failed start from the exit trap keeps the exit status" "stop,start rc=1" "$svc_calls rc=$svc_rc"
+case "$svc_out" in
+    *"asked systemd to start it again"*) fail "main: a failed start from the exit trap is reported" "got: $svc_out" ;;
+    *"could not start it again"*) pass "main: a failed start from the exit trap is reported" ;;
+    *) fail "main: a failed start from the exit trap is reported" "got: $svc_out" ;;
+esac
+# A stop that fails may still have stopped the node.
+# shellcheck disable=SC2016
+STOP_FAILS='systemctl() {
+    case "$*" in
+        "--user is-active"*) return 0 ;;
+        "--user stop freenet") echo stop >> "$SVC_DIR/calls"; return 5 ;;
+        "--user start freenet") echo start >> "$SVC_DIR/calls" ;;
+        *) return 3 ;;
+    esac
+}'
+run_main_service "$STOP_FAILS" active 0 y
+check_eq "main: a failed stop is undone" "stop,start rc=5" "$svc_calls rc=$svc_rc"
+run_main_service 'mv() { return 1; }; rm() { return 1; }' active 0 y
+check_eq "main: a failed temp dir removal does not skip the start" "stop,start rc=1" "$svc_calls rc=$svc_rc"
+run_main_service 'verify_extracted_version() { error "wrong version"; }' active 0 y
+check_eq "main: a failure before the stop leaves the service alone" " rc=1" "$svc_calls rc=$svc_rc"
+# shellcheck disable=SC2016
+run_main_service 'mktemp() { mkdir "$SVC_DIR/tmp"; echo "$SVC_DIR/tmp"; : > "$SVC_DIR/tmp-made"; }' active 1 n
+if [ -e "$MAINSVC_TMP/run/tmp-made" ] && [ ! -e "$MAINSVC_TMP/run/tmp" ]; then
+    pass "main: the temp dir is still removed on exit"
+else
+    fail "main: the temp dir is still removed on exit" "not made, or left behind"
+fi
+
+# Signals, in each shell that may be running `curl ... | sh`: they differ in
+# whether a signal runs the EXIT trap and in what a second one does to it.
+for shell in dash bash "bash --posix" "busybox sh"; do
+    command -v "${shell%% *}" >/dev/null 2>&1 || continue
+    MAINSVC_SHELL=$shell
+    for sig in HUP:129 INT:130 PIPE:141 TERM:143; do
+        # A signal ignored when a shell starts (nohup, a background job) cannot
+        # be trapped, so there is nothing to test.
+        if sh -c "trap 'exit 0' ${sig%:*}; kill -${sig%:*} \$\$; exit 1"; then :; else
+            echo "SKIP  main ($shell): SIG${sig%:*} is ignored in this environment"
+            continue
+        fi
+        run_main_service "configure_telemetry() { kill -${sig%:*} \$\$; }" active 0 y
+        check_eq "main ($shell): SIG${sig%:*} starts the stopped service again" "stop,start rc=${sig#*:}" "$svc_calls rc=$svc_rc"
+    done
+    # Closing a terminal sends HUP twice. The second one lands in the cleanup.
+    # shellcheck disable=SC2016
+    run_main_service 'configure_telemetry() { kill -TERM $$; }; rm() { kill -TERM $$; }' active 0 y
+    check_eq "main ($shell): a second signal does not cancel the start" "stop,start rc=143" "$svc_calls rc=$svc_rc"
+    # shellcheck disable=SC2016
+    run_main_service 'mv() { return 1; }; rm() { kill -TERM $$; }' active 0 y
+    check_eq "main ($shell): a signal during cleanup after an error does not cancel the start" "stop,start rc=1" "$svc_calls rc=$svc_rc"
+    # A signal that interrupts the start itself: the cleanup starts it.
+    # shellcheck disable=SC2016
+    run_main_service 'systemctl() {
+        case "$*" in
+            "--user is-active"*) return 0 ;;
+            "--user stop freenet") echo stop >> "$SVC_DIR/calls" ;;
+            "--user start freenet")
+                echo start >> "$SVC_DIR/calls"
+                if [ ! -e "$SVC_DIR/hit" ]; then : > "$SVC_DIR/hit"; kill -TERM $$; return 143; fi ;;
+            *) return 3 ;;
+        esac
+    }' active 1 n
+    check_eq "main ($shell): an interrupted start is done by the cleanup" "stop,start,start rc=143" "$svc_calls rc=$svc_rc"
+done
+MAINSVC_SHELL="sh"
+
+# With the real setup_service, which restarts the service through the installed
+# binary: main() steps in only when nothing was started in its place.
+#   $FAKE_BIN_FAIL: subcommand of `freenet service` that fails
+# shellcheck disable=SC2016
+REAL_SETUP='is_root() { return 1; }
+    selinux_active() { return 1; }
+    has_user_unit() { return 0; }
+    has_system_unit() { return 1; }
+    verify_extracted_version() { :; }
+    tar() {
+        for b in freenet fdev; do
+            printf "%s\n" "#!/bin/sh" "[ \"\$1\" = --version ] && exit 0" \
+                "echo \"bin-\$2\" >> \"\$SVC_DIR/calls\"" "[ \"\$2\" != \"$FAKE_BIN_FAIL\" ]" > "$tmp_dir/$b"
+        done
+    }'
+run_main_service "FAKE_BIN_FAIL=none; $REAL_SETUP" active 0 y
+check_eq "main: no second start after setup_service restarted the service" "stop,bin-install,bin-restart rc=0" "$svc_calls rc=$svc_rc"
+run_main_service "FAKE_BIN_FAIL=restart; $REAL_SETUP" active 0 y
+check_eq "main: no second start after setup_service failed to restart it" "stop,bin-install,bin-restart rc=0" "$svc_calls rc=$svc_rc"
+run_main_service "FAKE_BIN_FAIL=install; $REAL_SETUP" active 0 y
+check_eq "main: a failed service install starts the stopped service again" "stop,bin-install,start rc=0" "$svc_calls rc=$svc_rc"
+case "$svc_out" in
+    *"NOT running under a service manager"*|*"To run Freenet manually"*)
+        fail "main: a failed service install does not call the restarted service unsupervised" "got: $svc_out" ;;
+    *"User service installation failed."*"Service restarted!"*"Freenet service started."*)
+        pass "main: a failed service install does not call the restarted service unsupervised" ;;
+    *) fail "main: a failed service install does not call the restarted service unsupervised" "got: $svc_out" ;;
+esac
+# A system unit wins over the user unit, but nothing starts it: either sudo is
+# refused, or it was stopped before and stays so. Uninstalling still needs sudo.
+for sudo_stub in 'return 1' 'shift; "$@"'; do
+    run_main_service "FAKE_BIN_FAIL=none; $REAL_SETUP
+        has_system_unit() { return 0; }; existing_system_unit_user() { :; }
+        has_cmd() { [ \"\$1\" = systemctl ]; }
+        sudo() { $sudo_stub; }" active 0 y
+    case "$svc_calls rc=$svc_rc" in
+        "stop,start rc=0"|"stop,bin-install,start rc=0") pass "main: an idle system service does not leave the node down (sudo: $sudo_stub)" ;;
+        *) fail "main: an idle system service does not leave the node down (sudo: $sudo_stub)" "got: $svc_calls rc=$svc_rc" ;;
+    esac
+    case "$svc_out" in
+        *"Service restarted!"*"Freenet service started."*"installed as a system service"*)
+            pass "main: says so, and how to uninstall the system unit (sudo: $sudo_stub)" ;;
+        *) fail "main: says so, and how to uninstall the system unit (sudo: $sudo_stub)" "got: $svc_out" ;;
+    esac
+done
+run_main_service 'setup_service() { print_service_running system start; }' active 0 y
+check_eq "main: no user service start beside a system service that was started" "stop rc=0" "$svc_calls rc=$svc_rc"
+rm -rf "$MAINSVC_TMP"
+
 echo
 if [ "$fails" -eq 0 ]; then
     echo "All install.sh smoke tests passed."
