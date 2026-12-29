@@ -634,20 +634,15 @@ jobs:
     # got the job CANCELLED before the `Publish release` step ran, leaving a
     # permanently stuck draft — the exact failure the retry existed to avoid.
     #
-    # NOTE that the timeout is NOT the only cancellation vector, and is not the
-    # likeliest one. This workflow's `concurrency` block sets
-    # `cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}`, which is TRUE
-    # for every `refs/tags/v*` — so a second run for the SAME TAG cancels this
-    # one, wherever it has got to. The documented
-    # `gh workflow run cross-compile.yml --ref vX.Y.Z` asset recovery lands in
-    # that group, and the moment an operator reaches for it ("did it start? is
-    # it stuck?") is precisely when a run may be in flight. Post-move such a
-    # cancellation can land between the two crate publishes, or between the
-    # publish and the un-draft. Both states are recoverable — the publish step
-    # skips whatever already uploaded, and re-running completes the un-draft —
-    # which is why this is a note rather than a redesign, and why
+    # A second run for the same tag does NOT cancel this one: the `concurrency`
+    # block at the top never cancels a tag run, so the documented
+    # `gh workflow run cross-compile.yml --ref vX.Y.Z` asset recovery queues
+    # behind a run in flight and then repeats its work. That is safe but slow
+    # (the publish and the un-draft skip what is already done), so
     # scripts/RELEASE_RECOVERY.md tells operators to check for a running job
-    # before dispatching.
+    # before dispatching. This timeout, or cancelling the run by hand, can still
+    # stop the job between the two crate publishes, or between the publish and
+    # the un-draft. Both states are recoverable by re-running.
     #
     # Raised again from 25 for the crates.io publish, which moved here from
     # release.yml so it sits downstream of Gate A. `cargo publish` builds and

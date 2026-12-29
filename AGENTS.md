@@ -232,9 +232,9 @@ Architecture design docs live under `docs/architecture/` — start at its
 
 The release pipeline (`.github/workflows/release.yml` →
 `.github/workflows/cross-compile.yml` → downstream `gateway-update.yml` /
-`release-announce.yml` / `docker-publish.yml`) relies on a `RELEASE_PAT` repo
-secret to fire all the workflow events that keep releases zero-touch. GitHub's
-`GITHUB_TOKEN` deliberately suppresses events it triggers from starting a new
+`release-announce.yml` / `docker-publish.yml` / `release-sync.yml`) relies on a
+`RELEASE_PAT` repo secret to fire all the workflow events that keep releases
+zero-touch. GitHub's `GITHUB_TOKEN` deliberately suppresses events it triggers from starting a new
 workflow run (anti-recursion safeguard). Two distinct failure modes hit the
 v0.2.57 release, and they have DIFFERENT remedies:
 

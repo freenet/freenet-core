@@ -653,10 +653,13 @@ gh release view v0.1.X --json isDraft --jq '.isDraft'   # must be false
 # published?" (see Step 4b and the Quick Reference).
 cargo search freenet --limit 1
 
-# 7. Gateways and announcements fire on the un-draft (release.published). If
-#    they did not, dispatch them (Steps 5 and 6 above):
+# 7. Gateways, announcements, the Docker image and the merge-back to main fire
+#    on the un-draft (release.published). Dispatch any that did not (Steps 5
+#    and 6 above; docs/RELEASING.md, "Cascade didn't auto-fire after undraft"):
 gh workflow run gateway-update.yml --repo freenet/freenet-core --field version=0.1.X --field gateways=all
 gh workflow run release-announce.yml --repo freenet/freenet-core --field version=0.1.X
+gh workflow run docker-publish.yml --repo freenet/freenet-core --field tag=v0.1.X
+gh workflow run release-sync.yml --repo freenet/freenet-core --field version=0.1.X
 ```
 
 ## Rollback
