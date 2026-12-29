@@ -41,6 +41,10 @@ check_eq() {
     fi
 }
 
+# Scratch space of this run alone: two runs at once must not share a path.
+TEST_TMP=$(mktemp -d) || exit 2
+trap 'rm -rf "$TEST_TMP"' EXIT
+
 # Call the pure decide function:
 #   decide AM_ROOT CAN_ELEVATE [INSTALL_DIR] [SELINUX]
 # SELINUX defaults to 0 — the overwhelmingly common case, and the one whose
@@ -145,16 +149,17 @@ check_eq "decide: selinux arg omitted -> treated as no-selinux" "system" \
 # The stub records to a FILE, not to stdout: restore_install_context now
 # redirects restorecon's stdout, precisely so a chatty restorecon cannot leak
 # into a value some caller captures.
+RESTORE_LOG="$TEST_TMP/restorecon-calls"
 _check_restore_called() {
-    rm -f /tmp/.freenet-restore-called
-    FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '
+    rm -f "$RESTORE_LOG"
+    FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" RESTORE_LOG="$RESTORE_LOG" sh -c '
         . "$INSTALL"
         has_cmd() { case "$1" in restorecon) return 0 ;; *) return 1 ;; esac; }
-        restorecon() { echo called > /tmp/.freenet-restore-called; }
+        restorecon() { echo called > "$RESTORE_LOG"; }
         restore_install_context /tmp/freenet-install
     ' >/dev/null 2>&1
-    if [ -f /tmp/.freenet-restore-called ]; then printf "called"; else printf "not_called"; fi
-    rm -f /tmp/.freenet-restore-called
+    if [ -f "$RESTORE_LOG" ]; then printf "called"; else printf "not_called"; fi
+    rm -f "$RESTORE_LOG"
 }
 check_eq "restore: has_cmd restorecon -> calls restorecon" "called" "$(_check_restore_called)"
 
@@ -172,33 +177,33 @@ check_eq "restore: restorecon failure is reported, not swallowed" "1" "$(_check_
 
 # When restorecon is not available, it must NOT be called.
 _check_restore_skip() {
-    rm -f /tmp/.freenet-restore-test
-    FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '
+    rm -f "$RESTORE_LOG"
+    FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" RESTORE_LOG="$RESTORE_LOG" sh -c '
         . "$INSTALL"
         has_cmd() { return 1; }
-        restorecon() { touch /tmp/.freenet-restore-test; }
+        restorecon() { touch "$RESTORE_LOG"; }
         restore_install_context /tmp/freenet-install
     '
-    if [ -f /tmp/.freenet-restore-test ]; then
+    if [ -f "$RESTORE_LOG" ]; then
         printf "called"
     else
         printf "not_called"
     fi
-    rm -f /tmp/.freenet-restore-test
+    rm -f "$RESTORE_LOG"
 }
 check_eq "restore: no restorecon cmd -> skip" "not_called" "$(_check_restore_skip)"
 
 # Verify restorecon receives the correct binary paths.
 _check_restore_args() {
-    rm -f /tmp/.freenet-restore-args
-    FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '
+    rm -f "$RESTORE_LOG"
+    FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" RESTORE_LOG="$RESTORE_LOG" sh -c '
         . "$INSTALL"
         has_cmd() { case "$1" in restorecon) return 0 ;; *) return 1 ;; esac; }
-        restorecon() { printf "%s" "$*" > /tmp/.freenet-restore-args; }
+        restorecon() { printf "%s" "$*" > "$RESTORE_LOG"; }
         restore_install_context /tmp/freenet-install
     ' >/dev/null 2>&1
-    cat /tmp/.freenet-restore-args 2>/dev/null
-    rm -f /tmp/.freenet-restore-args
+    cat "$RESTORE_LOG" 2>/dev/null
+    rm -f "$RESTORE_LOG"
 }
 check_eq "restore: restorecon args match install_dir" "-v /tmp/freenet-install/freenet /tmp/freenet-install/fdev" \
     "$(_check_restore_args)"
@@ -356,9 +361,6 @@ src_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; echo 
 check_eq "sourcing lib does not run main" "SOURCED_OK" "$src_out"
 
 # ── checksum & signature verification tests ────────────────────────────────
-
-TEST_TMP=$(mktemp -d) || exit 2
-trap 'rm -rf "$TEST_TMP"' EXIT
 
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 UPDATE_RS="${REPO_ROOT}/crates/core/src/bin/commands/update.rs"
@@ -1688,7 +1690,7 @@ start_dec() {
     ' _ "$1" "$2"
 }
 check_eq "start_action: fresh install (inactive) -> start"     "start"   "$(start_dec 0 0)"
-check_eq "start_action: fresh install (active) -> start"       "start"   "$(start_dec 0 1)"
+check_eq "start_action: new unit, already active -> restart"   "restart" "$(start_dec 0 1)"
 check_eq "start_action: upgrade (was active) -> restart"       "restart" "$(start_dec 1 1)"
 check_eq "start_action: upgrade (was stopped) -> none"         "none"    "$(start_dec 1 0)"
 
@@ -1786,6 +1788,18 @@ calls=$(run_setup_scenario '
 ' 1 0)
 expected=$(printf 'SUDO:-- %s service install --system\nBIN:service install --system\nSUDO:-- %s service restart --system\nBIN:service restart --system' "$FAKE_SVC_BIN" "$FAKE_SVC_BIN")
 check_eq "setup_service: upgrade active system service restarts" "$expected" "$calls"
+
+# 3b. ACTIVE system service whose unit is not in /etc/systemd/system (a
+# distribution package's, say): `start` would do nothing to it.
+# shellcheck disable=SC2016
+calls=$(run_setup_scenario '
+    is_root() { return 1; }
+    sudo_noninteractive_ok() { return 0; }
+    has_system_unit() { return 1; }
+    has_user_unit() { return 1; }
+    has_cmd() { case "$1" in sudo) return 0 ;; *) return 1 ;; esac; }
+' 1 0)
+check_eq "setup_service: active system service with a unit elsewhere restarts" "$expected" "$calls"
 
 # 4. Upgrade of STOPPED system service: refreshes unit and leaves stopped
 # shellcheck disable=SC2016
@@ -2883,6 +2897,52 @@ for give_up in 'existing_system_unit_user() { :; }; is_root() { return 0; }; uns
             pass "main: setup does not call the active system service unsupervised ($give_up)" ;;
         *) fail "main: setup does not call the active system service unsupervised ($give_up)" "got: $svc_out" ;;
     esac
+done
+# What setup_service says about a system service it could not refresh (sudo fails)
+# or must not (the unit belongs to another user). Fields: name, whether the
+# service is active, the binary its unit runs, a pattern the output must match,
+# and one it must not.
+# shellcheck disable=SC2016
+for why in "refresh failed" "other user"; do
+    case "$why" in
+        "refresh failed") why_stubs='SUDO_USER=alice; sudo() { return 1; }' ;;
+        *) why_stubs='SUDO_USER=bob' ;;
+    esac
+    for unit_case in \
+        'active, same file|0|$install_dir/freenet|still runs*sudo systemctl restart freenet|NOT update' \
+        'active, same file spelled differently|0|$install_dir/..//inst/freenet|still runs*sudo systemctl restart freenet|NOT update' \
+        "active, another binary|0|/opt/freenet/freenet|'/opt/freenet/freenet', which this run did NOT update*'alice'*FREENET_INSTALL_DIR=/opt/freenet sh|systemctl restart" \
+        'stopped, same file|1|$install_dir/freenet|was not running*sudo systemctl start freenet|systemctl restart' \
+        "stopped, another binary|1|/opt/freenet/freenet|was not running*'/opt/freenet/freenet', which this run did NOT update|systemctl start" \
+        'stopped, a wrapper script|1|/bin/sh|was not running*could not tell which binary*sudo systemctl start freenet|systemctl restart'; do
+        IFS='|' read -r unit_name unit_rc unit_bin unit_want unit_not <<EOF
+$unit_case
+EOF
+        run_main_service "FAKE_BIN_FAIL=none; $REAL_SETUP
+            $SYSTEM_ACTIVE
+            linux_service_is_active() { [ \$1 = system ] && return $unit_rc; return 1; }
+            existing_system_unit_binary() { echo $unit_bin; }
+            $why_stubs" inactive 0 y
+        check_eq "main ($why): the system service is left alone ($unit_name)" " rc=0" "$svc_calls rc=$svc_rc"
+        # The advice on the unit as it is, without how to refresh it.
+        svc_asis=${svc_out#*Or leave its unit as it is:}
+        # shellcheck disable=SC2254  # unit_want and unit_not are patterns
+        case "$svc_asis" in
+            *"binary is in place"*|*$unit_not*)
+                fail "main ($why): says what the system service runs ($unit_name)" "got: $svc_out" ;;
+            *$unit_want*) pass "main ($why): says what the system service runs ($unit_name)" ;;
+            *) fail "main ($why): says what the system service runs ($unit_name)" "got: $svc_out" ;;
+        esac
+        case "$why, $unit_name:$svc_out" in
+            "refresh failed, stopped"*"systemctl restart"*)
+                fail "main ($why): explains the unit itself ($unit_name)" "starts a stopped service: $svc_out" ;;
+            "refresh failed, active"*"freenet service install --system"*"systemctl restart freenet"*"Or leave its unit"*|\
+            "refresh failed, stopped"*"freenet service install --system"*"Or leave its unit"*|\
+            "other user, "*"runs as user 'alice'"*)
+                pass "main ($why): explains the unit itself ($unit_name)" ;;
+            *) fail "main ($why): explains the unit itself ($unit_name)" "got: $svc_out" ;;
+        esac
+    done
 done
 run_main_service 'setup_service() { print_service_running system start; }' active 0 y
 check_eq "main: no user service start beside a system service that was started" "stop rc=0" "$svc_calls rc=$svc_rc"

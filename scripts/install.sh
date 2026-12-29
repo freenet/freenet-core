@@ -965,7 +965,7 @@ warn_unsupervised() {
     if [ "${user_service_stopped:-0}" = "1" ]; then
         keep_existing_user_service
         if [ "${system_service_was_active:-0}" = "1" ]; then
-            explain_running_system_service "$bin"
+            explain_system_service "$bin"
         fi
         return 0
     fi
@@ -973,7 +973,7 @@ warn_unsupervised() {
         return 0
     fi
     if [ "${system_service_was_active:-0}" = "1" ]; then
-        explain_running_system_service "$bin"
+        explain_system_service "$bin"
         return 0
     fi
     echo ""
@@ -992,9 +992,10 @@ warn_unsupervised() {
     echo ""
 }
 
-# Say how to move the active systemd system service to the new version, when this
-# run installed the binary $1 but did not restart that service.
-explain_running_system_service() {
+# Say how to move the existing systemd system service to the new version, when
+# this run installed the binary $1 but neither started nor restarted that service.
+#   $2 = was_active ("1"/"0", optional, defaults to "1")
+explain_system_service() {
     service_bin=$(existing_system_unit_binary)
     case "$service_bin" in
         /*/freenet) ;;
@@ -1003,14 +1004,20 @@ explain_running_system_service() {
         *) service_bin="" ;;
     esac
     echo ""
-    info "Your existing Freenet system service was not restarted, so it still runs"
-    info "the version it was started with."
+    if [ "${2:-1}" = "1" ]; then
+        service_verb=restart
+        info "Your existing Freenet system service was not restarted, so it still runs"
+        info "the version it was started with."
+    else
+        service_verb=start
+        info "Your existing Freenet system service was not running, and was not started."
+    fi
     # -ef: the unit holds a resolved path, $1 may go through a symlink or `//`.
     # A shell without -ef just compares the strings.
     # shellcheck disable=SC3013
     if [ "$service_bin" = "$1" ] || [ "$service_bin" -ef "$1" ] 2>/dev/null; then
         echo "To switch it to the version just installed, run:"
-        echo "  sudo systemctl restart freenet"
+        echo "  sudo systemctl $service_verb freenet"
     elif [ -n "$service_bin" ]; then
         service_user=$(existing_system_unit_user)
         warn "It runs '$service_bin', which this run did NOT update."
@@ -1019,7 +1026,7 @@ explain_running_system_service() {
     else
         warn "The installer could not tell which binary it runs. If that is"
         warn "'$1', switch it to the new version with:"
-        warn "  sudo systemctl restart freenet"
+        warn "  sudo systemctl $service_verb freenet"
     fi
     echo ""
 }
@@ -1219,15 +1226,18 @@ linux_service_is_active() {
 }
 
 # Decide whether to start, restart, or leave stopped a Linux systemd service
-# after `service install` succeeds. Pure function so it is unit-testable.
+# after `service install` succeeds. Pure function so it is unit-testable. An
+# active service is restarted even without an existing unit: its unit is then
+# somewhere we do not look (a distribution package's, say), and `start` would do
+# nothing to it.
 #   $1 = had_existing_unit ("1"/"0")
 #   $2 = was_active        ("1"/"0")
 # Echoes "start", "restart", or "none".
 decide_linux_service_start_action() {
-    if [ "$1" != "1" ]; then
-        echo "start"
-    elif [ "$2" = "1" ]; then
+    if [ "$2" = "1" ]; then
         echo "restart"
+    elif [ "$1" != "1" ]; then
+        echo "start"
     else
         echo "none"
     fi
@@ -1493,8 +1503,7 @@ setup_service() {
             # Refresh guard: an existing system unit is re-templated using the
             # user the refresh runs as. Refreshing it as a DIFFERENT user would
             # silently re-point the service (User=/home/log/ExecStart) and
-            # orphan the original node. Skip the refresh in that case - the new
-            # binary is already on disk and is picked up on the next restart.
+            # orphan the original node. Skip the refresh in that case.
             if has_system_unit; then
                 refresh_user="${SUDO_USER:-$(id -un 2>/dev/null)}"
                 existing_user=$(existing_system_unit_user)
@@ -1502,26 +1511,10 @@ setup_service() {
                     warn "An existing system service runs as user '$existing_user'."
                     warn "Not refreshing it as '$refresh_user' - that would re-point the"
                     warn "service and orphan the original node's data/identity."
-                    # Whether "just restart it" is accurate depends on WHERE this
-                    # run put the new binary. With the default per-user install
-                    # dir, '$refresh_user's binary is under their home while the
-                    # existing unit's ExecStart still points at '$existing_user's
-                    # binary, so a restart would keep running the OLD version.
-                    # Only claim the update is in place when the paths match (e.g.
-                    # a shared FREENET_INSTALL_DIR); otherwise direct the operator
-                    # to re-run as the service user so the binary lands where the
-                    # unit looks for it.
-                    existing_bin=$(existing_system_unit_binary)
-                    if [ -n "$existing_bin" ] && [ "$existing_bin" != "$bin" ]; then
-                        warn "This run installed the new binary at '$bin', but the"
-                        warn "existing service runs '$existing_bin' (which was NOT"
-                        warn "updated), so restarting it would keep the OLD version."
-                        warn "To update it, re-run the installer as '$existing_user'."
-                    else
-                        warn "The updated binary is in place; restart the service to use"
-                        warn "it, or re-run the installer as '$existing_user' to refresh"
-                        warn "the unit."
-                    fi
+                    # Whether a restart is enough depends on WHERE this run put
+                    # the new binary: by default under '$refresh_user's home,
+                    # while the unit still runs '$existing_user's binary.
+                    explain_system_service "$bin" "$system_was_active"
                     return
                 fi
             fi
@@ -1606,13 +1599,18 @@ setup_service() {
                 # sudo refresh failed (e.g. no passwordless sudo in a scripted
                 # rerun). Do NOT fall back to a user service - that would leave
                 # BOTH a system and a user service installed (the duplicate the
-                # existing-install routing exists to prevent). The freshly
-                # downloaded binary is already in place at $bin and takes effect
-                # on the next restart of the existing service.
+                # existing-install routing exists to prevent). The unit is as it
+                # was, so it may not run the binary this run installed.
                 installed_service_mode=system
                 warn "Could not refresh the existing system service (needs sudo)."
-                warn "The updated binary is in place and takes effect on the next restart."
-                warn "To refresh the unit now, run: sudo $(shell_word "$bin") service install --system"
+                warn "To refresh it so that it runs '$bin', run:"
+                warn "  sudo $(shell_word "$bin") service install --system"
+                if [ "$system_was_active" = "1" ]; then
+                    warn "  sudo systemctl restart freenet"
+                fi
+                echo ""
+                warn "Or leave its unit as it is:"
+                explain_system_service "$bin" "$system_was_active"
             else
                 warn "System service install via sudo failed; falling back to a user service."
                 if "$bin" service install; then
