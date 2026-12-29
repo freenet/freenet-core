@@ -13,6 +13,7 @@
 #   7. Invoke-DownloadFile and $ProgressPreference scoping (PS 5.1 download speedup without caller leak)
 #   8. Invoke-FreenetInstall upgrades: a running node is stopped only for the replacement of
 #      freenet.exe and started again, whether or not that works
+#   9. Test-IsElevated, and what an install as Administrator warns about
 #
 # Usage:
 #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-install-ps1.ps1
@@ -760,6 +761,12 @@ try {
     Assert-Eq "Invoke-FreenetInstall sets local ProgressPreference=SilentlyContinue" $true ($installFnDef -match '\$ProgressPreference\s*=\s*["'']SilentlyContinue["'']')
     Assert-Eq "Invoke-FreenetInstall does not call raw Invoke-WebRequest directly" $false ($installFnDef -match '\bInvoke-WebRequest\b')
 
+    # Here because section 8 replaces Test-IsElevated.
+    # The integrity level in the process token is another way to tell. GitHub's
+    # runners are elevated, so there this checks the $true side.
+    $highIntegrity = [bool](@(& "$env:SystemRoot\System32\whoami.exe" /groups) -match 'S-1-16-(12288|16384)')
+    Assert-Eq "Test-IsElevated agrees with the integrity level" $highIntegrity (Test-IsElevated)
+
     # -- 8. Upgrades stop and restart a running node ------------------
 
     # The whole installer runs here with real files and processes. Only the
@@ -826,6 +833,8 @@ class FakeFreenet {
     function Add-InstallDirToPath { }
     function Start-Sleep { }
     function Write-Warn($msg) { $script:flowWarnings += $msg }
+    $script:elevated = $false
+    function Test-IsElevated { return $script:elevated }
 
     # Upgrade an install of 0.2.100 to 0.2.200 and report what happened.
     function Invoke-TestUpgrade {
@@ -837,7 +846,8 @@ class FakeFreenet {
             [string]$RejectBinary,
             [switch]$LockInstalled,
             [switch]$Damaged,
-            [switch]$Fresh
+            [switch]$Fresh,
+            [switch]$Elevated
         )
         $dir = Join-Path $flowRoot "bin-$([Guid]::NewGuid().ToString('N'))"
         New-Item -ItemType Directory -Path $dir | Out-Null
@@ -852,6 +862,8 @@ class FakeFreenet {
         $script:failDownload = $FailDownload
         $script:rejectBinary = $RejectBinary
         $script:flowWarnings = @()
+        $script:elevated = [bool]$Elevated
+        $output = New-Object System.Text.StringBuilder
         $vars = @{
             FREENET_INSTALL_DIR       = $dir
             FREENET_VERSION           = "0.2.200"
@@ -874,7 +886,7 @@ class FakeFreenet {
                 # Can still be run, but not replaced.
                 $lock = [System.IO.File]::Open($installed, "Open", "Read", "ReadWrite")
             }
-            Invoke-FreenetInstall | Out-Null
+            Invoke-FreenetInstall 6>&1 | ForEach-Object { $null = $output.AppendLine("$_") }
         } catch {
             $err = $_.Exception.Message
         } finally {
@@ -886,6 +898,8 @@ class FakeFreenet {
         $isOld = (Get-FileHash $installed).Hash -eq (Get-FileHash $fakeOld).Hash
         return @{
             Error     = $err
+            Output    = $output.ToString()
+            Warnings  = ($script:flowWarnings -join " ")
             Calls     = (@(Get-Content $log) -join "; ")
             Installed = $(if ($isOld) { "old" } else { "new" })
             Files     = (@(Get-ChildItem $dir | Sort-Object Name | ForEach-Object { $_.Name }) -join " ")
@@ -990,6 +1004,46 @@ try {{ try {{ Write-Err 'x' }} finally {{ $null = Start-Freenet -FilePath '{2}' 
     & $psExe -NoProfile -ExecutionPolicy Bypass -Command $finallyScript | Out-Null
     $finallyCalls = if (Test-Path $finallyLog) { (Get-Content $finallyLog) -join "; " } else { "" }
     Assert-Eq "a finally block can start Freenet after the real Write-Err" "0.2.100 service start" $finallyCalls
+
+    # -- 9. Installing as Administrator --------------------------------
+
+    # It warns, but does not refuse or leave the node stopped: with UAC off, and
+    # on GitHub's runners, there is no normal window.
+    $r = Invoke-TestUpgrade -Elevated
+    Assert-Eq "as Administrator, node running: succeeds" "" $r.Error
+    Assert-Eq "as Administrator, node running: still restarts it" "$replaced; 0.2.200 service start" $r.Calls
+    Assert-Eq "as Administrator, node running: warns first" $true ($script:flowWarnings[0] -like "*running as Administrator*")
+    Assert-Eq "as Administrator, node running: says how to undo it" $true ($r.Warnings -like "*now runs as Administrator*freenet service stop*freenet service start*normal PowerShell window*")
+    Assert-Eq "as Administrator, node running: repeats it at the end" $true ($r.Output -like "*installation complete*now runs as Administrator*")
+
+    $r = Invoke-TestUpgrade -Elevated -StopExit 1
+    Assert-Eq "as Administrator, node not running: does not start it" $replaced $r.Calls
+    Assert-Eq "as Administrator, node not running: does not say it was restarted" $false ("$($r.Warnings) $($r.Output)" -like "*now runs as Administrator*")
+    Assert-Eq "as Administrator, node not running: start it from a normal window" $true ($r.Output -like "*To start Freenet now, in a new PowerShell window (not as Administrator)*")
+
+    $r = Invoke-TestUpgrade -Elevated -StartExit 1
+    Assert-Eq "as Administrator, restart fails: does not say it was restarted" $false ("$($r.Warnings) $($r.Output)" -like "*now runs as Administrator*")
+    Assert-Eq "as Administrator, restart fails: start it from a normal window" $true ($r.Warnings -like "*Start it in a normal PowerShell window*")
+
+    $r = Invoke-TestUpgrade -Elevated -FailDownload "SHA256SUMS.txt"
+    Assert-Eq "as Administrator: warns before downloading" $true ($r.Warnings -like "*running as Administrator*")
+    Assert-Eq "as Administrator, node not touched: does not say it was restarted" $false ($r.Warnings -like "*now runs as Administrator*")
+
+    $r = Invoke-TestUpgrade -Elevated -LockInstalled
+    Assert-Eq "as Administrator, replacement fails: says how to undo the restart" $true ($r.Warnings -like "*now runs as Administrator*")
+
+    $r = Invoke-TestUpgrade -Elevated -Fresh
+    Assert-Eq "as Administrator, first install: succeeds" "" $r.Error
+    Assert-Eq "as Administrator, first install: start it from a normal window" $true ($r.Output -like "*To start Freenet now, in a new PowerShell window (not as Administrator)*")
+
+    $r = Invoke-TestUpgrade
+    Assert-Eq "normal user, node running: no warnings" "" $r.Warnings
+    $r = Invoke-TestUpgrade -Fresh
+    Assert-Eq "normal user, first install: no warnings" "" $r.Warnings
+    Assert-Eq "normal user, first install: plain start hint" $true ($r.Output -like "*To start Freenet now:*")
+
+    # Autostart is a per-user registry entry, so this never helped.
+    Assert-Eq "never suggests running as Administrator" $false ([System.IO.File]::ReadAllText($installPs1) -like "*need to run as Administrator*")
 
 } finally {
     if (Test-Path $tempRoot) {
