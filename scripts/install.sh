@@ -822,6 +822,20 @@ should_refresh_system_unit() {
     fi
 }
 
+# Set had_system_unit and had_user_unit ("1"/"0") to the services that exist now.
+# setup_service does so before it installs one: an install that fails may leave a
+# unit file behind, which is not an existing service.
+note_existing_units() {
+    had_system_unit=0
+    if has_system_unit; then
+        had_system_unit=1
+    fi
+    had_user_unit=0
+    if has_user_unit; then
+        had_user_unit=1
+    fi
+}
+
 # Decide whether a fresh supervised Linux install should be a system service
 # or a user service. Pure function so it is unit-testable.
 #   $1 = am_root       ("1"/"0")
@@ -975,7 +989,10 @@ resolve_service_action() {
 
 # Loud warning printed whenever a node is left unsupervised. $2 = "warn-only"
 # skips the `service install` commands, for callers where they cannot work. Nor
-# are they printed beside a stopped system service from elsewhere.
+# are they printed beside a stopped system service: they could re-point its unit
+# to another user or to a binary its user cannot run, override it, or add a second
+# service. Beside a user service, only the command that refreshes it is printed.
+# The order of these checks is that of resolve_service_action.
 # No command line carries a trailing `# ...` comment (see print_closing_hints).
 # If this run stopped a user service, the node need not end up unsupervised:
 # start that service again, first of all, instead of warning. Likewise a launchd
@@ -1003,6 +1020,19 @@ warn_unsupervised() {
     warn "NOT restart on the new version - so it silently STOPS auto-updating."
     echo ""
     if [ "${2:-}" = "warn-only" ]; then
+        return 0
+    fi
+    if [ -z "${had_user_unit:-}" ]; then
+        note_existing_units
+    fi
+    if [ "$had_system_unit" = "1" ]; then
+        explain_system_service "$bin" 0
+        return 0
+    fi
+    if [ "$had_user_unit" = "1" ]; then
+        echo "Freenet already has a user service. To make it run this version, run:"
+        printf '  %s service install\n' "$(shell_word "$bin")"
+        echo ""
         return 0
     fi
     if ! has_system_unit; then
@@ -1524,14 +1554,7 @@ setup_service() {
         return
     fi
 
-    had_system_unit=0
-    if has_system_unit; then
-        had_system_unit=1
-    fi
-    had_user_unit=0
-    if has_user_unit; then
-        had_user_unit=1
-    fi
+    note_existing_units
 
     action=$(resolve_service_action "$interactive" "$(dirname "$bin")")
 
@@ -2021,6 +2044,7 @@ main() {
     # stop the user service for binary replacement below.
     system_service_was_active=0
     user_service_was_active=0
+    had_user_unit="" # not looked yet, see note_existing_units
     if [ "$os" = "linux" ]; then
         if linux_service_is_active "system"; then
             system_service_was_active=1
