@@ -5681,7 +5681,6 @@ mod tests {
     /// must not write a line per attempt.
     ///
     /// FALSIFY by logging every refusal: 20 lines.
-    #[cfg(feature = "trace")]
     #[tokio::test]
     #[serial_test::serial(permission_subscriber_counter)]
     async fn repeated_permission_refusals_do_not_repeat_the_log_line() {

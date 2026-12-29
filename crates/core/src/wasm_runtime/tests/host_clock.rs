@@ -21,10 +21,6 @@
 //!   fails here and not only in the source-scrape pin;
 //! - the assertion anchors on `HOST_CLOCK_DEPRECATION_DOC`, so rewording the
 //!   message does not fail it.
-//!
-//! The whole module is gated on `trace` by its declaration in `tests.rs`, since
-//! `tracing_subscriber` is only a dependency under that feature. It is on by
-//! default and CI's test job enables it explicitly, so these run.
 
 use std::sync::Arc;
 

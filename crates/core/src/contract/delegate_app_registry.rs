@@ -1102,7 +1102,6 @@ mod tests {
     /// refusal may write a line each time, whichever limit it met.
     ///
     /// FALSIFY by logging every refusal of any one reason: 50 lines.
-    #[cfg(feature = "trace")]
     #[tokio::test(start_paused = true)]
     #[serial_test::serial]
     async fn repeated_refusals_do_not_repeat_the_log_line() {

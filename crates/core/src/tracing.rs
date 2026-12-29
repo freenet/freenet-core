@@ -85,7 +85,6 @@ pub(crate) mod metrics_client;
 /// Event kind types for network events.
 pub mod event_kind;
 
-#[cfg(feature = "trace")]
 pub mod tracer;
 
 // Re-export moved items into the tracing root namespace.

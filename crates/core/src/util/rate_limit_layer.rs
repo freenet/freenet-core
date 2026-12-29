@@ -628,7 +628,6 @@ mod tests {
     /// and asserts the cap actually fires. With the buggy `filter_fn` wiring
     /// all 20 events would land at the collector; with `DynFilterFn` only the
     /// configured cap should pass.
-    #[cfg(feature = "trace")]
     #[test]
     fn dynfilter_wiring_actually_filters_per_event() {
         use std::sync::atomic::AtomicUsize;
@@ -892,7 +891,6 @@ mod tests {
     /// Spans produce no log output of their own and must never be counted,
     /// dropped, or stripped of context by `PerCallsiteRateLimiter`, even when
     /// created far faster than the per-callsite event cap.
-    #[cfg(feature = "trace")]
     #[test]
     fn per_callsite_bypasses_spans_and_preserves_span_context() {
         use std::sync::Mutex;

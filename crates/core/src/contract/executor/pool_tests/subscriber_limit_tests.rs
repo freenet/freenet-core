@@ -594,7 +594,6 @@ async fn test_reconnection_does_not_inflate_client_count() {
 /// process-global `tracing` `Interest` to `never`, and the event then never
 /// arrives (#4927). Every test in this file asserting on captured logs depends
 /// on that helper's fix — do not inline a bare `set_default` capture back here.
-#[cfg(feature = "trace")]
 fn install_log_capture() -> (
     std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     tracing::subscriber::DefaultGuard,
@@ -616,7 +615,6 @@ fn install_log_capture() -> (
 ///
 /// The mock executor has no shared storage, so this exercises the LOCAL-storage
 /// (`else`) branch — see the `_shared_*` tests below for the shared branch.
-#[cfg(feature = "trace")]
 #[tokio::test(flavor = "current_thread")]
 async fn send_update_notification_absent_local_snapshot_does_not_warn() {
     let mut executor = create_executor().await;
@@ -671,7 +669,6 @@ async fn send_update_notification_absent_local_snapshot_does_not_warn() {
 /// committed update must still emit a WARN — an empty snapshot is as silent a
 /// drop as a missing one, and is the MORE diagnostic case (a subscriber was
 /// registered and lost). LOCAL-storage branch.
-#[cfg(feature = "trace")]
 #[tokio::test(flavor = "current_thread")]
 async fn send_update_notification_empty_local_snapshot_emits_warn() {
     let mut executor = create_executor().await;
@@ -734,7 +731,6 @@ async fn send_update_notification_empty_local_snapshot_emits_warn() {
 /// produced the 22k/day storm (`shared_notifications.get(&instance_id) ==
 /// None` for a network-hosted contract with no local client). See the
 /// local-storage sibling above for the full rationale.
-#[cfg(feature = "trace")]
 #[tokio::test(flavor = "current_thread")]
 async fn send_update_notification_absent_shared_snapshot_does_not_warn() {
     let mut executor = create_executor().await;
@@ -786,7 +782,6 @@ async fn send_update_notification_absent_shared_snapshot_does_not_warn() {
 /// present-but-EMPTY shared subscriber vec (the state the in-place channel-
 /// closed `retain` leaves behind) must still emit a shared-storage WARN rather
 /// than snapshotting `Some([])` and returning silently.
-#[cfg(feature = "trace")]
 #[tokio::test(flavor = "current_thread")]
 async fn send_update_notification_empty_shared_snapshot_emits_warn() {
     let mut executor = create_executor().await;
@@ -859,7 +854,6 @@ async fn send_update_notification_empty_shared_snapshot_emits_warn() {
 /// at DEBUG, and counted, at the point of loss), so the entry is dropped when
 /// it goes empty and every subsequent update reads as ABSENT (DEBUG). Two
 /// committed updates must therefore produce ONE WARN, not two.
-#[cfg(feature = "trace")]
 #[tokio::test(flavor = "current_thread")]
 async fn empty_shared_snapshot_warns_once_not_on_every_update() {
     let mut executor = create_executor().await;
@@ -932,7 +926,6 @@ async fn empty_shared_snapshot_warns_once_not_on_every_update() {
 }
 
 /// Captured lines at `level` reporting a subscriber lost to a closed channel.
-#[cfg(feature = "trace")]
 fn channel_closed_lines(logs: &[String], level: &str) -> usize {
     logs.iter()
         .filter(|l| {
@@ -953,7 +946,6 @@ fn channel_closed_lines(logs: &[String], level: &str) -> usize {
 /// client normally leaves (every page reload, #6070), so it is reported once,
 /// at DEBUG, never as an ERROR. Dropping the entry there means no subsequent
 /// update warns about it at all.
-#[cfg(feature = "trace")]
 #[tokio::test(flavor = "current_thread")]
 async fn closed_subscriber_channel_drops_entry_at_point_of_loss() {
     let mut executor = create_executor().await;
@@ -1037,7 +1029,6 @@ async fn closed_subscriber_channel_drops_entry_at_point_of_loss() {
 /// ran `retain` — it never pruned `subscriber_summaries` and never dropped the
 /// emptied entry. The pooled executor is what production uses, but this branch
 /// is what the mock/simulation harness runs, so it was untested in both senses.
-#[cfg(feature = "trace")]
 #[tokio::test(flavor = "current_thread")]
 async fn closed_subscriber_channel_drops_entry_at_point_of_loss_local() {
     let mut executor = create_executor().await;
@@ -1117,7 +1108,6 @@ async fn closed_subscriber_channel_drops_entry_at_point_of_loss_local() {
 /// another update is handled BEFORE the client's Disconnect, which is the race
 /// that logged an ERROR per reload; in even cycles the Disconnect comes first.
 /// The Disconnect is the pool's own `remove_shared_client`.
-#[cfg(feature = "trace")]
 #[tokio::test(flavor = "current_thread")]
 async fn reconnecting_clients_leave_no_stale_subscriptions() {
     use crate::contract::executor::runtime::remove_shared_client;
@@ -1230,8 +1220,8 @@ async fn reconnecting_clients_leave_no_stale_subscriptions() {
 /// Also the only test asserting a live subscriber actually RECEIVES its
 /// notification, which pins that the fan-out path still works at all.
 ///
-/// No `trace` gate: this asserts on map state and a delivered notification,
-/// not on captured logs.
+/// This asserts on map state and a delivered notification, not on captured
+/// logs.
 #[tokio::test(flavor = "current_thread")]
 async fn partial_failure_prunes_only_the_dead_subscriber_local() {
     let mut executor = create_executor().await;
@@ -2296,7 +2286,6 @@ async fn test_hosted_reregistration_succeeds_at_cap_and_preserves_user() {
 /// Fan-out warning threshold stays 50 for local subscribers, rises to 1024
 /// when hosted subscribers are present, and applies to both standalone and
 /// shared-storage fan-out arms.
-#[cfg(feature = "trace")]
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial(subscriber_logs)]
 async fn test_hosted_fanout_warning_threshold_standalone_and_shared() {
@@ -2539,7 +2528,6 @@ fn test_fanout_warning_threshold_pure() {
 /// mixed local+hosted lists (no warning at 51 when a hosted subscriber is present),
 /// and reverse-order transition when the last hosted subscriber unsubscribes
 /// (51 remaining local subscribers resume warning).
-#[cfg(feature = "trace")]
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial(subscriber_logs)]
 async fn test_fanout_warning_boundaries_mixed_and_hosted_removal() {
@@ -2737,7 +2725,6 @@ async fn test_fanout_warning_boundaries_mixed_and_hosted_removal() {
 
 /// Repeated cap refusals and repeated high-fanout updates must each emit at
 /// most one WARN line per limiter window instead of flooding logs.
-#[cfg(feature = "trace")]
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial(subscriber_logs)]
 async fn test_subscriber_cap_and_fanout_logs_are_rate_limited() {
@@ -3147,7 +3134,6 @@ async fn test_full_state_fanout_shares_single_arc_allocation_local_and_shared() 
 /// - the healthy subscriber receives its update, and
 /// - after draining, all 3 full-channel subscribers receive full-state resyncs
 ///   on the next update (their cached summaries were cleared).
-#[cfg(feature = "trace")]
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial(subscriber_logs)]
 async fn test_multi_subscriber_channel_full_summary_and_rate_limit_local_and_shared() {
