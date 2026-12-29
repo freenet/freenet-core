@@ -378,8 +378,8 @@ retries against another candidate (#4374).
 cargo test -p freenet --lib -- streaming
 
 # Run benchmarks
-cargo bench --bench transport_ci -- streaming_buffer
-cargo bench --bench transport_ci -- transport/streaming
+cargo bench --bench transport_ci --features bench -- streaming_buffer
+cargo bench --bench transport_full --features bench,bench_full -- transport/streaming
 ```
 
 ## Source Code

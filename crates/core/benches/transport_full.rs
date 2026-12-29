@@ -3,7 +3,7 @@
 //! Complete benchmark suite including all levels and categories.
 //! This is the most comprehensive test but takes the longest (~78 minutes).
 //!
-//! Run with: `cargo bench --bench transport_full --features bench_full`
+//! Run with: `cargo bench --bench transport_full --features bench,bench_full`
 //!
 //! Includes:
 //! - level0: Pure logic benchmarks

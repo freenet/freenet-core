@@ -157,13 +157,17 @@ congestion-control = "ledbat"  # or "bbr" or "fixedrate"
 
 ### Running Benchmarks
 ```bash
-# CI-friendly subset (fast, deterministic)
-cargo bench --bench transport_perf -- level0
-cargo bench --bench transport_perf -- transport
+# Pure logic (fast, deterministic)
+cargo bench --bench transport_extended --features bench -- level0
+
+# The suite CI runs: cold and warm throughput, connection setup, streaming buffer
+cargo bench --bench transport_ci --features bench
 
 # LEDBAT validation (manual, slower)
-cargo bench --bench transport_perf -- ledbat_validation
-cargo bench --bench transport_perf -- slow_start
+cargo bench --bench transport_ledbat --features bench
+
+# Slow start only
+cargo bench --bench transport_ci --features bench -- slow_start
 
 # See benchmarking/methodology.md for details
 ```

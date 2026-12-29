@@ -64,10 +64,10 @@ pub fn create_benchmark_runtime() -> tokio::runtime::Runtime {
 ///
 /// ```bash
 /// # Run benchmarks with BBR for comparison
-/// FREENET_CONGESTION_ALGO=bbr cargo bench --bench transport_ci
+/// FREENET_CONGESTION_ALGO=bbr cargo bench --bench transport_ci --features bench
 ///
 /// # Run benchmarks with production default
-/// cargo bench --bench transport_ci
+/// cargo bench --bench transport_ci --features bench
 /// ```
 pub fn get_congestion_algorithm() -> CongestionControlAlgorithm {
     match std::env::var("FREENET_CONGESTION_ALGO")

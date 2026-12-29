@@ -86,6 +86,6 @@ See `.claude/rules/operations.md` for dispatch and invariants.
 ## Commands
 
 ```bash
-cargo test -p freenet                           # All tests
-cargo bench --bench transport_perf -- level0    # Quick benchmark
+cargo test -p freenet    # All tests
+cargo bench --bench transport_extended --features bench -- level0    # Quick benchmark
 ```
