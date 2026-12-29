@@ -41,8 +41,8 @@ check_eq() {
     fi
 }
 
-# This may itself run under sudo; the tests that need the variable set it.
-unset SUDO_USER
+# This may itself run under sudo or doas; the tests that need these set them.
+unset SUDO_USER DOAS_USER
 
 # Scratch space of this run alone: two runs at once must not share a path.
 TEST_TMP=$(mktemp -d) || exit 2
@@ -2176,6 +2176,7 @@ run_tel_scenario() {
     tty_ok=$3
     env_val=$4
     already_prompted=${5:-0}
+    stubs=${6:-:}
     log_file=$(mktemp)
     (
         FREENET_INSTALL_SH_LIB=1
@@ -2200,6 +2201,7 @@ run_tel_scenario() {
             printf '#!/bin/sh\nif [ "$2" = "--check-prompted" ]; then exit 1; fi\necho "$*" >> "%s"\n' "$log_file" > "$fake_bin"
         fi
         chmod +x "$fake_bin"
+        eval "$stubs"
         printf '%s' "$input" | configure_telemetry "$fake_bin" "$src" "$tty_ok" >/dev/null
         rm -f "$fake_bin"
     )
@@ -2217,6 +2219,25 @@ check_eq "configure_telemetry: already prompted skips re-prompt" "" "$(run_tel_s
 " "stdin" "1" "" "1")"
 check_eq "configure_telemetry: env true enables without prompt" "set-telemetry-preference --enabled=true" "$(run_tel_scenario "" "" "0" "true")"
 check_eq "configure_telemetry: env false disables without prompt" "set-telemetry-preference --enabled=false" "$(run_tel_scenario "" "" "0" "false")"
+# `curl | sudo sh` (or doas): the answer is the user's, so it is saved as that user.
+# If that user cannot run the binary, it could not be saved: ask nothing, because
+# the run that the installer advises instead asks.
+# shellcheck disable=SC2016
+{
+    check_eq "configure_telemetry (sudo sh): saves the answer as the sudo user" "set-telemetry-preference --enabled=true" "$(run_tel_scenario "y
+" "stdin" "1" "" "" 'SUDO_USER=alice; is_root() { return 0; }
+        sudo() { while [ "$1" != alice ]; do shift; done; shift; [ "$1" != -- ] || shift; "$@"; }')"
+    check_eq "configure_telemetry (sudo sh, user cannot run the binary): does not ask" "" "$(run_tel_scenario "y
+" "stdin" "1" "" "" 'SUDO_USER=alice; is_root() { return 0; }
+        sudo() { case "$*" in *"test -x"*) ;; *) echo "sudo $*" >> "$log_file" ;; esac; return 1; }')"
+    # doas may not let root run a command as another user; su always does. The `--`
+    # stops su from reading the command's options as its own.
+    check_eq "configure_telemetry (doas sh): saves the answer as the doas user, with su" \
+        '-s /bin/sh -c "$@" -- alice sh BIN set-telemetry-preference --enabled=true' \
+        "$(run_tel_scenario "y
+" "stdin" "1" "" "" 'DOAS_USER=alice; is_root() { return 0; }; note_doas_user
+        su() { case "$*" in *" test -x "*) return 0 ;; *--check-prompted) return 1 ;; esac; echo "$*" >> "$log_file"; }' | sed 's| sh /[^ ]* | sh BIN |')"
+}
 
 # 16. Piped `printf "n\n" | ...` must NOT lose its `n` to configure_telemetry; service prompt must still see `n`
 piped_svc_answer=$(
@@ -3255,6 +3276,59 @@ case "$svc_out" in
     *"re-run the installer as"*"'DOM\nick' WITHOUT sudo:"*"'DOM\nick' cannot uninstall"*) pass "main (sudo sh): prints a user name with a backslash as it is" ;;
     *) fail "main (sudo sh): prints a user name with a backslash as it is" "got: $svc_out" ;;
 esac
+# `curl | doas sh` is the same as with sudo, but every hint says doas, and commands
+# run as the user go through su. sudo is not installed.
+# shellcheck disable=SC2016
+DOAS_SH="$SUDO_SH"'; unset SUDO_USER; DOAS_USER=alice; su() { return 0; }
+    sudo() { echo "called sudo $*"; return 127; }
+    has_cmd() { [ "$1" != sudo ] && command -v "$1" >/dev/null 2>&1; }'
+# shellcheck disable=SC2016
+DOAS_ROOT_BIN="$ROOT_BIN"'
+    sudo() { echo "called sudo $*"; return 127; }
+    su() { case "$*" in *"test -x"*) return 1 ;; esac; }'
+# Fields: name, stubs, the calls that answer y makes, a pattern the output must match.
+for how in FREENET_NO_SERVICE=1 "answer n" "answer y"; do
+    no_service=0 answer=${how#answer }
+    [ "$how" != FREENET_NO_SERVICE=1 ] || no_service=1
+    # shellcheck disable=SC2016
+    for doas_case in \
+        "root's binary|$DOAS_ROOT_BIN||'alice' WITHOUT doas:*  doas rm INST/freenet INST/fdev" \
+        "root's binary, openrc|$DOAS_ROOT_BIN; $NO_SYSTEMD { echo openrc; }||'alice' WITHOUT doas:*  doas rm INST/freenet INST/fdev" \
+        "root's binary, sudo installed too|$DOAS_ROOT_BIN; has_cmd() { command -v \"\$1\" >/dev/null 2>&1; }||'alice' WITHOUT doas:*  doas rm INST/freenet INST/fdev" \
+        "openrc, existing service|OTHER_UNIT=; $NO_SYSTEMD { echo openrc; }; has_openrc_service() { return 0; }||  doas INST/freenet service restart*  doas INST/freenet uninstall" \
+        "runit, existing service|OTHER_UNIT=; $NO_SYSTEMD { echo runit; }; has_runit_service() { return 0; }||  doas INST/freenet service restart*  doas INST/freenet uninstall" \
+        "user service|OTHER_UNIT=||'alice' already has a Freenet user service. This run used doas*WITHOUT doas:" \
+        "packaged system service|rm \"\$ALICE_UNIT_FILE\"||  doas systemctl start freenet" \
+        "stopped system service|OTHER_UNIT=; $ALICE_UNIT; existing_system_unit_user() { echo bob; }||run this as 'bob'" \
+        "no service|OTHER_UNIT=; rm \"\$ALICE_UNIT_FILE\"|bin-install,bin-start|INST/freenet uninstall"; do
+        doas_name=${doas_case%%|*} doas_want=${doas_case##*|}
+        doas_rest=${doas_case#*|} doas_rest=${doas_rest%|*}
+        doas_calls=${doas_rest##*|} doas_stubs=${doas_rest%|*}
+        [ "$answer" = y ] || doas_calls=""
+        run_main_service "FAKE_BIN_FAIL=none; $REAL_SETUP; OTHER_UNIT='$OTHER_UNIT'; SYS_RC=3; $PACKAGED
+            $DOAS_SH; $doas_stubs" inactive "$no_service" "$answer"
+        check_eq "main ($how, doas sh): sets up the services it does with sudo ($doas_name)" "$doas_calls rc=0" "$svc_calls rc=$svc_rc"
+        # shellcheck disable=SC2254  # doas_want is a pattern
+        case "$(printf '%s\n' "$svc_out" | sed "s|$svc_dir/inst|INST|g")" in
+            *sudo*) fail "main ($how, doas sh): says what works with doas ($doas_name)" "names sudo: $svc_out" ;;
+            *$doas_want*) pass "main ($how, doas sh): says what works with doas ($doas_name)" ;;
+            *) fail "main ($how, doas sh): says what works with doas ($doas_name)" "got: $svc_out" ;;
+        esac
+    done
+done
+# Which user a root run counts as: sudo's first, as in the binary, and DOAS_USER
+# only as root.
+for who_case in "SUDO_USER=bob; DOAS_USER=alice|0|bob sudo" "DOAS_USER=alice|0|alice doas" \
+    "DOAS_USER=root|0|none sudo" "DOAS_USER=alice|1|none sudo" ":|0|none sudo"; do
+    who_rest=${who_case#*|}
+    # shellcheck disable=SC2016
+    who_got=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
+        . "$INSTALL"; eval "$1"; NOT_ROOT=$2
+        is_root() { return "$NOT_ROOT"; }
+        note_doas_user
+        echo "${SUDO_USER:-none} $root_via"' _ "${who_case%%|*}" "${who_rest%%|*}" 2>&1)
+    check_eq "note_doas_user (${who_case%%|*}, is_root=${who_rest%%|*})" "${who_rest#*|}" "$who_got"
+done
 # A first install of the user service that fails after writing its unit: that is
 # no existing service, and a system service may work where this one did not.
 # shellcheck disable=SC2016

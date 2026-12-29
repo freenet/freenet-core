@@ -760,6 +760,32 @@ is_root() {
     [ "$(id -u 2>/dev/null)" = "0" ]
 }
 
+# How this run became root, if it did: "sudo" or "doas" (see note_doas_user).
+root_via=sudo
+
+# `curl ... | doas sh` (Alpine ships doas, not sudo) sets DOAS_USER instead of
+# SUDO_USER. Treat it as `curl ... | sudo sh`: from here on SUDO_USER is the user who
+# became root, and what the comments below say of sudo holds for doas too. The binary
+# also looks at SUDO_USER first, then DOAS_USER.
+note_doas_user() {
+    if is_root && [ -z "${SUDO_USER:-}" ] && [ "${DOAS_USER:-root}" != "root" ]; then
+        SUDO_USER=$DOAS_USER
+        root_via=doas
+    fi
+}
+
+# As root, run the command "$@" as the user who ran sudo, with that user's HOME.
+# After doas use su, as doas.conf need not let root run commands as another user. -s:
+# that user's own shell may be fish, say.
+as_sudo_user() {
+    if [ "$root_via" = "doas" ]; then
+        # shellcheck disable=SC2016  # expanded by the shell that su starts
+        su -s /bin/sh -c '"$@"' -- "$SUDO_USER" sh "$@"
+    else
+        sudo -H -u "$SUDO_USER" -- "$@"
+    fi
+}
+
 # True if sudo can run WITHOUT an interactive password prompt.
 sudo_noninteractive_ok() {
     has_cmd sudo && sudo -n true 2>/dev/null
@@ -807,7 +833,7 @@ sudo_user_has_unit() {
 # root's home, where that user cannot run it.
 sudo_user_lacks() {
     is_root && [ "${SUDO_USER:-root}" != "root" ] &&
-        ! sudo -u "$SUDO_USER" sh -c "test $1 \"\$1\"" sh "$2" 2>/dev/null
+        ! as_sudo_user test "$1" "$2" 2>/dev/null
 }
 
 # Echo the `User=` value of the existing system unit (empty if none/unset).
@@ -1084,7 +1110,7 @@ warn_unsupervised() {
     fi
     echo "To set up auto-updating supervision later, run ONE of these."
     echo "A system service (best on servers):"
-    printf '  sudo %s service install --system\n' "$(shell_word "$bin")"
+    printf '  %s %s service install --system\n' "$(root_cmd)" "$(shell_word "$bin")"
     echo "A user service (enables lingering):"
     printf '  %s service install\n' "$(shell_word "$bin")"
     echo ""
@@ -1098,7 +1124,7 @@ explain_rerun_without_root() {
     else
         echo "To set up auto-updating supervision later, re-run the installer as"
         # printf, not echo: dash's echo expands the backslash in DOMAIN\name.
-        printf "'%s' WITHOUT sudo:\n" "$SUDO_USER"
+        printf "'%s' WITHOUT %s:\n" "$SUDO_USER" "$root_via"
     fi
     echo "  curl -fsSL https://freenet.org/install.sh | sh"
     echo ""
@@ -1112,9 +1138,9 @@ explain_sudo_user_unit() {
     # shellcheck disable=SC2034
     loop_hint_shown=1
     echo ""
-    warn "'$SUDO_USER' already has a Freenet user service. This run used sudo, so it left"
+    warn "'$SUDO_USER' already has a Freenet user service. This run used $root_via, so it left"
     warn "that service as it is, and set up no other. To make it run this version,"
-    warn "re-run the installer as '$SUDO_USER' WITHOUT sudo:"
+    warn "re-run the installer as '$SUDO_USER' WITHOUT $root_via:"
     warn "  curl -fsSL https://freenet.org/install.sh | sh"
     echo ""
 }
@@ -1132,16 +1158,16 @@ explain_other_system_unit() {
     warn "a package, your package manager updates it."
     if [ "$2" = "1" ]; then
         warn "It still runs the version it was started with. To restart it:"
-        warn "  sudo systemctl restart freenet"
+        warn "  $(root_cmd) systemctl restart freenet"
     else
         warn "It is not running. To start it:"
-        warn "  sudo systemctl start freenet"
+        warn "  $(root_cmd) systemctl start freenet"
     fi
     # No `service install --system` command here: it would skip the checks in the
     # system) branch of setup_service. A re-run goes through them.
     warn "To run the version from this installer as the service instead, first stop and"
     warn "remove that one (uninstall its package, if it has one). Then log in as the"
-    warn "user the node should run as, and re-run the installer without sudo:"
+    warn "user the node should run as, and re-run the installer without $(root_cmd):"
     warn "  curl -fsSL https://freenet.org/install.sh | sh"
     warn "The new service may not use the old one's data and identity."
 }
@@ -1171,7 +1197,7 @@ explain_system_service() {
     # shellcheck disable=SC3013
     if [ "$service_bin" = "$1" ] || [ "$service_bin" -ef "$1" ] 2>/dev/null; then
         echo "To switch it to the version just installed, run:"
-        echo "  sudo systemctl $service_verb freenet"
+        echo "  $(root_cmd) systemctl $service_verb freenet"
     elif [ -n "$service_bin" ]; then
         service_user=$(existing_system_unit_user)
         warn "It runs '$service_bin', which this run did NOT update."
@@ -1180,7 +1206,7 @@ explain_system_service() {
     else
         warn "The installer could not tell which binary it runs. If that is"
         warn "'$1', switch it to the new version with:"
-        warn "  sudo systemctl $service_verb freenet"
+        warn "  $(root_cmd) systemctl $service_verb freenet"
     fi
     echo ""
 }
@@ -1242,9 +1268,10 @@ has_openrc_service() {
             grep -q '^# Managed by freenet service install$' "${1:-}/etc/init.d/freenet" 2>/dev/null; }
 }
 
-# The command that runs another as root here: Alpine ships doas, not sudo.
+# The command that runs another as root here: the one this run used, if any.
+# Alpine ships doas, not sudo.
 root_cmd() {
-    if ! has_cmd sudo && has_cmd doas; then echo doas; else echo sudo; fi
+    if [ "$root_via" = "doas" ] || { ! has_cmd sudo && has_cmd doas; }; then echo doas; else echo sudo; fi
 }
 
 # Explain, on a Linux host without systemd, why no service was set up and how
@@ -1284,7 +1311,7 @@ warn_no_systemd() {
     cmd=$(freenet_cmd "$1")
     echo ""
     if sudo_user_lacks -x "$1"; then
-        warn "This run used sudo, so it put Freenet where '$SUDO_USER' cannot run it, and"
+        warn "This run used $root_via, so it put Freenet where '$SUDO_USER' cannot run it, and"
         warn "set up or updated no service."
         explain_rerun_without_root
         return 0
@@ -1308,7 +1335,7 @@ warn_no_systemd() {
                 # uninstalling needs sudo (print_closing_hints).
                 installed_service_mode=system
                 echo "The Freenet runit service is installed. To run the new version now:"
-                printf '  sudo %s service restart\n' "$(shell_word "$1")"
+                printf '  %s %s service restart\n' "$(root_cmd)" "$(shell_word "$1")"
                 echo ""
                 return 0
             fi
@@ -1322,7 +1349,7 @@ warn_no_systemd() {
                 return 0
             fi
             echo "To run Freenet as a runit service that restarts and updates it, run:"
-            printf '  sudo %s service install --system\n' "$(shell_word "$1")"
+            printf '  %s %s service install --system\n' "$(root_cmd)" "$(shell_word "$1")"
             echo ""
             return 0
             ;;
@@ -1422,10 +1449,10 @@ register_linux_url_handler() {
     bin=$1
     has_cmd xdg-open || return 0
     if is_root; then
-        if [ -z "${SUDO_USER:-}" ] || ! has_cmd sudo; then
+        if [ -z "${SUDO_USER:-}" ] || { [ "$root_via" = "sudo" ] && ! has_cmd sudo; }; then
             return 0
         fi
-        if reg_out=$(sudo -H -u "$SUDO_USER" -- "$bin" service url-handler register --respect-opt-out 2>&1); then
+        if reg_out=$(as_sudo_user "$bin" service url-handler register --respect-opt-out 2>&1); then
             if [ -n "$reg_out" ]; then
                 printf '%s\n' "$reg_out"
             fi
@@ -1434,8 +1461,9 @@ register_linux_url_handler() {
                 *"unexpected argument"*)
                     # Older binary without --respect-opt-out: check opt-out markers
                     # in SUDO_USER's home before registering.
-                    if ! sudo -H -u "$SUDO_USER" -- sh -c '[ -f "$HOME/.local/share/freenet/.url-handler-opt-out" ] || { [ -n "${XDG_DATA_HOME:-}" ] && [ -f "$XDG_DATA_HOME/freenet/.url-handler-opt-out" ]; }' 2>/dev/null; then
-                        sudo -H -u "$SUDO_USER" -- "$bin" service url-handler register || true
+                    # shellcheck disable=SC2016  # expanded by that user's shell
+                    if ! as_sudo_user sh -c '[ -f "$HOME/.local/share/freenet/.url-handler-opt-out" ] || { [ -n "${XDG_DATA_HOME:-}" ] && [ -f "$XDG_DATA_HOME/freenet/.url-handler-opt-out" ]; }' 2>/dev/null; then
+                        as_sudo_user "$bin" service url-handler register || true
                     fi
                     ;;
                 *"unrecognized subcommand"*)
@@ -1481,6 +1509,7 @@ register_linux_url_handler() {
 # comment in an interactive shell unless `interactivecomments` is set).
 print_closing_hints() {
     freenet_bin=$(freenet_cmd "$1/freenet")
+    as_root=$(root_cmd)
     cannot_run=0
     if sudo_user_lacks -x "$1/freenet"; then
         cannot_run=1
@@ -1516,15 +1545,15 @@ print_closing_hints() {
         # "Permission denied". Always the full path, even when `freenet` is on
         # the user's PATH: sudo's secure_path typically excludes the install
         # dir, so a bare `sudo freenet` fails with "command not found".
-        echo "Freenet is installed as a system service, so uninstalling it needs sudo."
+        echo "Freenet is installed as a system service, so uninstalling it needs $as_root."
         echo "To uninstall Freenet completely, run:"
-        printf '  sudo %s uninstall\n' "$(shell_word "$1/freenet")"
+        printf '  %s %s uninstall\n' "$as_root" "$(shell_word "$1/freenet")"
         return
     fi
     if [ "$needs_sudo" = "1" ]; then
-        printf '%s\n' "This run used sudo, so '$SUDO_USER' cannot uninstall this copy of Freenet"
+        printf '%s\n' "This run used $root_via, so '$SUDO_USER' cannot uninstall this copy of Freenet"
         echo "without it. To remove this copy, run:"
-        printf '  sudo rm %s %s\n' "$(shell_word "$1/freenet")" "$(shell_word "$1/fdev")"
+        printf '  %s rm %s %s\n' "$as_root" "$(shell_word "$1/freenet")" "$(shell_word "$1/fdev")"
         return
     fi
     echo "To uninstall Freenet completely, run:"
@@ -1532,9 +1561,9 @@ print_closing_hints() {
     echo "If that does not work, use:"
     echo "  curl -fsSL https://freenet.org/uninstall.sh | sh"
     echo ""
-    echo "Do NOT prefix these commands with 'sudo'. This installer placed Freenet"
-    printf '%s\n' "under $1, which is typically not on sudo's PATH, and under sudo"
-    echo "it would act on root's files instead of yours. Only use sudo if you"
+    echo "Do NOT prefix these commands with '$as_root'. This installer placed Freenet"
+    printf '%s\n' "under $1, which is typically not on $as_root's PATH, and under $as_root"
+    echo "it would act on root's files instead of yours. Only use $as_root if you"
     echo "originally installed with 'freenet service install --system'."
 }
 
@@ -1549,7 +1578,7 @@ save_telemetry_preference() {
     bin=$1
     enabled=$2
     if is_root && [ -n "${SUDO_USER:-}" ]; then
-        sudo -H -u "$SUDO_USER" "$bin" set-telemetry-preference --enabled="$enabled"
+        as_sudo_user "$bin" set-telemetry-preference --enabled="$enabled"
     else
         "$bin" set-telemetry-preference --enabled="$enabled"
     fi
@@ -1558,7 +1587,7 @@ save_telemetry_preference() {
 telemetry_already_prompted() {
     bin=$1
     if is_root && [ -n "${SUDO_USER:-}" ]; then
-        sudo -H -u "$SUDO_USER" "$bin" set-telemetry-preference --check-prompted >/dev/null 2>&1
+        as_sudo_user "$bin" set-telemetry-preference --check-prompted >/dev/null 2>&1
     else
         "$bin" set-telemetry-preference --check-prompted >/dev/null 2>&1
     fi
@@ -1597,6 +1626,12 @@ configure_telemetry() {
 
     if [ -z "$src" ] || [ "$tty_ok" != "1" ]; then
         info "Telemetry is off by default. You can turn it on anytime in the node dashboard or config.toml."
+        return
+    fi
+
+    # The answer could not be saved. Whoever re-runs the installer as advised (see
+    # explain_rerun_without_root) is asked then.
+    if sudo_user_lacks -x "$bin"; then
         return
     fi
 
@@ -1677,7 +1712,7 @@ setup_service() {
         warn "A system service running a home-directory binary inherits init_t"
         warn "and can be denied by SELinux (see issue #4924)."
         warn "To switch to a user service:"
-        warn "    sudo $(shell_word "$bin") service uninstall --system"
+        warn "    $(root_cmd) $(shell_word "$bin") service uninstall --system"
         warn "    then re-run this installer"
     fi
 
@@ -1710,7 +1745,7 @@ setup_service() {
                 if [ "${SUDO_USER:-root}" = "root" ]; then
                     # Name the curl command, not a local file: someone who ran
                     # `curl ... | sh` has no install.sh on disk.
-                    warn "Running as root, not through sudo from a user: the service must"
+                    warn "Running as root, not through sudo or doas from a user: the service must"
                     warn "run as a non-root user. Log in as that user (for example"
                     warn "with 'su - <user>') and re-run the installer there:"
                     warn "  curl -fsSL https://freenet.org/install.sh | sh"
@@ -1729,7 +1764,7 @@ setup_service() {
                     warn "The installed binary at '$bin' is not accessible to user"
                     warn "'$SUDO_USER' (it looks like it was installed under root's"
                     warn "home). A system service pointing there would fail to start."
-                    warn "Re-run the installer as '$SUDO_USER' WITHOUT sudo:"
+                    warn "Re-run the installer as '$SUDO_USER' WITHOUT $root_via:"
                     warn "  curl -fsSL https://freenet.org/install.sh | sh"
                     # A `sudo ... service install --system` here would create
                     # the unit that cannot start, so print only the warning.
@@ -1754,7 +1789,7 @@ setup_service() {
                     warn "service user '$SUDO_USER', so the node could not replace its"
                     warn "own binary when auto-updating (it would silently stop"
                     warn "updating). Install to a user-writable location instead -"
-                    warn "e.g. re-run as '$SUDO_USER' WITHOUT sudo (which defaults"
+                    warn "e.g. re-run as '$SUDO_USER' WITHOUT $root_via (which defaults"
                     warn "to a writable directory under their home):"
                     warn "  curl -fsSL https://freenet.org/install.sh | sh"
                     # A `sudo ... service install --system` here would create
@@ -1762,7 +1797,7 @@ setup_service() {
                     warn_unsupervised "$bin" warn-only
                     return
                 fi
-                info "Setting up a system service (running as \$SUDO_USER=$SUDO_USER)..."
+                info "Setting up a system service (running as '$SUDO_USER')..."
                 if "$bin" service install --system; then
                     register_linux_url_handler "$bin"
                     start_action=$(decide_linux_service_start_action "$had_system_unit" "$system_was_active")
@@ -1852,8 +1887,8 @@ print_service_success() {
     fi
     echo ""
     if [ "$1" = "system" ]; then
-        success "System service installed! $verb_cap it with: sudo $(shell_word "$bin") service $verb --system"
-        echo "  (equivalently: sudo systemctl $verb freenet)"
+        success "System service installed! $verb_cap it with: $(root_cmd) $(shell_word "$bin") service $verb --system"
+        echo "  (equivalently: $(root_cmd) systemctl $verb freenet)"
     else
         success "Service installed! $verb_cap it with: $(freenet_cmd "$bin") service $verb"
     fi
@@ -2015,6 +2050,7 @@ main_exit_trap() {
 main() {
     info "Freenet Installer"
     echo ""
+    note_doas_user
 
     # Detect platform
     os=$(detect_os)
