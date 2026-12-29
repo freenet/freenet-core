@@ -342,6 +342,18 @@ opt-out-nodes = { max-threads = 1 }
 # nextest runs; `[profile.ci]`'s `retries = 2` is intentionally retained here to
 # absorb `freenet-test-network`'s lack of an in-process port-retry loop.
 test-network-nodes = { max-threads = 1 }
+# Docker NAT tests build whole networks with `freenet-test-network`'s Docker
+# backend, and two of them at once break each other (0.1.25):
+# - Runs that start in the same second can share one run directory, because its
+#   name is a 1-second timestamp and it is claimed with `!exists()`. Each then
+#   overwrites the other's `peerN/gateways.toml`, so a peer dials the gateway of
+#   the other network and the test fails with "Network did not reach 100%
+#   connectivity within 120s".
+# - Every start removes all `freenet-nat-*` containers older than 10 s, including
+#   those of a test that is still running.
+# `retries` hid this: NAT Validation needed a retry in most runs. Add any new test
+# binary that uses the Docker backend to the filter below.
+docker-nat = { max-threads = 1 }
 
 [[profile.default.overrides]]
 filter = "binary(update_honours_opt_out)"
@@ -350,3 +362,7 @@ test-group = "opt-out-nodes"
 [[profile.default.overrides]]
 filter = "binary(gateway_inbound_identity) | binary(test_network_integration) | binary(connection_cap) | binary(diagnose_connectivity)"
 test-group = "test-network-nodes"
+
+[[profile.default.overrides]]
+filter = "binary(docker_nat_test) | binary(nat_subscription_cross_peer_test) | binary(mixed_version_test) | binary(twenty_peer_validation)"
+test-group = "docker-nat"
