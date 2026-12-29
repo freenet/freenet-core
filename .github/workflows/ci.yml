@@ -884,7 +884,13 @@ jobs:
             NEW_JS_TESTS=$(git diff "$BASE"..."$HEAD" -- '**/*.test.mjs' '**/*.spec.ts' \
               | grep -E '^\+' | grep -vF '+++' \
               | grep -cE '^\+[[:space:]]*(await[[:space:]]+)?(check|expect|test|ok|eq)[[:space:]]*\(' || true)
-            if [ "$NEW_TESTS" -eq 0 ] && [ "$NEW_SHELL_TESTS" -eq 0 ] && [ "$NEW_JS_TESTS" -eq 0 ]; then
+            # And the same again for scripts/install.ps1, whose tests are in
+            # scripts/test-install-ps1.ps1: `Assert-Eq`, `Assert-Succeeds` and
+            # `Assert-ErrContains` calls.
+            NEW_PS_TESTS=$(git diff "$BASE"..."$HEAD" -- 'scripts/test-*.ps1' \
+              | grep -E '^\+' | grep -vF '+++' \
+              | grep -cE '^\+[[:space:]]*Assert-[A-Za-z]+[[:space:]]' || true)
+            if [ "$NEW_TESTS" -eq 0 ] && [ "$NEW_SHELL_TESTS" -eq 0 ] && [ "$NEW_JS_TESTS" -eq 0 ] && [ "$NEW_PS_TESTS" -eq 0 ]; then
               ERRORS="$ERRORS
           ERROR: fix: PR must include at least one new regression test
           Add a test that reproduces the bug (fails without fix, passes with fix).
@@ -894,6 +900,7 @@ jobs:
               'check(...)', 'expect(...)', 'test(...)', 'ok(...)' or 'eq(...)'.
               Browser-asset fixes have no Rust test to add — the Rust suite
               cannot execute the JavaScript it serves.
+            - an added 'Assert-...' call in scripts/test-*.ps1.
             - an added assertion in a *_test.sh self-test, written with any of the
               conventions those files use: 'check ...', 'ok ...', 'pass ...',
               'expect ...', a 'check_'/'pin_'/'assert_'/'expect_'/'test_'-prefixed helper, a
