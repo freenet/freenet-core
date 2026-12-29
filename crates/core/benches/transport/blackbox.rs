@@ -16,14 +16,15 @@ use freenet::simulation::{TimeSource, VirtualTime};
 use freenet::transport::mock_transport::{Channels, PacketDelayPolicy, PacketDropPolicy};
 use std::hint::black_box as std_black_box;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::common::create_peer_pair_with_virtual_time;
 
-/// Benchmark connection establishment between two mock peers with VirtualTime.
+/// Benchmark connection establishment between two mock peers.
 ///
 /// This measures the full handshake: key exchange, encryption setup, etc.
-/// With VirtualTime, handshakes complete instantly while tracking virtual elapsed time.
+/// Reports wall-clock time: nothing advances the peers' VirtualTime here, so it
+/// would read zero, and Criterion drops a benchmark with a zero sample.
 pub fn bench_connection_establishment(c: &mut Criterion) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -41,7 +42,7 @@ pub fn bench_connection_establishment(c: &mut Criterion) {
         b.to_async(&rt).iter_custom(|iters| {
             let ts = ts.clone();
             async move {
-                let mut total_virtual_time = Duration::ZERO;
+                let mut total_time = Duration::ZERO;
 
                 for _ in 0..iters {
                     let channels: Channels = Arc::new(DashMap::new());
@@ -79,7 +80,7 @@ pub fn bench_connection_establishment(c: &mut Criterion) {
                             }
                         };
 
-                    let start_virtual = ts.now_nanos();
+                    let start = Instant::now();
 
                     // Establish connection from both sides
                     let (conn_a_inner, conn_b_inner) = futures::join!(
@@ -88,16 +89,14 @@ pub fn bench_connection_establishment(c: &mut Criterion) {
                     );
                     let (conn_a, conn_b) = futures::join!(conn_a_inner, conn_b_inner);
 
-                    let end_virtual = ts.now_nanos();
-                    total_virtual_time +=
-                        Duration::from_nanos(end_virtual.saturating_sub(start_virtual));
+                    total_time += start.elapsed();
 
                     // Connection established - drop the connections
                     drop(conn_a.ok());
                     drop(conn_b.ok());
                 }
 
-                total_virtual_time
+                total_time
             }
         });
     });

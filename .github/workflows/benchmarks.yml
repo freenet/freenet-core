@@ -148,8 +148,8 @@ jobs:
         run: |
           echo "## Transport Layer Performance (Streamlined)" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
-          echo "Focused on what matters - sustained throughput and critical paths:" >> $GITHUB_STEP_SUMMARY
-          echo "- **Warm connection throughput**: Sustained bulk transfer (PRIMARY METRIC)" >> $GITHUB_STEP_SUMMARY
+          echo "Focused on what matters - throughput and critical paths:" >> $GITHUB_STEP_SUMMARY
+          echo "- **Warm connection throughput**: 16 KB transfer on a warm connection (PRIMARY METRIC)" >> $GITHUB_STEP_SUMMARY
           echo "- **Connection establishment**: Cold-start handshake timing" >> $GITHUB_STEP_SUMMARY
           echo "- **Streaming buffer**: Lock-free buffer operations (critical path)" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY

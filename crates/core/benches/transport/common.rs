@@ -377,7 +377,8 @@ pub fn spawn_auto_advance_task(time_source: VirtualTime) -> tokio::task::JoinHan
             // Yield to let protocol tasks run first
             tokio::task::yield_now().await;
 
-            // Advance time aggressively (10ms per 100µs real = 100x faster than real time)
+            // Advance time aggressively: 10ms per step. The 100µs sleep below really takes
+            // at least 1ms (Tokio's timer resolution), so this is at most ~10x real time.
             // This allows VirtualTime-based timers to fire quickly.
             //
             // With VirtualTime's long idle timeout (configured separately), this won't
