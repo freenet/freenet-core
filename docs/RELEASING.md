@@ -2172,6 +2172,45 @@ comparison logic is gated in one direction only. Treat a green Gate A as "this
 binary can still fetch and read new release tags, and did not ask to be
 replaced by an older one", not as "auto-update works".
 
+### The dev-room alert for a failed release run
+
+The `notify-auto-update-canary-failure` job in `cross-compile.yml` posts one of
+two messages. River refuses a message over 1000 bytes, so they are short
+(`scripts/river_dev_notify_test.sh` checks this) and the detail is here.
+
+**🚨 "RELEASE RUN did not pass"** names the result of both jobs. Read which step
+failed before concluding anything.
+
+- **The publish job (`attach-to-release`) failed.** It also downloads artifacts,
+  checksums, signs and uploads to crates.io, so this is not by itself an
+  auto-update fault. Two facts decide the recovery:
+  - *Is the release public?* In a first run it is still an unpublished draft and
+    needs a decision. A re-run for a release that is already public can fail too,
+    and then nothing is stuck.
+  - *Did the crates.io upload run?* It is the one step that cannot be undone. It
+    comes after the pre-flight canary and before the un-draft. "If Gate A fails"
+    below has the command to check.
+- **The self-update canary failed.** A node on the previous release may not be
+  able to auto-update to this one (the #5221 failure mode), and the fleet would
+  need `freenet update` by hand. The exception is a log that says GitHub never
+  reported this release as latest, or reports a newer one: the canary node never
+  ran, and `freenet update` would not help because it reads the same endpoint.
+  Fix which release GitHub marks latest. See "If Gate B fails" below.
+
+**⚠️ "auto-update to it is UNVERIFIED"** means the release is public but the
+self-update canary never reached a verdict (exit 75). The job log's
+`UNVERIFIED (ENVIRONMENTAL)` line says which of three causes it was:
+
+- the previous release's binary could not reach GitHub, and neither could the
+  runner;
+- every attempt hit a port collision on the runner;
+- the runner lost its connection to GitHub while waiting for this release to be
+  served as latest.
+
+Re-run the job. If it happens on consecutive releases, something is persistently
+stopping the gate from running, and nothing has been verified since the last
+green run.
+
 ### If Gate A fails
 
 The release stays an **unpublished draft** with all assets attached. That is
