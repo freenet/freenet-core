@@ -957,15 +957,23 @@ resolve_service_action() {
 # skips the `service install` commands, for callers where they cannot work.
 # No command line carries a trailing `# ...` comment (see print_closing_hints).
 # If this run stopped a user service, the node need not end up unsupervised:
-# start that service again instead of warning. Likewise a launchd agent that is
-# already loaded on macOS.
+# start that service again, first of all, instead of warning. Likewise a launchd
+# agent that is already loaded on macOS. An active system service was never
+# stopped and still supervises a node, so say that instead.
 warn_unsupervised() {
     bin=$1
     if [ "${user_service_stopped:-0}" = "1" ]; then
         keep_existing_user_service
+        if [ "${system_service_was_active:-0}" = "1" ]; then
+            explain_running_system_service "$bin"
+        fi
         return 0
     fi
     if restart_loaded_macos_agent "$bin"; then
+        return 0
+    fi
+    if [ "${system_service_was_active:-0}" = "1" ]; then
+        explain_running_system_service "$bin"
         return 0
     fi
     echo ""
@@ -981,6 +989,38 @@ warn_unsupervised() {
     printf '  sudo %s service install --system\n' "$(shell_word "$bin")"
     echo "A user service (enables lingering):"
     printf '  %s service install\n' "$(shell_word "$bin")"
+    echo ""
+}
+
+# Say how to move the active systemd system service to the new version, when this
+# run installed the binary $1 but did not restart that service.
+explain_running_system_service() {
+    service_bin=$(existing_system_unit_binary)
+    case "$service_bin" in
+        /*/freenet) ;;
+        # No unit where `freenet service install` writes it (a distribution
+        # package's, say), or a hand-written one that runs something else.
+        *) service_bin="" ;;
+    esac
+    echo ""
+    info "Your existing Freenet system service was not restarted, so it still runs"
+    info "the version it was started with."
+    # -ef: the unit holds a resolved path, $1 may go through a symlink or `//`.
+    # A shell without -ef just compares the strings.
+    # shellcheck disable=SC3013
+    if [ "$service_bin" = "$1" ] || [ "$service_bin" -ef "$1" ] 2>/dev/null; then
+        echo "To switch it to the version just installed, run:"
+        echo "  sudo systemctl restart freenet"
+    elif [ -n "$service_bin" ]; then
+        service_user=$(existing_system_unit_user)
+        warn "It runs '$service_bin', which this run did NOT update."
+        warn "To update it, run this as '${service_user:-root}':"
+        warn "  curl -fsSL https://freenet.org/install.sh | FREENET_INSTALL_DIR=$(shell_word "$(dirname "$service_bin")") sh"
+    else
+        warn "The installer could not tell which binary it runs. If that is"
+        warn "'$1', switch it to the new version with:"
+        warn "  sudo systemctl restart freenet"
+    fi
     echo ""
 }
 
@@ -1248,10 +1288,11 @@ register_linux_url_handler() {
 
 # Closing instructions printed at the end of every install, for the install
 # dir $1; $2 is "1" when a service started the node; $3 is "1" when
-# how to run Freenet was already printed (see loop_hint_shown); $4 is "system"
-# when a system service was installed, so uninstalling needs sudo. The first lines
-# say whether the service started Freenet and where the dashboard is, then the PATH
-# fix (if needed), then how to uninstall. No command line carries a trailing
+# how to run Freenet was already printed or a system service is already running
+# the node (see loop_hint_shown); $4 is "system" when a system service was
+# installed, so uninstalling needs sudo. The first lines say whether the service
+# started Freenet and where the dashboard is, then the PATH fix (if needed), then
+# how to uninstall. No command line carries a trailing
 # `# ...` comment, so a pasted line runs as is (zsh does not treat `#` as a
 # comment in an interactive shell unless `interactivecomments` is set).
 print_closing_hints() {
@@ -1264,6 +1305,7 @@ print_closing_hints() {
     elif [ "${3:-0}" = "1" ]; then
         # The advice just printed (a restart loop, or how to restart the macOS
         # agent) would be contradicted by a bare `freenet network` (#5125).
+        # Beside a running system service it would start a second node.
         echo "Once running, open http://127.0.0.1:7509/ to view your Freenet dashboard."
     else
         echo "To run Freenet manually instead:"
@@ -2030,8 +2072,9 @@ main() {
     # stdin like `printf 'n\n' | sh install.sh` still reaches the service prompt.
     configure_telemetry "$install_dir/freenet" "$answer_src" "$has_tty"
 
-    # Set to 1 when warn_no_systemd printed the hand-run loop, or
-    # restart_loaded_macos_agent printed how to restart the agent.
+    # Set to 1 to leave out the hint to run the node by hand: warn_no_systemd
+    # printed a restart loop, restart_loaded_macos_agent printed how to restart
+    # the agent, or a system service already runs the node.
     loop_hint_shown=0
     if [ "$os" = "linux" ] && ! systemd_running ""; then
         # Void (runit), Alpine (OpenRC), Devuan (sysvinit) and similar: the
@@ -2084,6 +2127,15 @@ main() {
         fi
     fi
 
+    # A system service that was active before this run still is, even where
+    # nothing above touched it: no hint to run a second node by hand. If its unit
+    # is where the uninstaller looks, uninstalling needs sudo.
+    if [ "$system_service_was_active" = "1" ]; then
+        loop_hint_shown=1
+        if [ -z "$installed_service_mode" ] && has_system_unit; then
+            installed_service_mode=system
+        fi
+    fi
     print_closing_hints "$install_dir" "$freenet_running" "$loop_hint_shown" "$installed_service_mode"
     echo ""
     echo "For more information, visit: https://freenet.org"
