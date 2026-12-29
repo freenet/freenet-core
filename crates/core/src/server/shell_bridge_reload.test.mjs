@@ -167,12 +167,12 @@ function check(name, cond) {
 //    `_freload` is dropped from the address bar so a link copied from it later
 //    is a FRESH link (a stale stamp sends a top-level open on a joining node
 //    straight to the dashboard, or on a custom domain to a "reload this tab"
-//    message: connecting.html's expired-window branch). It
-//    may only be dropped when doing so cannot change the cap above: a count of
-//    0 (the connecting page's own stamp) at once, a live window only once it
-//    has expired. Property: from the moment the decision says strip, for every
-//    later time, the cap answers the stripped URL no more permissively than
-//    the stamped one — never a fresh budget the stamped URL would refuse.
+//    message: connecting.html's expired-window branch). It may only be dropped
+//    when doing so cannot change the cap above: a count of 0 (the connecting
+//    page's own stamp) at once, a live window only once it has expired.
+//    Property: from the moment the decision says strip, for every later time,
+//    the cap answers the stripped URL no more permissively than the stamped
+//    one — never a fresh budget the stamped URL would refuse.
 const freloadStripDecision = new Function(
   `${extractFrom('reload-url-cap:BEGIN', 'reload-url-cap:END', 'function reloadUrlCapDecision(')}\nreturn freloadStripDecision;`,
 )();

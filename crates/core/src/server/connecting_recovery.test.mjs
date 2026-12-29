@@ -186,15 +186,16 @@ for (const [query, want] of [
 // params stay byte for byte. A framed page keeps its URL. Neither navigates, and
 // the message shows even if the URL cannot be changed.
 {
-  const giveUp = (query, { framed = false, refuse = false } = {}) => {
-    const location = new URL(`https://app.example/room/42${query}#msg`);
+  // `top` stands for window.top: the page itself unless given.
+  const giveUp = (query, { path = '/room/42', top, refuse = false } = {}) => {
+    const location = new URL(`https://app.example${path}${query}#msg`);
     const out = { replaced: null, navigated: false, title: {}, msg: {} };
     location.replace = location.reload = () => {
       out.navigated = true;
     };
     const window = { location };
     window.self = window;
-    window.top = framed ? {} : window;
+    Object.defineProperty(window, 'top', { get: top || (() => window) });
     runInNewContext(src.match(/<script>([\s\S]*?)<\/script>/)[1], {
       window,
       location,
@@ -230,11 +231,24 @@ for (const [query, want] of [
         out.replaced === `https://app.example/room/42${want}#msg`,
     );
   }
-  const framed = giveUp('?_freload=1-0', { framed: true });
-  check(
-    'a framed page gives up without touching its URL',
-    framed.stopped && framed.replaced === null,
-  );
+  // The shell's frame always shows a contract path, on every host: only being
+  // framed keeps it from going to `/`. If window.top cannot be read, the page
+  // must take itself for framed.
+  for (const [name, top] of [
+    ['a framed page', () => ({})],
+    [
+      'a page that may not read window.top',
+      () => {
+        throw new Error('SecurityError');
+      },
+    ],
+  ]) {
+    const out = giveUp('?_freload=1-0', { path: APP_PATH, top });
+    check(
+      `${name} gives up without leaving or touching its URL`,
+      out.stopped && out.replaced === null,
+    );
+  }
   check(
     'giving up still shows the message if replaceState throws',
     giveUp('?_freload=1-0', { refuse: true }).stopped,
@@ -272,7 +286,7 @@ check(
 );
 check(
   'framed, no _freload -> stamp (start a bounded window)',
-  connectingRecoveryDecision('', false, NOW).action === 'stamp',
+  connectingRecoveryDecision('', false, NOW, APP_PATH).action === 'stamp',
 );
 
 // Recovery marker within the window -> retry in place (top OR framed).
@@ -284,7 +298,7 @@ check(
   );
   check(
     'framed recovery within window -> retry',
-    connectingRecoveryDecision(search, false, NOW).action === 'retry',
+    connectingRecoveryDecision(search, false, NOW, APP_PATH).action === 'retry',
   );
 }
 
@@ -298,7 +312,7 @@ check(
   );
   check(
     'framed recovery past window -> giveup (stop, show reload-the-tab message)',
-    connectingRecoveryDecision(search, false, NOW).action === 'giveup',
+    connectingRecoveryDecision(search, false, NOW, APP_PATH).action === 'giveup',
   );
 }
 
@@ -307,7 +321,7 @@ check(
   const search = '?_freload=' + (NOW - WINDOW_MS) + '-1';
   check(
     'exactly at the window edge is treated as elapsed',
-    connectingRecoveryDecision(search, false, NOW).action === 'giveup',
+    connectingRecoveryDecision(search, false, NOW, APP_PATH).action === 'giveup',
   );
 }
 
@@ -317,7 +331,7 @@ check(
   const search = '?_freload=' + (NOW + 60000) + '-0';
   check(
     'future-dated recovery start does not loop (framed -> giveup)',
-    connectingRecoveryDecision(search, false, NOW).action === 'giveup',
+    connectingRecoveryDecision(search, false, NOW, APP_PATH).action === 'giveup',
   );
 }
 
