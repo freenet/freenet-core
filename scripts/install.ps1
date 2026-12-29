@@ -338,8 +338,8 @@ function Invoke-FreenetInstall {
 # calls need -ErrorAction Stop.
 $ErrorActionPreference = "Stop"
 
-# Suppress the PowerShell 5.1 progress bar for downloads and Expand-Archive
-# within this function scope only (does not leak into the caller's session).
+# Suppress the PowerShell 5.1 progress bar for downloads within this function
+# scope only (does not leak into the caller's session).
 $ProgressPreference = "SilentlyContinue"
 
 # -- Platform check ---------------------------------------------------

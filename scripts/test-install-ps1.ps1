@@ -114,7 +114,7 @@ try {
 
     $errChild = Invoke-PsChild @("-Command", ". '$escapedInstallPs1'; Resolve-ValidatedVersion 'bad/../ver'")
     $errChildOut = $errChild.Output
-    Assert-Eq "real Write-Err exits with code 1 in child process" 1 $errChild.ExitCode
+    Assert-Eq "real Write-Err fails a child process with exit code 1" 1 $errChild.ExitCode
     if ($errChildOut -like "*Invalid version*") {
         Pass "real Write-Err emits expected error message in child process"
     } else {
@@ -719,6 +719,17 @@ try {
     }
     Assert-Eq "Invoke-FreenetInstall runs its helpers with ErrorActionPreference=Stop" "Stop" ([string]$script:installEap)
 
+    # Functions from script modules do not inherit that preference, so without
+    # -ErrorAction Stop the install would carry on after they fail.
+    $installAst = [System.Management.Automation.Language.Parser]::ParseFile($installPs1, [ref]$null, [ref]$null)
+    $moduleCalls = @($installAst.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.CommandAst] -and
+            @("Get-FileHash", "Expand-Archive") -contains $node.GetCommandName()
+    }, $true) | ForEach-Object { $_.Extent.Text })
+    Assert-Eq "install.ps1 calls to script-module functions are found" $true ($moduleCalls.Count -gt 0)
+    Assert-Eq "install.ps1 calls script-module functions with -ErrorAction Stop" "" (@($moduleCalls | Where-Object { $_ -notmatch '-ErrorAction Stop\b' }) -join "; ")
+
     # (c) Get-LatestFreenetVersion API fallback runs Invoke-RestMethod with
     #     $ProgressPreference=SilentlyContinue without leaking to the caller.
     $script:irmObservedProgress = $null
@@ -741,7 +752,7 @@ try {
         Remove-Item Function:\Invoke-RestMethod -ErrorAction SilentlyContinue
     }
 
-    # (d) Invoke-FreenetInstall body suppresses $ProgressPreference locally (covers Expand-Archive)
+    # (d) Invoke-FreenetInstall body suppresses $ProgressPreference locally
     #     and delegates all downloads through Invoke-DownloadFile rather than raw Invoke-WebRequest.
     $installFnDef = (Get-Command Invoke-FreenetInstall).Definition
     Assert-Eq "Invoke-FreenetInstall sets local ProgressPreference=SilentlyContinue" $true ($installFnDef -match '\$ProgressPreference\s*=\s*["'']SilentlyContinue["'']')
