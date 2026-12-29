@@ -81,8 +81,9 @@ Within ~30–60 minutes you should see:
 5. Still inside that job, in this order: **Gate A** (the blocking auto-update
    pre-flight, see "Release gates" below) → `freenet` and `fdev` published to
    crates.io → undraft.
-6. The undraft fires `release.published` → `Gateway Update` and
-   `Release Announcements` both auto-trigger.
+6. The undraft fires `release.published` → `Gateway Update`,
+   `Release Announcements`, `Publish Docker Image` and `Release sync` all
+   auto-trigger.
 7. nova's gateways converge to the new version (verified by the
    workflow polling `/version` after the update).
 8. A Matrix message lands in `#freenet-locutus:matrix.org`. A River chat
@@ -1144,6 +1145,8 @@ gh workflow run release.yml
                                     └─→ Matrix message
                                     └─→ POST /announce/river to nova
                                             └─→ nova runs riverctl locally
+                            └─→ docker-publish.yml fires
+                                    └─→ ghcr.io/freenet/freenet-core image
                             └─→ release-sync.yml fires (merge-back)
                                     └─→ PR "build: sync main to X.Y.Z after
                                         release" on release-sync/vX.Y.Z,
@@ -1163,9 +1166,9 @@ already published, while a manual `workflow_dispatch` always posts. Gate B
 `release.yml` itself, and every script it runs, come from the ref you
 dispatch (normally `main`). Everything after the tag does not:
 `cross-compile.yml` runs on the tag push, and `release-announce.yml`,
-`gateway-update.yml` and `release-sync.yml` run on `release: published`, and
-GitHub runs all of them from the TAG's tree, which is `ship_sha` plus the
-version bump. The push CI on `release/vX` likewise runs `ci.yml` as it is at
+`gateway-update.yml`, `docker-publish.yml` and `release-sync.yml` run on
+`release: published`, and GitHub runs all of them from the TAG's tree, which is
+`ship_sha` plus the version bump. The push CI on `release/vX` likewise runs `ci.yml` as it is at
 `ship_sha`. So a release ships with the cascade and the CI gate of its own
 `ship_sha`, and a fix to those workflows reaches a release only once
 `ship_sha` contains it. `validate` refuses a `ship_sha` that predates this flow
@@ -1224,8 +1227,9 @@ vX.Y.Z` works), and nothing in the repo uses `git describe`.
 
 - **All in one place**:
   <https://github.com/freenet/freenet-core/actions> — release.yml,
-  cross-compile.yml, gateway-update.yml, and release-announce.yml runs all
-  show up here in rough chronological order.
+  cross-compile.yml, gateway-update.yml, release-announce.yml,
+  docker-publish.yml and release-sync.yml runs all show up here in rough
+  chronological order.
 - **Gateway versions**:
   - `curl https://nova.locut.us/release-agent/version`
 - **Release-branch CI**:
@@ -1425,16 +1429,25 @@ gh release create vX.Y.Z --title "vX.Y.Z" \
 ### Cascade didn't auto-fire after undraft
 
 Symptom: release is published with all assets attached, but no
-`Gateway Update` or `Release Announcements` run shows up.
+`Gateway Update`, `Release Announcements`, `Publish Docker Image` or
+`Release sync` run shows up for it. All four start on `release.published`.
 
 Root cause: `RELEASE_PAT` is missing or expired. The release was undrafted
 using `GITHUB_TOKEN`, which suppresses `release.published`. Update
-`RELEASE_PAT` and manually trigger:
+`RELEASE_PAT` first (`release-sync.yml` cannot open its PR without a working
+one), then manually trigger all four:
 
 ```bash
 gh workflow run gateway-update.yml --field version=X.Y.Z --field gateways=all
 gh workflow run release-announce.yml --field version=X.Y.Z
+gh workflow run docker-publish.yml --field tag=vX.Y.Z   # tag, with the leading v
+gh workflow run release-sync.yml --field version=X.Y.Z
 ```
+
+Do not add `--ref` with the release tag to the `docker-publish.yml` dispatch (see
+"GHCR package visibility" above). If you skip that dispatch, the release gets no
+Docker image; if you skip `release-sync.yml`, `main` keeps the previous version
+number.
 
 ### One gateway didn't converge
 
