@@ -974,7 +974,8 @@ resolve_service_action() {
 }
 
 # Loud warning printed whenever a node is left unsupervised. $2 = "warn-only"
-# skips the `service install` commands, for callers where they cannot work.
+# skips the `service install` commands, for callers where they cannot work. Nor
+# are they printed beside a stopped system service from elsewhere.
 # No command line carries a trailing `# ...` comment (see print_closing_hints).
 # If this run stopped a user service, the node need not end up unsupervised:
 # start that service again, first of all, instead of warning. Likewise a launchd
@@ -1004,12 +1005,46 @@ warn_unsupervised() {
     if [ "${2:-}" = "warn-only" ]; then
         return 0
     fi
+    if ! has_system_unit; then
+        idle_unit=$(other_system_unit)
+        if [ -n "$idle_unit" ]; then
+            explain_other_system_unit "$idle_unit" 0
+            return 0
+        fi
+    fi
     echo "To set up auto-updating supervision later, run ONE of these."
     echo "A system service (best on servers):"
     printf '  sudo %s service install --system\n' "$(shell_word "$bin")"
     echo "A user service (enables lingering):"
     printf '  %s service install\n' "$(shell_word "$bin")"
     echo ""
+}
+
+# Say that the systemd system service with the unit file $1, which this installer
+# did not set up (see other_system_unit), was left alone, and how to replace it.
+#   $2 = was_active ("1"/"0")
+# `service install --system` would write a unit that overrides that one, for the
+# current user: the node would change user and data directory. A user service
+# would be a second node beside it.
+explain_other_system_unit() {
+    warn "Freenet already has a system service that this installer did not set up:"
+    warn "  $1"
+    warn "It was left as it is, and this run set up no other service. If it came from"
+    warn "a package, your package manager updates it."
+    if [ "$2" = "1" ]; then
+        warn "It still runs the version it was started with. To restart it:"
+        warn "  sudo systemctl restart freenet"
+    else
+        warn "It is not running. To start it:"
+        warn "  sudo systemctl start freenet"
+    fi
+    # No `service install --system` command here: it would skip the checks in the
+    # system) branch of setup_service. A re-run goes through them.
+    warn "To run the version from this installer as the service instead, first stop and"
+    warn "remove that one (uninstall its package, if it has one). Then log in as the"
+    warn "user the node should run as, and re-run the installer without sudo:"
+    warn "  curl -fsSL https://freenet.org/install.sh | sh"
+    warn "The new service may not use the old one's data and identity."
 }
 
 # Say how to move the existing systemd system service to the new version, when
@@ -1652,27 +1687,7 @@ setup_service() {
             fi
             ;;
         keep)
-            # `service install --system` would write a unit that overrides this
-            # one, for the current user: the node would change user and data
-            # directory. A user service would be a second node beside it.
-            warn "Freenet already has a system service that this installer did not set up:"
-            warn "  $(other_system_unit)"
-            warn "It was left as it is, and no other service was set up. If it came from a"
-            warn "package, your package manager updates it."
-            if [ "$system_was_active" = "1" ]; then
-                warn "It still runs the version it was started with. To restart it:"
-                warn "  sudo systemctl restart freenet"
-            else
-                warn "It is not running. To start it:"
-                warn "  sudo systemctl start freenet"
-            fi
-            # No `service install --system` command here: it would skip the checks
-            # of the system) branch above. A re-run goes through them.
-            warn "To run '$bin' as the service instead, first stop and"
-            warn "remove that one (uninstall its package, if it has one). Then log in as the"
-            warn "user the node should run as, and re-run the installer without sudo:"
-            warn "  curl -fsSL https://freenet.org/install.sh | sh"
-            warn "The new service may not use the old one's data and identity."
+            explain_other_system_unit "$(other_system_unit)" "$system_was_active"
             ;;
         *)
             # Unreachable by construction — but a `case` with no default arm
