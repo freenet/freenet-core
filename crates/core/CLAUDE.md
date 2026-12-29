@@ -89,6 +89,6 @@ See `.claude/rules/operations.md` for dispatch and invariants.
 ## Commands
 
 ```bash
-cargo test -p freenet                           # All tests
+cargo build --bin fdev && cargo test -p freenet # All tests (some run the fdev binary)
 cargo bench --bench transport_perf -- level0    # Quick benchmark
 ```
