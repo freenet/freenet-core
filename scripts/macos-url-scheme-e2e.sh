@@ -732,6 +732,15 @@ agent_gone() { # <what was done>
 }
 cli_bin service restart || fail "service restart failed on the install.sh agent"
 wait_for 120 node_answers || fail "the install.sh agent did not restart its node"
+# Running install.sh again restarts the loaded agent, so its node is a new process.
+old_node="$(pgrep -f "$BIN network" | xargs)"
+FREENET_INSTALL_SH_LIB=1 sh -c '. "$1"; os=macos; restart_loaded_macos_agent "$2"' \
+    _ "$REPO/scripts/install.sh" "$BIN" 2>&1 | tee "$CLI_OUT" || fail "install.sh found no loaded agent"
+said 'Service restarted!' || fail "install.sh did not restart the loaded agent"
+wait_for 120 node_answers || fail "the agent's node did not come back after install.sh restarted it"
+new_node="$(pgrep -f "$BIN network" | xargs)"
+[[ -n "$new_node" && "$new_node" != "$old_node" ]] || fail "install.sh left the old node ($old_node) running"
+echo "ok - install.sh restarts a loaded agent"
 cli_bin service status || fail "status says the install.sh agent is not running"
 cli_bin service disable || fail "service disable failed on the install.sh agent"
 said 'the node is now idle' || fail "service disable did not restart the install.sh agent"
