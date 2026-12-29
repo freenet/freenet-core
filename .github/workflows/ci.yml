@@ -1447,15 +1447,17 @@ jobs:
   macos_unit:
     name: macOS Service Unit
     runs-on: macos-latest
-    # Sized for a run with no cache: seven took 30 to 41 min, and an eighth was
-    # cancelled at the old limit of 45 with about 3 min to go (2026-12-28). Runs
-    # that restored the cache took 13 to 31 min. Normally there is a cache: this
-    # job never runs on main, so ci-cache-warm.yml's `macos_unit` job writes the
+    # Sized for a run that has to compile the dependencies too. On 2026-12-28
+    # seven runs with no cache took 30 to 41 min, and an eighth was cancelled at
+    # the old limit of 45 with 3 or 4 min to go. Runs that restored the cache
+    # took 13 to 31 min (2026-12-27 to 29). Normally there is a cache: this job
+    # never runs on main, so ci-cache-warm.yml's `macos_unit` job writes the
     # entry it restores (the key below is that file's hash;
-    # check_cache_warm_parity.py keeps the two in step). After a lockfile change
-    # on main, if the warm entry was evicted, or when a PR edits
-    # ci-cache-warm.yml, a run is cold again and the headroom is what keeps it
-    # from failing by cancellation.
+    # check_cache_warm_parity.py keeps the two in step). There is none after an
+    # eviction, or when the toolchain or ci-cache-warm.yml changes, until the
+    # warm job has run on main. A lockfile change still restores the older entry,
+    # but that may not help much: such a run compiled 661 crates on 2026-12-15
+    # and was also cancelled at 45.
     # The warm entry covers dependencies only: rust-cache cleans workspace-member
     # artifacts before saving, so `freenet` itself still compiles on every run.
     timeout-minutes: 60
