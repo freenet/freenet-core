@@ -26,6 +26,8 @@
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=scripts/update-past-rate-limit.sh
+source "$SCRIPT_DIR/update-past-rate-limit.sh"
 UNDER_TEST=$(readlink -f "$1")
 MODE=$2
 E2E_USER=fncmd
@@ -101,6 +103,17 @@ with_sudo() {
     out=$(env -i HOME=/root USER=root SUDO_USER="${SUDO_USER_NAME:-$E2E_USER}" PATH=/usr/sbin:/usr/bin:/sbin:/bin \
         "$BIN" "$@" 2>&1 </dev/null) || rc=$?
     printf '# freenet %s\n%s\n(exit %s)\n' "$*" "$out" "$rc"
+}
+# As the user, without root.
+without_sudo() {
+    rc=0
+    out=$(as_user "$BIN" "$@" 2>&1 </dev/null) || rc=$?
+    printf '$ freenet %s\n%s\n(exit %s)\n' "$*" "$out" "$rc"
+}
+# $1: how to run it: cli, with_sudo or without_sudo.
+update_ok() {
+    update_past_rate_limit "$1" update --force
+    [ "$rc" -eq 0 ] || fail "freenet update --force ($1) exited $rc"
 }
 # $1: what the refusal must say.
 refused_with_sudo() {
@@ -298,28 +311,24 @@ if [ "$MODE" = system ]; then
     # refreshes the unit after that.
     make_stale
     old=$(pids)
-    cli_ok update --force
+    update_ok cli
     must_be_refreshed "update"
     must_run_the_update
     rm "$root_unit" /root/unit.expected
 
     log "without root, update says how to restart the system-wide service (backlog #1030)"
     old=$(pids)
-    rc=0
-    out=$(as_user "$BIN" update --force 2>&1 </dev/null) || rc=$?
-    printf '$ freenet update --force\n%s\n(exit %s)\n' "$out" "$rc"
-    [ "$rc" -eq 0 ] || fail "update without root exited $rc"
+    update_ok without_sudo
     grep -qF "sudo $BIN service restart --system" <<<"$out" || fail "update does not say how to restart the service"
     [ "$(pids)" = "$old" ] || fail "update without root disturbed the node"
     back_to_binary_under_test
 else
     log "update restarts the user's service, and with sudo says how to (backlog #1030)"
     old=$(pids)
-    cli_ok update --force
+    update_ok cli
     must_run_the_update
     old=$(pids)
-    with_sudo update --force
-    [ "$rc" -eq 0 ] || fail "with sudo, update exited $rc"
+    update_ok with_sudo
     grep -qF "freenet service restart  # as $E2E_USER, without sudo" <<<"$out" \
         || fail "with sudo, update does not say how to restart the user's service"
     [ "$(pids)" = "$old" ] || fail "with sudo, update disturbed the node"
