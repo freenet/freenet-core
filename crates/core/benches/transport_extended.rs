@@ -15,7 +15,7 @@
 //! delivery (via real async channels) to proceed concurrently with VirtualTime
 //! operations, preventing premature connection timeouts.
 //!
-//! For quick CI checks: `cargo bench --bench transport_ci`
+//! For quick CI checks: `cargo bench --bench transport_ci --features bench`
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use dashmap::DashMap;

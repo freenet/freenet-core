@@ -123,11 +123,11 @@ echo performance | sudo tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governo
 echo 1 | sudo tee /sys/devices/system/cpu/intel_pstate/no_turbo
 
 # Pin benchmark to isolated cores
-taskset -c 2,3 cargo bench
+taskset -c 2,3 cargo bench --bench transport_ci --features bench
 
 # Or use cset for full isolation
 sudo cset shield -c 2,3 -k on
-sudo cset shield --exec -- cargo bench
+sudo cset shield --exec -- cargo bench --bench transport_ci --features bench
 ```
 
 ### 3.2 Container Environment
@@ -186,10 +186,10 @@ These are **completely deterministic** and unaffected by OS:
 
 ```bash
 # Run all Level 0 benchmarks
-cargo bench --bench transport_ci --features bench -- level0
+cargo bench --bench transport_extended --features bench -- level0
 
 # Run allocation overhead benchmarks (fragmentation, packet preparation)
-cargo bench --bench transport_ci --features bench -- allocation
+cargo bench --bench transport_extended --features bench -- allocation
 ```
 
 **Allocation Overhead Benchmarks** (`allocation_overhead.rs`):
@@ -257,7 +257,7 @@ Uses channels instead of sockets - measures protocol logic without syscalls.
 
 ```bash
 # Run just the transport benchmarks (uses actual transport code with mock I/O)
-cargo bench --bench transport_perf --features bench -- transport
+cargo bench --bench transport_full --features bench,bench_full -- transport
 ```
 
 The `transport` benchmark group tests the **actual transport code** with mock sockets:
@@ -490,7 +490,8 @@ if [ "$governor" != "performance" ]; then
 fi
 
 # Check isolated CPUs
-isolated=$(cat /sys/devices/system/cpu/isolated 2>/dev/null || echo "none")
+isolated=$(cat /sys/devices/system/cpu/isolated 2>/dev/null || true)
+isolated=${isolated:-none}  # the file is empty when no CPU is isolated
 echo "Isolated CPUs: $isolated"
 
 # Run benchmarks with proper affinity
@@ -499,24 +500,24 @@ echo "=== Running Benchmarks ==="
 
 # Level 0: Pure logic (any CPU is fine)
 echo "Level 0: Pure logic benchmarks..."
-cargo bench --bench transport_perf -- "crypto/" "serialization/"
+cargo bench --bench transport_extended --features bench -- level0
 
 # Level 1: Mock I/O (pin to isolated CPU if available)
 echo "Level 1: Mock I/O benchmarks..."
 if [ "$isolated" != "none" ]; then
     first_isolated=$(echo $isolated | cut -d',' -f1 | cut -d'-' -f1)
-    taskset -c $first_isolated cargo bench --bench transport_perf -- "mock_io/"
+    taskset -c $first_isolated cargo bench --bench transport_extended --features bench -- level1
 else
-    cargo bench --bench transport_perf -- "mock_io/"
+    cargo bench --bench transport_extended --features bench -- level1
 fi
 
 # Level 2: Loopback (definitely pin)
 echo "Level 2: Loopback benchmarks..."
 if [ "$isolated" != "none" ]; then
-    taskset -c $first_isolated cargo bench --bench transport_perf -- "loopback/"
+    taskset -c $first_isolated cargo bench --bench transport_full --features bench,bench_full -- level2
 else
     echo "WARNING: Running loopback without CPU isolation"
-    cargo bench --bench transport_perf -- "loopback/"
+    cargo bench --bench transport_full --features bench,bench_full -- level2
 fi
 
 echo ""
@@ -573,16 +574,16 @@ echo "=== Results in target/criterion/ ==="
 
 **Key insight**: The `transport` benchmark group tests the **actual Freenet transport code** (PeerConnection, connection_handler, encryption) with mock I/O. This catches real regressions in the transport pipeline without kernel noise.
 
-To run all benchmark groups:
+To run all benchmark groups (~78 minutes):
 ```bash
-cargo bench --bench transport_perf --features bench
+cargo bench --bench transport_full --features bench,bench_full
 ```
 
 To run specific groups:
 ```bash
-cargo bench --bench transport_perf --features bench -- level0      # Pure logic
-cargo bench --bench transport_perf --features bench -- transport   # Actual transport with mock I/O
-cargo bench --bench transport_perf --features bench -- level2      # Loopback
+cargo bench --bench transport_extended --features bench -- level0             # Pure logic
+cargo bench --bench transport_full --features bench,bench_full -- transport   # Actual transport with mock I/O
+cargo bench --bench transport_full --features bench,bench_full -- level2      # Loopback
 ```
 
 For syscall optimization work specifically, you need Level 2+ benchmarks on controlled hardware, but the improvement targets can be validated with mock I/O first.

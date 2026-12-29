@@ -3,7 +3,7 @@
 //! Streamlined benchmark suite focused on what matters: throughput and critical paths.
 //! Uses VirtualTime for instant execution - completes in ~1-2 minutes.
 //!
-//! Run with: `cargo bench --bench transport_ci`
+//! Run with: `cargo bench --bench transport_ci --features bench`
 //!
 //! This subset includes:
 //! - cold_throughput: Cold-start connection + transfer throughput
@@ -16,7 +16,7 @@
 //! - High-latency scenarios - for nightly/transport-change only
 //! - Packet loss scenarios - for nightly/transport-change only
 //!
-//! For comprehensive testing: `cargo bench --bench transport_extended`
+//! For comprehensive testing: `cargo bench --bench transport_extended --features bench`
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::time::Duration;

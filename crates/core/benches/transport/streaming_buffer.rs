@@ -13,7 +13,7 @@
 //! - Target insert throughput: >2,000 MB/s
 //! - Target first-fragment latency: <30μs
 //!
-//! Run with: `cargo bench --bench transport_ci -- streaming_buffer`
+//! Run with: `cargo bench --bench transport_ci --features bench -- streaming_buffer`
 
 use bytes::Bytes;
 use criterion::{BenchmarkId, Criterion, Throughput};
