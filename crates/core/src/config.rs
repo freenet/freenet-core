@@ -9287,30 +9287,25 @@ impl GlobalTestMetrics {
 /// See `tracing::tracer::init_cli_stderr_tracer` for why stderr specifically
 /// (#5244).
 pub fn set_cli_logger(level: tracing::level_filters::LevelFilter) {
-    #[cfg(feature = "trace")]
+    static CLI_LOGGER_SET: AtomicBool = AtomicBool::new(false);
+    if CLI_LOGGER_SET
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::Release,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
     {
-        static CLI_LOGGER_SET: AtomicBool = AtomicBool::new(false);
-        if CLI_LOGGER_SET
-            .compare_exchange(
-                false,
-                true,
-                std::sync::atomic::Ordering::Release,
-                std::sync::atomic::Ordering::SeqCst,
-            )
-            .is_err()
-        {
-            return;
-        }
-
-        // Best-effort: a CLI subcommand that cannot install a subscriber must
-        // still do its job. Failing the update because logging could not start
-        // would turn a diagnostics problem into an outage.
-        if let Err(e) = crate::tracing::tracer::init_cli_stderr_tracer(level) {
-            eprintln!("Warning: could not initialize logging for this command: {e}");
-        }
+        return;
     }
-    #[cfg(not(feature = "trace"))]
-    let _ = level;
+
+    // Best-effort: a CLI subcommand that cannot install a subscriber must
+    // still do its job. Failing the update because logging could not start
+    // would turn a diagnostics problem into an outage.
+    if let Err(e) = crate::tracing::tracer::init_cli_stderr_tracer(level) {
+        eprintln!("Warning: could not initialize logging for this command: {e}");
+    }
 }
 
 pub fn set_logger(
@@ -9318,24 +9313,21 @@ pub fn set_logger(
     endpoint: Option<String>,
     log_dir: Option<&Path>,
 ) {
-    #[cfg(feature = "trace")]
+    static LOGGER_SET: AtomicBool = AtomicBool::new(false);
+    if LOGGER_SET
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::Release,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
     {
-        static LOGGER_SET: AtomicBool = AtomicBool::new(false);
-        if LOGGER_SET
-            .compare_exchange(
-                false,
-                true,
-                std::sync::atomic::Ordering::Release,
-                std::sync::atomic::Ordering::SeqCst,
-            )
-            .is_err()
-        {
-            return;
-        }
-
-        crate::tracing::tracer::init_tracer(level, endpoint, log_dir)
-            .expect("failed tracing initialization")
+        return;
     }
+
+    crate::tracing::tracer::init_tracer(level, endpoint, log_dir)
+        .expect("failed tracing initialization")
 }
 
 /// Parse the remote gateway index, dropping an entry that does not deserialize

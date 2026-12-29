@@ -12495,7 +12495,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "trace")]
     #[tokio::test]
     async fn unpack_if_stale_negative_caches_bad_state_hash_and_recovers_on_new_hash() {
         let root = tempfile::tempdir().unwrap();
@@ -12599,7 +12598,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(unix, feature = "trace"))]
+    #[cfg(unix)]
     #[tokio::test]
     async fn unpack_if_stale_does_not_negative_cache_storing_error() {
         let root = tempfile::tempdir().unwrap();
@@ -12682,7 +12681,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "trace")]
     #[tokio::test]
     async fn unpack_if_stale_negative_caches_unpacking_error_and_contract_home_replays_it() {
         let root = tempfile::tempdir().unwrap();

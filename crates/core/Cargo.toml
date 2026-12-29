@@ -227,8 +227,8 @@ opentelemetry-jaeger = { workspace = true, features = ["collector_client", "isah
 tracing = { workspace = true, features = ["release_max_level_info"] }
 tracing-core = { workspace = true }
 tracing-opentelemetry = { workspace = true, optional = true }
-tracing-subscriber = { workspace = true, features = ["json"], optional = true }
-tracing-appender = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, features = ["json"] }
+tracing-appender = { workspace = true }
 # Non-optional: the SDK metrics pipeline (tracing::otel) ships in every build.
 # default-features = false + explicit list drops the logs exporter; only metrics
 # is a goal here (see docs/design/otel-metrics-exporter.md, non-goals). It does
@@ -398,10 +398,13 @@ chrono = { workspace = true }
 winres = "0.1"
 
 [features]
-default = ["redb", "trace", "websocket", "wasmtime-backend"]
+default = ["redb", "websocket", "wasmtime-backend"]
 sqlite = ["sqlx"]
-trace = ["tracing-subscriber", "tracing-appender"]
-trace-ot = ["opentelemetry-jaeger", "opentelemetry/trace", "opentelemetry_sdk/trace", "trace", "tracing-opentelemetry"]
+# Does nothing: logging is in every build. Kept so that commands and dependents
+# naming it still work. Do not put code behind it
+# (tests/trace_feature_gates_nothing.rs).
+trace = []
+trace-ot = ["opentelemetry-jaeger", "opentelemetry/trace", "opentelemetry_sdk/trace", "tracing-opentelemetry"]
 websocket = ["axum/ws"]
 testing = ["freenet-stdlib/testing", "parking_lot/deadlock_detection", "dep:turmoil", "tokio/test-util"]
 console-subscriber = ["dep:console-subscriber", "tokio/tracing"]

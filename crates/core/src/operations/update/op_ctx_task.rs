@@ -11056,7 +11056,6 @@ mod relay_request_loop_tests {
         assert_eq!(op_manager.recent_relay_update_requests.returned_total(), 1);
     }
 
-    #[cfg(feature = "trace")]
     #[test]
     fn relay_and_client_update_log_severity_guards() {
         use crate::contract::ExecutorError;
@@ -11354,7 +11353,6 @@ mod relay_request_loop_tests {
         }
         let diff_delta = vec![40, 50, 60];
         let queries_before_diff = summary_queries.load(Ordering::SeqCst);
-        #[cfg(feature = "trace")]
         let (diff_messages, diff_guard) = crate::util::test_log_capture::install();
         let res = drive_relay_broadcast_to(
             &op_manager,
@@ -11367,7 +11365,6 @@ mod relay_request_loop_tests {
             false,
         )
         .await;
-        #[cfg(feature = "trace")]
         drop(diff_guard);
         assert!(res.is_err());
         let mut diff_resyncs = Vec::new();
@@ -11416,7 +11413,6 @@ mod relay_request_loop_tests {
             crate::ring::merge_backoff::MergeDecision::KnownFailedPayload,
             "real differing-summary InvalidUpdate delta must strike merge_backoff"
         );
-        #[cfg(feature = "trace")]
         {
             let logs = diff_messages.lock().unwrap().clone();
             assert!(
@@ -11449,7 +11445,6 @@ mod relay_request_loop_tests {
         );
         let oog_delta = vec![70, 80, 90];
         let queries_before_oog = summary_queries.load(Ordering::SeqCst);
-        #[cfg(feature = "trace")]
         let (oog_messages, oog_guard) = crate::util::test_log_capture::install();
         let res = drive_relay_broadcast_to(
             &op_manager,
@@ -11462,7 +11457,6 @@ mod relay_request_loop_tests {
             false,
         )
         .await;
-        #[cfg(feature = "trace")]
         drop(oog_guard);
         assert!(res.is_err());
         let mut oog_resyncs = Vec::new();
@@ -11496,7 +11490,6 @@ mod relay_request_loop_tests {
             crate::ring::merge_backoff::MergeDecision::KnownFailedPayload,
             "non-InvalidUpdate exec rejection (OOG) with matching summary must still strike merge_backoff"
         );
-        #[cfg(feature = "trace")]
         {
             let logs = oog_messages.lock().unwrap().clone();
             assert!(

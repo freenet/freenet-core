@@ -84,9 +84,8 @@ impl LogLimiter {
     }
 
     /// Forget earlier lines, so a test of a `static` limiter does not depend
-    /// on which tests ran before it. Only log-capturing tests need it, and
-    /// those need the `trace` feature.
-    #[cfg(all(test, feature = "trace"))]
+    /// on which tests ran before it.
+    #[cfg(test)]
     pub(crate) fn reset(&self) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         *st = LimiterState {

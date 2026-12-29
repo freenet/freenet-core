@@ -10058,7 +10058,6 @@ mod tests {
         fbb.finished_data().to_vec()
     }
 
-    #[cfg(feature = "trace")]
     #[tokio::test(start_paused = true)]
     async fn flatbuffers_client_errors_use_error_union_tag_and_dedup_blocked_node_queries() {
         let key_bytes = [0x42u8; 32];

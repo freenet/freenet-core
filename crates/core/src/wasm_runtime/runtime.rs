@@ -2787,7 +2787,6 @@ mod host_clock_deprecation {
     /// still emit WARN, and the marker file stays bounded by `cap`. Also
     /// verifies unwriteable `marker_dir` and malformed marker files degrade
     /// safely without failing or suppressing WARN.
-    #[cfg(feature = "trace")]
     #[test]
     fn persisted_marker_downgrades_repeat_warning_across_restarts_and_warns_on_new_hash_or_version()
     {

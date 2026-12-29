@@ -3341,7 +3341,6 @@ mod tests {
             );
         }
 
-        #[cfg(feature = "trace")]
         #[test]
         fn update_contract_failure_logs_debug_for_scheduler_timeout() {
             let (messages, guard) = crate::util::test_log_capture::install();

@@ -22,7 +22,7 @@ pub(in crate::contract::executor) use delegates::resolve_message_origin;
 #[cfg(test)]
 pub(in crate::contract::executor) use executor_impl::{LocalVerdict, fanout_warning_threshold};
 pub use pool::RuntimePool;
-#[cfg(all(test, feature = "trace"))]
+#[cfg(test)]
 pub(in crate::contract::executor) use pool::remove_shared_client;
 pub(crate) use pool::{ExportAdmission, ExportDone, MAX_CONCURRENT_EXPORTS};
 #[cfg(test)]
