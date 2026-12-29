@@ -957,13 +957,16 @@ resolve_service_action() {
 # skips the `service install` commands, for callers where they cannot work.
 # No command line carries a trailing `# ...` comment (see print_closing_hints).
 # If this run stopped a user service, the node need not end up unsupervised:
-# start that service again instead of warning. Likewise a launchd agent that is
-# already loaded on macOS. An active system service was never stopped and still
-# supervises the node, so say that instead.
+# start that service again, first of all, instead of warning. Likewise a launchd
+# agent that is already loaded on macOS. An active system service was never
+# stopped and still supervises a node, so say that instead.
 warn_unsupervised() {
     bin=$1
     if [ "${user_service_stopped:-0}" = "1" ]; then
         keep_existing_user_service
+        if [ "${system_service_was_active:-0}" = "1" ]; then
+            explain_running_system_service "$bin"
+        fi
         return 0
     fi
     if restart_loaded_macos_agent "$bin"; then
@@ -993,20 +996,27 @@ warn_unsupervised() {
 # run installed the binary $1 but did not restart that service.
 explain_running_system_service() {
     service_bin=$(existing_system_unit_binary)
+    case "$service_bin" in
+        /*/freenet) ;;
+        # No unit where `freenet service install` writes it (a distribution
+        # package's, say), or a hand-written one that runs something else.
+        *) service_bin="" ;;
+    esac
     echo ""
     info "Your existing Freenet system service was not restarted, so it still runs"
     info "the version it was started with."
-    if [ "$service_bin" = "$1" ]; then
+    # -ef: the unit holds a resolved path, $1 may go through a symlink or `//`.
+    # A shell without -ef just compares the strings.
+    # shellcheck disable=SC3013
+    if [ "$service_bin" = "$1" ] || [ "$service_bin" -ef "$1" ] 2>/dev/null; then
         echo "To switch it to the version just installed, run:"
         echo "  sudo systemctl restart freenet"
     elif [ -n "$service_bin" ]; then
         service_user=$(existing_system_unit_user)
         warn "It runs '$service_bin', which this run did NOT update."
-        warn "To update it, re-run the installer as '${service_user:-root}' with"
-        warn "  FREENET_INSTALL_DIR=$(shell_word "$(dirname "$service_bin")")"
+        warn "To update it, run this as '${service_user:-root}':"
+        warn "  curl -fsSL https://freenet.org/install.sh | FREENET_INSTALL_DIR=$(shell_word "$(dirname "$service_bin")") sh"
     else
-        # The unit is not where `freenet service install` writes it, for example
-        # one from a distribution package.
         warn "The installer could not tell which binary it runs. If that is"
         warn "'$1', switch it to the new version with:"
         warn "  sudo systemctl restart freenet"
@@ -2118,11 +2128,13 @@ main() {
     fi
 
     # A system service that was active before this run still is, even where
-    # nothing above touched it: no hint to run a second node by hand, and
-    # uninstalling needs sudo.
+    # nothing above touched it: no hint to run a second node by hand. If its unit
+    # is where the uninstaller looks, uninstalling needs sudo.
     if [ "$system_service_was_active" = "1" ]; then
         loop_hint_shown=1
-        installed_service_mode=${installed_service_mode:-system}
+        if [ -z "$installed_service_mode" ] && has_system_unit; then
+            installed_service_mode=system
+        fi
     fi
     print_closing_hints "$install_dir" "$freenet_running" "$loop_hint_shown" "$installed_service_mode"
     echo ""
