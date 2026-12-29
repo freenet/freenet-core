@@ -2,14 +2,14 @@
 //!
 //! **VirtualTime Mode:**
 //! The transport stack runs on VirtualTime, so high-RTT scenarios need no real
-//! delays: a 100ms RTT simulation completes in ~1ms wall time.
+//! delays: a 100ms RTT simulation completes in roughly 10ms of wall time.
 //!
 //! **Which clock is reported:** the cold and warm benchmarks simulate no network
 //! delay, so they report wall-clock time. `spawn_auto_advance_task` moves
 //! VirtualTime in 10ms steps at least 1ms of real time apart, and in an
 //! optimized build a whole iteration is shorter than that: a virtual reading is
 //! 0 or 10ms depending on when a step lands. Criterion drops a benchmark if any
-//! sample reads zero. The benchmarks that simulate an RTT report virtual time.
+//! sample reads zero. The other benchmarks in this file report virtual time.
 //!
 //! Expected runtime: ~1-2 minutes (vs 30+ minutes with real-time delays)
 //!

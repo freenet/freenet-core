@@ -90,7 +90,7 @@ criterion_group!(
 // Total execution time: ~1-2 minutes (vs ~5+ minutes with real time)
 criterion_main!(
     cold_throughput_ci,  // PRIMARY: cold connection + transfer throughput
-    warm_throughput_ci,  // PRIMARY: warmed connection sustained throughput
+    warm_throughput_ci,  // PRIMARY: transfer throughput on a warm connection
     connection_setup_ci, // Cold-start matters for UX
     streaming_buffer_ci, // Critical path component (CPU-only, no VirtualTime)
 );
