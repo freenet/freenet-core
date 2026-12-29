@@ -1447,16 +1447,20 @@ jobs:
   macos_unit:
     name: macOS Service Unit
     runs-on: macos-latest
-    # 45, not 30: the freenet:// LaunchServices e2e waits for the app to launch
-    # and handle links, and a cold build of this job takes ~35 min. Normally it
-    # is not cold: this job never runs on main, so ci-cache-warm.yml's
-    # `macos_unit` job writes the cache entry it restores (the key below is that
-    # file's hash; check_cache_warm_parity.py keeps the two in step). After a
-    # lockfile change on main, or if the warm entry was evicted, a PR run is
-    # cold again and the headroom is what keeps it from failing by cancellation.
+    # Sized for a run that has to compile the dependencies too. On 2026-12-28
+    # seven runs with no cache took 30 to 41 min, and an eighth was cancelled at
+    # the old limit of 45 with 3 or 4 min to go. Runs that restored the cache
+    # took 13 to 31 min (2026-12-27 to 29). Normally there is a cache: this job
+    # never runs on main, so ci-cache-warm.yml's `macos_unit` job writes the
+    # entry it restores (the key below is that file's hash;
+    # check_cache_warm_parity.py keeps the two in step). There is none after an
+    # eviction, or when the toolchain or ci-cache-warm.yml changes, until the
+    # warm job has run on main. A lockfile change still restores the older entry,
+    # but that may not help much: such a run compiled 661 crates on 2026-12-15
+    # and was also cancelled at 45.
     # The warm entry covers dependencies only: rust-cache cleans workspace-member
     # artifacts before saving, so `freenet` itself still compiles on every run.
-    timeout-minutes: 45
+    timeout-minutes: 60
     # Same conditions as test_unit (see test_unit comment for details).
     if: |
       (github.event_name == 'pull_request' || github.event_name == 'merge_group' ||
