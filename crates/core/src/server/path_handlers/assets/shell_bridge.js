@@ -653,7 +653,8 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
   // done its job — but it stays in the address bar, so a link a person copies
   // from there carries it. Opened later, top-level, on a node still joining,
   // connecting.html reads that old stamp as an expired recovery window and goes
-  // straight to the dashboard instead of retrying the link. So the shell drops
+  // straight to the dashboard (on a custom domain, to its "reload this tab"
+  // message) instead of retrying the link. So the shell drops
   // it — but only when that cannot change reloadUrlCapDecision's answer: a
   // count of 0 (connecting.html's own stamp, no recovery reload counted) at
   // once; a live window (count >= 1) once it has expired, when the cap ignores
