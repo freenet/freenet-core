@@ -774,12 +774,13 @@ has_system_unit() {
 # Echo the unit file of a freenet system service that systemd loads from
 # anywhere else (a distribution package's in /usr/lib/systemd/system, say).
 # Empty if there is none. Only meaningful when has_system_unit is false: a unit
-# in /etc/systemd/system overrides the others. A masked unit is no regular file.
+# in /etc/systemd/system overrides the others. -s: a masked unit is a link to
+# /dev/null or an empty file.
 other_system_unit() {
     has_cmd systemctl || return 0
     other_unit=$(systemctl show -p FragmentPath freenet 2>/dev/null \
         | sed -n 's/^FragmentPath=//p' | head -n1)
-    if [ -f "$other_unit" ]; then
+    if [ -s "$other_unit" ]; then
         printf '%s\n' "$other_unit"
     fi
 }
@@ -1656,14 +1657,22 @@ setup_service() {
             # directory. A user service would be a second node beside it.
             warn "Freenet already has a system service that this installer did not set up:"
             warn "  $(other_system_unit)"
-            warn "It was left as it is. If it came from a package, update it with your"
-            warn "package manager."
-            explain_system_service "$bin" "$system_was_active"
-            warn "To replace it with a service that runs '$bin', run the"
-            warn "following as the user the node should run as. The new service does not"
-            warn "take over the old one's data or identity."
-            warn "  sudo $(shell_word "$bin") service install --system"
-            warn "  sudo systemctl restart freenet"
+            warn "It was left as it is, and no other service was set up. If it came from a"
+            warn "package, your package manager updates it."
+            if [ "$system_was_active" = "1" ]; then
+                warn "It still runs the version it was started with. To restart it:"
+                warn "  sudo systemctl restart freenet"
+            else
+                warn "It is not running. To start it:"
+                warn "  sudo systemctl start freenet"
+            fi
+            # No `service install --system` command here: it would skip the checks
+            # of the system) branch above. A re-run goes through them.
+            warn "To run '$bin' as the service instead, first stop and"
+            warn "remove that one (uninstall its package, if it has one). Then log in as the"
+            warn "user the node should run as, and re-run the installer without sudo:"
+            warn "  curl -fsSL https://freenet.org/install.sh | sh"
+            warn "The new service may not use the old one's data and identity."
             ;;
         *)
             # Unreachable by construction — but a `case` with no default arm

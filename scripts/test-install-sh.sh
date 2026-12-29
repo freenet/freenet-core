@@ -248,8 +248,13 @@ check_eq "other_system_unit: echoes the file systemd loads" "$OTHER_UNIT" \
     "$(other_unit_with "$SHOW_UNIT; FRAGMENT=\$OTHER_UNIT")"
 check_eq "other_system_unit: empty when systemd knows no unit" "" \
     "$(other_unit_with "$SHOW_UNIT; FRAGMENT=")"
-check_eq "other_system_unit: empty for a masked unit" "" \
-    "$(other_unit_with "$SHOW_UNIT; FRAGMENT=/dev/null")"
+# Masked: systemd names the link or the empty file itself.
+ln -s /dev/null "$TEST_TMP/masked-link.service"
+: > "$TEST_TMP/masked-empty.service"
+for masked in masked-link masked-empty; do
+    check_eq "other_system_unit: empty for a masked unit ($masked)" "" \
+        "$(other_unit_with "$SHOW_UNIT; FRAGMENT='$TEST_TMP/$masked.service'")"
+done
 check_eq "other_system_unit: empty when systemctl fails" "" \
     "$(other_unit_with 'has_cmd() { return 0; }; systemctl() { return 1; }')"
 # shellcheck disable=SC2016
@@ -2994,7 +2999,7 @@ done
 PACKAGED='has_user_unit() { return 1; }
     systemctl() {
         case "$*" in
-            "show -p FragmentPath freenet") echo "FragmentPath=$INSTALL" ;;
+            "show -p FragmentPath freenet") echo "FragmentPath=$OTHER_UNIT" ;;
             "is-active --quiet freenet") return "$SYS_RC" ;;
             "--user is-active"*) return 3 ;;
             *) echo "unexpected: $*" >> "$SVC_DIR/calls"; return 1 ;;
@@ -3004,18 +3009,25 @@ PACKAGED='has_user_unit() { return 1; }
 for who in 'sudo() { [ "$1" != -n ] || return 0; shift; "$@"; }' 'sudo() { return 1; }' \
     'SUDO_USER=alice; is_root() { return 0; }; sudo() { return 0; }'; do
     for sys_rc in 0 3; do
-        run_main_service "FAKE_BIN_FAIL=none; $REAL_SETUP; SYS_RC=$sys_rc; $PACKAGED; $who" inactive 0 y
+        run_main_service "FAKE_BIN_FAIL=none; $REAL_SETUP; OTHER_UNIT='$OTHER_UNIT'; SYS_RC=$sys_rc; $PACKAGED; $who" inactive 0 y
         check_eq "main: a packaged system service is left alone (is-active: $sys_rc, $who)" " rc=0" "$svc_calls rc=$svc_rc"
         if [ "$sys_rc" = 0 ]; then verb=restart; else verb=start; fi
         case "$svc_out" in
-            *"NOT running under a service manager"*|*"installed as a system service"*|*"Freenet service started."*)
+            # No `service install` command: nothing has checked that the service
+            # user can run and update this binary (under /root after `sudo sh`).
+            *"NOT running under a service manager"*|*"installed as a system service"*|*"Freenet service started."*|*"/freenet service install"*|*"/freenet' service install"*)
                 fail "main: says so, and how to replace it (is-active: $sys_rc, $who)" "got: $svc_out" ;;
-            *"did not set up:"*"$INSTALL"*"sudo systemctl $verb freenet"*"service install --system"*"sudo systemctl restart freenet"*)
+            *"did not set up:"*"$OTHER_UNIT"*"sudo systemctl $verb freenet"*"remove that one"*"re-run the installer without sudo"*)
                 pass "main: says so, and how to replace it (is-active: $sys_rc, $who)" ;;
             *) fail "main: says so, and how to replace it (is-active: $sys_rc, $who)" "got: $svc_out" ;;
         esac
     done
 done
+# shellcheck disable=SC2016
+run_main_service "FAKE_BIN_FAIL=none; $REAL_SETUP"'
+    has_user_unit() { return 1; }
+    other_system_unit() { echo /usr/lib/systemd/system/freenet.service; }' active 0 y
+check_eq "main: a stopped user service is started again beside a packaged system service" "stop,start rc=0" "$svc_calls rc=$svc_rc"
 run_main_service 'setup_service() { print_service_running system start; }' active 0 y
 check_eq "main: no user service start beside a system service that was started" "stop rc=0" "$svc_calls rc=$svc_rc"
 
