@@ -498,6 +498,11 @@ jobs:
       - name: Self-test apt_update.sh
         run: bash scripts/ci_apt_update_test.sh
 
+      # The benchmark workflows do not run when only the parser changes, and
+      # they stay green when it misreads Criterion's output.
+      - name: Self-test parse_bench_output.py
+        run: python3 scripts/parse_bench_output_test.py
+
       # install.sh now sets up a supervised service by default (issue #4073) so
       # new nodes auto-update. The system-vs-user + lingering decision is the
       # load-bearing new logic; these smoke tests pin it without needing real

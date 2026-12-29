@@ -99,17 +99,24 @@ Structured JSON output for programmatic analysis:
   "summary": {
     "total": 42,
     "regressions": 3,
+    "severe_regressions": 0,
     "improvements": 2,
-    "no_change": 37
-  }
+    "no_change": 37,
+    "new": 0,
+    "dropped": 1,
+    "severe_regression_threshold": 25.0
+  },
+  "dropped": ["transport/connection/establish"]
 }
 ```
+
+`dropped` lists benchmarks that Criterion ran but gave no result for, because a sample took zero time per iteration.
 
 ### 2. `bench_summary.md`
 Markdown summary with tables of regressions and improvements
 
 ### 3. `bench_pr_comment.md`
-PR comment text (posted automatically if regressions detected)
+PR comment text, written only if there are regressions. `benchmarks.yml` posts it on the PR; it is informational, and noise on shared runners can trigger it. `benchmarks-extended.yml` does not post one, because its micro-benchmarks show regressions on nearly every run: read its step summary instead.
 
 ## When Reviewing PRs with Benchmark Warnings
 

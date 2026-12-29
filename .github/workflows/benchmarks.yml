@@ -167,18 +167,20 @@ jobs:
           python3 --version
 
           # Run parser script
-          if python3 scripts/parse_bench_output.py bench_output.txt > parsed_output.txt 2>&1; then
-            echo "regression_detected=false" >> $GITHUB_OUTPUT
-            PARSE_EXIT=0
-          else
-            # Script exits with 1 if regressions found
+          python3 scripts/parse_bench_output.py bench_output.txt > parsed_output.txt 2>&1 || true
+
+          # The script writes this file only if it found regressions. Its exit
+          # code does not tell: 1 means regressions, but also a crash.
+          if [ -f bench_pr_comment.md ]; then
             echo "regression_detected=true" >> $GITHUB_OUTPUT
-            PARSE_EXIT=$?
+          else
+            echo "regression_detected=false" >> $GITHUB_OUTPUT
           fi
 
           # Append parsed results to summary
           echo "" >> $GITHUB_STEP_SUMMARY
           cat bench_summary.md >> $GITHUB_STEP_SUMMARY 2>/dev/null || {
+            cat parsed_output.txt  # the parser's error, for the job log
             echo "⚠️ Failed to parse benchmark results" >> $GITHUB_STEP_SUMMARY
             echo '```' >> $GITHUB_STEP_SUMMARY
             # Strip ANSI escape codes for clean markdown output

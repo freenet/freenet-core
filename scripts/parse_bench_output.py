@@ -32,6 +32,14 @@ def strip_ansi_codes(text: str) -> str:
     return ANSI_ESCAPE_PATTERN.sub('', text)
 
 
+def normalize_minus(text: str) -> str:
+    """Replace the Unicode minus (U+2212) that Criterion prints with '-'.
+
+    float() rejects U+2212.
+    """
+    return text.replace('\u2212', '-')
+
+
 class ChangeType(Enum):
     REGRESSION = "regression"
     IMPROVEMENT = "improvement"
@@ -65,7 +73,7 @@ def parse_change_percent(change_str: Optional[str]) -> Optional[float]:
     if not change_str:
         return None
     try:
-        # Remove % and +/- signs, parse as float
+        # Remove % and +, keep a minus sign, parse as float
         cleaned = change_str.strip().replace('%', '').replace('+', '')
         return float(cleaned)
     except ValueError:
@@ -148,40 +156,57 @@ def parse_criterion_output(output: str) -> List[BenchmarkResult]:
                 i += 1
                 continue
 
-            # Look ahead for change information
+            # Look ahead for throughput, change and verdict. Without a throughput,
+            # Criterion prints the change on one line:
+            #         time:   [2.0816 ns 2.0923 ns 2.1078 ns]
+            #         change: [-69.201% -68.830% -68.457%] (p = 0.00 < 0.01)
+            #         Performance has improved.
+            # With one, it prints a block that has its own time: and thrpt: lines:
+            #         time:   [2.8548 ms 3.0126 ms 3.1396 ms]
+            #         thrpt:  [4.9768 MiB/s 5.1865 MiB/s 5.4732 MiB/s]
+            #  change:
+            #         time:   [+27.754% +36.724% +46.891%] (p = 0.00 < 0.05)
+            #         thrpt:  [-31.922% -26.860% -21.724%]
+            #         Performance has regressed.
             change_percent = None
-            change_type = ChangeType.NO_CHANGE
+            change_type = ChangeType.NEW_BENCHMARK  # until a change line shows a baseline
             confidence = None
             throughput = None
+            in_change_block = False
 
-            # Check next few lines for change, throughput, and status
-            for j in range(i + 1, min(i + 6, len(lines))):
-                next_line = lines[j]
+            for next_line in lines[i + 1:]:
+                if next_line.startswith('Benchmarking '):
+                    break
+                if next_line.strip() == 'change:':
+                    in_change_block = True
+                    continue
+                # Outside a change block, a time: line is the next benchmark's
+                if 'time:' in next_line and not in_change_block:
+                    break
 
-                # Throughput line: "thrpt:  [1.2345 GiB/s 1.3456 GiB/s 1.4567 GiB/s]"
                 thrpt_match = re.search(r'thrpt:\s+\[(.+?)\]', next_line)
-                if thrpt_match:
-                    thrpt_values = thrpt_match.group(1).strip().split()
-                    throughput = thrpt_values[1] if len(thrpt_values) > 1 else thrpt_values[0]
+                if thrpt_match and not in_change_block:
+                    # [low, unit, estimate, unit, high, unit]
+                    throughput = ' '.join(thrpt_match.group(1).split()[2:4])
 
-                # Change line: "change: [-1.23% +2.34% +5.67%] (p = 0.02 < 0.05)"
-                change_match = re.search(r'change:\s+\[(.+?)\]\s*(\(p\s*=\s*.+?\))?', next_line)
+                label = 'time' if in_change_block else 'change'
+                change_match = re.search(label + r':\s+\[(.+?)\]\s*(\(p\s*=\s*.+?\))?', next_line)
                 if change_match:
-                    change_values = change_match.group(1).strip().split()
-                    change_percent = change_values[1] if len(change_values) > 1 else change_values[0]
+                    # [low, estimate, high]
+                    change_percent = change_match.group(1).split()[1]
+                    change_type = ChangeType.NO_CHANGE  # unless the verdict says otherwise
                     if change_match.group(2):
                         confidence = change_match.group(2).strip('()')
 
-                # Status lines
+                # The verdict is the last line we need
                 if 'Performance has regressed' in next_line:
                     change_type = ChangeType.REGRESSION
-                elif 'Performance has improved' in next_line:
+                    break
+                if 'Performance has improved' in next_line:
                     change_type = ChangeType.IMPROVEMENT
-                elif 'No change in performance detected' in next_line:
-                    change_type = ChangeType.NO_CHANGE
-
-                # Stop if we hit the next benchmark (new time: line)
-                if 'time:' in next_line and next_line != line:
+                    break
+                if ('No change in performance detected' in next_line
+                        or 'Change within noise threshold' in next_line):
                     break
 
             results.append(BenchmarkResult(
@@ -198,12 +223,18 @@ def parse_criterion_output(output: str) -> List[BenchmarkResult]:
     return results
 
 
-def format_markdown_summary(results: List[BenchmarkResult]) -> str:
+def parse_dropped_benchmarks(output: str) -> List[str]:
+    """List the benchmarks that Criterion ran but printed no result for."""
+    return re.findall(r'At least one measurement of benchmark (.+?) took zero time', output)
+
+
+def format_markdown_summary(results: List[BenchmarkResult], dropped: List[str]) -> str:
     """Generate a markdown summary suitable for GitHub Actions."""
     regressions = [r for r in results if r.change_type == ChangeType.REGRESSION]
     severe_regressions = [r for r in results if r.is_severe_regression()]
     improvements = [r for r in results if r.change_type == ChangeType.IMPROVEMENT]
     no_change = [r for r in results if r.change_type == ChangeType.NO_CHANGE]
+    new = [r for r in results if r.change_type == ChangeType.NEW_BENCHMARK]
 
     md = []
 
@@ -215,13 +246,24 @@ def format_markdown_summary(results: List[BenchmarkResult]) -> str:
     md.append(f"- **Regressions**: {len(regressions)} ⚠️" if regressions else "- **Regressions**: 0 ✅")
     md.append(f"- **Improvements**: {len(improvements)} 🚀" if improvements else "- **Improvements**: 0")
     md.append(f"- **No significant change**: {len(no_change)}")
+    if new:
+        md.append(f"- **New (no baseline to compare with)**: {len(new)}")
+    if dropped:
+        md.append(f"- **No result**: {len(dropped)} ⚠️")
     md.append("")
+
+    if dropped:
+        md.append("### ⚠️ Benchmarks Without a Result")
+        md.append("")
+        md.append("Criterion dropped these because a sample took zero time per iteration:")
+        md.append("")
+        for name in dropped:
+            md.append(f"- `{name}`")
+        md.append("")
 
     # Severe regressions (these fail nightly)
     if severe_regressions:
         md.append(f"### 🚨 Severe Throughput Regressions (>{SEVERE_REGRESSION_THRESHOLD}%)")
-        md.append("")
-        md.append("**These regressions will fail nightly builds.**")
         md.append("")
         md.append("| Benchmark | Time | Change | Confidence |")
         md.append("|-----------|------|--------|------------|")
@@ -250,7 +292,7 @@ def format_markdown_summary(results: List[BenchmarkResult]) -> str:
         md.append("")
         md.append("| Benchmark | Time | Change | Confidence |")
         md.append("|-----------|------|--------|------------|")
-        for r in sorted(improvements, key=lambda x: float(x.change_percent.strip('%+-')) if x.change_percent else 0):
+        for r in sorted(improvements, key=lambda x: parse_change_percent(x.change_percent) or 0):
             conf = r.confidence or "N/A"
             change = r.change_percent or "N/A"
             md.append(f"| `{r.name}` | {r.time_estimate} | **{change}** | {conf} |")
@@ -285,7 +327,7 @@ def format_pr_comment(results: List[BenchmarkResult]) -> str:
     # Show top 10 worst regressions
     sorted_regressions = sorted(
         regressions,
-        key=lambda x: float(x.change_percent.strip('%+')) if x.change_percent else 0,
+        key=lambda x: parse_change_percent(x.change_percent) or 0,
         reverse=True
     )[:10]
 
@@ -308,7 +350,7 @@ def format_pr_comment(results: List[BenchmarkResult]) -> str:
         "**To verify if this is a real regression:**",
         "1. Check if recent commits on `main` touched transport or benchmark code",
         "2. Merge `main` into your branch and re-run benchmarks",
-        "3. Review the baseline age in the \"Download main branch baseline\" step",
+        "3. Review the baseline age under \"Baseline Information\" in the workflow summary",
         "",
         "> This is informational only and does not block the PR."
     ])
@@ -332,11 +374,12 @@ def main():
 
     # Strip ANSI escape codes from terminal output
     # This ensures clean markdown even when cargo outputs colored warnings
-    output = strip_ansi_codes(output)
+    output = normalize_minus(strip_ansi_codes(output))
 
     results = parse_criterion_output(output)
+    dropped = parse_dropped_benchmarks(output)
 
-    if not results:
+    if not results and not dropped:
         print("Warning: No benchmark results found in input", file=sys.stderr)
         sys.exit(0)
 
@@ -347,23 +390,26 @@ def main():
 
     # Write JSON output
     json_output = {
-        'results': [asdict(r) for r in results],
+        'results': [{**asdict(r), 'change_type': r.change_type.value} for r in results],
+        'dropped': dropped,
         'summary': {
             'total': len(results),
             'regressions': len([r for r in results if r.change_type == ChangeType.REGRESSION]),
             'severe_regressions': len(severe_regressions),
             'improvements': len([r for r in results if r.change_type == ChangeType.IMPROVEMENT]),
             'no_change': len([r for r in results if r.change_type == ChangeType.NO_CHANGE]),
+            'new': len([r for r in results if r.change_type == ChangeType.NEW_BENCHMARK]),
+            'dropped': len(dropped),
             'severe_regression_threshold': SEVERE_REGRESSION_THRESHOLD,
         }
     }
 
     with open('bench_results.json', 'w') as f:
-        json.dump(json_output, f, indent=2, default=str)
+        json.dump(json_output, f, indent=2)
 
     # Write markdown summary
     with open('bench_summary.md', 'w') as f:
-        f.write(format_markdown_summary(results))
+        f.write(format_markdown_summary(results, dropped))
 
     # Write PR comment if there are regressions
     pr_comment = format_pr_comment(results)
@@ -372,7 +418,7 @@ def main():
             f.write(pr_comment)
 
     # Print summary to stdout
-    print(format_markdown_summary(results))
+    print(format_markdown_summary(results, dropped))
 
     # Exit codes:
     # 0 = no regressions
