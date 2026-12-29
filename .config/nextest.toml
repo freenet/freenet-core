@@ -349,10 +349,12 @@ test-network-nodes = { max-threads = 1 }
 #   overwrites the other's `peerN/gateways.toml`, so a peer dials the gateway of
 #   the other network and the test fails with "Network did not reach 100%
 #   connectivity within 120s".
-# - Every start removes all `freenet-nat-*` containers older than 10 s, including
-#   those of a test that is still running.
-# `retries` hid this: NAT Validation needed a retry in most runs. Add any new test
-# binary that uses the Docker backend to the filter below.
+# - Every start removes all `freenet-nat-*` containers and networks older than
+#   10 s, including those of a test that is still running.
+# `[profile.ci]`'s `retries = 2` hid this: NAT Validation needed a retry in most
+# runs. It is kept for now because creating a NAT network can still fail on a
+# subnet that is already in use ("Pool overlaps"), which 0.1.25 does not retry.
+# Add any new test binary that uses the Docker backend to the filter below.
 docker-nat = { max-threads = 1 }
 
 [[profile.default.overrides]]
