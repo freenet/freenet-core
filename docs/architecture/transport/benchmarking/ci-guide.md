@@ -16,7 +16,7 @@ The `transport_ci` benchmark suite includes:
    - Connect, then transfer 16 KB
 
 2. **warm_throughput_ci** (20% noise threshold)
-   - Connect, send three 1000-byte warm-up messages, then transfer 16 KB (the time covers all of it)
+   - Connect, send three 1000-byte warm-up messages, then transfer 16 KB (only the 16 KB transfer is timed)
 
 3. **connection_setup_ci** (15% noise threshold)
    - Connection establishment
@@ -25,6 +25,8 @@ The `transport_ci` benchmark suite includes:
    - Sequential insert
    - Assembly
    - First fragment latency
+
+All four report wall-clock time. The first three run mock peers in memory with no simulated network delay, so they measure the cost of the transport code, not of a network.
 
 The allocation, `level0` and `level1` micro-benchmarks are in `transport_extended`, which has its own workflow (`benchmarks-extended.yml`).
 

@@ -8,8 +8,8 @@
 //! delay, so they report wall-clock time. `spawn_auto_advance_task` moves
 //! VirtualTime in 10ms steps at least 1ms of real time apart, and in an
 //! optimized build a whole iteration is shorter than that: a virtual reading is
-//! 0 or 10ms depending on when a step lands. Criterion drops a benchmark if any sample reads zero.
-//! The benchmarks that simulate an RTT report virtual time.
+//! 0 or 10ms depending on when a step lands. Criterion drops a benchmark if any
+//! sample reads zero. The benchmarks that simulate an RTT report virtual time.
 //!
 //! Expected runtime: ~1-2 minutes (vs 30+ minutes with real-time delays)
 //!

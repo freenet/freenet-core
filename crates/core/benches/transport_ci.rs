@@ -1,13 +1,14 @@
 //! CI-Optimized Transport Benchmarks with VirtualTime
 //!
 //! Streamlined benchmark suite focused on what matters: throughput and critical paths.
-//! Uses VirtualTime for instant execution - completes in ~1-2 minutes.
+//! The mock peers run on VirtualTime, so nothing waits on real timers, but every
+//! benchmark here reports wall-clock time. Completes in ~1-2 minutes.
 //!
 //! Run with: `cargo bench --bench transport_ci --features bench`
 //!
 //! This subset includes:
 //! - cold_throughput: Cold-start connection + transfer throughput
-//! - warm_throughput: Sustained bulk transfer with LEDBAT warmup
+//! - warm_throughput: Transfer throughput on a connection that is already warm
 //! - connection_setup: Cold-start connection establishment
 //! - streaming_buffer: Lock-free buffer operations (critical path)
 //!
@@ -34,8 +35,7 @@ use transport::streaming_buffer::*;
 
 // Cold-start throughput - measures connection establishment + transfer
 //
-// Each iteration: connect → measured transfer
-// With VirtualTime, completes instantly while tracking virtual elapsed time.
+// Each iteration, all of it timed: connect → 16KB transfer
 criterion_group!(
     name = cold_throughput_ci;
     config = Criterion::default()
@@ -45,10 +45,10 @@ criterion_group!(
     targets = bench_cold_start_throughput
 );
 
-// Warm connection throughput - measures sustained transfer after LEDBAT warmup
+// Warm connection throughput - measures a transfer on an already used connection
 //
-// Each iteration: connect → warmup (3 transfers) → measured transfer
-// With VirtualTime, warmup completes instantly.
+// Each iteration: connect → warmup (3 transfers) → 16KB transfer
+// Only the last transfer is timed.
 criterion_group!(
     name = warm_throughput_ci;
     config = Criterion::default()
@@ -59,8 +59,6 @@ criterion_group!(
 );
 
 // Connection establishment - measures cold-start handshake time
-//
-// With VirtualTime, handshakes complete instantly while tracking virtual elapsed time.
 criterion_group!(
     name = connection_setup_ci;
     config = Criterion::default()
