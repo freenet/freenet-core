@@ -11,6 +11,8 @@
 #      mismatching/replayed version, non-zero exit, unparseable output)
 #   6. Resolve-VersionFromReleaseUrl and Get-LatestFreenetVersion (redirect-first, API fallback)
 #   7. Invoke-DownloadFile and $ProgressPreference scoping (PS 5.1 download speedup without caller leak)
+#   8. Invoke-FreenetInstall upgrades: a running node is stopped only for the replacement of
+#      freenet.exe and started again, whether or not that works
 #
 # Usage:
 #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-install-ps1.ps1
@@ -688,6 +690,162 @@ try {
     $installFnDef = (Get-Command Invoke-FreenetInstall).Definition
     Assert-Eq "Invoke-FreenetInstall sets local ProgressPreference=SilentlyContinue" $true ($installFnDef -match '\$ProgressPreference\s*=\s*["'']SilentlyContinue["'']')
     Assert-Eq "Invoke-FreenetInstall does not call raw Invoke-WebRequest directly" $false ($installFnDef -match '\bInvoke-WebRequest\b')
+
+    # -- 8. Upgrades stop and restart a running node ------------------
+
+    # The whole installer runs here with real files and processes. Only the
+    # network, the signatures, the user's PATH and the waits are replaced, and
+    # freenet.exe is a program that logs "<its version> <arguments>".
+    function New-FakeFreenet($Path, $Version) {
+        $src = "$Path.cs"
+        [System.IO.File]::WriteAllText($src, @"
+using System;
+using System.IO;
+class FakeFreenet {
+    static int Main(string[] args) {
+        string call = string.Join(" ", args);
+        File.AppendAllText(Environment.GetEnvironmentVariable("FAKE_FREENET_LOG"), "$Version " + call + "\n");
+        if (call == "--version") Console.WriteLine("Freenet version: $Version (abc1234)");
+        if (call == "service stop") return int.Parse(Environment.GetEnvironmentVariable("FAKE_FREENET_STOP_EXIT"));
+        if (call == "service start") return int.Parse(Environment.GetEnvironmentVariable("FAKE_FREENET_START_EXIT"));
+        return 0;
+    }
+}
+"@)
+        $csc = Join-Path $env:SystemRoot "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+        $r = Invoke-NativeCommand -FilePath $csc -Arguments @("/nologo", "/out:$Path", $src)
+        if ($r.ExitCode -ne 0) { throw "csc failed: $($r.Output)" }
+    }
+
+    $flowRoot = Join-Path $tempRoot "flow"
+    $flowRelease = Join-Path $flowRoot "release"
+    New-Item -ItemType Directory -Path $flowRelease | Out-Null
+    $fakeOld = Join-Path $flowRoot "old.exe"
+    New-FakeFreenet $fakeOld "0.2.100"
+    New-FakeFreenet (Join-Path $flowRoot "freenet.exe") "0.2.200"
+    Copy-Item (Join-Path $flowRoot "freenet.exe") (Join-Path $flowRoot "fdev.exe")
+    $sums = ""
+    foreach ($tool in "freenet", "fdev") {
+        $zip = Join-Path $flowRelease "$tool-x86_64-pc-windows-msvc.zip"
+        Compress-Archive -Path (Join-Path $flowRoot "$tool.exe") -DestinationPath $zip
+        $sums += "$((Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLower())  $(Split-Path -Leaf $zip)`n"
+    }
+    [System.IO.File]::WriteAllText((Join-Path $flowRelease "SHA256SUMS.txt"), $sums)
+    [System.IO.File]::WriteAllText((Join-Path $flowRelease "SHA256SUMS.txt.sig"), "unused")
+
+    $script:failDownload = $null
+    $script:rejectBinary = $null
+    $script:flowWarnings = @()
+    function Invoke-DownloadFile {
+        param($Uri, $OutFile)
+        $name = Split-Path -Leaf $Uri
+        if ($name -eq $script:failDownload) { throw "download failed" }
+        Copy-Item -Path (Join-Path $flowRelease $name) -Destination $OutFile
+    }
+    function Verify-ManifestSignature { return $true }
+    function Verify-AuthenticodeBinary {
+        param($FilePath)
+        if ((Split-Path -Leaf $FilePath) -eq $script:rejectBinary) { Write-Err "bad signature" }
+    }
+    function Add-InstallDirToPath { }
+    function Start-Sleep { }
+    function Write-Warn($msg) { $script:flowWarnings += $msg }
+
+    # Upgrade an install of 0.2.100 to 0.2.200 and report what happened.
+    function Invoke-TestUpgrade {
+        param(
+            [int]$StopExit = 0,
+            [int]$StartExit = 0,
+            [string]$FailDownload,
+            [string]$RejectBinary,
+            [switch]$LockInstalled
+        )
+        $dir = Join-Path $flowRoot "bin-$([Guid]::NewGuid().ToString('N'))"
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        $installed = Join-Path $dir "freenet.exe"
+        Copy-Item $fakeOld $installed
+        $log = "$dir.log"
+        [System.IO.File]::WriteAllText($log, "")
+        $script:failDownload = $FailDownload
+        $script:rejectBinary = $RejectBinary
+        $script:flowWarnings = @()
+        $vars = @{
+            FREENET_INSTALL_DIR       = $dir
+            FREENET_VERSION           = "0.2.200"
+            FREENET_NO_SERVICE        = "1"
+            FREENET_TELEMETRY_ENABLED = "false"
+            FAKE_FREENET_LOG          = $log
+            FAKE_FREENET_STOP_EXIT    = "$StopExit"
+            FAKE_FREENET_START_EXIT   = "$StartExit"
+        }
+        $saved = @{}
+        foreach ($name in $vars.Keys) {
+            $saved[$name] = [Environment]::GetEnvironmentVariable($name)
+            [Environment]::SetEnvironmentVariable($name, $vars[$name])
+        }
+        $lock = $null
+        $err = ""
+        try {
+            if ($LockInstalled) {
+                # Can still be run, but not replaced.
+                $lock = [System.IO.File]::Open($installed, "Open", "Read", "ReadWrite")
+            }
+            Invoke-FreenetInstall | Out-Null
+        } catch {
+            $err = $_.Exception.Message
+        } finally {
+            if ($lock) { $lock.Dispose() }
+            foreach ($name in $vars.Keys) {
+                [Environment]::SetEnvironmentVariable($name, $saved[$name])
+            }
+        }
+        $isOld = (Get-FileHash $installed).Hash -eq (Get-FileHash $fakeOld).Hash
+        return @{
+            Error     = $err
+            Calls     = (@(Get-Content $log) -join "; ")
+            Installed = $(if ($isOld) { "old" } else { "new" })
+            Files     = (@(Get-ChildItem $dir | Sort-Object Name | ForEach-Object { $_.Name }) -join " ")
+        }
+    }
+    $replaced = "0.2.200 --version; 0.2.100 service stop; 0.2.200 --version; 0.2.200 set-telemetry-preference --enabled=false"
+
+    $r = Invoke-TestUpgrade
+    Assert-Eq "upgrade, node running: succeeds" "" $r.Error
+    Assert-Eq "upgrade, node running: stops it late and starts the new version" "$replaced; 0.2.200 service start" $r.Calls
+    Assert-Eq "upgrade, node running: new version installed" "new" $r.Installed
+    Assert-Eq "upgrade, node running: no staged file left" "fdev.exe freenet.exe" $r.Files
+
+    $r = Invoke-TestUpgrade -StopExit 1
+    Assert-Eq "upgrade, node not running: succeeds" "" $r.Error
+    Assert-Eq "upgrade, node not running: does not start it" $replaced $r.Calls
+    Assert-Eq "upgrade, node not running: new version installed" "new" $r.Installed
+
+    $r = Invoke-TestUpgrade -FailDownload "SHA256SUMS.txt"
+    Assert-Eq "upgrade, download fails: reports it" $true ($r.Error -like "*Failed to download SHA256SUMS.txt*")
+    Assert-Eq "upgrade, download fails: node never stopped" "" $r.Calls
+    Assert-Eq "upgrade, download fails: old version kept" "old" $r.Installed
+
+    $r = Invoke-TestUpgrade -RejectBinary "fdev.exe"
+    Assert-Eq "upgrade, last verification fails: reports it" $true ($r.Error -like "*bad signature*")
+    Assert-Eq "upgrade, last verification fails: node never stopped" "0.2.200 --version" $r.Calls
+    Assert-Eq "upgrade, last verification fails: old version kept" "old" $r.Installed
+
+    $r = Invoke-TestUpgrade -LockInstalled
+    Assert-Eq "upgrade, replacement fails: reports it" $true ($r.Error -like "*Could not replace*")
+    Assert-Eq "upgrade, replacement fails: old version started again" "0.2.200 --version; 0.2.100 service stop; 0.2.100 service start" $r.Calls
+    Assert-Eq "upgrade, replacement fails: old version kept" "old" $r.Installed
+    Assert-Eq "upgrade, replacement fails: no staged file left" "fdev.exe freenet.exe" $r.Files
+
+    $r = Invoke-TestUpgrade -StartExit 1
+    Assert-Eq "upgrade, restart fails: still succeeds" "" $r.Error
+    Assert-Eq "upgrade, restart fails: tried once" "$replaced; 0.2.200 service start" $r.Calls
+    Assert-Eq "upgrade, restart fails: warns" $true (($script:flowWarnings -join " ") -like "*could not be started again: exit code 1*")
+
+    # The restart relies on finally blocks running programs after the real
+    # Write-Err, which the tests above replace.
+    $finallyScript = '$env:FREENET_INSTALL_PS1_LIB = "1"; . ''{0}''; try {{ Write-Err ''x'' }} finally {{ $p = Start-Process -FilePath ''{1}'' -ArgumentList ''-Version'' -PassThru; if ($p) {{ Write-Host ''ran in finally'' }} }}' -f $escapedInstallPs1, $psExe
+    $finallyOut = (& $psExe -NoProfile -ExecutionPolicy Bypass -Command $finallyScript 2>&1) | Out-String
+    Assert-Eq "finally block starts a program after the real Write-Err" $true ($finallyOut -match "ran in finally")
 
 } finally {
     if (Test-Path $tempRoot) {

@@ -9,7 +9,8 @@
 # idle node without a restart loop, and that a node still starts and can still
 # be updated:
 #
-#   1. the latest release is installed and serving;
+#   1. the latest release is installed and serving, and running install.ps1
+#      again over the running node leaves a new one serving;
 #   2. this build is copied over it, with a disable marker in Roaming like the
 #      one an older `service disable` left behind: the node must still start;
 #   3. telemetry preference, report, disable, restart, enable, stop, start, and
@@ -159,6 +160,21 @@ function Install-ThisBuild {
     $script:runningRelease = $false
 }
 
+# Run install.ps1 as a user would, without its questions.
+function Invoke-Installer {
+    $env:FREENET_NO_SERVICE = '1'
+    $env:FREENET_TELEMETRY_ENABLED = 'false'
+    for ($try = 1; ; $try++) {
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo 'scripts\install.ps1')
+        if ($LASTEXITCODE -eq 0) { break }
+        if ($try -eq 3) { throw 'install.ps1 failed three times' }
+        Start-Sleep -Seconds 20
+    }
+    # Only for the installer: a command that inherited it would take the
+    # telemetry setting from here rather than from the file under test.
+    Remove-Item Env:FREENET_TELEMETRY_ENABLED, Env:FREENET_NO_SERVICE
+}
+
 # The value of a top-level `key = value` line, or $null.
 function Get-TomlValue([string]$Toml, [string]$Key) {
     if ($Toml -match "(?m)^$Key\s*=\s*(\S+)\s*$") { return $Matches[1] }
@@ -183,21 +199,14 @@ function Assert-IdleAndStable([string]$When) {
 try {
     Write-Host '=== 1. Latest release, installed and serving'
     Assert-That (-not (Test-Path $bin)) 'the runner starts without Freenet'
-    $env:FREENET_NO_SERVICE = '1'
-    $env:FREENET_TELEMETRY_ENABLED = 'false'
-    for ($try = 1; ; $try++) {
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo 'scripts\install.ps1')
-        if ($LASTEXITCODE -eq 0) { break }
-        if ($try -eq 3) { throw 'install.ps1 failed three times' }
-        Start-Sleep -Seconds 20
-    }
-    # Only for the installer: a node or command that inherited it would take the
-    # telemetry setting from here rather than from the file under test.
-    Remove-Item Env:FREENET_TELEMETRY_ENABLED, Env:FREENET_NO_SERVICE
+    Invoke-Installer
     $releaseHash = (Get-FileHash $bin).Hash
     Assert-That ((Invoke-Freenet service, install).Code -eq 0) 'the release registers autostart'
     Assert-That ((Invoke-Freenet service, start).Code -eq 0) 'the release starts'
-    Wait-Until { Test-Serving } 120 'the release serves'
+    $before = Assert-Running 'the release'
+    Invoke-Installer
+    $after = Assert-Running 'after running install.ps1 again'
+    Assert-That ($after.Node -ne $before.Node -and $after.Wrapper -ne $before.Wrapper) 'install.ps1 restarted the node and wrapper'
     $null = Invoke-Freenet service, stop
     Wait-Until { (Get-ServicePids '(network|service run-wrapper)').Count -eq 0 } 30 'the release stopped'
 

@@ -330,6 +330,97 @@ function Invoke-DownloadFile {
     Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UseBasicParsing
 }
 
+# Stop a running Freenet. Returns $true if one was stopped, so that the caller
+# knows to start it again: `service stop` fails when there was nothing to stop.
+# (`service status` would not do: it also fails for a running node that has no
+# autostart entry.)
+function Stop-Freenet {
+    param([Parameter(Mandatory=$true)][string]$FilePath)
+
+    # Releases up to 0.2.180 list processes through Windows PowerShell 5.1
+    # without dropping the module path of a PowerShell 7 session, which 5.1 may
+    # not be able to use. They then find no process and stop nothing.
+    $modulePath = $env:PSModulePath
+    try {
+        Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue
+        return ((Invoke-NativeCommand -FilePath $FilePath -Arguments @('service', 'stop')).ExitCode -eq 0)
+    } catch {
+        # The installed binary does not run, so it has no node to stop either.
+        return $false
+    } finally {
+        $env:PSModulePath = $modulePath
+    }
+}
+
+# Start Freenet again after Stop-Freenet. Returns whether that worked, and only
+# warns if not, so it is safe to call from a finally block.
+#
+# `service start` leaves a wrapper running that inherits its output handles.
+# Reading its output, or letting it write to ours when someone captures this
+# script's output, would block for as long as the node runs, and so would
+# Start-Process -Wait, which waits for descendants. Start-Process in a window of
+# its own passes no handles on, and WaitForExit waits for that process only.
+function Start-Freenet {
+    param([Parameter(Mandatory=$true)][string]$FilePath)
+
+    $problem = "it did not finish in 30 seconds"
+    try {
+        $proc = Start-Process -FilePath $FilePath -ArgumentList 'service', 'start' -WindowStyle Hidden -PassThru
+        $null = $proc.Handle # without this, ExitCode is empty after WaitForExit
+        if ($proc.WaitForExit(30000)) {
+            if ($proc.ExitCode -eq 0) {
+                Write-Success "Started Freenet again."
+                return $true
+            }
+            $problem = "exit code $($proc.ExitCode)"
+        }
+    } catch {
+        $problem = "$_"
+    }
+    Write-Warn "Freenet was running before this installer stopped it, and could not be started again: $problem"
+    Write-Warn "Start it with: freenet service start"
+    return $false
+}
+
+# Move $StagedPath to $DestPath (same directory, absolute paths) in one step, so
+# that a failure leaves the old file whole. Retries because Windows can hold the
+# lock on an exe briefly after its process is gone.
+function Install-StagedBinary {
+    param(
+        [Parameter(Mandatory=$true)][string]$StagedPath,
+        [Parameter(Mandatory=$true)][string]$DestPath
+    )
+
+    for ($try = 1; ; $try++) {
+        try {
+            if (Test-Path -LiteralPath $DestPath) {
+                [System.IO.File]::Replace($StagedPath, $DestPath, [NullString]::Value, $true)
+            } else {
+                [System.IO.File]::Move($StagedPath, $DestPath)
+            }
+            return
+        } catch {
+            if ($try -ge 10) { throw }
+            Start-Sleep -Seconds 1
+        }
+    }
+}
+
+function Add-InstallDirToPath {
+    param([Parameter(Mandatory=$true)][string]$InstallDir)
+
+    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    if ($userPath -notlike "*$InstallDir*") {
+        Write-Info "Adding $InstallDir to user PATH..."
+        [Environment]::SetEnvironmentVariable("Path", "$userPath;$InstallDir", "User")
+        # Also update current session
+        $env:Path = "$env:Path;$InstallDir"
+        Write-Success "Added to PATH. New terminal windows will have freenet available."
+    } else {
+        Write-Info "$InstallDir is already in PATH."
+    }
+}
+
 function Invoke-FreenetInstall {
 # Suppress the PowerShell 5.1 progress bar for downloads and Expand-Archive
 # within this function scope only (does not leak into the caller's session).
@@ -381,18 +472,14 @@ if (-not (Test-Path $installDir)) {
     New-Item -ItemType Directory -Path $installDir -Force | Out-Null
 }
 
-# -- Check for existing installation (upgrade) ------------------------
+# .NET resolves a relative path against another directory than PowerShell does.
+$installDir = Convert-Path -LiteralPath $installDir
+$installedFreenet = Join-Path $installDir "freenet.exe"
+$stagedFreenet = Join-Path $installDir "freenet.exe.new"
 
-$existingFreenet = Join-Path $installDir "freenet.exe"
-if (Test-Path $existingFreenet) {
-    Write-Info "Existing installation found. Stopping Freenet if running..."
-    try {
-        & $existingFreenet service stop 2>$null
-    } catch {
-        # Ignore errors - may not be running
-    }
-    Start-Sleep -Seconds 2
-}
+# Set while a node that this script stopped still has to be started again.
+$restartFreenet = $false
+$restarted = $false
 
 # -- Download ---------------------------------------------------------
 
@@ -478,7 +565,6 @@ try {
     }
     Verify-AuthenticodeBinary -FilePath $freenetExe.FullName -Version $version -ExplicitVersionOverride $explicitVersionOverride -ManifestSigVerified $manifestSigVerified
     Verify-ExtractedVersion -BinaryPath $freenetExe.FullName -ExpectedVersion $version
-    Copy-Item -Path $freenetExe.FullName -Destination (Join-Path $installDir "freenet.exe") -Force
 
     # Extract and verify fdev before copying into installDir
     if ($fdevZipPath -and (Test-Path $fdevZipPath)) {
@@ -493,9 +579,26 @@ try {
         }
     }
 
+    # -- Replace freenet.exe ------------------------------------------
+
+    # Stop a running node only now that everything is downloaded, verified and
+    # on the right disk: nothing that fails before this point takes it offline.
+    Copy-Item -Path $freenetExe.FullName -Destination $stagedFreenet -Force
+    if (Test-Path -LiteralPath $installedFreenet) {
+        Write-Info "Existing installation found. Stopping Freenet if running..."
+        $restartFreenet = Stop-Freenet -FilePath $installedFreenet
+        if ($restartFreenet) {
+            Start-Sleep -Seconds 2
+        }
+    }
+    try {
+        Install-StagedBinary -StagedPath $stagedFreenet -DestPath $installedFreenet
+    } catch {
+        Write-Err "Could not replace $installedFreenet, so the installed version is unchanged. If Freenet is still running, end every freenet.exe in Task Manager and run this installer again. $_"
+    }
+
     # -- Verify installation ------------------------------------------
 
-    $installedFreenet = Join-Path $installDir "freenet.exe"
     try {
         $versionOutput = & $installedFreenet --version 2>&1
         Write-Success "Installed: $versionOutput"
@@ -505,16 +608,7 @@ try {
 
     # -- Update PATH --------------------------------------------------
 
-    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    if ($userPath -notlike "*$installDir*") {
-        Write-Info "Adding $installDir to user PATH..."
-        [Environment]::SetEnvironmentVariable("Path", "$userPath;$installDir", "User")
-        # Also update current session
-        $env:Path = "$env:Path;$installDir"
-        Write-Success "Added to PATH. New terminal windows will have freenet available."
-    } else {
-        Write-Info "$installDir is already in PATH."
-    }
+    Add-InstallDirToPath -InstallDir $installDir
 
     # -- Telemetry opt-in ---------------------------------------------
 
@@ -569,6 +663,15 @@ try {
         Write-Info "Telemetry is off by default. You can turn it on anytime in the node dashboard or config.toml."
     }
 
+    # -- Start Freenet again if it was running ------------------------
+
+    # After the telemetry answer, which the node reads when it starts, and
+    # before the next prompt, which may wait for an answer that never comes.
+    if ($restartFreenet) {
+        $restarted = Start-Freenet -FilePath $installedFreenet
+        $restartFreenet = $false
+    }
+
     # -- Service installation -----------------------------------------
 
     if ($env:FREENET_NO_SERVICE -eq "1") {
@@ -603,16 +706,25 @@ try {
     Write-Host ""
     Write-Success "Freenet installation complete!"
     Write-Host ""
-    Write-Host "To start Freenet now:"
-    Write-Host "  freenet service start"
-    Write-Host ""
-    Write-Host "Or run manually:"
-    Write-Host "  freenet network"
+    if ($restarted) {
+        Write-Host "Freenet was running before, so it was started again."
+    } else {
+        Write-Host "To start Freenet now:"
+        Write-Host "  freenet service start"
+        Write-Host ""
+        Write-Host "Or run manually:"
+        Write-Host "  freenet network"
+    }
     Write-Host ""
     Write-Host "Dashboard: http://127.0.0.1:7509/"
     Write-Host ""
 
 } finally {
+    # Something failed, or the user pressed Ctrl+C, while the node was stopped.
+    if ($restartFreenet) {
+        $null = Start-Freenet -FilePath $installedFreenet
+    }
+    Remove-Item -LiteralPath $stagedFreenet -Force -ErrorAction SilentlyContinue
     # Clean up temp directory
     if (Test-Path $tempDir) {
         Remove-Item -Path $tempDir -Recurse -Force -ErrorAction SilentlyContinue
