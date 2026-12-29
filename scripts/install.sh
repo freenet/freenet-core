@@ -25,6 +25,7 @@
 #   FREENET_INSTALL_DIR  - Installation directory (default: ~/.local/bin)
 #   FREENET_NO_SERVICE   - Set to 1 to install WITHOUT a service. The node
 #                          will NOT auto-update until you set one up.
+#                          A service you already have is left in place.
 #   FREENET_VERSION      - Specific version to install (default: latest)
 #   FREENET_TELEMETRY_ENABLED - Set to true/false to skip the telemetry prompt
 #
@@ -1692,6 +1693,50 @@ apply_linux_service_start() {
     fi
 }
 
+# Start the user service that main() stopped to replace the binary. Starting an
+# active service does nothing, so a caller need not check first. Prints only on
+# failure; returns non-zero then.
+start_stopped_user_service() {
+    # Cleared first so that the exit trap does not repeat a failed start.
+    user_service_stopped=0
+    if systemctl --user start freenet; then
+        return 0
+    fi
+    warn "The installer stopped your Freenet user service and could not start it again."
+    warn "Start it with: systemctl --user start freenet"
+    return 1
+}
+
+# Finish an install for which no service was set up (FREENET_NO_SERVICE=1, or
+# the user said no): put back the user service this run stopped, if any, or else
+# warn that the node is unsupervised.
+#   $1 = installed binary
+finish_without_service_setup() {
+    if [ "$user_service_stopped" != "1" ]; then
+        warn_unsupervised "$1"
+        return 0
+    fi
+    info "Keeping your existing Freenet user service and starting it again..."
+    if start_stopped_user_service; then
+        print_service_running "user" "restart"
+    fi
+}
+
+# EXIT trap of main(). If the script ends (failed step, signal) after stopping
+# the user service and before starting it again, start it here. The shell keeps
+# the original exit status.
+main_exit_trap() {
+    # A failure here, such as printing to a closed terminal, must not skip the
+    # rest or replace the exit status.
+    set +e
+    rm -rf "$tmp_dir"
+    if [ "$user_service_stopped" = "1" ] && start_stopped_user_service; then
+        # Not print_service_running: the new binary may be what failed.
+        warn "The installer had stopped your Freenet user service and asked systemd to"
+        warn "start it again. Check it with: systemctl --user status freenet"
+    fi
+}
+
 # Main installation logic
 main() {
     info "Freenet Installer"
@@ -1727,7 +1772,13 @@ main() {
 
     # Create temp directory for download
     tmp_dir=$(mktemp -d)
-    trap 'rm -rf "$tmp_dir"' EXIT
+    # Set to 1 while a user service that this run stopped is still down.
+    user_service_stopped=0
+    trap main_exit_trap EXIT
+    # Some shells (dash) skip the EXIT trap when a signal kills them.
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
 
     # Download and authenticate checksum manifest before trusting any binary
     info "Downloading checksums..."
@@ -1841,6 +1892,8 @@ main() {
         if pgrep -x freenet >/dev/null 2>&1; then
             warn "Freenet is currently running. Stopping service..."
             if has_cmd systemctl && systemctl --user is-active freenet >/dev/null 2>&1; then
+                # Set before the stop, so an interrupted stop is undone too.
+                user_service_stopped=1
                 systemctl --user stop freenet
             elif has_cmd launchctl; then
                 launchctl stop org.freenet.node 2>/dev/null || true
@@ -1942,8 +1995,8 @@ main() {
         warn_no_systemd "$install_dir/freenet" "$(detect_init_system "")"
         loop_hint_shown=1
     elif [ "${FREENET_NO_SERVICE:-0}" = "1" ]; then
-        info "FREENET_NO_SERVICE is set: installing without a service."
-        warn_unsupervised "$install_dir/freenet"
+        info "FREENET_NO_SERVICE is set: not setting up a service."
+        finish_without_service_setup "$install_dir/freenet"
     else
         echo ""
         decline=0
@@ -1967,9 +2020,16 @@ main() {
 
         if [ "$decline" = "1" ]; then
             info "Skipping service installation at your request."
-            warn_unsupervised "$install_dir/freenet"
+            finish_without_service_setup "$install_dir/freenet"
         else
             setup_service "$install_dir/freenet" "$has_tty" "$system_service_was_active" "$user_service_was_active"
+            # setup_service normally starts a service itself, or says how when
+            # that start fails. Otherwise it gave up: put the old one back.
+            if [ "$freenet_running" = "1" ] || [ "$installed_service_mode" = "user" ]; then
+                user_service_stopped=0
+            elif [ "$user_service_stopped" = "1" ]; then
+                finish_without_service_setup "$install_dir/freenet"
+            fi
         fi
     fi
 
