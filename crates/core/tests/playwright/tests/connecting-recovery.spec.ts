@@ -100,16 +100,22 @@ test.describe("custom domain", () => {
     await expect(page).toHaveURL(`${origin}/?_freload=${now + 3_000}-0`);
   });
 
-  test("retries stop, on the same link, when the window ends", async ({
+  test("retries stop on the clean link when the window ends; a reload starts again", async ({
     page,
   }) => {
-    const expired = `${origin}/room/42?_freload=${now - 120_001}-0#msg`;
-    await page.goto(expired);
+    const link = `${origin}/room/42?invite=a~b%20c`;
+    const expired = `${link}&_freload=${now - 120_001}-0`;
+    await page.goto(`${expired}#msg`);
     await page.clock.runFor(3_000);
     await expect(page.locator("#title")).toHaveText("Still connecting…");
     await page.clock.runFor(30_000);
-    await expect(page).toHaveURL(expired);
-    expect(documents).toEqual([expired.split("#")[0]]);
+    await expect(page).toHaveURL(`${link}#msg`);
+    expect(documents).toEqual([expired]);
+
+    // The page asks for a reload: that gets a new window, not one attempt.
+    await page.reload();
+    await page.clock.runFor(3_000);
+    await expect(page).toHaveURL(`${link}&_freload=${now + 36_000}-0#msg`);
   });
 });
 

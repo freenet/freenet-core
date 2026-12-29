@@ -9,7 +9,8 @@
       shell iframe (the app re-requesting its own content during the rejoin
       window). Every instance first retries its OWN url in place, for a bounded
       time, including top-level shared links with no recovery marker yet. Only a
-      top-level page on the node's own host then goes to the dashboard at `/`.
+      top-level page under /vN/contract/web/, as links on the node's own host
+      are, then goes to the dashboard at `/`.
       A FRAMED instance must NOT — navigating an iframe to `/` yanks the
       running webapp to the node root (which denies framing on hardened
       deployments -> "Refused to display ... X-Frame-Options" -> broken tab).
@@ -89,7 +90,9 @@
       //    a framed page, or any other path, stops and tells the user to reload
       //    the tab. The node serves this page only for contract-web URLs, so a
       //    path without that prefix is a custom domain's clean URL, where `/` is
-      //    this same app and not the dashboard.
+      //    this same app and not the dashboard. (A custom domain also answers
+      //    its own contract's full path. That rare link does fall back to `/`,
+      //    where the retries start once more and then stop.)
       //
       // connecting-recovery-decision:BEGIN — pure, extracted & unit-tested by
       // crates/core/src/server/connecting_recovery.test.mjs. Keep it pure (only
@@ -114,7 +117,7 @@
           return { action: 'retry' };
         }
         // Recovery window elapsed (or a bad/future timestamp): stop looping.
-        // `/` is the dashboard only if the address bar shows the contract path.
+        // Without the contract path in the address bar, `/` is the app itself.
         var hasContractPath = /^\/v\d+\/contract\/web\//.test(pathname || ''); // every ApiVersion prefix (server.rs)
         return atTop && hasContractPath
           ? { action: 'dashboard' }
@@ -170,7 +173,16 @@
           }
         } else {
           // giveup: framed or on a custom domain, recovery window elapsed. Stop
-          // the loop and tell the user to reload the tab.
+          // the loop and tell the user to reload the tab. At top level, drop the
+          // spent stamp first, so that a reload (or a link copied from here) gets
+          // a new recovery window. A framed page gets a fresh URL from the shell.
+          if (atTop) {
+            try {
+              var clean = new URL(location.href);
+              clean.search = dropFreloadPairs(clean.search);
+              history.replaceState(null, '', clean.toString());
+            } catch (e) {}
+          }
           var title = document.getElementById('title');
           var msg = document.getElementById('msg');
           if (title) title.textContent = 'Still connecting…';

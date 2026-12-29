@@ -5,8 +5,8 @@
 //
 //   - no `_freload`           -> 'stamp' (start a bounded window, then retry)
 //   - `_freload` within 2 min -> 'retry' (reload the same URL in place)
-//   - `_freload` past 2 min   -> top-level under /vN/contract/web/ (the node's
-//                                own host): 'dashboard'; framed, or any other
+//   - `_freload` past 2 min   -> top-level under /vN/contract/web/ (as on the
+//                                node's own host): 'dashboard'; framed, or any other
 //                                path (a custom domain, where `/` is the app
 //                                itself): 'giveup' (stop the loop, show a
 //                                "reload the tab" message)
@@ -68,7 +68,7 @@ check(
   connectingRecoveryDecision('', true, NOW, APP_PATH).action === 'stamp',
 );
 check(
-  'top-level v2 app, no _freload -> stamp (every ApiVersion prefix is an app path)',
+  'top-level v2 app, no _freload -> stamp',
   connectingRecoveryDecision('', true, NOW, '/v2/contract/web/shared-key/')
     .action === 'stamp',
 );
@@ -102,16 +102,19 @@ for (const path of [
     );
   }
 }
-for (const elapsed of [0, WINDOW_MS - 1, WINDOW_MS, WINDOW_MS + 1]) {
-  check(
-    `top-level app recovery at ${elapsed}ms -> bounded retry`,
-    connectingRecoveryDecision(
-      `?_freload=${NOW - elapsed}-0`,
-      true,
-      NOW,
-      APP_PATH,
-    ).action === (elapsed < WINDOW_MS ? 'retry' : 'dashboard'),
-  );
+for (const path of [APP_PATH, '/v2/contract/web/shared-key/']) {
+  for (const elapsed of [0, WINDOW_MS - 1, WINDOW_MS, WINDOW_MS + 1]) {
+    const want = elapsed < WINDOW_MS ? 'retry' : 'dashboard';
+    check(
+      `top-level app ${path} at ${elapsed}ms -> ${want}`,
+      connectingRecoveryDecision(
+        `?_freload=${NOW - elapsed}-0`,
+        true,
+        NOW,
+        path,
+      ).action === want,
+    );
+  }
 }
 
 // Execute the whole script too: the URL must reach the decision function and
