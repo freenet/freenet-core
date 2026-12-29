@@ -103,8 +103,8 @@ for (const path of [
   }
 }
 for (const path of [APP_PATH, '/v2/contract/web/shared-key/']) {
-  for (const elapsed of [0, WINDOW_MS - 1, WINDOW_MS, WINDOW_MS + 1]) {
-    const want = elapsed < WINDOW_MS ? 'retry' : 'dashboard';
+  for (const elapsed of [0, WINDOW_MS - 1, WINDOW_MS, WINDOW_MS + 1, -60000]) {
+    const want = elapsed >= 0 && elapsed < WINDOW_MS ? 'retry' : 'dashboard';
     check(
       `top-level app ${path} at ${elapsed}ms -> ${want}`,
       connectingRecoveryDecision(
@@ -179,6 +179,65 @@ for (const [query, want] of [
   check(
     `stamping ${query} keeps the other params byte for byte (${replaced})`,
     replaced === `${location.origin}${APP_PATH}${want}`,
+  );
+}
+// Giving up runs the whole script too. At top level the spent stamp leaves the
+// address bar, so the reload the page asks for starts a new window; the other
+// params stay byte for byte. A framed page keeps its URL. Neither navigates, and
+// the message shows even if the URL cannot be changed.
+{
+  const giveUp = (query, { framed = false, refuse = false } = {}) => {
+    const location = new URL(`https://app.example/room/42${query}#msg`);
+    const out = { replaced: null, navigated: false, title: {}, msg: {} };
+    location.replace = location.reload = () => {
+      out.navigated = true;
+    };
+    const window = { location };
+    window.self = window;
+    window.top = framed ? {} : window;
+    runInNewContext(src.match(/<script>([\s\S]*?)<\/script>/)[1], {
+      window,
+      location,
+      history: {
+        replaceState: (_state, _title, url) => {
+          if (refuse) throw new Error('SecurityError');
+          out.replaced = url;
+        },
+      },
+      document: { getElementById: (id) => out[id] },
+      URL,
+      URLSearchParams,
+      Date: { now: () => NOW },
+      setTimeout: (fn) => fn(),
+    });
+    out.stopped =
+      !out.navigated &&
+      out.title.textContent === 'Still connecting…' &&
+      /reload this tab/.test(out.msg.textContent);
+    return out;
+  };
+  for (const [query, want] of [
+    ['?_freload=1-0', ''],
+    ['?sig=a~b&q=x%20y&flag&_freload=1-0', '?sig=a~b&q=x%20y&flag'],
+    ['?_fre%6Coad=1-0&a=1&_freload=2-0', '?a=1'],
+    ['??a=1&_freload=1-0', '??a=1'],
+    ['??_freload=x&_freload=1-0', '??_freload=x'],
+  ]) {
+    const out = giveUp(query);
+    check(
+      `giving up on ${query} drops only the stamp and stops (${out.replaced})`,
+      out.stopped &&
+        out.replaced === `https://app.example/room/42${want}#msg`,
+    );
+  }
+  const framed = giveUp('?_freload=1-0', { framed: true });
+  check(
+    'a framed page gives up without touching its URL',
+    framed.stopped && framed.replaced === null,
+  );
+  check(
+    'giving up still shows the message if replaceState throws',
+    giveUp('?_freload=1-0', { refuse: true }).stopped,
   );
 }
 // dropFreloadPairs is copied into shell_bridge.js (the two assets are served

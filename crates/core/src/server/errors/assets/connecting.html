@@ -172,14 +172,16 @@
             window.location.reload();
           }
         } else {
-          // giveup: framed or on a custom domain, recovery window elapsed. Stop
-          // the loop and tell the user to reload the tab. At top level, drop the
-          // spent stamp first, so that a reload (or a link copied from here) gets
-          // a new recovery window. A framed page gets a fresh URL from the shell.
+          // giveup: framed or at a custom domain's clean URL, recovery window
+          // elapsed. Stop the loop and tell the user to reload the tab. At top
+          // level, drop the spent stamp first, so that a reload (or a link copied
+          // from here) gets a new recovery window. A framed page gets a fresh URL
+          // from the shell.
           if (atTop) {
             try {
               var clean = new URL(location.href);
-              clean.search = dropFreloadPairs(clean.search);
+              var rest = dropFreloadPairs(clean.search);
+              clean.search = rest ? '?' + rest : '';
               history.replaceState(null, '', clean.toString());
             } catch (e) {}
           }

@@ -166,7 +166,8 @@ function check(name, cond) {
 // 7. freloadStripDecision: once the shell is served (the app link answered),
 //    `_freload` is dropped from the address bar so a link copied from it later
 //    is a FRESH link (a stale stamp sends a top-level open on a joining node
-//    straight to the dashboard: connecting.html's expired-window branch). It
+//    straight to the dashboard, or on a custom domain to a "reload this tab"
+//    message: connecting.html's expired-window branch). It
 //    may only be dropped when doing so cannot change the cap above: a count of
 //    0 (the connecting page's own stamp) at once, a live window only once it
 //    has expired. Property: from the moment the decision says strip, for every
