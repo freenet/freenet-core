@@ -773,10 +773,17 @@ using System.IO;
 class FakeFreenet {
     static int Main(string[] args) {
         string call = string.Join(" ", args);
+        string telemetry = Environment.GetEnvironmentVariable("FREENET_TELEMETRY_ENABLED");
+        if (call == "service start" && !string.IsNullOrEmpty(telemetry)) call += " with telemetry variable";
         File.AppendAllText(Environment.GetEnvironmentVariable("FAKE_FREENET_LOG"), "$Version " + call + "\n");
         if (call == "--version") Console.WriteLine("Freenet version: $Version (abc1234)");
         if (call == "service stop") return int.Parse(Environment.GetEnvironmentVariable("FAKE_FREENET_STOP_EXIT"));
-        if (call == "service start") return int.Parse(Environment.GetEnvironmentVariable("FAKE_FREENET_START_EXIT"));
+        if (call.StartsWith("service start")) return int.Parse(Environment.GetEnvironmentVariable("FAKE_FREENET_START_EXIT"));
+        if (call.StartsWith("set-telemetry-preference")) {
+            int code = int.Parse(Environment.GetEnvironmentVariable("FAKE_FREENET_TELEMETRY_EXIT"));
+            if (code == 2) Console.Error.WriteLine("error: unrecognized subcommand");
+            return code;
+        }
         return 0;
     }
 }
@@ -825,6 +832,7 @@ class FakeFreenet {
         param(
             [int]$StopExit = 0,
             [int]$StartExit = 0,
+            [int]$TelemetryExit = 0,
             [string]$FailDownload,
             [string]$RejectBinary,
             [switch]$LockInstalled,
@@ -852,6 +860,7 @@ class FakeFreenet {
             FAKE_FREENET_LOG          = $log
             FAKE_FREENET_STOP_EXIT    = "$StopExit"
             FAKE_FREENET_START_EXIT   = "$StartExit"
+            FAKE_FREENET_TELEMETRY_EXIT = "$TelemetryExit"
         }
         $saved = @{}
         foreach ($name in $vars.Keys) {
@@ -926,6 +935,22 @@ class FakeFreenet {
     Assert-Eq "first install: stops and starts nothing" "$prepared; 0.2.200 --version" $r.Calls
     Assert-Eq "first install: only the new files left" "fdev.exe freenet.exe" $r.Files
 
+    # Releases up to 0.2.177, which FREENET_VERSION can ask for.
+    $r = Invoke-TestUpgrade -TelemetryExit 2
+    Assert-Eq "release without the telemetry command: is installed" "new" $r.Installed
+    Assert-Eq "release without the telemetry command: succeeds" "" $r.Error
+    Assert-Eq "release without the telemetry command: restarts the node" "$replaced; 0.2.200 service start" $r.Calls
+    $env:FAKE_FREENET_LOG = Join-Path $flowRoot "telemetry.log"
+    try {
+        $ErrorActionPreference = "Stop"
+        foreach ($case in @(0, $false, "answered before"), @(1, $true, "never asked"), @(2, $false, "release without the command")) {
+            $env:FAKE_FREENET_TELEMETRY_EXIT = "$($case[0])"
+            Assert-Eq "ask about telemetry, $($case[2])" $case[1] (Test-TelemetryUnanswered -FilePath $fakeOld)
+        }
+    } finally {
+        Remove-Item Env:FAKE_FREENET_LOG, Env:FAKE_FREENET_TELEMETRY_EXIT
+    }
+
     # The new file can be held or removed by a virus scanner after the old one
     # was moved aside.
     $swapDir = Join-Path $flowRoot "swap"
@@ -941,6 +966,16 @@ class FakeFreenet {
     Assert-Eq "new file cannot be moved into place: fails" $true $swapFailed
     Assert-Eq "new file cannot be moved into place: old file is back" "old" ([System.IO.File]::ReadAllText($swapDest))
     Assert-Eq "new file cannot be moved into place: no other files left" 1 @(Get-ChildItem $swapDir).Count
+
+    # A file that an earlier run in the same window could not delete.
+    $leftover = Join-Path $swapDir "freenet.old.$PID.0"
+    [System.IO.File]::WriteAllText($leftover, "leftover")
+    [System.IO.File]::WriteAllText("$swapDest.new", "new")
+    Install-StagedBinary -StagedPath "$swapDest.new" -DestPath $swapDest
+    Assert-Eq "backup left by an earlier run: new file installed" "new" ([System.IO.File]::ReadAllText($swapDest))
+    Remove-Item $swapDest
+    try { Install-StagedBinary -StagedPath "$swapDest.new" -DestPath $swapDest } catch { }
+    Assert-Eq "backup left by an earlier run: never installed" $false (Test-Path $swapDest)
 
     # The restart after a failure relies on a finally block being able to run
     # programs after the real Write-Err, which the tests above replace.

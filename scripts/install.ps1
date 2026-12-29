@@ -387,6 +387,24 @@ function Start-Freenet {
     return $false
 }
 
+# These go through Invoke-NativeCommand because a release that has no such command
+# (up to 0.2.177, see FREENET_VERSION) complains on stderr, which must not end the
+# install.
+function Save-TelemetryPreference {
+    param(
+        [Parameter(Mandatory=$true)][string]$FilePath,
+        [Parameter(Mandatory=$true)][string]$Enabled
+    )
+    return ((Invoke-NativeCommand -FilePath $FilePath -Arguments @('set-telemetry-preference', "--enabled=$Enabled")).ExitCode -eq 0)
+}
+
+# Exit code 1 means the user was never asked. Anything else is an answer on file,
+# or a release that could not save one.
+function Test-TelemetryUnanswered {
+    param([Parameter(Mandatory=$true)][string]$FilePath)
+    return ((Invoke-NativeCommand -FilePath $FilePath -Arguments @('set-telemetry-preference', '--check-prompted')).ExitCode -eq 1)
+}
+
 # Put $StagedPath in place of $DestPath (same directory, absolute paths). The old
 # file is moved aside, as `freenet update` does, and moved back if the new one
 # cannot take its place. Retries because Windows can hold the lock on an exe
@@ -397,8 +415,14 @@ function Install-StagedBinary {
         [Parameter(Mandatory=$true)][string]$DestPath
     )
 
-    # The name `freenet update` gives such files: it deletes any left behind.
-    $oldPath = [System.IO.Path]::ChangeExtension($DestPath, "old.$PID")
+    # A name `freenet update` also uses: it deletes any such files left behind.
+    # It must be a free one: under `irm ... | iex` $PID is the user's shell, so an
+    # earlier run in the same window may have left a file it could not delete.
+    $n = 0
+    do {
+        $oldPath = [System.IO.Path]::ChangeExtension($DestPath, "old.$PID.$n")
+        $n++
+    } while (Test-Path -LiteralPath $oldPath)
     for ($try = 1; ; $try++) {
         try {
             if (Test-Path -LiteralPath $DestPath) {
@@ -419,7 +443,7 @@ function Install-StagedBinary {
     }
     Remove-Item -LiteralPath $oldPath -Force -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $oldPath) {
-        Write-Warn "The previous version may still be running. To switch to the new one, run: freenet service restart"
+        Write-Warn "Could not delete the previous version, $oldPath. If it is still running, switch to the new one with: freenet service restart"
     }
 }
 
@@ -608,23 +632,20 @@ try {
     # that never comes, and because the node reads the answer when it starts.
     if ($env:FREENET_TELEMETRY_ENABLED) {
         if ($env:FREENET_TELEMETRY_ENABLED -match "^(true|1|yes)$") {
-            & $freenetExe.FullName set-telemetry-preference --enabled=true
-            if ($LASTEXITCODE -eq 0) {
+            if (Save-TelemetryPreference -FilePath $freenetExe.FullName -Enabled true) {
                 Write-Info "Telemetry enabled (FREENET_TELEMETRY_ENABLED=$($env:FREENET_TELEMETRY_ENABLED))."
             } else {
                 Write-Warn "Could not save telemetry preference; you can enable it in the node dashboard or config.toml."
             }
         } else {
-            & $freenetExe.FullName set-telemetry-preference --enabled=false
-            if ($LASTEXITCODE -eq 0) {
+            if (Save-TelemetryPreference -FilePath $freenetExe.FullName -Enabled false) {
                 Write-Info "Telemetry kept off (FREENET_TELEMETRY_ENABLED=$($env:FREENET_TELEMETRY_ENABLED))."
             } else {
                 Write-Warn "Could not save telemetry preference; telemetry remains off by default."
             }
         }
     } elseif ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
-        & $freenetExe.FullName set-telemetry-preference --check-prompted 2>$null
-        if ($LASTEXITCODE -ne 0) {
+        if (Test-TelemetryUnanswered -FilePath $freenetExe.FullName) {
             Write-Host ""
             Write-Host "Freenet can send node telemetry to the public dashboard at https://telemetry.freenet.org to help improve the network."
             Write-Host "This includes your node's public IP address and port, public key, peer connections, contract keys, OS/architecture, version, and operation timings. Contract content is never sent."
@@ -637,15 +658,13 @@ try {
             }
             if ($null -ne $shareTelemetry) {
                 if ($shareTelemetry -match "^[Yy](es)?$") {
-                    & $freenetExe.FullName set-telemetry-preference --enabled=true
-                    if ($LASTEXITCODE -eq 0) {
+                    if (Save-TelemetryPreference -FilePath $freenetExe.FullName -Enabled true) {
                         Write-Info "Telemetry enabled. You can change this anytime in the node dashboard or config.toml."
                     } else {
                         Write-Warn "Could not save telemetry preference; you can enable it in the node dashboard or config.toml."
                     }
                 } else {
-                    & $freenetExe.FullName set-telemetry-preference --enabled=false
-                    if ($LASTEXITCODE -eq 0) {
+                    if (Save-TelemetryPreference -FilePath $freenetExe.FullName -Enabled false) {
                         Write-Info "Telemetry kept off. You can turn it on anytime in the node dashboard or config.toml."
                     } else {
                         Write-Warn "Could not save telemetry preference; telemetry remains off by default."
@@ -674,7 +693,7 @@ try {
     try {
         Install-StagedBinary -StagedPath $stagedFreenet -DestPath $installedFreenet
     } catch {
-        Write-Err "Could not replace $installedFreenet, so the installed version is unchanged. If Freenet is still running, end every freenet.exe in Task Manager and run this installer again. $_"
+        Write-Err "Could not replace $installedFreenet, so the new version was not installed. If Freenet is still running, end every freenet.exe in Task Manager and run this installer again. $_"
     }
 
     # -- Verify installation ------------------------------------------
