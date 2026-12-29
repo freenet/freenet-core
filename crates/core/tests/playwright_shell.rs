@@ -314,6 +314,30 @@ enum SpecSet {
     Ipv6Loopback,
 }
 
+impl SpecSet {
+    /// How many spec files run at once, each in its own browser against the
+    /// pass's one node. Only the long pass runs in parallel: it took about 11
+    /// minutes one file at a time. Three workers leave the 8-core CI runner room
+    /// for the node. A spec in it must not change what the node shows to other
+    /// browsers.
+    ///
+    /// Two passes must stay at 1. `BusyPage`: its node admits a single active
+    /// user, so one engine's visitor would lock out another's.
+    /// `IdentityHandoff`: the shell gives a source 1 s to reply
+    /// (`REPLY_GRACE_MS`) and then goes on without its key, so a browser slowed
+    /// by the others can end up with a different key than the test expects.
+    fn workers(self) -> u8 {
+        match self {
+            SpecSet::NotHosted => 3,
+            SpecSet::Hosted
+            | SpecSet::IdentityHandoff
+            | SpecSet::CustomDomain
+            | SpecSet::BusyPage
+            | SpecSet::Ipv6Loopback => 1,
+        }
+    }
+}
+
 /// Run `npx playwright test` against the shell URL. Assumes deps + browsers are
 /// already installed (the CI workflow / local README handle that). Returns an
 /// error if the suite fails so the Rust test fails too.
@@ -337,6 +361,7 @@ fn run_playwright_with(
         .env("FREENET_SHELL_URL", shell_url)
         .envs(env.iter().map(|(k, v)| (*k, v.as_str())))
         .args(["playwright", "test"])
+        .arg(format!("--workers={}", specs.workers()))
         .args(match specs {
             SpecSet::NotHosted => [
                 "--grep-invert",
@@ -373,17 +398,15 @@ fn run_playwright_with(
 // — it was previously bounded only by fdev's 300s default, which is what made
 // this test hit nextest's cap when #5432 widened the node-side stall window),
 // the shell-readiness poll (up to 120s), and the Playwright suite (every spec
-// under tests/playwright/tests). Measured in CI (ubicloud-standard-8): 243s on
-// main before geolocation.spec.ts, 357s with it; a loaded workstation took
-// 581s, and the node went away under a 600s limit when a run took longer
-// (every later test then failed with "connection refused"). By 2026-12-23 CI
-// took 472s to 530s, and dashboard-connection.spec.ts adds about 100s; a
-// workstation that was also compiling went past 900s, so 1200s leaves room for
-// a slow runner and stays inside the job's 30 minutes. When the limit passes
-// the harness stops the node, not the Playwright child, which keeps running
-// against a dead node; the Playwright suite has no overall limit of its own
-// (each test has 60s, each expectation 20s, in playwright.config.ts), so the
-// job's timeout is what ends a run that never ends.
+// under tests/playwright/tests). One spec file at a time, the suite had grown to
+// 650s in CI (ubicloud-standard-8) by 2026-12-29, so it now runs three at a time
+// (`SpecSet::workers`). 1200s leaves room for a slow runner, or a workstation
+// that is also compiling, and stays inside the job's 30 minutes. When the limit
+// passes, the harness stops the node, not the Playwright child, which keeps
+// running against a dead node (every later test then fails with "connection
+// refused"); the Playwright suite has no overall limit of its own (each test has
+// 60s, each expectation 20s, in playwright.config.ts), so the job's timeout is
+// what ends a run that never ends.
 #[freenet_test(
     health_check_readiness = true,
     nodes = ["gateway"],
