@@ -1535,6 +1535,7 @@ done
 # shellcheck disable=SC2016
 unsup=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
     . "$INSTALL"
+    other_system_unit() { :; }
     warn_unsupervised "/opt/My Apps/freenet"
 ' 2>&1)
 case "$unsup" in
@@ -2666,6 +2667,7 @@ run_main_service() {
                 "--user start freenet")
                     echo start >> "$SVC_DIR/calls"; echo active > "$SVC_DIR/state" ;;
                 is-active*) return 3 ;;
+                "show -p FragmentPath freenet") echo "FragmentPath=" ;;
                 *) echo "unexpected: $*" >> "$SVC_DIR/calls"; return 1 ;;
             esac
         }
@@ -3017,11 +3019,31 @@ for who in 'sudo() { [ "$1" != -n ] || return 0; shift; "$@"; }' 'sudo() { retur
             # user can run and update this binary (under /root after `sudo sh`).
             *"NOT running under a service manager"*|*"installed as a system service"*|*"Freenet service started."*|*"/freenet service install"*|*"/freenet' service install"*)
                 fail "main: says so, and how to replace it (is-active: $sys_rc, $who)" "got: $svc_out" ;;
-            *"did not set up:"*"$OTHER_UNIT"*"sudo systemctl $verb freenet"*"remove that one"*"re-run the installer without sudo"*)
+            *"did not set up:"*"$OTHER_UNIT"*"sudo systemctl $verb freenet"*"To run the version from this installer as the service instead"*"remove that one"*"re-run the installer without sudo"*)
                 pass "main: says so, and how to replace it (is-active: $sys_rc, $who)" ;;
             *) fail "main: says so, and how to replace it (is-active: $sys_rc, $who)" "got: $svc_out" ;;
         esac
     done
+done
+# The same unit, stopped, when no service is set up: no command that would
+# override it or add a user service beside it. Also when refreshing an existing
+# user service fails.
+for how in FREENET_NO_SERVICE=1 "answer n" "user service install fails"; do
+    no_service=0 answer=n user_unit="" want_calls=""
+    case "$how" in
+        FREENET_NO_SERVICE=1) no_service=1 ;;
+        "user service"*) answer=y user_unit='has_user_unit() { return 0; }' want_calls=bin-install ;;
+    esac
+    run_main_service "FAKE_BIN_FAIL=install; $REAL_SETUP; OTHER_UNIT='$OTHER_UNIT'; SYS_RC=3; $PACKAGED
+        $user_unit" inactive "$no_service" "$answer"
+    check_eq "main ($how): a stopped packaged system service is left alone" "$want_calls rc=0" "$svc_calls rc=$svc_rc"
+    case "$svc_out" in
+        *"/freenet service install"*|*"/freenet' service install"*)
+            fail "main ($how): advises no command that overrides a packaged service" "got: $svc_out" ;;
+        *"NOT running under a service manager"*"did not set up:"*"$OTHER_UNIT"*"this run set up no other service"*"sudo systemctl start freenet"*"To run the version from this installer as the service instead"*)
+            pass "main ($how): advises no command that overrides a packaged service" ;;
+        *) fail "main ($how): advises no command that overrides a packaged service" "got: $svc_out" ;;
+    esac
 done
 # shellcheck disable=SC2016
 run_main_service "FAKE_BIN_FAIL=none; $REAL_SETUP"'
