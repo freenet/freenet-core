@@ -7,8 +7,42 @@
 ```
 1. Run: cargo fmt
 2. Run: cargo clippy -- -D warnings
-3. Run: cargo test
+3. Run the tests for what you changed, not the whole suite:
+     cargo test -p <crate> <target> <module or test name>
+   <target> is where the tests are: --lib, --bin <name>, --test <file> (for
+   tests/<file>.rs) or --doc (runnable doc examples, which CI never runs).
+   For example: cargo test -p freenet --lib <module or test name>
+   Check that the tests you meant to run are in the output. A filter that
+   matches nothing passes, and tests behind #[cfg(feature = "...")] are left
+   out silently unless you pass --features (see testing.md).
 ```
+
+### ONCE per branch, when the code is ready for review
+
+```
+1. Run: cargo clippy --all-targets -- -D warnings
+   (also compiles tests/*.rs; CI covers the feature-gated ones)
+
+2. For each target whose code or tests you changed, run the test
+   command above without the test name, using plain `cargo test`, not nextest.
+   For example, after a change to library code: cargo test -p freenet --lib
+   Leave to CI: tests/*.rs files gated on a feature, freenet-ping-app, and
+   update_honours_opt_out (its real nodes must run one at a time).
+
+Committing again after a review fix or a rebase?
+  → Run targeted tests only. Repeat step 2 only if the new edits touch
+    process-global state (a static, an env var, a global registry) or test
+    harness code that other tests share.
+
+Does a test fail in the full run but pass alone?
+  → Find out why. It may be interference between tests, which this run exists
+    to find, or a time limit missed on a busy machine.
+```
+
+CI runs the full unit, integration and simulation suites on every PR, so leave
+those to it. The one local run is for what CI cannot see: plain `cargo test`
+runs the tests in one process, while CI's nextest gives each its own (see
+[testing.md](testing.md#cross-test-interference-is-invisible-to-ci--only-plain-cargo-test-can-see-it)).
 
 ### WHEN creating a commit message
 

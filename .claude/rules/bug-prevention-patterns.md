@@ -215,10 +215,10 @@ own.
 
 A guard whose two inputs rot from one cause. Every CI job runs `cargo
 nextest`, which runs each test in its own process, so **no CI job can observe
-a bug in which one test interferes with another through process-global
-state** — there is no shared process for it to happen in. Meanwhile
-`AGENTS.md` tells contributors to run plain `cargo test`, the only runner that
-can expose it. `ci.yml`'s "process isolation handles it (#3051)" describes the
+a bug in which one test interferes with another through process-global state**
+— there is no shared process for it to happen in. Only plain `cargo test` can
+expose it, which is why `git-workflow.md` asks for one full run of it per
+branch. `ci.yml`'s "process isolation handles it (#3051)" describes the
 symptom being absent, not the class being checked, and is exactly the sentence
 that stops a reader investigating. `[profile.ci] retries = 2` is the *smaller*
 half of the gap: it can only launder a failure CI was otherwise able to see.

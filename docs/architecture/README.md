@@ -219,7 +219,7 @@ cargo build
 
 # Test (some tests run the fdev binary)
 cargo build -p fdev && cargo test -p freenet
-cargo test -p freenet --test simulation_integration
+cargo test -p freenet --features "simulation_tests,testing" --test simulation_integration
 
 # Lint
 cargo fmt

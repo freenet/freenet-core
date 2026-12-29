@@ -4,7 +4,7 @@
 //! This intentionally runs outside CI (ignored) so it can be executed manually when debugging
 //! contract propagation races:
 //! ```text
-//! cargo test -p freenet --test river_smoke -- --ignored
+//! cargo test -p freenet --features test-network --test river_smoke -- --ignored
 //! ```
 
 mod common;
