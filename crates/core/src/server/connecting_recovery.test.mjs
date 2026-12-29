@@ -3,11 +3,13 @@
 // be TIME-BOUNDED (no 3s-forever loop). `connectingRecoveryDecision` returns the
 // action for a given (`location.search`, `atTop`, `now`, `location.pathname`):
 //
-//   - no `_freload`           -> top-level non-app: 'dashboard'; app or framed:
-//                                'stamp' (start a bounded window, then retry)
-//   - `_freload` within 2 min -> 'retry' (reload the contract URL in place)
-//   - `_freload` past 2 min   -> top-level: 'dashboard'; framed: 'giveup' (stop
-//                                the loop, show a "reload the tab" message)
+//   - no `_freload`           -> 'stamp' (start a bounded window, then retry)
+//   - `_freload` within 2 min -> 'retry' (reload the same URL in place)
+//   - `_freload` past 2 min   -> top-level under /vN/contract/web/ (the node's
+//                                own host): 'dashboard'; framed, or any other
+//                                path (a custom domain, where `/` is the app
+//                                itself): 'giveup' (stop the loop, show a
+//                                "reload the tab" message)
 //
 // Extract-verbatim-between-markers technique, same as the shell_bridge tests.
 // Run via `npm test` in crates/core/src/server (wired into the lint-assets CI
@@ -60,12 +62,6 @@ function check(name, cond) {
 const NOW = 5_000_000;
 const WINDOW_MS = 120000; // must match RECOVERY_MAX_MS in connecting.html
 
-// No recovery marker: ordinary connecting page.
-check(
-  'top-level root, no _freload -> dashboard',
-  connectingRecoveryDecision('', true, NOW, '/').action === 'dashboard',
-);
-
 const APP_PATH = '/v1/contract/web/shared-key/';
 check(
   'top-level app, no _freload -> stamp (preserve shared app link)',
@@ -76,17 +72,35 @@ check(
   connectingRecoveryDecision('', true, NOW, '/v2/contract/web/shared-key/')
     .action === 'stamp',
 );
+// A top-level page without the contract prefix is on a custom domain, where the
+// address bar shows clean URLs and `/` is this same app, not the dashboard.
+// Going to `/` there lost the link and, with no stamp on `/`, reloaded every 3s
+// without end. So: stamp, retry inside the window, then stop.
 for (const path of [
-  '/status',
+  '/',
+  '/room/42',
   '/v1/contract/web',
   '/v1/contract/website/key/',
   '/v2/contract/website/key/',
   '/vx/contract/web/key/',
+  '/about/v1/contract/web/key/',
 ]) {
   check(
-    `top-level non-app ${path}, no _freload -> dashboard`,
-    connectingRecoveryDecision('', true, NOW, path).action === 'dashboard',
+    `top-level custom-domain ${path}, no _freload -> stamp`,
+    connectingRecoveryDecision('', true, NOW, path).action === 'stamp',
   );
+  for (const elapsed of [0, WINDOW_MS - 1, WINDOW_MS, WINDOW_MS + 1, -60000]) {
+    const want = elapsed >= 0 && elapsed < WINDOW_MS ? 'retry' : 'giveup';
+    check(
+      `top-level custom-domain ${path} at ${elapsed}ms -> ${want}`,
+      connectingRecoveryDecision(
+        `?_freload=${NOW - elapsed}-0`,
+        true,
+        NOW,
+        path,
+      ).action === want,
+    );
+  }
 }
 for (const elapsed of [0, WINDOW_MS - 1, WINDOW_MS, WINDOW_MS + 1]) {
   check(
@@ -101,11 +115,12 @@ for (const elapsed of [0, WINDOW_MS - 1, WINDOW_MS, WINDOW_MS + 1]) {
 }
 
 // Execute the whole script too: the URL must reach the decision function and
-// the stamp action must preserve the app path, other parameters and fragment.
-{
-  const location = new URL(
-    `http://localhost:7509${APP_PATH}?view=chat#message`,
-  );
+// the stamp action must preserve the path, other parameters and fragment.
+for (const [base, query, hash] of [
+  [`http://localhost:7509${APP_PATH}`, '?view=chat', '#message'],
+  ['https://app.example/room/42', '?invite=abc', '#msg'],
+]) {
+  const location = new URL(base + query + hash);
   let replaced;
   location.replace = (url) => {
     replaced = url;
@@ -125,9 +140,8 @@ for (const elapsed of [0, WINDOW_MS - 1, WINDOW_MS, WINDOW_MS + 1]) {
     setTimeout: (fn) => fn(),
   });
   check(
-    'top-level app reload stamps _freload and preserves the full shared URL',
-    replaced ===
-      `${location.origin}${APP_PATH}?view=chat&_freload=${NOW}-0#message`,
+    `top-level reload stamps _freload and preserves the full shared URL (${replaced})`,
+    replaced === `${base}${query}&_freload=${NOW}-0${hash}`,
   );
 }
 // The stamp must not re-encode the app's own params (review of #5750):
@@ -216,11 +230,7 @@ check(
 {
   const search = '?_freload=' + (NOW - WINDOW_MS - 1) + '-1';
   check(
-    'top-level recovery past window -> dashboard (bounded, no forever loop)',
-    connectingRecoveryDecision(search, true, NOW, '/').action === 'dashboard',
-  );
-  check(
-    'top-level app recovery past window -> dashboard too (bounded)',
+    'top-level app recovery past window -> dashboard (bounded, no forever loop)',
     connectingRecoveryDecision(search, true, NOW, APP_PATH).action ===
       'dashboard',
   );

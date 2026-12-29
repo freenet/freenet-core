@@ -225,11 +225,13 @@ fn set_retry_headers(response: &mut Response) {
     );
 }
 
-/// Returns a short HTML page that redirects to the dashboard while the peer connects.
+/// Returns a short HTML page that retries its own URL while the peer connects.
 ///
-/// The homepage at `/` already shows full connection diagnostics, so rather than
-/// duplicating that rendering here we redirect with a meta-refresh. The 503 status
-/// code (set by the caller) tells programmatic clients the node is not yet ready.
+/// The retries stop after two minutes. On the node's own host a top-level page then
+/// goes to the homepage at `/`, which shows full connection diagnostics. A framed
+/// page, or one on a custom domain (where `/` is the app itself), asks the user to
+/// reload the tab instead. The 503 status code (set by the caller) tells
+/// programmatic clients the node is not yet ready.
 fn connecting_page() -> String {
     include_str!("errors/assets/connecting.html").to_string()
 }
@@ -446,7 +448,8 @@ mod tests {
         );
         // MAJOR #3 (PR #4781 review): the retry-in-place must be BOUNDED, not a
         // 3s-forever loop. `_freload` carries a start timestamp; after the window
-        // the page stops looping (top-level -> `/`, framed -> a stop message).
+        // the page stops looping (top-level -> `/`, framed or on a custom domain
+        // -> a stop message).
         assert!(
             page.contains("RECOVERY_MAX_MS"),
             "the recovery retry must be time-bounded, not an unconditional forever loop"

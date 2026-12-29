@@ -7,16 +7,17 @@
       yet rejoined to the ring. It can be rendered EITHER as a top-level document
       (a user hitting a contract URL directly) OR inside a webapp's sandboxed
       shell iframe (the app re-requesting its own content during the rejoin
-      window). App URLs retry in place, including top-level shared links with no
-      recovery marker yet. Other unmarked top-level paths go to the dashboard
-      at `/`. A FRAMED instance must NOT — navigating an iframe to `/` yanks the
+      window). Every instance first retries its OWN url in place, for a bounded
+      time, including top-level shared links with no recovery marker yet. Only a
+      top-level page on the node's own host then goes to the dashboard at `/`.
+      A FRAMED instance must NOT — navigating an iframe to `/` yanks the
       running webapp to the node root (which denies framing on hardened
       deployments -> "Refused to display ... X-Frame-Options" -> broken tab).
-      So the redirect is done in JS,
-      conditioned on whether we are the top document; a framed instance reloads
-      its OWN url in place until the peer rejoins and the app loads normally. The
-      <noscript> meta is the no-JS fallback (top-level dashboard redirect only;
-      an app link cannot run without JS anyway).
+      Nor must a page on a custom domain (custom_domains.rs), where `/` is the
+      app itself: going there loses the link and only serves this page again.
+      So the redirect is done in JS, conditioned on whether we are the top
+      document and on the path. The <noscript> meta is the no-JS fallback (a
+      plain redirect to `/`; an app link cannot run without JS anyway).
     -->
     <noscript><meta http-equiv="refresh" content="3;url=/" /></noscript>
     <title>Connecting to Freenet</title>
@@ -74,19 +75,21 @@
     <script>
       // See the head comment. The redirect must be bounded and framing-aware:
       //
-      //  - An unmarked top-level app URL starts the same bounded recovery as a
-      //    framed page, preserving shared links while the peer joins the ring.
-      //  - Other top-level pages without `_freload` -> dashboard `/`.
+      //  - A page without `_freload`, top-level or framed, stamps a start time
+      //    and reloads once, so its retries are bounded and a shared link is
+      //    kept while the peer joins the ring.
       //  - A page carrying the shell's `_freload` recovery marker (set by
       //    shell_bridge.js's reload) is a recovery reload that momentarily landed
       //    here while the peer rejoins the ring. Navigating it to `/` would
       //    abandon the running app for the node dashboard, so instead retry the
-      //    contract URL in place — but ONLY within a bounded window. `_freload`
+      //    same URL in place — but ONLY within a bounded window. `_freload`
       //    carries "<startMs>-<count>", so we can tell how long recovery has been
       //    running and STOP once it exceeds RECOVERY_MAX_MS instead of reloading
-      //    every 3s forever: at top-level fall back to `/`, and framed stop and
-      //    tell the user to reload the tab. A framed page with no marker stamps a
-      //    start time and reloads once, so its retries become bounded too.
+      //    every 3s forever: a top-level /vN/contract/web/ URL falls back to `/`;
+      //    a framed page, or any other path, stops and tells the user to reload
+      //    the tab. The node serves this page only for contract-web URLs, so a
+      //    path without that prefix is a custom domain's clean URL, where `/` is
+      //    this same app and not the dashboard.
       //
       // connecting-recovery-decision:BEGIN — pure, extracted & unit-tested by
       // crates/core/src/server/connecting_recovery.test.mjs. Keep it pure (only
@@ -104,19 +107,18 @@
           var ts = parseInt(dash >= 0 ? val.slice(0, dash) : val, 10);
           if (isFinite(ts)) recoveryStart = ts;
         }
-        if (recoveryStart === null) {
-          // Stamp app links and framed pages so retries are wall-clock bounded.
-          var isApp = /^\/v\d+\/contract\/web\//.test(pathname || ''); // every ApiVersion prefix (server.rs)
-          return atTop && !isApp
-            ? { action: 'dashboard' }
-            : { action: 'stamp' };
-        }
+        // Stamp an unmarked page so its retries are wall-clock bounded.
+        if (recoveryStart === null) return { action: 'stamp' };
         var elapsed = now - recoveryStart;
         if (elapsed >= 0 && elapsed < RECOVERY_MAX_MS) {
           return { action: 'retry' };
         }
         // Recovery window elapsed (or a bad/future timestamp): stop looping.
-        return atTop ? { action: 'dashboard' } : { action: 'giveup' };
+        // `/` is the dashboard only if the address bar shows the contract path.
+        var hasContractPath = /^\/v\d+\/contract\/web\//.test(pathname || ''); // every ApiVersion prefix (server.rs)
+        return atTop && hasContractPath
+          ? { action: 'dashboard' }
+          : { action: 'giveup' };
       }
       // The query string `search` (as URL.search gives it) without any
       // `_freload` pair, every other pair kept byte for byte. Re-serialising
@@ -167,8 +169,8 @@
             window.location.reload();
           }
         } else {
-          // giveup: framed, recovery window elapsed. Stop the loop and tell the
-          // user to reload the tab (the shell can't recover the frame in place).
+          // giveup: framed or on a custom domain, recovery window elapsed. Stop
+          // the loop and tell the user to reload the tab.
           var title = document.getElementById('title');
           var msg = document.getElementById('msg');
           if (title) title.textContent = 'Still connecting…';

@@ -66,14 +66,51 @@ test("expired top-level app recovery falls back to the dashboard", async ({
   await expect(page.locator("h1")).toHaveText("Dashboard");
 });
 
-test("unmarked top-level non-app path still goes to the dashboard", async ({
-  page,
-}) => {
-  await page.clock.install({ time: now - 60_000 });
-  await page.clock.pauseAt(now);
-  await page.goto(`${origin}/some/other/path`);
-  await page.clock.runFor(3_000);
-  await expect(page).toHaveURL(`${origin}/`);
+// On a custom domain the address bar shows clean URLs and every path, `/`
+// included, is the app: while the node rejoins, all of them serve this page.
+test.describe("custom domain", () => {
+  let documents: string[];
+
+  test.beforeEach(async ({ page }) => {
+    documents = [];
+    await page.route(`${origin}/**`, async (route) => {
+      if (route.request().resourceType() !== "document") return route.abort();
+      documents.push(route.request().url());
+      await route.fulfill({
+        status: 503,
+        contentType: "text/html",
+        body: html,
+      });
+    });
+    await page.clock.install({ time: now - 60_000 });
+    await page.clock.pauseAt(now);
+  });
+
+  test("a deep link is kept while the node rejoins", async ({ page }) => {
+    await page.goto(`${origin}/room/42?invite=abc#msg`);
+    await page.clock.runFor(3_000);
+    await expect(page).toHaveURL(
+      `${origin}/room/42?invite=abc&_freload=${now + 3_000}-0#msg`,
+    );
+  });
+
+  test("the root starts a bounded recovery too", async ({ page }) => {
+    await page.goto(`${origin}/`);
+    await page.clock.runFor(3_000);
+    await expect(page).toHaveURL(`${origin}/?_freload=${now + 3_000}-0`);
+  });
+
+  test("retries stop, on the same link, when the window ends", async ({
+    page,
+  }) => {
+    const expired = `${origin}/room/42?_freload=${now - 120_001}-0#msg`;
+    await page.goto(expired);
+    await page.clock.runFor(3_000);
+    await expect(page.locator("#title")).toHaveText("Still connecting…");
+    await page.clock.runFor(30_000);
+    await expect(page).toHaveURL(expired);
+    expect(documents).toEqual([expired.split("#")[0]]);
+  });
 });
 
 test.describe("without JavaScript", () => {

@@ -141,7 +141,9 @@ from the iframe's `data-src` instead. Use the helpers between the
 (per-contract storage keys), `addressBarPath` (what `pushState` writes; it
 never produces a `//` or `/\` path) and `crossContractTarget` (a hop to
 another contract goes to the public origin, because a custom domain serves
-only its own contract). They are unit-tested by
+only its own contract). `/` is the app there, not the dashboard, so a node page
+must not use it as a way out (`errors/assets/connecting.html` looped on it).
+The helpers are unit-tested by
 `shell_bridge_clean_urls.test.mjs` and exercised in all three engines by
 `tests/playwright/tests/custom-domain.spec.ts`. Outside clean-URL mode every
 helper returns what the shell produced before.
