@@ -956,8 +956,14 @@ resolve_service_action() {
 # Loud warning printed whenever a node is left unsupervised. $2 = "warn-only"
 # skips the `service install` commands, for callers where they cannot work.
 # No command line carries a trailing `# ...` comment (see print_closing_hints).
+# If this run stopped a user service, the node need not end up unsupervised:
+# start that service again instead of warning.
 warn_unsupervised() {
     bin=$1
+    if [ "${user_service_stopped:-0}" = "1" ]; then
+        keep_existing_user_service
+        return 0
+    fi
     echo ""
     warn "Freenet is installed but NOT running under a service manager."
     warn "An unsupervised node detects new releases, exits to update, and does"
@@ -1693,47 +1699,45 @@ apply_linux_service_start() {
     fi
 }
 
-# Start the user service that main() stopped to replace the binary. Starting an
-# active service does nothing, so a caller need not check first. Prints only on
-# failure; returns non-zero then.
+# Start the user service that main() stopped to replace the binary. Prints only
+# on failure; returns non-zero then.
 start_stopped_user_service() {
-    # Cleared first so that the exit trap does not repeat a failed start.
+    start_rc=0
+    systemctl --user start freenet || start_rc=$?
+    # Cleared only now, so that a signal which interrupts the start leaves the
+    # exit trap to do it, but a start that failed is not repeated.
     user_service_stopped=0
-    if systemctl --user start freenet; then
-        return 0
+    if [ "$start_rc" -ne 0 ]; then
+        warn "The installer stopped your Freenet user service and could not start it again."
+        warn "Start it with: systemctl --user start freenet"
     fi
-    warn "The installer stopped your Freenet user service and could not start it again."
-    warn "Start it with: systemctl --user start freenet"
-    return 1
+    return "$start_rc"
 }
 
-# Finish an install for which no service was set up (FREENET_NO_SERVICE=1, or
-# the user said no): put back the user service this run stopped, if any, or else
-# warn that the node is unsupervised.
-#   $1 = installed binary
-finish_without_service_setup() {
-    if [ "$user_service_stopped" != "1" ]; then
-        warn_unsupervised "$1"
-        return 0
-    fi
+# Put back the user service this run stopped, when no other service took over.
+keep_existing_user_service() {
+    echo ""
     info "Keeping your existing Freenet user service and starting it again..."
     if start_stopped_user_service; then
         print_service_running "user" "restart"
     fi
 }
 
-# EXIT trap of main(). If the script ends (failed step, signal) after stopping
-# the user service and before starting it again, start it here. The shell keeps
-# the original exit status.
+# Cleanup for every way out of main(), run by its EXIT and signal traps. If the
+# script ends after stopping the user service and before starting it again, start
+# it here. The shell keeps the original exit status.
 main_exit_trap() {
-    # A failure here, such as printing to a closed terminal, must not skip the
-    # rest or replace the exit status.
+    # Closing a terminal sends HUP twice, and people press Ctrl-C twice. A
+    # second signal must not cut this short; systemctl inherits the setting.
+    trap '' HUP INT PIPE TERM
+    # Nor may a failure here skip the rest or replace the exit status.
     set +e
     rm -rf "$tmp_dir"
     if [ "$user_service_stopped" = "1" ] && start_stopped_user_service; then
         # Not print_service_running: the new binary may be what failed.
-        warn "The installer had stopped your Freenet user service and asked systemd to"
-        warn "start it again. Check it with: systemctl --user status freenet"
+        warn "This installer stops your Freenet user service while it replaces the"
+        warn "binary, and has now asked systemd to start it again. Check it with:"
+        warn "  systemctl --user status freenet"
     fi
 }
 
@@ -1775,10 +1779,13 @@ main() {
     # Set to 1 while a user service that this run stopped is still down.
     user_service_stopped=0
     trap main_exit_trap EXIT
-    # Some shells (dash) skip the EXIT trap when a signal kills them.
-    trap 'exit 129' HUP
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
+    # dash skips the EXIT trap when a signal kills it. Clean up here rather than
+    # only `exit`: a signal that lands as the EXIT trap begins would end that
+    # trap before it did anything.
+    trap 'main_exit_trap; exit 129' HUP
+    trap 'main_exit_trap; exit 130' INT
+    trap 'main_exit_trap; exit 141' PIPE
+    trap 'main_exit_trap; exit 143' TERM
 
     # Download and authenticate checksum manifest before trusting any binary
     info "Downloading checksums..."
@@ -1894,6 +1901,7 @@ main() {
             if has_cmd systemctl && systemctl --user is-active freenet >/dev/null 2>&1; then
                 # Set before the stop, so an interrupted stop is undone too.
                 user_service_stopped=1
+                user_service_was_active=1
                 systemctl --user stop freenet
             elif has_cmd launchctl; then
                 launchctl stop org.freenet.node 2>/dev/null || true
@@ -1996,7 +2004,7 @@ main() {
         loop_hint_shown=1
     elif [ "${FREENET_NO_SERVICE:-0}" = "1" ]; then
         info "FREENET_NO_SERVICE is set: not setting up a service."
-        finish_without_service_setup "$install_dir/freenet"
+        warn_unsupervised "$install_dir/freenet"
     else
         echo ""
         decline=0
@@ -2020,15 +2028,18 @@ main() {
 
         if [ "$decline" = "1" ]; then
             info "Skipping service installation at your request."
-            finish_without_service_setup "$install_dir/freenet"
+            warn_unsupervised "$install_dir/freenet"
         else
             setup_service "$install_dir/freenet" "$has_tty" "$system_service_was_active" "$user_service_was_active"
             # setup_service normally starts a service itself, or says how when
-            # that start fails. Otherwise it gave up: put the old one back.
+            # starting the user service fails. If it left a system service
+            # stopped or untouched, the node is still down: put the old user
+            # service back. Two units are safe, as a second node finds the port
+            # taken and exits.
             if [ "$freenet_running" = "1" ] || [ "$installed_service_mode" = "user" ]; then
                 user_service_stopped=0
             elif [ "$user_service_stopped" = "1" ]; then
-                finish_without_service_setup "$install_dir/freenet"
+                keep_existing_user_service
             fi
         fi
     fi
