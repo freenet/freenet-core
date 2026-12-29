@@ -765,9 +765,23 @@ sudo_noninteractive_ok() {
     has_cmd sudo && sudo -n true 2>/dev/null
 }
 
-# True if a system-wide systemd unit already exists.
+# True if a system-wide systemd unit already exists where `freenet service
+# install --system` writes it.
 has_system_unit() {
     [ -f /etc/systemd/system/freenet.service ]
+}
+
+# Echo the unit file of a freenet system service that systemd loads from
+# anywhere else (a distribution package's in /usr/lib/systemd/system, say).
+# Empty if there is none. Only meaningful when has_system_unit is false: a unit
+# in /etc/systemd/system overrides the others. A masked unit is no regular file.
+other_system_unit() {
+    has_cmd systemctl || return 0
+    other_unit=$(systemctl show -p FragmentPath freenet 2>/dev/null \
+        | sed -n 's/^FragmentPath=//p' | head -n1)
+    if [ -f "$other_unit" ]; then
+        printf '%s\n' "$other_unit"
+    fi
 }
 
 # True if a user systemd unit already exists for the invoking user.
@@ -907,7 +921,8 @@ restore_install_context() {
 # a re-run refreshes it instead of creating a duplicate of the other type.
 #   $1 = interactive ("1"/"0")
 #   $2 = install_dir (path to the install directory)
-# Echoes "system" or "user".
+# Echoes "system", "user", or "keep" (a system service this installer did not set
+# up exists: install nothing over or beside it).
 resolve_service_action() {
     interactive=$1
     install_dir=${2:-"$HOME/.local/bin"}
@@ -927,6 +942,10 @@ resolve_service_action() {
     fi
     if has_user_unit; then
         echo "user"
+        return
+    fi
+    if [ -n "$(other_system_unit)" ]; then
+        echo "keep"
         return
     fi
 
@@ -1227,9 +1246,8 @@ linux_service_is_active() {
 
 # Decide whether to start, restart, or leave stopped a Linux systemd service
 # after `service install` succeeds. Pure function so it is unit-testable. An
-# active service is restarted even without an existing unit: its unit is then
-# somewhere we do not look (a distribution package's, say), and `start` would do
-# nothing to it.
+# active service is restarted even without an existing unit (its file was deleted
+# while it ran, say): `start` would do nothing to it.
 #   $1 = had_existing_unit ("1"/"0")
 #   $2 = was_active        ("1"/"0")
 # Echoes "start", "restart", or "none".
@@ -1631,6 +1649,21 @@ setup_service() {
                 warn "User service installation failed."
                 warn_unsupervised "$bin"
             fi
+            ;;
+        keep)
+            # `service install --system` would write a unit that overrides this
+            # one, for the current user: the node would change user and data
+            # directory. A user service would be a second node beside it.
+            warn "Freenet already has a system service that this installer did not set up:"
+            warn "  $(other_system_unit)"
+            warn "It was left as it is. If it came from a package, update it with your"
+            warn "package manager."
+            explain_system_service "$bin" "$system_was_active"
+            warn "To replace it with a service that runs '$bin', run the"
+            warn "following as the user the node should run as. The new service does not"
+            warn "take over the old one's data or identity."
+            warn "  sudo $(shell_word "$bin") service install --system"
+            warn "  sudo systemctl restart freenet"
             ;;
         *)
             # Unreachable by construction — but a `case` with no default arm
