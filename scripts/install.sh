@@ -852,6 +852,14 @@ existing_system_unit_binary() {
         | head -n1 | awk '{print $1}'
 }
 
+# True if the binary $1 that a unit runs is the installed binary $2. -ef: the unit
+# holds a resolved path, $2 may go through a symlink or `//`. A shell without -ef just
+# compares the strings.
+is_same_binary() {
+    # shellcheck disable=SC3013
+    [ "$1" = "$2" ] || [ "$1" -ef "$2" ] 2>/dev/null
+}
+
 # Decide whether it is safe to refresh an existing system unit. The binary
 # derives the service `User=` (and home/log/ExecStart paths) from the user the
 # refresh runs as, so refreshing as a DIFFERENT user would silently re-point
@@ -1192,10 +1200,7 @@ explain_system_service() {
         service_verb=start
         info "Your existing Freenet system service was not running, and was not started."
     fi
-    # -ef: the unit holds a resolved path, $1 may go through a symlink or `//`.
-    # A shell without -ef just compares the strings.
-    # shellcheck disable=SC3013
-    if [ "$service_bin" = "$1" ] || [ "$service_bin" -ef "$1" ] 2>/dev/null; then
+    if is_same_binary "$service_bin" "$1"; then
         echo "To switch it to the version just installed, run:"
         echo "  $(root_cmd) systemctl $service_verb freenet"
     elif [ -n "$service_bin" ]; then
@@ -1539,7 +1544,7 @@ print_closing_hints() {
         print_path_instructions "$1"
     fi
     if [ "${4:-}" = "system" ] || {
-        [ "$needs_sudo" = "1" ] && [ "$(existing_system_unit_binary)" = "$1/freenet" ]
+        [ "$needs_sudo" = "1" ] && is_same_binary "$(existing_system_unit_binary)" "$1/freenet"
     }; then
         # A system service: without sudo, `freenet uninstall` fails with
         # "Permission denied". Always the full path, even when `freenet` is on

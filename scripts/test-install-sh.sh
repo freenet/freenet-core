@@ -3235,6 +3235,25 @@ for lacks in -x -w; do
         check_eq "print_closing_hints (sudo sh, user lacks $lacks): how to uninstall ($unit_name)" "${unit_rest#*|}" "$got"
     done
 done
+# The unit holds a resolved path; the install dir may be a symlink or end in a slash.
+mkdir -p "$TEST_TMP/same/real"
+: > "$TEST_TMP/same/real/freenet"
+ln -s real "$TEST_TMP/same/link"
+for same_dir in link real/; do
+    # shellcheck disable=SC2016
+    same_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" SAME="$TEST_TMP/same" sh -eu -c '
+        . "$INSTALL"
+        SUDO_USER=alice
+        is_root() { return 0; }
+        sudo() { return 1; }
+        existing_system_unit_binary() { echo "$SAME/real/freenet"; }
+        print_closing_hints "$SAME/$1" 0 0 ""
+    ' _ "$same_dir" 2>&1)
+    case "$same_out" in
+        *"  sudo $TEST_TMP/same/$same_dir/freenet uninstall"*) pass "print_closing_hints (sudo sh, install dir $same_dir): uninstalls the service that runs this binary" ;;
+        *) fail "print_closing_hints (sudo sh, install dir $same_dir): uninstalls the service that runs this binary" "got: $same_out" ;;
+    esac
+done
 # Not root, whatever SUDO_USER says: the usual hints, and no call of sudo.
 # shellcheck disable=SC2016
 lacks_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
