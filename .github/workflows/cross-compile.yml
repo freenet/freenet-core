@@ -1597,7 +1597,7 @@ jobs:
       # learned about the updater in either direction. The step still FAILS on
       # it: unverified is not verified, and a green job here would be the
       # vacuous pass the canary exists to remove. What the classification buys
-      # is the WORDING of the Matrix message below, which otherwise tells the
+      # is the WORDING of the dev-room message below, which otherwise tells the
       # dev room a node on the previous release may not be able to auto-update
       # -- the #5221 alarm -- because a socket did not open.
       #
@@ -1677,17 +1677,11 @@ jobs:
           needs.auto-update-selfupdate-canary.outputs.classification == 'environmental'
         uses: ./.github/actions/river-dev-notify
         with:
-          # Names EVERY environmental cause rather than assuming the network
-          # one. Exit 75 covers three: the previous release's binary could not
-          # reach GitHub (and neither could the runner), every attempt lost a
-          # port race on this host, or the runner could not connect to GitHub
-          # while waiting for it to report this release as latest (#5715). An
-          # earlier version of this message asserted
-          # the first, so a self-hosted runner with something holding the ports
-          # sent the operator after DNS. The job log's `UNVERIFIED
-          # (ENVIRONMENTAL)` line says which; this says what to do, which is the
-          # same either way.
-          message: "⚠️ ${{ github.ref_name }} published fine, but auto-update for it is **UNVERIFIED** — the self-update canary never reached a verdict, for an environmental reason: the previous release's binary could not reach GitHub (and neither could the runner), every attempt hit a port collision on the runner, or the runner lost its connection to GitHub while waiting to confirm this release was being served as latest. The job log's `UNVERIFIED (ENVIRONMENTAL)` line says which. The run is not evidence in either direction. Nothing suggests a stranded fleet and no fleet action is indicated, but this release has NOT been shown to be reachable by auto-update: re-run the job to actually verify it. If you are seeing this on consecutive releases, stop treating it as noise — whatever it names, something is persistently stopping the gate from running, the post-publish gate is not working, and nothing has been verified since the last green run. ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          # Does not single out one cause: exit 75 covers several, listed at the
+          # docs link, and the job log's `UNVERIFIED` line says which. An earlier version blamed the network, so a self-hosted runner
+          # with something holding the ports sent the operator after DNS.
+          # At most 900 bytes, or the room refuses it: detail goes in the docs.
+          message: "⚠️ ${{ github.ref_name }} is published, but auto-update to it is **UNVERIFIED**: the self-update canary could not reach a verdict because of a network or port problem around the runner. This is not evidence in either direction, and no fleet action is indicated. Re-run the failed job to get an answer. If you see this on consecutive releases, do not ignore it: the check is not working, and nothing has been verified since its last green run. Causes: https://github.com/freenet/freenet-core/blob/main/docs/RELEASING.md#the-dev-room-alert-for-a-failed-release-run Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           bot-config: ${{ secrets.RIVER_DEV_BOT_CONFIG }}
           room-id: ${{ secrets.RIVER_DEV_ROOM_ID }}
           gateway-url: ${{ secrets.RIVER_GATEWAY_URL }}
@@ -1715,7 +1709,8 @@ jobs:
           # red because the updater is broken OR because GitHub was unreachable,
           # and a message that overstates ("the fleet is stranded") on a network
           # blip trains people to ignore the channel.
-          message: "\U0001F6A8 RELEASE PRE-FLIGHT did not pass for ${{ github.ref_name }} (publish job: ${{ needs.attach-to-release.result }}, auto-update self-update canary: ${{ needs.auto-update-selfupdate-canary.result }}). Check WHICH step failed before concluding anything: the publish job also does artifact download, checksumming, signing and the crates.io upload, so a red result here is not by itself an auto-update fault. If the publish job failed, the release is STUCK AS A DRAFT and needs a decision — and note that whether the crates.io upload already ran decides the recovery, because it is the one step that cannot be undone (it sits AFTER the pre-flight canary and BEFORE the un-draft; read the job log to see which side of it the failure fell on). If the self-update canary failed, a node on the previous release may not be able to auto-update to this one (#5221 failure mode — the fleet would need `freenet update` by hand). Exception: if the canary's log says GitHub never reported this release as latest, or reports a NEWER release, the canary node never ran and `freenet update` would not help either (it reads the same endpoint); fix which release GitHub marks latest. ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          # At most 900 bytes, or the room refuses it: detail goes in the docs.
+          message: "\U0001F6A8 RELEASE RUN did not pass for ${{ github.ref_name }} (publish job: ${{ needs.attach-to-release.result }}, self-update canary: ${{ needs.auto-update-selfupdate-canary.result }}). Read which step failed before acting: it is not always an auto-update fault. If the publish job failed, check whether the release is public or still a draft, and whether the crates.io upload ran, which cannot be undone. If the canary failed, nodes on the previous release may be unable to auto-update to this one (#5221 failure mode) and need `freenet update` by hand, unless its log says GitHub does not report this release as latest. What to do: https://github.com/freenet/freenet-core/blob/main/docs/RELEASING.md#the-dev-room-alert-for-a-failed-release-run Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           bot-config: ${{ secrets.RIVER_DEV_BOT_CONFIG }}
           room-id: ${{ secrets.RIVER_DEV_ROOM_ID }}
           gateway-url: ${{ secrets.RIVER_GATEWAY_URL }}

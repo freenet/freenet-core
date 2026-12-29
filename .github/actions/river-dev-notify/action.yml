@@ -6,7 +6,10 @@ description: >
 
 inputs:
   message:
-    description: The message body to post.
+    description: >
+      The message body to post, at most 900 bytes. A longer one is cut, keeping
+      its link if it ends with one; scripts/river_dev_notify_test.sh checks the
+      messages in the workflows.
     required: true
   bot-config:
     description: >
@@ -73,6 +76,24 @@ runs:
           exit 0
         fi
 
+        # riverctl refuses a message over the room's max_message_size (1000 bytes
+        # by default), counted after encryption adds about 25. Retrying cannot
+        # help, so cut the text here and say so. Keep the link at the end, or
+        # add this run's: it is what the reader needs most.
+        max_bytes=900
+        bytes="$(printf '%s' "$MESSAGE" | wc -c)"
+        if [ "$bytes" -gt "$max_bytes" ]; then
+          echo "::warning::Dev-room message is $bytes bytes, over the $max_bytes-byte limit; sending it cut short."
+          link="${MESSAGE##*[[:space:]]}"
+          if [[ "$link" != https://* || "${#link}" -gt 200 ]]; then
+            link="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          fi
+          ending=" [cut] $link"
+          keep=$((max_bytes - $(printf '%s' "$ending" | wc -c)))
+          # iconv drops a character that the cut split in two (and then exits 1).
+          MESSAGE="$(head -c "$keep" <<<"$MESSAGE" | iconv -c -f UTF-8 -t UTF-8 || true)$ending"
+        fi
+
         max_attempts=7
         delay=10
         for attempt in $(seq 1 "$max_attempts"); do
@@ -96,5 +117,5 @@ runs:
             delay=$((delay * 2))
           fi
         done
-        echo "::warning::Failed to send Freenet dev-room notification after $max_attempts attempts (gateway may be restarting)"
+        echo "::warning::Failed to send Freenet dev-room notification after $max_attempts attempts (the gateway may be restarting, or the room refused the message)"
         exit 0
