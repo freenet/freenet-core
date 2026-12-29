@@ -1227,8 +1227,9 @@ vX.Y.Z` works), and nothing in the repo uses `git describe`.
 
 - **All in one place**:
   <https://github.com/freenet/freenet-core/actions> — release.yml,
-  cross-compile.yml, gateway-update.yml, and release-announce.yml runs all
-  show up here in rough chronological order.
+  cross-compile.yml, gateway-update.yml, release-announce.yml,
+  docker-publish.yml and release-sync.yml runs all show up here in rough
+  chronological order.
 - **Gateway versions**:
   - `curl https://nova.locut.us/release-agent/version`
 - **Release-branch CI**:

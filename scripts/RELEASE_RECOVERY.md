@@ -255,8 +255,9 @@ against the tag; `attach-to-release` requires a `refs/tags/v*` ref, so the
 never cancels a tag run (it used to, which could land a cancellation between
 the two crate publishes, or between the publish and the un-draft), so a second
 dispatch now QUEUES behind the in-flight one and repeats its work once it
-finishes. That is safe, since the publish and the un-draft skip what is already
-done, but it is an hour of runners for nothing.
+finishes. The crates.io publish and the un-draft are idempotent, but the second
+run spends an hour of runners and uploads rebuilt binaries over the first run's
+(`--clobber`), even when that release is already published.
 
 ```bash
 # Is one already running? If so, watch it instead of dispatching.
