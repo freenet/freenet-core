@@ -240,7 +240,8 @@ linux_ensure_stopped() {
     for le_db in "${HOME}/.local/share/freenet/db/db" "${HOME}/.local/share/freenet/db/local/db"; do
         [ -e "$le_db" ] || continue
         [ -r "$le_db" ] ||
-            error "The data was not removed. Could not check whether a node is using ${le_db}."
+            error "The data was not removed. Could not check whether a node is using ${le_db}.
+If one is, stop it. Then run this again with --purge, as a user who may read that file."
         while :; do
             le_status=0
             le_error=$(flock -s -n "$le_db" true 2>&1) || le_status=$?

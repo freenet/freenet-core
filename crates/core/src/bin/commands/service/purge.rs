@@ -1424,7 +1424,8 @@ fn ensure_no_node_uses<'a>(
     let deadline = Instant::now() + wait;
     for dir in data_dirs {
         // A network node's database, and that of `freenet local`.
-        for database in [dir.join("db/db"), dir.join("db/local/db")] {
+        let db_dir = dir.join("db");
+        for database in [db_dir.join("db"), db_dir.join("local").join("db")] {
             while database_is_open(&database).with_context(|| {
                 format!(
                     "Freenet's data was not removed. Could not check whether a node is using {}. \
@@ -1767,6 +1768,8 @@ mod database_lock_tests {
 
         assert_refused(purge_leaves_and_collapse(&leaves), tmp.path());
 
+        // Not just dropped: a process another test is starting may share the file.
+        node.unlock().unwrap();
         drop(node);
         assert_purged(purge_leaves_and_collapse(&leaves), tmp.path());
     }
