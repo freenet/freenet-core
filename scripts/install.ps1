@@ -352,7 +352,8 @@ function Stop-Freenet {
     }
 }
 
-# Whether this window runs as Administrator, which is always so if UAC is off.
+# Whether this window runs as Administrator. With UAC off, an administrator has no
+# other kind.
 function Test-IsElevated {
     try {
         $user = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
@@ -396,7 +397,11 @@ function Start-Freenet {
         $env:FREENET_TELEMETRY_ENABLED = $telemetryEnv
     }
     Write-Warn "Freenet was running before this installer stopped it, and could not be started again: $problem"
-    Write-Warn "Start it with: freenet service start"
+    if (Test-IsElevated) {
+        Write-Warn "Start it in a normal PowerShell window (not as Administrator) with: freenet service start"
+    } else {
+        Write-Warn "Start it with: freenet service start"
+    }
     return $false
 }
 
@@ -501,16 +506,6 @@ if ($PSVersionTable.PSVersion.Major -lt 5) {
     Write-Err "PowerShell 5.1 or later is required. Current: $($PSVersionTable.PSVersion)"
 }
 
-# -- Administrator check ----------------------------------------------
-
-# Only a warning: with UAC off, every window is elevated.
-$elevated = Test-IsElevated
-if ($elevated) {
-    Write-Warn "This window is running as Administrator. Freenet does not need that: it installs only for the current user, $env:USERNAME."
-    Write-Warn "If Freenet is started from this window, it runs as Administrator too, and a normal window cannot stop, restart or uninstall it."
-    Write-Warn "To avoid that, press Ctrl+C now and run this installer in a normal PowerShell window."
-}
-
 # -- Version resolution -----------------------------------------------
 
 Enable-Tls12IfLegacy
@@ -527,6 +522,18 @@ if ($env:FREENET_VERSION) {
         Write-Err "Failed to fetch latest version from GitHub: $_"
     }
     Write-Info "Latest version: $version"
+}
+
+# -- Administrator check ----------------------------------------------
+
+# Only a warning: with UAC off, an administrator has no normal window. It comes
+# before anything is downloaded or changed, but after a bad FREENET_VERSION has
+# failed with nothing but its own error.
+$elevated = Test-IsElevated
+if ($elevated) {
+    Write-Warn "This window is running as Administrator. Freenet does not need that: it installs only for the current user, $env:USERNAME."
+    Write-Warn "If Freenet is started from this window, it runs as Administrator too, and a normal window cannot stop, restart or uninstall it."
+    Write-Warn "To avoid that, press Ctrl+C now and run this installer in a normal PowerShell window."
 }
 
 # -- Install directory ------------------------------------------------
@@ -775,9 +782,12 @@ try {
     Write-Host ""
     if ($restarted) {
         Write-Host "Freenet was running before, so it was started again."
+        if ($elevated) {
+            Write-Host "It now runs as Administrator. The warning above says how to undo that."
+        }
     } else {
         if ($elevated) {
-            Write-Host "To start Freenet now, in a normal PowerShell window (not as Administrator):"
+            Write-Host "To start Freenet now, in a new PowerShell window (not as Administrator):"
         } else {
             Write-Host "To start Freenet now:"
         }
