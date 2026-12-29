@@ -255,8 +255,9 @@ against the tag; `attach-to-release` requires a `refs/tags/v*` ref, so the
 never cancels a tag run (it used to, which could land a cancellation between
 the two crate publishes, or between the publish and the un-draft), so a second
 dispatch now QUEUES behind the in-flight one and repeats its work once it
-finishes. That is safe, since the publish and the un-draft skip what is already
-done, but it is an hour of runners for nothing.
+finishes. The crates.io publish and the un-draft are idempotent, but the second
+run spends an hour of runners and uploads rebuilt binaries over the first run's
+(`--clobber`), even when that release is already published.
 
 ```bash
 # Is one already running? If so, watch it instead of dispatching.
@@ -653,10 +654,13 @@ gh release view v0.1.X --json isDraft --jq '.isDraft'   # must be false
 # published?" (see Step 4b and the Quick Reference).
 cargo search freenet --limit 1
 
-# 7. Gateways and announcements fire on the un-draft (release.published). If
-#    they did not, dispatch them (Steps 5 and 6 above):
+# 7. Gateways, announcements, the Docker image and the merge-back to main fire
+#    on the un-draft (release.published). Dispatch any that did not (Steps 5
+#    and 6 above; docs/RELEASING.md, "Cascade didn't auto-fire after undraft"):
 gh workflow run gateway-update.yml --repo freenet/freenet-core --field version=0.1.X --field gateways=all
 gh workflow run release-announce.yml --repo freenet/freenet-core --field version=0.1.X
+gh workflow run docker-publish.yml --repo freenet/freenet-core --field tag=v0.1.X
+gh workflow run release-sync.yml --repo freenet/freenet-core --field version=0.1.X
 ```
 
 ## Rollback

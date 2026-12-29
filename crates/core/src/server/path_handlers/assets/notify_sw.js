@@ -47,6 +47,12 @@ self.addEventListener('activate', function (event) {
 // null when no open window matches — the caller then opens a fresh window rather
 // than handing the tag to an unrelated tab.
 //
+// On a custom domain (server/custom_domains.rs) that prefix is not in the address
+// bar (`/about`), but the origin serves exactly one contract, so any of its
+// windows is the right one except a `/permission/` page. The shell says so with
+// `cleanUrls`; the worker must not infer it from a URL that has no prefix,
+// because on a node's own origin that is the dashboard.
+//
 // notify-pick-client:BEGIN — pure; extracted verbatim between these markers and
 // unit-tested by notify_sw.test.mjs. Keep it pure (params/locals only).
 function contractPrefixOf(url) {
@@ -55,11 +61,19 @@ function contractPrefixOf(url) {
   return m ? m[0] : null;
 }
 
-function pickNotifyClient(clients, prefix) {
-  if (!prefix) return null;
+function isPermissionPage(url) {
+  return /^[^/]+\/\/[^/]+\/permission\//.test(url);
+}
+
+function pickNotifyClient(clients, prefix, cleanUrls) {
+  if (!prefix && !cleanUrls) return null;
   for (var i = 0; i < clients.length; i++) {
     var c = clients[i];
-    if (c && contractPrefixOf(c.url) === prefix) return c;
+    if (!c || typeof c.url !== 'string') continue;
+    if (
+      cleanUrls ? !isPermissionPage(c.url) : contractPrefixOf(c.url) === prefix
+    )
+      return c;
   }
   return null;
 }
@@ -78,13 +92,14 @@ self.addEventListener('notificationclick', function (event) {
   var url = typeof data.fnUrl === 'string' ? data.fnUrl : null;
   // The contract-web path prefix (/v[12]/contract/web/<key>/) identifies the
   // contract whose shell showed this notification, so the click routes back to
-  // exactly that contract.
+  // exactly that contract. On a custom domain the shell sets fnCleanUrls instead.
   var prefix = contractPrefixOf(url);
+  var cleanUrls = data.fnCleanUrls === true;
   event.waitUntil(
     self.clients
       .matchAll({ type: 'window', includeUncontrolled: true })
       .then(function (clientList) {
-        var target = pickNotifyClient(clientList, prefix);
+        var target = pickNotifyClient(clientList, prefix, cleanUrls);
         if (target) {
           if (typeof target.focus === 'function') {
             try {

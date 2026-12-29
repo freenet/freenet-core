@@ -3,11 +3,13 @@
 // be TIME-BOUNDED (no 3s-forever loop). `connectingRecoveryDecision` returns the
 // action for a given (`location.search`, `atTop`, `now`, `location.pathname`):
 //
-//   - no `_freload`           -> top-level non-app: 'dashboard'; app or framed:
-//                                'stamp' (start a bounded window, then retry)
-//   - `_freload` within 2 min -> 'retry' (reload the contract URL in place)
-//   - `_freload` past 2 min   -> top-level: 'dashboard'; framed: 'giveup' (stop
-//                                the loop, show a "reload the tab" message)
+//   - no `_freload`           -> 'stamp' (start a bounded window, then retry)
+//   - `_freload` within 2 min -> 'retry' (reload the same URL in place)
+//   - `_freload` past 2 min   -> top-level under /vN/contract/web/ (as on the
+//                                node's own host): 'dashboard'; framed, or any other
+//                                path (a custom domain, where `/` is the app
+//                                itself): 'giveup' (stop the loop, show a
+//                                "reload the tab" message)
 //
 // Extract-verbatim-between-markers technique, same as the shell_bridge tests.
 // Run via `npm test` in crates/core/src/server (wired into the lint-assets CI
@@ -60,52 +62,68 @@ function check(name, cond) {
 const NOW = 5_000_000;
 const WINDOW_MS = 120000; // must match RECOVERY_MAX_MS in connecting.html
 
-// No recovery marker: ordinary connecting page.
-check(
-  'top-level root, no _freload -> dashboard',
-  connectingRecoveryDecision('', true, NOW, '/').action === 'dashboard',
-);
-
 const APP_PATH = '/v1/contract/web/shared-key/';
 check(
   'top-level app, no _freload -> stamp (preserve shared app link)',
   connectingRecoveryDecision('', true, NOW, APP_PATH).action === 'stamp',
 );
 check(
-  'top-level v2 app, no _freload -> stamp (every ApiVersion prefix is an app path)',
+  'top-level v2 app, no _freload -> stamp',
   connectingRecoveryDecision('', true, NOW, '/v2/contract/web/shared-key/')
     .action === 'stamp',
 );
+// A top-level page without the contract prefix is on a custom domain, where the
+// address bar shows clean URLs and `/` is this same app, not the dashboard.
+// Going to `/` there lost the link and, with no stamp on `/`, reloaded every 3s
+// without end. So: stamp, retry inside the window, then stop.
 for (const path of [
-  '/status',
+  '/',
+  '/room/42',
   '/v1/contract/web',
   '/v1/contract/website/key/',
   '/v2/contract/website/key/',
   '/vx/contract/web/key/',
+  '/about/v1/contract/web/key/',
 ]) {
   check(
-    `top-level non-app ${path}, no _freload -> dashboard`,
-    connectingRecoveryDecision('', true, NOW, path).action === 'dashboard',
+    `top-level custom-domain ${path}, no _freload -> stamp`,
+    connectingRecoveryDecision('', true, NOW, path).action === 'stamp',
   );
+  for (const elapsed of [0, WINDOW_MS - 1, WINDOW_MS, WINDOW_MS + 1, -60000]) {
+    const want = elapsed >= 0 && elapsed < WINDOW_MS ? 'retry' : 'giveup';
+    check(
+      `top-level custom-domain ${path} at ${elapsed}ms -> ${want}`,
+      connectingRecoveryDecision(
+        `?_freload=${NOW - elapsed}-0`,
+        true,
+        NOW,
+        path,
+      ).action === want,
+    );
+  }
 }
-for (const elapsed of [0, WINDOW_MS - 1, WINDOW_MS, WINDOW_MS + 1]) {
-  check(
-    `top-level app recovery at ${elapsed}ms -> bounded retry`,
-    connectingRecoveryDecision(
-      `?_freload=${NOW - elapsed}-0`,
-      true,
-      NOW,
-      APP_PATH,
-    ).action === (elapsed < WINDOW_MS ? 'retry' : 'dashboard'),
-  );
+for (const path of [APP_PATH, '/v2/contract/web/shared-key/']) {
+  for (const elapsed of [0, WINDOW_MS - 1, WINDOW_MS, WINDOW_MS + 1, -60000]) {
+    const want = elapsed >= 0 && elapsed < WINDOW_MS ? 'retry' : 'dashboard';
+    check(
+      `top-level app ${path} at ${elapsed}ms -> ${want}`,
+      connectingRecoveryDecision(
+        `?_freload=${NOW - elapsed}-0`,
+        true,
+        NOW,
+        path,
+      ).action === want,
+    );
+  }
 }
 
 // Execute the whole script too: the URL must reach the decision function and
-// the stamp action must preserve the app path, other parameters and fragment.
-{
-  const location = new URL(
-    `http://localhost:7509${APP_PATH}?view=chat#message`,
-  );
+// the stamp action must preserve the path, other parameters and fragment.
+for (const [base, query, hash] of [
+  [`http://localhost:7509${APP_PATH}`, '?view=chat', '#message'],
+  ['https://app.example/room/42', '?invite=abc', '#msg'],
+]) {
+  const location = new URL(base + query + hash);
   let replaced;
   location.replace = (url) => {
     replaced = url;
@@ -125,9 +143,8 @@ for (const elapsed of [0, WINDOW_MS - 1, WINDOW_MS, WINDOW_MS + 1]) {
     setTimeout: (fn) => fn(),
   });
   check(
-    'top-level app reload stamps _freload and preserves the full shared URL',
-    replaced ===
-      `${location.origin}${APP_PATH}?view=chat&_freload=${NOW}-0#message`,
+    `top-level reload stamps _freload and preserves the full shared URL (${replaced})`,
+    replaced === `${base}${query}&_freload=${NOW}-0${hash}`,
   );
 }
 // The stamp must not re-encode the app's own params (review of #5750):
@@ -164,6 +181,79 @@ for (const [query, want] of [
     replaced === `${location.origin}${APP_PATH}${want}`,
   );
 }
+// Giving up runs the whole script too. At top level the spent stamp leaves the
+// address bar, so the reload the page asks for starts a new window; the other
+// params stay byte for byte. A framed page keeps its URL. Neither navigates, and
+// the message shows even if the URL cannot be changed.
+{
+  // `top` stands for window.top: the page itself unless given.
+  const giveUp = (query, { path = '/room/42', top, refuse = false } = {}) => {
+    const location = new URL(`https://app.example${path}${query}#msg`);
+    const out = { replaced: null, navigated: false, title: {}, msg: {} };
+    location.replace = location.reload = () => {
+      out.navigated = true;
+    };
+    const window = { location };
+    window.self = window;
+    Object.defineProperty(window, 'top', { get: top || (() => window) });
+    runInNewContext(src.match(/<script>([\s\S]*?)<\/script>/)[1], {
+      window,
+      location,
+      history: {
+        replaceState: (_state, _title, url) => {
+          if (refuse) throw new Error('SecurityError');
+          out.replaced = url;
+        },
+      },
+      document: { getElementById: (id) => out[id] },
+      URL,
+      URLSearchParams,
+      Date: { now: () => NOW },
+      setTimeout: (fn) => fn(),
+    });
+    out.stopped =
+      !out.navigated &&
+      out.title.textContent === 'Still connecting…' &&
+      /reload this tab/.test(out.msg.textContent);
+    return out;
+  };
+  for (const [query, want] of [
+    ['?_freload=1-0', ''],
+    ['?sig=a~b&q=x%20y&flag&_freload=1-0', '?sig=a~b&q=x%20y&flag'],
+    ['?_fre%6Coad=1-0&a=1&_freload=2-0', '?a=1'],
+    ['??a=1&_freload=1-0', '??a=1'],
+    ['??_freload=x&_freload=1-0', '??_freload=x'],
+  ]) {
+    const out = giveUp(query);
+    check(
+      `giving up on ${query} drops only the stamp and stops (${out.replaced})`,
+      out.stopped &&
+        out.replaced === `https://app.example/room/42${want}#msg`,
+    );
+  }
+  // The shell's frame always shows a contract path, on every host: only being
+  // framed keeps it from going to `/`. If window.top cannot be read, the page
+  // must take itself for framed.
+  for (const [name, top] of [
+    ['a framed page', () => ({})],
+    [
+      'a page that may not read window.top',
+      () => {
+        throw new Error('SecurityError');
+      },
+    ],
+  ]) {
+    const out = giveUp('?_freload=1-0', { path: APP_PATH, top });
+    check(
+      `${name} gives up without leaving or touching its URL`,
+      out.stopped && out.replaced === null,
+    );
+  }
+  check(
+    'giving up still shows the message if replaceState throws',
+    giveUp('?_freload=1-0', { refuse: true }).stopped,
+  );
+}
 // dropFreloadPairs is copied into shell_bridge.js (the two assets are served
 // separately); the copies must not drift. Compared line by line, trimmed.
 {
@@ -196,7 +286,7 @@ check(
 );
 check(
   'framed, no _freload -> stamp (start a bounded window)',
-  connectingRecoveryDecision('', false, NOW).action === 'stamp',
+  connectingRecoveryDecision('', false, NOW, APP_PATH).action === 'stamp',
 );
 
 // Recovery marker within the window -> retry in place (top OR framed).
@@ -208,7 +298,7 @@ check(
   );
   check(
     'framed recovery within window -> retry',
-    connectingRecoveryDecision(search, false, NOW).action === 'retry',
+    connectingRecoveryDecision(search, false, NOW, APP_PATH).action === 'retry',
   );
 }
 
@@ -216,17 +306,13 @@ check(
 {
   const search = '?_freload=' + (NOW - WINDOW_MS - 1) + '-1';
   check(
-    'top-level recovery past window -> dashboard (bounded, no forever loop)',
-    connectingRecoveryDecision(search, true, NOW, '/').action === 'dashboard',
-  );
-  check(
-    'top-level app recovery past window -> dashboard too (bounded)',
+    'top-level app recovery past window -> dashboard (bounded, no forever loop)',
     connectingRecoveryDecision(search, true, NOW, APP_PATH).action ===
       'dashboard',
   );
   check(
     'framed recovery past window -> giveup (stop, show reload-the-tab message)',
-    connectingRecoveryDecision(search, false, NOW).action === 'giveup',
+    connectingRecoveryDecision(search, false, NOW, APP_PATH).action === 'giveup',
   );
 }
 
@@ -235,7 +321,7 @@ check(
   const search = '?_freload=' + (NOW - WINDOW_MS) + '-1';
   check(
     'exactly at the window edge is treated as elapsed',
-    connectingRecoveryDecision(search, false, NOW).action === 'giveup',
+    connectingRecoveryDecision(search, false, NOW, APP_PATH).action === 'giveup',
   );
 }
 
@@ -245,7 +331,7 @@ check(
   const search = '?_freload=' + (NOW + 60000) + '-0';
   check(
     'future-dated recovery start does not loop (framed -> giveup)',
-    connectingRecoveryDecision(search, false, NOW).action === 'giveup',
+    connectingRecoveryDecision(search, false, NOW, APP_PATH).action === 'giveup',
   );
 }
 

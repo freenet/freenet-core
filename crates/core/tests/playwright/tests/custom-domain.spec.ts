@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type BrowserContext, type Page } from "@playwright/test";
 
 // Clean-URL mode on a custom domain, in a real browser
 // (crates/core/src/server/custom_domains.rs; `CLEAN_URLS` and the
@@ -300,3 +300,109 @@ test("@custom-domain the node's own host keeps the access key controls", async (
   await expect(page.locator("#fnnewid")).toBeVisible();
   await expect(page.locator("#fnbar .fnhost")).toHaveCount(0);
 });
+
+// Notification clicks (notify_sw.js). Mobile browsers show notifications only
+// through the service worker, so the page-level constructor is made to throw, as
+// it does there. What the shell passes to showNotification() is then handed to
+// the real worker as a click. The click event is synthetic, because no engine
+// lets a test click an OS notification; the worker, its view of the open tabs
+// and its message to the shell are real. Only Chromium exposes a service worker
+// to Playwright; notify_sw.test.mjs covers the same handler without a browser.
+test("@custom-domain clicking a notification reuses the open tab and passes its tag", async ({
+  browserName,
+  playwright,
+}) => {
+  test.skip(
+    browserName !== "chromium",
+    "Playwright can run code in a service worker only in Chromium",
+  );
+  // Chromium refuses a service worker script behind a certificate error even
+  // with `ignoreHTTPSErrors`; only this browser-wide switch lets it load.
+  const browser = await playwright.chromium.launch({
+    args: ["--ignore-certificate-errors"],
+  });
+  try {
+    const context = await browser.newContext({
+      proxy: { server: proxy! },
+      ignoreHTTPSErrors: true,
+    });
+    await notificationClickReusesTab(context);
+  } finally {
+    await browser.close();
+  }
+});
+
+async function notificationClickReusesTab(context: BrowserContext) {
+  const page = await context.newPage();
+  await page.addInitScript(() => {
+    const w = window as any;
+    if (w.top !== w) return;
+    w.Notification = class {
+      static permission = "granted";
+      constructor() {
+        throw new TypeError("Illegal constructor");
+      }
+    };
+    ServiceWorkerRegistration.prototype.showNotification = async (_t, opts) => {
+      w.__shown = opts!.data;
+    };
+  });
+  await page.goto(`${APP}/`);
+  await fixtureFrame(page);
+  await page.evaluate(() => {
+    const src = document.getElementById("app")!.getAttribute("data-src")!;
+    const key = src.match(/\/contract\/web\/([^/?#]+)/)![1];
+    localStorage.setItem(`freenet_notify:${key}`, "granted");
+  });
+
+  // The tab has moved on to another page of the app since it was opened.
+  await page.frameLocator("iframe#app").locator("#same-origin-link").click();
+  const frame = page.frameLocator("iframe#app");
+  await expect(frame.locator("#page2-title")).toBeVisible();
+  await expect(page).toHaveURL(`${APP}/page2.html`);
+
+  const started = context.waitForEvent("serviceworker");
+  await frame.locator("body").evaluate(() => {
+    const w = window as any;
+    w.__clicks = [];
+    window.addEventListener("message", (e) => {
+      if (e.data?.type === "notification_click") w.__clicks.push(e.data.tag);
+    });
+    window.parent.postMessage(
+      {
+        __freenet_shell__: true,
+        type: "notification",
+        title: "New message",
+        tag: "room-1",
+      },
+      "*",
+    );
+  });
+  const worker = await started;
+  await expect
+    .poll(() => page.evaluate(() => (window as any).__shown ?? null))
+    .not.toBeNull();
+  const data = await page.evaluate(() => (window as any).__shown);
+
+  const opened = await worker.evaluate(async (data) => {
+    const sw = self as any;
+    const urls: string[] = [];
+    sw.clients.openWindow = async (url: string) => {
+      urls.push(url);
+      return null;
+    };
+    let done: Promise<unknown> = Promise.resolve();
+    const event = new Event("notificationclick");
+    Object.defineProperties(event, {
+      notification: { value: { data, close() {} } },
+      waitUntil: { value: (p: Promise<unknown>) => (done = p) },
+    });
+    sw.dispatchEvent(event);
+    await done;
+    return urls;
+  }, data);
+  expect(opened).toEqual([]);
+  await expect
+    .poll(() => frame.locator("body").evaluate(() => (window as any).__clicks))
+    .toEqual(["room-1"]);
+}

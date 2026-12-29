@@ -66,14 +66,57 @@ test("expired top-level app recovery falls back to the dashboard", async ({
   await expect(page.locator("h1")).toHaveText("Dashboard");
 });
 
-test("unmarked top-level non-app path still goes to the dashboard", async ({
-  page,
-}) => {
-  await page.clock.install({ time: now - 60_000 });
-  await page.clock.pauseAt(now);
-  await page.goto(`${origin}/some/other/path`);
-  await page.clock.runFor(3_000);
-  await expect(page).toHaveURL(`${origin}/`);
+// On a custom domain the address bar shows clean URLs and every path, `/`
+// included, is the app: while the node rejoins, all of them serve this page.
+test.describe("custom domain", () => {
+  let documents: string[];
+
+  test.beforeEach(async ({ page }) => {
+    documents = [];
+    await page.route(`${origin}/**`, async (route) => {
+      if (route.request().resourceType() !== "document") return route.abort();
+      documents.push(route.request().url());
+      await route.fulfill({
+        status: 503,
+        contentType: "text/html",
+        body: html,
+      });
+    });
+    await page.clock.install({ time: now - 60_000 });
+    await page.clock.pauseAt(now);
+  });
+
+  test("a deep link is kept while the node rejoins", async ({ page }) => {
+    await page.goto(`${origin}/room/42?invite=abc#msg`);
+    await page.clock.runFor(3_000);
+    await expect(page).toHaveURL(
+      `${origin}/room/42?invite=abc&_freload=${now + 3_000}-0#msg`,
+    );
+  });
+
+  test("the root starts a bounded recovery too", async ({ page }) => {
+    await page.goto(`${origin}/`);
+    await page.clock.runFor(3_000);
+    await expect(page).toHaveURL(`${origin}/?_freload=${now + 3_000}-0`);
+  });
+
+  test("retries stop on the clean link when the window ends; a reload starts again", async ({
+    page,
+  }) => {
+    const link = `${origin}/room/42?invite=a~b%20c`;
+    const expired = `${link}&_freload=${now - 120_001}-0`;
+    await page.goto(`${expired}#msg`);
+    await page.clock.runFor(3_000);
+    await expect(page.locator("#title")).toHaveText("Still connecting…");
+    await page.clock.runFor(30_000);
+    await expect(page).toHaveURL(`${link}#msg`);
+    expect(documents).toEqual([expired]);
+
+    // The page asks for a reload: that gets a new window, not one attempt.
+    await page.reload();
+    await page.clock.runFor(3_000);
+    await expect(page).toHaveURL(`${link}&_freload=${now + 36_000}-0#msg`);
+  });
 });
 
 test.describe("without JavaScript", () => {

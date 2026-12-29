@@ -41,7 +41,8 @@ WHEN fixing a bug:
   - It documents the failure mode (name describes the scenario)
   - Example: test_loss_pause_allows_packet_through, not test_loss_pause
 
-  CI will reject fix: PRs that don't add at least one new #[test] function.
+  CI will reject fix: PRs that don't add at least one new #[test] function, or an
+  assertion in a shell (*_test.sh), JavaScript or PowerShell (scripts/test-*.ps1) test.
 ```
 
 ### Edge cases and boundary conditions

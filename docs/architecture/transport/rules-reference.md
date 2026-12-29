@@ -2201,8 +2201,10 @@ peer presents a key that is not its transport key.
 
 #### QUIC rollout (#5940)
 
-There are no opt-in stages; releases do the rollout. Windows is shadow by
-default since its breaker (a short run counts only if it panicked in QUIC code)
+There are no opt-in stages; releases do the rollout. An unset `transport-quic`
+means `prefer` on every platform, Windows included (`QuicMode::default_mode`,
+#6261). Windows first got a QUIC endpoint by default, in shadow mode (#6174),
+once its breaker (a short run counts only if it panicked in QUIC code)
 was confirmed on a real Windows machine (#6031: Windows Server 2022, kills, a
 reboot, a logoff, `service restart`/`stop` never counted; injected aborts and a
 crash loop under the run wrapper tripped). Not run on a machine, covered by the

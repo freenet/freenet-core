@@ -653,7 +653,8 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
   // done its job — but it stays in the address bar, so a link a person copies
   // from there carries it. Opened later, top-level, on a node still joining,
   // connecting.html reads that old stamp as an expired recovery window and goes
-  // straight to the dashboard instead of retrying the link. So the shell drops
+  // straight to the dashboard (on a custom domain, to its "reload this tab"
+  // message) instead of retrying the link. So the shell drops
   // it — but only when that cannot change reloadUrlCapDecision's answer: a
   // count of 0 (connecting.html's own stamp, no recovery reload counted) at
   // once; a live window (count >= 1) once it has expired, when the cap ignores
@@ -1122,12 +1123,18 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     // reopens it if closed) — never another contract's tab. fnUrl is the shell's
     // own same-origin location; the framed app can influence its subpath/hash
     // (via the navigate proxy) but NOT the leading /v[12]/contract/web/<key>/
-    // segment, which is the only part the worker routes on. Harmless on the
-    // page-level path (which routes via n.onclick).
+    // segment, which is the only part the worker routes on. On a custom domain
+    // the URL has no such segment, so fnCleanUrls tells the worker that this
+    // origin serves only this contract. Harmless on the page-level path (which
+    // routes via n.onclick).
     // Cap fnUrl length too (2048, matching the clipboard cap). Deliberately a
     // different cap than the 8192 hash limit; a 1024-char cap is avoided here
     // because the hash-limit guard test forbids that exact literal file-wide.
-    opts.data = { fnTag: routeTag, fnUrl: location.href.slice(0, 2048) };
+    opts.data = {
+      fnTag: routeTag,
+      fnUrl: location.href.slice(0, 2048),
+      fnCleanUrls: CLEAN_URLS,
+    };
 
     // Desktop: use the page-level constructor, UNCHANGED. Mobile: it throws
     // (unsupported), so we fall through to the service-worker path below — the
