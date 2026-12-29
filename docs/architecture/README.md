@@ -218,7 +218,7 @@ congestion-control = "fixedrate"  # or "ledbat" or "bbr"
 cargo build
 
 # Test (some tests run the fdev binary)
-cargo build --bin fdev && cargo test -p freenet
+cargo build -p fdev && cargo test -p freenet
 cargo test -p freenet --test simulation_integration
 
 # Lint

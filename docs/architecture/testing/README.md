@@ -67,7 +67,7 @@ Full determinism achieved. See [deterministic-simulation-roadmap.md](determinist
 
 ```bash
 # All default tests (some run the fdev binary)
-cargo build --bin fdev && cargo test -p freenet
+cargo build -p fdev && cargo test -p freenet
 
 # Integration tests (macro-based)
 cargo test -p freenet --test isolated_node_regression

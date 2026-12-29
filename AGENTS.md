@@ -218,7 +218,7 @@ few people were thought to be affected. It sat for four months.
 
 ```bash
 cargo build                    # Build
-cargo build --bin fdev && cargo test -p freenet  # Test all (some tests run the fdev binary)
+cargo build -p fdev && cargo test -p freenet  # Test all (some tests run the fdev binary)
 cargo fmt && cargo clippy -- -D warnings  # Lint (must match CI)
 ```
 

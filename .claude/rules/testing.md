@@ -172,7 +172,7 @@ Running simulation tests?
   → Use: cargo test -p freenet --features "simulation_tests,testing" --test simulation_integration
 
 Running all tests?
-  → Use: cargo build --bin fdev && cargo test -p freenet
+  → Use: cargo build -p fdev && cargo test -p freenet
   → Some integration tests run the fdev binary, and `-p freenet` does not build it
 
 Running specific integration test?
