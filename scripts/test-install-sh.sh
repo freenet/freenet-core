@@ -1535,6 +1535,8 @@ done
 # shellcheck disable=SC2016
 unsup=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
     . "$INSTALL"
+    has_system_unit() { return 1; }
+    has_user_unit() { return 1; }
     other_system_unit() { :; }
     warn_unsupervised "/opt/My Apps/freenet"
 ' 2>&1)
@@ -3026,17 +3028,11 @@ for who in 'sudo() { [ "$1" != -n ] || return 0; shift; "$@"; }' 'sudo() { retur
     done
 done
 # The same unit, stopped, when no service is set up: no command that would
-# override it or add a user service beside it. Also when refreshing an existing
-# user service fails.
-for how in FREENET_NO_SERVICE=1 "answer n" "user service install fails"; do
-    no_service=0 answer=n user_unit="" want_calls=""
-    case "$how" in
-        FREENET_NO_SERVICE=1) no_service=1 ;;
-        "user service"*) answer=y user_unit='has_user_unit() { return 0; }' want_calls=bin-install ;;
-    esac
-    run_main_service "FAKE_BIN_FAIL=install; $REAL_SETUP; OTHER_UNIT='$OTHER_UNIT'; SYS_RC=3; $PACKAGED
-        $user_unit" inactive "$no_service" "$answer"
-    check_eq "main ($how): a stopped packaged system service is left alone" "$want_calls rc=0" "$svc_calls rc=$svc_rc"
+# override it or add a user service beside it.
+for how in FREENET_NO_SERVICE=1 "answer n"; do
+    if [ "$how" = "answer n" ]; then no_service=0; else no_service=1; fi
+    run_main_service "FAKE_BIN_FAIL=none; $REAL_SETUP; OTHER_UNIT='$OTHER_UNIT'; SYS_RC=3; $PACKAGED" inactive "$no_service" n
+    check_eq "main ($how): a stopped packaged system service is left alone" " rc=0" "$svc_calls rc=$svc_rc"
     case "$svc_out" in
         *"/freenet service install"*|*"/freenet' service install"*)
             fail "main ($how): advises no command that overrides a packaged service" "got: $svc_out" ;;
@@ -3046,13 +3042,70 @@ for how in FREENET_NO_SERVICE=1 "answer n" "user service install fails"; do
     esac
 done
 # systemd also reports the file of a unit that this installer wrote, in
-# /etc/systemd/system. That one is not from elsewhere: keep the usual commands.
+# /etc/systemd/system. That one is not from elsewhere: do not say so.
 run_main_service "FAKE_BIN_FAIL=none; $REAL_SETUP; OTHER_UNIT='$OTHER_UNIT'; SYS_RC=3; $PACKAGED
-    has_system_unit() { return 0; }" inactive 0 n
+    has_system_unit() { return 0; }; existing_system_unit_user() { :; }; existing_system_unit_binary() { :; }" inactive 0 n
 case "$svc_out" in
     *"did not set up:"*) fail "main (answer n): a stopped service of ours is not called someone else's" "got: $svc_out" ;;
-    *"service install --system"*) pass "main (answer n): a stopped service of ours is not called someone else's" ;;
+    *"existing Freenet system service was not running"*) pass "main (answer n): a stopped service of ours is not called someone else's" ;;
     *) fail "main (answer n): a stopped service of ours is not called someone else's" "got: $svc_out" ;;
+esac
+# A stopped service that this installer did set up. For a system service, name no
+# `service install` command: it could re-point the unit to another user (bob, for
+# alice's), or to a binary under /root that alice cannot run (after `sudo sh`).
+# For a user service, name only the command that refreshes it.
+# Fields: name, stubs, the `service install` commands wanted, a pattern the
+# output must match.
+# shellcheck disable=SC2016
+ALICE_UNIT='has_system_unit() { return 0; }; existing_system_unit_user() { echo alice; }
+    existing_system_unit_binary() { echo /srv/alice/bin/freenet; }'
+for how in FREENET_NO_SERVICE=1 "answer n" "user service install fails"; do
+    no_service=0 answer=n want_calls=""
+    case "$how" in
+        FREENET_NO_SERVICE=1) no_service=1 ;;
+        "user service"*) answer=y want_calls=bin-install ;;
+    esac
+    for unit_case in \
+        "another user's system service|$ALICE_UNIT; SUDO_USER=bob||was not running*run this as 'alice'*FREENET_INSTALL_DIR=/srv/alice/bin sh" \
+        "another user's system service, own user service|$ALICE_UNIT; SUDO_USER=bob; has_user_unit() { return 0; }||was not running*run this as 'alice'" \
+        "own system service, sudo sh|$ALICE_UNIT; SUDO_USER=alice; is_root() { return 0; }; sudo() { return 1; }||was not running*run this as 'alice'*FREENET_INSTALL_DIR=/srv/alice/bin sh" \
+        "own system service, root login|$ALICE_UNIT; unset SUDO_USER; is_root() { return 0; }||was not running*run this as 'alice'" \
+        "own system service, same binary|$ALICE_UNIT; SUDO_USER=alice; existing_system_unit_binary() { echo \$install_dir/freenet; }||was not running*sudo systemctl start freenet" \
+        "own user service|OTHER_UNIT=; has_user_unit() { return 0; }|user|already has a user service" \
+        "own user service, packaged system service|has_user_unit() { return 0; }|user|already has a user service"; do
+        unit_name=${unit_case%%|*} unit_rest=${unit_case#*|}
+        unit_stubs=${unit_rest%%|*} unit_rest=${unit_rest#*|}
+        unit_cmds=${unit_rest%%|*} unit_want=${unit_rest#*|}
+        # With a system service, setup does not get as far as a user service.
+        case "$how, $unit_cmds" in
+            "user service install fails, user") ;;
+            "user service install fails, "*) continue ;;
+        esac
+        run_main_service "FAKE_BIN_FAIL=install; $REAL_SETUP; OTHER_UNIT='$OTHER_UNIT'; SYS_RC=3; $PACKAGED
+            $unit_stubs" inactive "$no_service" "$answer"
+        check_eq "main ($how): a stopped service is left alone ($unit_name)" "$want_calls rc=0" "$svc_calls rc=$svc_rc"
+        got_cmds=$(printf '%s\n' "$svc_out" | sed -n \
+            -e 's/^.*freenet service install --system$/system/p' -e 's/^.*freenet service install$/user/p' | paste -sd, -)
+        check_eq "main ($how): names only the command that fits ($unit_name)" "$unit_cmds" "$got_cmds"
+        # shellcheck disable=SC2254  # unit_want is a pattern
+        case "$svc_out" in
+            *"did not set up:"*) fail "main ($how): says which service exists ($unit_name)" "got: $svc_out" ;;
+            *"NOT running under a service manager"*$unit_want*) pass "main ($how): says which service exists ($unit_name)" ;;
+            *) fail "main ($how): says which service exists ($unit_name)" "got: $svc_out" ;;
+        esac
+    done
+done
+# A first install of the user service that fails after writing its unit: that is
+# no existing service, and a system service may work where this one did not.
+# shellcheck disable=SC2016
+run_main_service "FAKE_BIN_FAIL=install; $REAL_SETUP"'
+    has_user_unit() { grep -q bin-install "$SVC_DIR/calls"; }
+    has_cmd() { [ "$1" = systemctl ]; }' inactive 0 y
+check_eq "main: a failed first user service install does not fail the run" "bin-install rc=0" "$svc_calls rc=$svc_rc"
+case "$svc_out" in
+    *"already has a user service"*) fail "main: a failed first user service install still names both commands" "got: $svc_out" ;;
+    *"freenet service install --system"*"freenet service install"*) pass "main: a failed first user service install still names both commands" ;;
+    *) fail "main: a failed first user service install still names both commands" "got: $svc_out" ;;
 esac
 # shellcheck disable=SC2016
 run_main_service "FAKE_BIN_FAIL=none; $REAL_SETUP"'
