@@ -2789,6 +2789,80 @@ for sudo_stub in 'return 1' 'shift; "$@"'; do
 done
 run_main_service 'setup_service() { print_service_running system start; }' active 0 y
 check_eq "main: no user service start beside a system service that was started" "stop rc=0" "$svc_calls rc=$svc_rc"
+
+# ── main() on macOS: a loaded launchd agent runs the new version afterwards ──
+# The agent exits 0 on SIGTERM and launchd does not restart a clean exit, so the
+# installer must not stop it. It stays up until one restart at the end, done by
+# the new binary (the old one in this harness logs nothing).
+#   $AGENT_DOMAIN: launchd domain that has the agent (gui or user), or none
+# shellcheck disable=SC2016
+MAC_SETUP='detect_os() { echo macos; }
+    mkdir -p "$HOME/Library/LaunchAgents"
+    : > "$HOME/Library/LaunchAgents/org.freenet.node.plist"
+    has_cmd() { [ "$1" != systemctl ] && command -v "$1" >/dev/null 2>&1; }
+    launchctl() {
+        case "$*" in
+            "print $AGENT_DOMAIN/$(id -u)/org.freenet.node") return 0 ;;
+            print*) return 113 ;;
+            *) echo "launchctl-$1" >> "$SVC_DIR/calls" ;;
+        esac
+    }'
+for how in FREENET_NO_SERVICE=1 "answer n" "answer y"; do
+    no_service=0 answer=${how#answer } installs=""
+    case "$how" in
+        FREENET_NO_SERVICE=1) no_service=1 ;;
+        "answer y") installs="bin-install," ;;
+    esac
+
+    run_main_service "FAKE_BIN_FAIL=none; $REAL_SETUP; AGENT_DOMAIN=gui; $MAC_SETUP" inactive "$no_service" "$answer"
+    check_eq "main (macOS, $how): a loaded agent is restarted once, never stopped" "${installs}bin-restart rc=0" "$svc_calls rc=$svc_rc"
+    case "$svc_out" in
+        *"NOT running under a service manager"*|*"To run Freenet manually"*|*"Stopping service"*|*"Start it with"*)
+            fail "main (macOS, $how): reports the restart" "got: $svc_out" ;;
+        *"Service restarted!"*"Freenet service started."*) pass "main (macOS, $how): reports the restart" ;;
+        *) fail "main (macOS, $how): reports the restart" "got: $svc_out" ;;
+    esac
+
+    run_main_service "FAKE_BIN_FAIL=restart; $REAL_SETUP; AGENT_DOMAIN=gui; $MAC_SETUP" inactive "$no_service" "$answer"
+    check_eq "main (macOS, $how): a failed restart does not fail the install" "${installs}bin-restart rc=0" "$svc_calls rc=$svc_rc"
+    case "$svc_out" in
+        *"Service restarted!"*|*"Freenet service started."*|*"To run Freenet manually"*)
+            fail "main (macOS, $how): a failed restart prints the command" "got: $svc_out" ;;
+        *"Could not restart"*"freenet service restart"*) pass "main (macOS, $how): a failed restart prints the command" ;;
+        *) fail "main (macOS, $how): a failed restart prints the command" "got: $svc_out" ;;
+    esac
+
+    # `freenet service restart` loads the agent only into the desktop session,
+    # which may not exist, so it could leave this agent down.
+    run_main_service "FAKE_BIN_FAIL=none; $REAL_SETUP; AGENT_DOMAIN=user; $MAC_SETUP" inactive "$no_service" "$answer"
+    check_eq "main (macOS, $how): an agent outside the desktop session is left running" "${installs%,} rc=0" "$svc_calls rc=$svc_rc"
+    case "$svc_out" in
+        *"NOT running under a service manager"*|*"To run Freenet manually"*|*"Freenet service started."*)
+            fail "main (macOS, $how): says how to restart that agent" "got: $svc_out" ;;
+        *"  launchctl kickstart -k user/$(id -u)/org.freenet.node"*) pass "main (macOS, $how): says how to restart that agent" ;;
+        *) fail "main (macOS, $how): says how to restart that agent" "got: $svc_out" ;;
+    esac
+
+    run_main_service "FAKE_BIN_FAIL=none; $REAL_SETUP; AGENT_DOMAIN=none; $MAC_SETUP" inactive "$no_service" "$answer"
+    check_eq "main (macOS, $how): nothing is restarted when no agent is loaded" "${installs%,} rc=0" "$svc_calls rc=$svc_rc"
+    case "$how:$svc_out" in
+        "answer y:"*"Service installed. Start it with:"*|FREENET*"NOT running under a service manager"*|"answer n:"*"NOT running under a service manager"*)
+            pass "main (macOS, $how): keeps the hints for a Mac without an agent" ;;
+        *) fail "main (macOS, $how): keeps the hints for a Mac without an agent" "got: $svc_out" ;;
+    esac
+done
+# Without its plist, `service restart` could not load the agent again.
+run_main_service "FAKE_BIN_FAIL=none; $REAL_SETUP; AGENT_DOMAIN=gui; $MAC_SETUP
+    rm \"\$HOME/Library/LaunchAgents/org.freenet.node.plist\"" inactive 1 n
+check_eq "main (macOS): an agent without a plist is left running" " rc=0" "$svc_calls rc=$svc_rc"
+case "$svc_out" in
+    *"  launchctl kickstart -k gui/$(id -u)/org.freenet.node"*) pass "main (macOS): says how to restart an agent without a plist" ;;
+    *) fail "main (macOS): says how to restart an agent without a plist" "got: $svc_out" ;;
+esac
+run_main_service "FAKE_BIN_FAIL=install; $REAL_SETUP; AGENT_DOMAIN=gui; $MAC_SETUP" inactive 0 y
+check_eq "main (macOS): a failed service install still restarts the loaded agent" "bin-install,bin-restart rc=0" "$svc_calls rc=$svc_rc"
+run_main_service "FAKE_BIN_FAIL=none; $REAL_SETUP; AGENT_DOMAIN=gui; $MAC_SETUP; mv() { return 1; }" inactive 0 y
+check_eq "main (macOS): a failed mv leaves the agent running" " rc=1" "$svc_calls rc=$svc_rc"
 rm -rf "$MAINSVC_TMP"
 
 echo

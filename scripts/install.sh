@@ -957,11 +957,15 @@ resolve_service_action() {
 # skips the `service install` commands, for callers where they cannot work.
 # No command line carries a trailing `# ...` comment (see print_closing_hints).
 # If this run stopped a user service, the node need not end up unsupervised:
-# start that service again instead of warning.
+# start that service again instead of warning. Likewise a launchd agent that is
+# already loaded on macOS.
 warn_unsupervised() {
     bin=$1
     if [ "${user_service_stopped:-0}" = "1" ]; then
         keep_existing_user_service
+        return 0
+    fi
+    if restart_loaded_macos_agent "$bin"; then
         return 0
     fi
     echo ""
@@ -1244,10 +1248,10 @@ register_linux_url_handler() {
 
 # Closing instructions printed at the end of every install, for the install
 # dir $1; $2 is "1" when a service started the node; $3 is "1" when
-# warn_no_systemd already printed a restart loop; $4 is "system" when a
-# system service was installed, so uninstalling needs sudo. The first lines say
-# whether the service started Freenet and where the dashboard is, then the PATH fix
-# (if needed), then how to uninstall. No command line carries a trailing
+# how to run Freenet was already printed (see loop_hint_shown); $4 is "system"
+# when a system service was installed, so uninstalling needs sudo. The first lines
+# say whether the service started Freenet and where the dashboard is, then the PATH
+# fix (if needed), then how to uninstall. No command line carries a trailing
 # `# ...` comment, so a pasted line runs as is (zsh does not treat `#` as a
 # comment in an interactive shell unless `interactivecomments` is set).
 print_closing_hints() {
@@ -1258,8 +1262,8 @@ print_closing_hints() {
         success "Freenet service started. Open http://127.0.0.1:7509/ to see your dashboard."
         echo "  (The dashboard can take a few seconds to come up.)"
     elif [ "${3:-0}" = "1" ]; then
-        # warn_no_systemd just printed the restart loop; a bare
-        # `freenet network` here would contradict it (#5125).
+        # The advice just printed (a restart loop, or how to restart the macOS
+        # agent) would be contradicted by a bare `freenet network` (#5125).
         echo "Once running, open http://127.0.0.1:7509/ to view your Freenet dashboard."
     else
         echo "To run Freenet manually instead:"
@@ -1396,7 +1400,9 @@ setup_service() {
         # launchd user agent; no system/lingering distinction on macOS.
         info "Setting up the Freenet service (launchd user agent)..."
         if "$bin" service install; then
-            success "Service installed. Start it with: $(freenet_cmd "$bin") service start"
+            if ! restart_loaded_macos_agent "$bin"; then
+                success "Service installed. Start it with: $(freenet_cmd "$bin") service start"
+            fi
         else
             warn "Service installation failed."
             warn_unsupervised "$bin"
@@ -1723,6 +1729,40 @@ keep_existing_user_service() {
     fi
 }
 
+# On macOS, make a launchd agent that is already loaded run the new binary "$1".
+# Returns non-zero, printing nothing, when no agent is loaded. Otherwise returns 0
+# even if the restart failed, having said what to do: that must not fail the
+# install. main() leaves the agent running while it replaces the binary, because
+# the agent exits 0 when stopped and launchd does not restart it after that.
+restart_loaded_macos_agent() {
+    [ "${os:-}" = "macos" ] || return 1
+    agent_domain="gui/$(id -u)"
+    if ! launchctl print "$agent_domain/org.freenet.node" >/dev/null 2>&1; then
+        # Where an agent loaded over SSH can end up.
+        agent_domain="user/$(id -u)"
+        launchctl print "$agent_domain/org.freenet.node" >/dev/null 2>&1 || return 1
+    fi
+    echo ""
+    if [ "${agent_domain%%/*}" = "gui" ] \
+        && [ -f "${HOME:-}/Library/LaunchAgents/org.freenet.node.plist" ]; then
+        info "Restarting your existing Freenet service on the new version..."
+        # `restart`, not `start`: `start` does nothing to a loaded agent.
+        if "$1" service restart; then
+            print_service_running "user" "restart"
+            return 0
+        fi
+        warn "Could not restart the Freenet service. Restart it with:"
+        printf '  %s service restart\n' "$(freenet_cmd "$1")"
+        loop_hint_shown=1
+        return 0
+    fi
+    # `service restart` unloads the agent, then loads it from its plist into the
+    # desktop session. Without either of those it would leave the node down.
+    warn "Your existing Freenet service still runs the old version. Restart it with:"
+    printf '  launchctl kickstart -k %s/org.freenet.node\n' "$agent_domain"
+    loop_hint_shown=1
+}
+
 # Cleanup for every way out of main(), run by its EXIT and signal traps. If the
 # script ends after stopping the user service and before starting it again, start
 # it here. The shell keeps the original exit status.
@@ -1897,14 +1937,13 @@ main() {
     if [ -f "$install_dir/freenet" ]; then
         # Check if freenet is running
         if pgrep -x freenet >/dev/null 2>&1; then
-            warn "Freenet is currently running. Stopping service..."
+            # Not on macOS: see restart_loaded_macos_agent.
             if has_cmd systemctl && systemctl --user is-active freenet >/dev/null 2>&1; then
+                warn "Freenet is currently running. Stopping service..."
                 # Set before the stop, so an interrupted stop is undone too.
                 user_service_stopped=1
                 user_service_was_active=1
                 systemctl --user stop freenet
-            elif has_cmd launchctl; then
-                launchctl stop org.freenet.node 2>/dev/null || true
             fi
         fi
 
@@ -1991,7 +2030,8 @@ main() {
     # stdin like `printf 'n\n' | sh install.sh` still reaches the service prompt.
     configure_telemetry "$install_dir/freenet" "$answer_src" "$has_tty"
 
-    # Set to 1 when warn_no_systemd printed the hand-run loop.
+    # Set to 1 when warn_no_systemd printed the hand-run loop, or
+    # restart_loaded_macos_agent printed how to restart the agent.
     loop_hint_shown=0
     if [ "$os" = "linux" ] && ! systemd_running ""; then
         # Void (runit), Alpine (OpenRC), Devuan (sysvinit) and similar: the
