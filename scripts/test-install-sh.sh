@@ -2019,9 +2019,6 @@ calls=$(SUDO_USER=alice run_setup_scenario '
     has_cmd() { case "$1" in sudo|xdg-open) return 0 ;; *) return 1 ;; esac; }
     sudo() {
         printf "SUDO:%s\n" "$*" >> "$SVC_LOG"
-        if [ "$1" = "-u" ] && [ "$3" = "sh" ]; then
-            return 0
-        fi
         if [ "$1" = "-H" ] && [ "$2" = "-u" ]; then
             shift 3
         fi
@@ -2089,9 +2086,6 @@ calls=$(SUDO_USER=alice FAKE_OLD_BIN=1 run_setup_scenario '
     has_cmd() { case "$1" in sudo|xdg-open) return 0 ;; *) return 1 ;; esac; }
     sudo() {
         printf "SUDO:%s\n" "$*" >> "$SVC_LOG"
-        if [ "$1" = "-u" ] && [ "$3" = "sh" ]; then
-            return 0
-        fi
         if [ "$1" = "-H" ] && [ "$2" = "-u" ]; then
             shift 3
         fi
@@ -2113,6 +2107,34 @@ case "$calls" in
         fail "setup_service: root pre-#6714 binary falls back to register as SUDO_USER" "calls were: $calls"
         ;;
 esac
+
+# 12c. The same two after `curl | doas sh`: as the doas user, through su, without sudo
+for old_bin in "" 1; do
+    # shellcheck disable=SC2016
+    calls=$(DOAS_USER=alice FAKE_OLD_BIN="$old_bin" run_setup_scenario '
+        is_root() { return 0; }
+        has_system_unit() { return 1; }
+        has_user_unit() { return 1; }
+        has_cmd() { [ "$1" = xdg-open ]; }
+        sudo() { echo "SUDO:$*" >> "$SVC_LOG"; return 127; }
+        su() {
+            [ "$1 $2 $3 $4 $5 $6 $7" = "-s /bin/sh -c \"\$@\" -- alice sh" ] || return 1
+            shift 7
+            echo "SU:$*" >> "$SVC_LOG"
+            # No opt-out marker in the home of the doas user.
+            [ "$1" != sh ] || return 1
+            "$@"
+        }
+        note_doas_user
+    ' 0 0 | grep -v '^SU:test\|^SU:sh -c')
+    if [ -n "$old_bin" ]; then
+        old_calls=$(printf '\nSU:%s service url-handler register\nBIN:service url-handler register' "$FAKE_SVC_BIN")
+    else
+        old_calls=""
+    fi
+    expected=$(printf 'BIN:service install --system\nSU:%s service url-handler register --respect-opt-out\nBIN:service url-handler register --respect-opt-out%s\nBIN:service start --system' "$FAKE_SVC_BIN" "$old_calls")
+    check_eq "setup_service: doas install registers url-handler as the doas user (old binary: ${old_bin:-0})" "$expected" "$calls"
+done
 
 # 13. Fresh non-root sudo install failure falls back to user service and starts it
 # shellcheck disable=SC2016
@@ -2237,6 +2259,9 @@ check_eq "configure_telemetry: env false disables without prompt" "set-telemetry
         "$(run_tel_scenario "y
 " "stdin" "1" "" "" 'DOAS_USER=alice; is_root() { return 0; }; note_doas_user
         su() { case "$*" in *" test -x "*) return 0 ;; *--check-prompted) return 1 ;; esac; echo "$*" >> "$log_file"; }' | sed 's| sh /[^ ]* | sh BIN |')"
+    check_eq "configure_telemetry (doas sh): does not ask the doas user twice" "" "$(run_tel_scenario "y
+" "stdin" "1" "" "" 'DOAS_USER=alice; is_root() { return 0; }; note_doas_user
+        su() { case "$*" in *" test -x "*|*--check-prompted) return 0 ;; esac; echo "$*" >> "$log_file"; }')"
 }
 
 # 16. Piped `printf "n\n" | ...` must NOT lose its `n` to configure_telemetry; service prompt must still see `n`
@@ -3313,7 +3338,7 @@ for how in FREENET_NO_SERVICE=1 "answer n" "answer y"; do
     for doas_case in \
         "root's binary|$DOAS_ROOT_BIN||'alice' WITHOUT doas:*  doas rm INST/freenet INST/fdev" \
         "root's binary, openrc|$DOAS_ROOT_BIN; $NO_SYSTEMD { echo openrc; }||'alice' WITHOUT doas:*  doas rm INST/freenet INST/fdev" \
-        "root's binary, sudo installed too|$DOAS_ROOT_BIN; has_cmd() { command -v \"\$1\" >/dev/null 2>&1; }||'alice' WITHOUT doas:*  doas rm INST/freenet INST/fdev" \
+        "root's binary, sudo installed too|$DOAS_ROOT_BIN; has_cmd() { [ \"\$1\" = sudo ] || command -v \"\$1\" >/dev/null 2>&1; }||'alice' WITHOUT doas:*  doas rm INST/freenet INST/fdev" \
         "openrc, existing service|OTHER_UNIT=; $NO_SYSTEMD { echo openrc; }; has_openrc_service() { return 0; }||  doas INST/freenet service restart*  doas INST/freenet uninstall" \
         "runit, existing service|OTHER_UNIT=; $NO_SYSTEMD { echo runit; }; has_runit_service() { return 0; }||  doas INST/freenet service restart*  doas INST/freenet uninstall" \
         "user service|OTHER_UNIT=||'alice' already has a Freenet user service. This run used doas*WITHOUT doas:" \

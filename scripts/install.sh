@@ -1826,11 +1826,11 @@ setup_service() {
                 # existing-install routing exists to prevent). The unit is as it
                 # was, so it may not run the binary this run installed.
                 installed_service_mode=system
-                warn "Could not refresh the existing system service (needs sudo)."
+                warn "Could not refresh the existing system service (needs $(root_cmd))."
                 warn "To refresh it so that it runs '$bin', run:"
-                warn "  sudo $(shell_word "$bin") service install --system"
+                warn "  $(root_cmd) $(shell_word "$bin") service install --system"
                 if [ "$system_was_active" = "1" ]; then
-                    warn "  sudo systemctl restart freenet"
+                    warn "  $(root_cmd) systemctl restart freenet"
                 fi
                 echo ""
                 warn "Or leave its unit as it is:"
