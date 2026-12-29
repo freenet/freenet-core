@@ -911,6 +911,8 @@ test.describe("dashboard long-table filter", () => {
       `.table-filter[data-filter-for="${FIXTURE_TABLE_ID}"]`,
     );
     await expect(filter).toBeAttached();
+    // A refresh would replace <main>, and with it the row added below.
+    await page.route(dashboardUrl!, (route) => route.abort());
 
     // Reproduce how cards.rs renders a contract key: an abbreviation in the
     // cell text, the full value only in data-copy on the copy button.

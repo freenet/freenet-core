@@ -53,9 +53,10 @@ jobs:
   shell-e2e:
     name: Shell Playwright E2E
     runs-on: ubicloud-standard-8
-    # A normal run should take about 12 min. The margin is for a slow restore of
-    # the ~1.7 GiB Rust cache, seen at 7 to 13 min (#6346).
-    timeout-minutes: 30
+    # Runs took 18 to 25 min before the main pass ran three spec files at once
+    # (2026-12-29). The margin is for a slow restore of the ~1.7 GiB Rust cache,
+    # seen at 7 to 13 min (#6346), on top of the harness's own 20 min limit.
+    timeout-minutes: 45
 
     env:
       # rust-cache hashes RUST_* into its key, so RUST_LOG, CARGO_TARGET_DIR and

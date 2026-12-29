@@ -205,6 +205,10 @@ test.describe("dashboard when the node stops answering", () => {
     // Three downloads of up to a minute each, plus the waits between them.
     await page.clock.runFor(100_000);
     await expect(page.locator("#connection-banner")).toBeEmpty();
+    // The third one ends after about 195 s. Skip most of the rest: at 1 s of
+    // page time per poll, a busy machine needs all of the 20 s for it.
+    await page.clock.runFor(80_000);
+    await expect(page.locator("#connection-banner")).toBeEmpty();
     await untilBanner(page);
   });
 
