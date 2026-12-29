@@ -118,7 +118,7 @@ pub(crate) const PEER_INTEREST_ENTRY_BYTES: u64 = (std::mem::size_of::<PeerKey>(
 
 /// Whether storing `summary` as `peer`'s neighbour summary would exceed a
 /// bound (#5647, #5781): the legal maximum, the contract's distinct bytes
-/// going over [`contract_summary_cap`], or the node-wide distinct
+/// going over [`contract_summary_cap_for`], or the node-wide distinct
 /// neighbour-summary bytes going over `node_budget`. Bytes this contract
 /// already holds add nothing, so they are never refused.
 fn summary_over_bound(
@@ -134,7 +134,9 @@ fn summary_over_bound(
     if peers.holds_bytes(bytes) {
         return false;
     }
-    peers.projected_summary_bytes(peer, bytes) > peers.summary_cap()
+    let records = peers.len() + usize::from(!peers.contains_key(peer));
+    peers.projected_summary_bytes(peer, bytes)
+        > peers.summary_cap(bytes.len(), records, node_budget)
         || peers.projected_node_neighbour_bytes(peer, bytes) > node_budget
 }
 
@@ -232,16 +234,70 @@ pub(crate) const PEER_SUMMARY_SHARE_DIVISOR: u64 = 64;
 /// budget this is 16 MiB; at a 2 GiB node's 256 MiB, 64 MiB.
 pub(crate) const NEIGHBOUR_SUMMARY_BUDGET_DIVISOR: u64 = 4;
 
-/// Most distinct neighbour-summary bytes one contract may hold (#5647,
-/// #5781): [`RELATIVE_SUMMARY_FACTOR`] times our own summary's length plus
-/// [`RELATIVE_SUMMARY_SLACK`] when that length is known, otherwise
+/// The node-wide neighbour-summary budget divided by this is the most that the
+/// allowance per neighbour in [`contract_summary_cap_for`] may give one
+/// contract. At the smallest budget (16 MiB) that is 2 MiB, enough for about
+/// 48 neighbours on different versions of a room with a 43 KB summary.
+pub(crate) const CONTRACT_SUMMARY_BUDGET_DIVISOR: u64 = 8;
+
+/// Most distinct neighbour-summary bytes a contract with `records` neighbours
+/// may hold: [`contract_summary_cap`], or one summary the length of our own
+/// per neighbour plus [`RELATIVE_SUMMARY_SLACK`] if that is more.
+///
+/// In a busy contract every neighbour can be on a version of its own. Dropping
+/// a neighbour's summary saves its few KB of memory but makes our next send to
+/// it the whole state, so a fixed cap of about five versions made a gateway
+/// send a 1.3 MB River room in full over and over, and small updates waited
+/// minutes behind those sends.
+///
+/// Neighbours acting together can raise this by adding records, so the part
+/// above [`contract_summary_cap`] is limited to `node_budget` /
+/// [`CONTRACT_SUMMARY_BUDGET_DIVISOR`].
+pub(crate) fn contract_summary_cap_for(
+    own_summary_len: Option<usize>,
+    records: usize,
+    node_budget: u64,
+) -> u64 {
+    let base = contract_summary_cap(own_summary_len);
+    let Some(own) = own_summary_len else {
+        return base;
+    };
+    let per_neighbour = (own as u64)
+        .saturating_mul(records as u64)
+        .saturating_add(RELATIVE_SUMMARY_SLACK)
+        .min(node_budget / CONTRACT_SUMMARY_BUDGET_DIVISOR)
+        .min(crate::wasm_runtime::MAX_STATE_SIZE as u64);
+    base.max(per_neighbour)
+}
+
+/// The cap on a contract's distinct neighbour-summary bytes as it applies to
+/// one summary of `len` bytes: [`contract_summary_cap_for`], or only
+/// [`contract_summary_cap`] if the summary is more than
+/// [`RELATIVE_SUMMARY_SLACK`] longer than ours. The slack covers one such
+/// excess, so no single neighbour can use up the room meant for the others.
+pub(crate) fn summary_cap_for_len(
+    own_summary_len: Option<usize>,
+    len: usize,
+    records: usize,
+    node_budget: u64,
+) -> u64 {
+    let much_longer_than_ours = own_summary_len
+        .is_some_and(|own| len as u64 > (own as u64).saturating_add(RELATIVE_SUMMARY_SLACK));
+    if much_longer_than_ours {
+        contract_summary_cap(own_summary_len)
+    } else {
+        contract_summary_cap_for(own_summary_len, records, node_budget)
+    }
+}
+
+/// The part of a contract's cap that does not depend on how many neighbours it
+/// has (#5647, #5781): [`RELATIVE_SUMMARY_FACTOR`] times our own summary's
+/// length plus [`RELATIVE_SUMMARY_SLACK`] when that length is known, otherwise
 /// [`FALLBACK_CONTRACT_SUMMARY_CAP`]; never above
 /// [`crate::wasm_runtime::MAX_STATE_SIZE`].
 ///
-/// This bound does not depend on who sent the summaries, so identities
-/// acting together cannot exceed it. Summing it over the hosted contracts
-/// bounds what neighbours can make the node hold relative to its own
-/// summaries.
+/// Identities acting together cannot raise this part. What they can add to it
+/// is described at [`contract_summary_cap_for`].
 pub(crate) fn contract_summary_cap(own_summary_len: Option<usize>) -> u64 {
     let cap = match own_summary_len {
         Some(own) => (own as u64)
@@ -268,7 +324,7 @@ fn source_is_our_summary(source: SummaryPopulationSource) -> bool {
 /// Totals from one [`InterestManager::enforce_summary_bounds`] pass.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SummaryBoundTrim {
-    /// Hosted contracts over their [`contract_summary_cap`].
+    /// Hosted contracts over their [`contract_summary_cap_for`].
     pub contracts_over_cap: usize,
     /// Peers over their share.
     pub peers_over_share: usize,
@@ -679,7 +735,7 @@ pub enum SummaryMissingReason {
     ClearedByDeltaApplyFailure,
 
     /// The peer sent a summary that would take the contract over
-    /// [`contract_summary_cap`], or held more summary bytes on its own than
+    /// [`contract_summary_cap_for`], or held more summary bytes on its own than
     /// its share (#5647, #5781), so we stopped
     /// holding its summary for this contract. Appended last so existing
     /// telemetry positions do not move.
@@ -2588,7 +2644,7 @@ impl<T: TimeSource + Sync> InterestManager<T> {
 
     /// [`Self::upsert_peer_summary_from`] with this node's own summary of the
     /// same contract, when the caller has it (#5647, #5781). Its length is
-    /// recorded so the contract's cap ([`contract_summary_cap`]) is relative
+    /// recorded so the contract's cap ([`contract_summary_cap_for`]) is relative
     /// to it on every later path, and a peer reporting exactly our bytes is
     /// recorded as holding our summary.
     ///
@@ -2898,11 +2954,10 @@ impl<T: TimeSource + Sync> InterestManager<T> {
     /// beyond them.
     ///
     /// 1. **Per contract:** a hosted contract holding more distinct summary
-    ///    bytes than [`contract_summary_cap`] has its largest summaries (not
-    ///    our own) dropped until it fits. Independent of who sent them, so
-    ///    identities acting together cannot get past it. Upserts already
-    ///    refuse a summary that would exceed it; this pass catches a cap that
-    ///    shrank because our own summary did.
+    ///    bytes than [`contract_summary_cap_for`] has its largest summaries
+    ///    (not our own) dropped until it fits. Upserts already refuse a
+    ///    summary that would exceed it; this pass catches a cap that shrank
+    ///    because our own summary did, or because neighbours left.
     /// 2. **Per peer:** each peer is charged, across hosted contracts, every
     ///    summary it holds that is not our own, split evenly among the peers
     ///    holding the same bytes (rounded up). A peer charged more than
@@ -2930,6 +2985,7 @@ impl<T: TimeSource + Sync> InterestManager<T> {
         is_hosted: impl Fn(&ContractKey) -> bool,
     ) -> SummaryBoundTrim {
         let now = self.time_source.now();
+        let budget = self.neighbour_summary_budget.load(Ordering::Relaxed);
         let mut trim = SummaryBoundTrim::default();
         let mut keys: Vec<ContractKey> = self.interested_peers.iter().map(|e| *e.key()).collect();
         keys.retain(|key| is_hosted(key));
@@ -2939,7 +2995,7 @@ impl<T: TimeSource + Sync> InterestManager<T> {
         // 1. Per contract.
         for key in &keys {
             if let Some(mut entry) = self.interested_peers.get_mut(key) {
-                let (cleared, bytes) = entry.trim_to_cap(now);
+                let (cleared, bytes) = entry.trim_to_cap(budget, now);
                 if cleared > 0 {
                     trim.contracts_over_cap += 1;
                     trim.summaries_cleared += cleared;
@@ -3015,7 +3071,6 @@ impl<T: TimeSource + Sync> InterestManager<T> {
         }
         trim.peers_over_share = peers_over.len();
         // 3. Node-wide, over hosted contracts: what the hosting cache charges.
-        let budget = self.neighbour_summary_budget.load(Ordering::Relaxed);
         let mut hosted_counted: u64 = keys
             .iter()
             .filter_map(|key| self.interested_peers.get(key).map(|e| e.counted_bytes()))
@@ -6799,6 +6854,231 @@ mod tests {
         );
     }
 
+    /// A contract may hold one summary the length of ours per neighbour, up to
+    /// an eighth of the node-wide budget, and never less than the fixed cap.
+    #[test]
+    fn contract_summary_cap_grows_with_neighbours_within_the_node_budget() {
+        const MIB: u64 = 1024 * 1024;
+        let own = Some(43_000);
+        let base = contract_summary_cap(own);
+        assert_eq!(contract_summary_cap_for(own, 1, 16 * MIB), base);
+        assert_eq!(
+            contract_summary_cap_for(own, 40, 16 * MIB),
+            40 * 43_000 + 64 * 1024
+        );
+        assert_eq!(contract_summary_cap_for(own, 512, 16 * MIB), 2 * MIB);
+        assert_eq!(contract_summary_cap_for(own, 512, 0), base);
+        assert_eq!(
+            contract_summary_cap_for(None, 512, u64::MAX),
+            FALLBACK_CONTRACT_SUMMARY_CAP
+        );
+        assert_eq!(
+            contract_summary_cap_for(Some(1_000_000), 512, u64::MAX),
+            crate::wasm_runtime::MAX_STATE_SIZE as u64
+        );
+    }
+
+    const ROOM_SUMMARY: usize = 43_000;
+    const ROOM_PEERS: u32 = 40;
+
+    /// A room summary that only `peer` holds, at the room's `version`.
+    fn room_summary(version: u32, peer: u32) -> StateSummary<'static> {
+        let mut bytes = vec![0u8; ROOM_SUMMARY];
+        bytes[..4].copy_from_slice(&version.to_le_bytes());
+        bytes[4..8].copy_from_slice(&peer.to_le_bytes());
+        StateSummary::from(bytes)
+    }
+
+    /// 40 neighbours, each on a version of its own, keep their summaries both
+    /// when they are written and across a sweep, at the smallest node budget.
+    /// Every one that is dropped costs a full-state send.
+    #[test]
+    fn a_busy_room_keeps_every_neighbours_summary() {
+        let (manager, _time) = make_manager();
+        manager.set_neighbour_summary_budget(16 * 1024 * 1024);
+        let room = make_contract_key(1);
+        let ours = room_summary(1, u32::MAX);
+        for i in 0..ROOM_PEERS {
+            manager.upsert_peer_summary_bounded(
+                &room,
+                &make_unique_peer_key(i),
+                room_summary(1, i),
+                SummaryPopulationSource::InterestSummary,
+                Some(&ours),
+            );
+        }
+        let known = || {
+            (0..ROOM_PEERS)
+                .filter(|i| manager.has_peer_summary(&room, &make_unique_peer_key(*i)))
+                .count()
+        };
+        assert_eq!(known(), ROOM_PEERS as usize);
+        manager.enforce_summary_bounds(1024 * 1024, all_hosted);
+        assert_eq!(known(), ROOM_PEERS as usize);
+    }
+
+    /// One neighbour cannot push the others' summaries out of a busy room: a
+    /// summary much longer than ours is refused, and the longest one that is
+    /// accepted still leaves room for everyone else's.
+    #[test]
+    fn one_neighbour_cannot_use_up_a_busy_rooms_summary_cap() {
+        let (manager, _time) = make_manager();
+        manager.set_neighbour_summary_budget(16 * 1024 * 1024);
+        let room = make_contract_key(1);
+        let ours = room_summary(1, u32::MAX);
+        let report = |i: u32, summary| {
+            manager.upsert_peer_summary_bounded(
+                &room,
+                &make_unique_peer_key(i),
+                summary,
+                SummaryPopulationSource::InterestSummary,
+                Some(&ours),
+            )
+        };
+        for i in 0..ROOM_PEERS {
+            manager.register_peer_interest(&room, make_unique_peer_key(i), None, false);
+        }
+        let cap = contract_summary_cap_for(Some(ROOM_SUMMARY), ROOM_PEERS as usize, u64::MAX);
+        let base = contract_summary_cap(Some(ROOM_SUMMARY)) as usize;
+        assert!(cap as usize > 2 * base);
+        assert_eq!(
+            report(0, StateSummary::from(vec![9u8; cap as usize - 1])),
+            SummaryPopulationOutcome::RejectedOversized
+        );
+
+        let longest = ROOM_SUMMARY + RELATIVE_SUMMARY_SLACK as usize;
+        assert_ne!(
+            report(0, StateSummary::from(vec![9u8; longest])),
+            SummaryPopulationOutcome::RejectedOversized
+        );
+        for i in 1..ROOM_PEERS {
+            assert_ne!(
+                report(i, room_summary(1, i)),
+                SummaryPopulationOutcome::RejectedOversized,
+                "neighbour {i}"
+            );
+        }
+        assert_eq!(manager.distinct_summary_bytes_for(&room), cap);
+        // One byte longer than allowed, and the old cap is long used up.
+        assert_eq!(
+            report(0, StateSummary::from(vec![9u8; longest + 1])),
+            SummaryPopulationOutcome::RejectedOversized
+        );
+    }
+
+    /// A summary much longer than ours can be stored while the contract holds
+    /// little. It is the first to go in a sweep once the others need the room,
+    /// and those that were refused meanwhile then fit.
+    #[test]
+    fn sweep_drops_a_much_longer_summary_before_the_others() {
+        let (manager, _time) = make_manager();
+        manager.set_neighbour_summary_budget(16 * 1024 * 1024);
+        let room = make_contract_key(1);
+        let ours = room_summary(1, u32::MAX);
+        let report = |i: u32, summary| {
+            manager.upsert_peer_summary_bounded(
+                &room,
+                &make_unique_peer_key(i),
+                summary,
+                SummaryPopulationSource::InterestSummary,
+                Some(&ours),
+            )
+        };
+        for i in 0..ROOM_PEERS {
+            manager.register_peer_interest(&room, make_unique_peer_key(i), None, false);
+        }
+        assert_ne!(
+            report(0, StateSummary::from(vec![9u8; 200_000])),
+            SummaryPopulationOutcome::RejectedOversized
+        );
+        let report_others = || {
+            (1..ROOM_PEERS)
+                .filter(|i| {
+                    report(*i, room_summary(1, *i)) == SummaryPopulationOutcome::RejectedOversized
+                })
+                .count()
+        };
+        assert_eq!(report_others(), 3);
+        let trim = manager.enforce_summary_bounds(1024 * 1024, all_hosted);
+        assert_eq!((trim.summaries_cleared, trim.bytes_cleared), (1, 200_000));
+        assert!(!manager.has_peer_summary(&room, &make_unique_peer_key(0)));
+        assert_eq!(report_others(), 0);
+    }
+
+    /// However many neighbours act together, one contract gets at most an
+    /// eighth of the node-wide budget this way, on both write paths, and
+    /// another contract can still store summaries.
+    #[test]
+    fn many_neighbours_get_at_most_an_eighth_of_the_node_budget() {
+        const NODE_BUDGET: u64 = 8 * 1024 * 1024;
+        let ceiling = NODE_BUDGET / CONTRACT_SUMMARY_BUDGET_DIVISOR;
+        for by_registration in [false, true] {
+            let (manager, _time) = make_manager();
+            manager.set_neighbour_summary_budget(NODE_BUDGET);
+            let room = make_contract_key(1);
+            let ours = room_summary(1, u32::MAX);
+            manager.upsert_peer_summary_from(
+                &room,
+                &make_unique_peer_key(1_000),
+                ours,
+                SummaryPopulationSource::DigestAgreement,
+            );
+            for i in 0..60 {
+                let (peer, summary) = (make_unique_peer_key(i), room_summary(1, i));
+                if by_registration {
+                    manager.register_peer_interest(&room, peer, Some(summary), false);
+                } else {
+                    manager.upsert_peer_summary(&room, &peer, summary);
+                }
+                assert!(manager.distinct_summary_bytes_for(&room) <= ceiling);
+            }
+            let held = manager.distinct_summary_bytes_for(&room);
+            assert!(
+                held + ROOM_SUMMARY as u64 > ceiling,
+                "filled up to the ceiling: {held}"
+            );
+            assert!(manager.upsert_peer_summary(
+                &make_contract_key(2),
+                &make_unique_peer_key(0),
+                room_summary(2, 0)
+            ));
+        }
+    }
+
+    /// The cap shrinks again when neighbours leave, and the next sweep trims
+    /// to it.
+    #[test]
+    fn sweep_trims_after_neighbours_leave() {
+        let (manager, _time) = make_manager();
+        manager.set_neighbour_summary_budget(16 * 1024 * 1024);
+        let room = make_contract_key(1);
+        let ours = room_summary(1, u32::MAX);
+        for i in 0..ROOM_PEERS {
+            manager.register_peer_interest(&room, make_unique_peer_key(i), None, false);
+        }
+        for i in 0..10 {
+            let long = StateSummary::from(vec![i as u8; 100_000]);
+            assert_ne!(
+                manager.upsert_peer_summary_bounded(
+                    &room,
+                    &make_unique_peer_key(i),
+                    long,
+                    SummaryPopulationSource::InterestSummary,
+                    Some(&ours),
+                ),
+                SummaryPopulationOutcome::RejectedOversized
+            );
+        }
+        let sweep = || manager.enforce_summary_bounds(1024 * 1024, all_hosted);
+        assert_eq!(sweep().summaries_cleared, 0);
+        for i in 10..ROOM_PEERS {
+            manager.remove_peer_interest(&room, &make_unique_peer_key(i));
+        }
+        // Ten neighbours: 10 x 43,000 + 65,536 = 495,536 bytes.
+        assert_eq!(sweep().summaries_cleared, 6);
+        assert_eq!(manager.distinct_summary_bytes_for(&room), 400_000);
+    }
+
     /// The per-record charge used in `resident_bytes_for` is the size the PR
     /// description states for it. If the stored types change size, update
     /// the description too.
@@ -7115,6 +7395,8 @@ mod tests {
     #[test]
     fn cap_trim_never_drops_our_own_summary() {
         let (manager, _time) = make_manager();
+        // An eighth of this is below the fixed cap, so only that one applies.
+        manager.set_neighbour_summary_budget(4_000_000);
         let contract = make_contract_key(1);
         let peer = make_unique_peer_key;
         // Our 120,000-byte summary delivered to peer 1: cap 545,536.
