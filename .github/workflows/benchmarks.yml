@@ -180,6 +180,7 @@ jobs:
           # Append parsed results to summary
           echo "" >> $GITHUB_STEP_SUMMARY
           cat bench_summary.md >> $GITHUB_STEP_SUMMARY 2>/dev/null || {
+            cat parsed_output.txt  # the parser's error, for the job log
             echo "⚠️ Failed to parse benchmark results" >> $GITHUB_STEP_SUMMARY
             echo '```' >> $GITHUB_STEP_SUMMARY
             # Strip ANSI escape codes for clean markdown output

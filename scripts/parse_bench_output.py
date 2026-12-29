@@ -73,7 +73,7 @@ def parse_change_percent(change_str: Optional[str]) -> Optional[float]:
     if not change_str:
         return None
     try:
-        # Remove % and +/- signs, parse as float
+        # Remove % and +, keep a minus sign, parse as float
         cleaned = change_str.strip().replace('%', '').replace('+', '')
         return float(cleaned)
     except ValueError:
@@ -169,7 +169,7 @@ def parse_criterion_output(output: str) -> List[BenchmarkResult]:
             #         thrpt:  [-31.922% -26.860% -21.724%]
             #         Performance has regressed.
             change_percent = None
-            change_type = ChangeType.NO_CHANGE
+            change_type = ChangeType.NEW_BENCHMARK  # until a change line shows a baseline
             confidence = None
             throughput = None
             in_change_block = False
@@ -194,6 +194,7 @@ def parse_criterion_output(output: str) -> List[BenchmarkResult]:
                 if change_match:
                     # [low, estimate, high]
                     change_percent = change_match.group(1).split()[1]
+                    change_type = ChangeType.NO_CHANGE  # unless the verdict says otherwise
                     if change_match.group(2):
                         confidence = change_match.group(2).strip('()')
 
@@ -233,6 +234,7 @@ def format_markdown_summary(results: List[BenchmarkResult], dropped: List[str]) 
     severe_regressions = [r for r in results if r.is_severe_regression()]
     improvements = [r for r in results if r.change_type == ChangeType.IMPROVEMENT]
     no_change = [r for r in results if r.change_type == ChangeType.NO_CHANGE]
+    new = [r for r in results if r.change_type == ChangeType.NEW_BENCHMARK]
 
     md = []
 
@@ -244,6 +246,8 @@ def format_markdown_summary(results: List[BenchmarkResult], dropped: List[str]) 
     md.append(f"- **Regressions**: {len(regressions)} ⚠️" if regressions else "- **Regressions**: 0 ✅")
     md.append(f"- **Improvements**: {len(improvements)} 🚀" if improvements else "- **Improvements**: 0")
     md.append(f"- **No significant change**: {len(no_change)}")
+    if new:
+        md.append(f"- **New (no baseline to compare with)**: {len(new)}")
     if dropped:
         md.append(f"- **No result**: {len(dropped)} ⚠️")
     md.append("")
@@ -260,8 +264,6 @@ def format_markdown_summary(results: List[BenchmarkResult], dropped: List[str]) 
     # Severe regressions (these fail nightly)
     if severe_regressions:
         md.append(f"### 🚨 Severe Throughput Regressions (>{SEVERE_REGRESSION_THRESHOLD}%)")
-        md.append("")
-        md.append("**These fail the extended benchmark run, except on a PR.**")
         md.append("")
         md.append("| Benchmark | Time | Change | Confidence |")
         md.append("|-----------|------|--------|------------|")
@@ -348,7 +350,7 @@ def format_pr_comment(results: List[BenchmarkResult]) -> str:
         "**To verify if this is a real regression:**",
         "1. Check if recent commits on `main` touched transport or benchmark code",
         "2. Merge `main` into your branch and re-run benchmarks",
-        "3. Review the baseline age in the \"Download main branch baseline\" step",
+        "3. Review the baseline age under \"Baseline Information\" in the workflow summary",
         "",
         "> This is informational only and does not block the PR."
     ])
@@ -396,6 +398,7 @@ def main():
             'severe_regressions': len(severe_regressions),
             'improvements': len([r for r in results if r.change_type == ChangeType.IMPROVEMENT]),
             'no_change': len([r for r in results if r.change_type == ChangeType.NO_CHANGE]),
+            'new': len([r for r in results if r.change_type == ChangeType.NEW_BENCHMARK]),
             'dropped': len(dropped),
             'severe_regression_threshold': SEVERE_REGRESSION_THRESHOLD,
         }

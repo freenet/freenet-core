@@ -167,6 +167,13 @@ class ParseBenchOutputTest(unittest.TestCase):
         self.assertEqual(data["summary"]["severe_regressions"], 0)
         self.assertEqual(code, 1)
 
+    def test_throughput_regression_at_the_threshold_is_not_severe(self):
+        for change, severe, exit_code in (("+25.000%", 0, 1), ("+25.001%", 1, 2)):
+            code, data, _, _ = self.run_parser(TRANSPORT_CI.replace("+36.724%", change))
+            self.assertEqual(data["summary"]["regressions"], 1)
+            self.assertEqual(data["summary"]["severe_regressions"], severe)
+            self.assertEqual(code, exit_code)
+
     def test_change_is_not_taken_from_the_next_benchmark(self):
         # Without its change block, the first benchmark must not borrow the
         # second one's, with or without "Benchmarking" lines between them.
@@ -177,7 +184,8 @@ class ParseBenchOutputTest(unittest.TestCase):
             _, data, _, _ = self.run_parser(head + following)
             first, other = data["results"]
             self.assertIsNone(first["change_percent"])
-            self.assertEqual(first["change_type"], "no_change")
+            self.assertEqual(first["change_type"], "new")
+            self.assertEqual(data["summary"]["new"], 1)
             self.assertEqual(other["name"], "allocation/packet_data/other/64")
             self.assertEqual(other["change_percent"], "+65.071%")
             self.assertEqual(other["change_type"], "regression")

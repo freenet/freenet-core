@@ -99,9 +99,12 @@ Structured JSON output for programmatic analysis:
   "summary": {
     "total": 42,
     "regressions": 3,
+    "severe_regressions": 0,
     "improvements": 2,
     "no_change": 37,
-    "dropped": 1
+    "new": 0,
+    "dropped": 1,
+    "severe_regression_threshold": 25.0
   },
   "dropped": ["transport/connection/establish"]
 }
