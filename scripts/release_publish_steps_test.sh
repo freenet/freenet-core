@@ -50,7 +50,7 @@ check() {
 #   VIEW_JSON / VIEW_RC: raw `gh release view --json` answer, filtered with the
 #              step's own --jq (default: a draft with no assets), and exit code
 #   MANIFEST: content served for a downloaded SHA256SUMS.txt
-#   DOWNLOAD_RC: exit code of `gh release download`
+#   DOWNLOAD_RC: exit code of `gh release download`, after it wrote its files
 STUBS="$TEST_TMP/bin"
 mkdir -p "$STUBS"
 cat > "$STUBS/gh" <<'EOF'
@@ -87,7 +87,6 @@ case "$1 $2" in
         [ "${API_RC:-0}" = 0 ] || exit "$API_RC"
         printf '%s\n' "${API_OUT:-notes}" ;;
     "release download")
-        [ "${DOWNLOAD_RC:-0}" = 0 ] || exit "$DOWNLOAD_RC"
         # DOWNLOAD_FILES: space-separated names written into --dir, each with
         # a line of content, standing in for the draft's assets.
         dir=""
@@ -96,7 +95,8 @@ case "$1 $2" in
             shift
         done
         for f in ${DOWNLOAD_FILES:-}; do printf 'stand-in %s\n' "$f" > "$dir/$f"; done
-        [ -z "${MANIFEST:-}" ] || printf '%s\n' "$MANIFEST" > "$dir/SHA256SUMS.txt" ;;
+        [ -z "${MANIFEST:-}" ] || printf '%s\n' "$MANIFEST" > "$dir/SHA256SUMS.txt"
+        exit "${DOWNLOAD_RC:-0}" ;;
 esac
 exit 0
 EOF
@@ -328,7 +328,7 @@ if load_step "$CROSS_YML" attach-to-release "Upload binaries to release" "$UPLOA
 $(up_sha d.dmg)  d.dmg"
     # shellcheck disable=SC2086
     upload_case "a failed manifest download uploads nothing" "rc=1 uploads=" DOWNLOAD_RC=1 \
-        VIEW_JSON="$(view_json false a.tar.gz b.zip d.dmg $UP_SIGS)"
+        VIEW_JSON="$(view_json false a.tar.gz b.zip d.dmg $UP_SIGS)" MANIFEST="$(up_sha c.exe)  c.exe"
     # shellcheck disable=SC2086
     upload_case "one missing asset with another hash stops the whole upload" "rc=1 uploads=" \
         VIEW_JSON="$(view_json false a.tar.gz b.zip $UP_SIGS)" MANIFEST="$(up_sha c.exe)  c.exe
