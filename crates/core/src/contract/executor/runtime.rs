@@ -836,11 +836,14 @@ impl Executor<Runtime> {
             client = %cli_id,
             "received contract request"
         );
+        // Internal HTTP requests can ask to subscribe without providing a channel.
+        let mut listener = None;
         let result = match req {
             ContractRequest::Put {
                 contract,
                 state,
                 related_contracts,
+                subscribe,
                 ..
             } => {
                 tracing::debug!(
@@ -873,6 +876,14 @@ impl Executor<Runtime> {
                         .into(),
                     }));
                 }
+                if subscribe
+                    && self.mode == OperationMode::Local
+                    && let Some(tx) = updates
+                {
+                    // A subscription limit must not reject a PUT after it writes state.
+                    self.check_subscription_capacity(*key.id(), cli_id, user, || key)?;
+                    listener = Some((*key.id(), tx));
+                }
                 self.perform_contract_put(contract, state, related_contracts)
                     .await
             }
@@ -881,6 +892,7 @@ impl Executor<Runtime> {
             ContractRequest::Get {
                 key: instance_id,
                 return_contract_code,
+                subscribe,
                 ..
             } => {
                 // Look up the full key from the instance_id
@@ -893,6 +905,12 @@ impl Executor<Runtime> {
                     ExecutorError::request(StdContractError::MissingContract { key: instance_id })
                 })?;
 
+                if subscribe
+                    && self.mode == OperationMode::Local
+                    && let Some(tx) = updates
+                {
+                    listener = Some((instance_id, tx));
+                }
                 match self
                     .perform_contract_get(return_contract_code, full_key)
                     .await
@@ -973,6 +991,13 @@ impl Executor<Runtime> {
             }
         };
 
+        // Local requests run in order. Register only after success and before
+        // the next request can change the state, for either blocking flag.
+        if result.is_ok()
+            && let Some((id, tx)) = listener
+        {
+            self.register_contract_notifier(id, cli_id, tx, None, user)?;
+        }
         if let Err(ref e) = result {
             tracing::error!(
                 client = %cli_id,
