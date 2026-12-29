@@ -40,8 +40,8 @@
 //! comma-separated list of decimal or `0x`-prefixed hex seeds to run others,
 //! e.g. to reproduce a nightly failure.
 
-use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
@@ -180,9 +180,9 @@ impl Scenario {
 
     /// The best a sender can do: serialize the payload at the bottleneck
     /// rate, plus one round trip, plus one spike window of bottleneck time.
-    /// Any sender whose RTO is below the spike RTT retransmits what it sent
-    /// during the window although nothing was lost, and that is at most one
-    /// window of bottleneck time.
+    /// The window is allowed for because a sender whose RTO is below the spike
+    /// RTT may retransmit all it sent during the window although nothing was
+    /// lost, and that is at most one window of bottleneck time.
     fn ideal_completion(&self) -> Duration {
         let serialization =
             Duration::from_secs_f64(self.payload_len as f64 * 8.0 / BOTTLENECK_BPS as f64);
@@ -248,8 +248,12 @@ struct Report {
     /// sender offered again: ground truth that the spike, not random loss,
     /// drove retransmissions.
     spike_retransmit_share: f64,
-    /// Deliveries the link recognised as copies of an earlier one.
+    /// Deliveries the link recognised as copies of an earlier one. Zero is no
+    /// fault: a sender that resends only what was lost delivers no copy.
     duplicate_deliveries: u64,
+    /// Packets handed to the sender's link whose bytes it had already been
+    /// handed, whatever then became of either copy.
+    reoffered_packets: u64,
     sender: CongestionProbe,
     receiver: CongestionProbe,
     max_queueing_delay: Duration,
@@ -329,15 +333,18 @@ impl Report {
             ));
         }
         // The goodput figures count a retransmission as a duplicate only
-        // because it is byte-identical to the original. Spurious
-        // retransmissions are all but certain here (the spike, and lost ACK
-        // batches at 1% loss), so seeing none means that identity broke and
-        // goodput is overstated.
-        if self.duplicate_deliveries == 0 {
-            out.push(
-                "no delivery was recognised as a retransmitted copy: goodput accounting is broken"
-                    .into(),
-            );
+        // because it is byte-identical to the original, so the link must have
+        // recognised every packet the sender resent. Counted at the link's
+        // input, not from `duplicate_deliveries`: a sender that resends only
+        // what was lost delivers no duplicate at all. More copies than resends
+        // is fine: a repeated handshake packet is a copy too.
+        let resent = u64::from(self.sender.retransmissions);
+        if self.reoffered_packets < resent {
+            out.push(format!(
+                "the link recognised only {} copies of the {resent} packets the sender resent: \
+                 goodput accounting is broken",
+                self.reoffered_packets
+            ));
         }
         for (side, p) in [("sender", &self.sender), ("receiver", &self.receiver)] {
             // Only meaningful once the transfer is over: mid-transfer, bytes
@@ -495,6 +502,12 @@ fn reoffered_share(deliveries: &[Delivery], offers: &[Offer], from: u64, to: u64
         .filter(|d| offered.get(&d.content_hash).copied().unwrap_or(0) > 1)
         .count() as f64
         / sent.len() as f64
+}
+
+/// Offers whose bytes an earlier offer already had.
+fn reoffered_packets(offers: &[Offer]) -> u64 {
+    let distinct: HashSet<u64> = offers.iter().map(|o| o.content_hash).collect();
+    (offers.len() - distinct.len()) as u64
 }
 
 /// Waits for both ends of a hole punch, driving each connection's receive
@@ -674,6 +687,7 @@ async fn run_inner(
     driver.abort();
 
     let deliveries = link.deliveries(addr_a, addr_b);
+    let offers = link.offers(addr_a, addr_b);
     let window = (base_rtt() * RECOVERY_WINDOW_RTTS).as_nanos() as u64;
     let target = recovery_target_bytes();
     let recovery_end = clear + (base_rtt() * recovery_rtts()).as_nanos() as u64;
@@ -713,11 +727,12 @@ async fn run_inner(
             .unwrap_or_default(),
         spike_retransmit_share: reoffered_share(
             &deliveries,
-            &link.offers(addr_a, addr_b),
+            &offers,
             spike_start_nanos,
             spike_end_nanos,
         ),
         duplicate_deliveries: deliveries.iter().filter(|d| !d.first_copy).count() as u64,
+        reoffered_packets: reoffered_packets(&offers),
         sender,
         receiver,
         max_queueing_delay: stats.max_queueing_delay,
@@ -735,12 +750,13 @@ fn describe(p: &CongestionProbe) -> String {
         p.cwnd.to_string()
     };
     format!(
-        "flightsize={} cwnd={cwnd} min_rtt={:?} max_rtt={:?} srtt={:?} rto_expiries={} abandoned={} streams_failed={}",
+        "flightsize={} cwnd={cwnd} min_rtt={:?} max_rtt={:?} srtt={:?} rto_expiries={} resent={} abandoned={} streams_failed={}",
         p.flightsize,
         p.min_rtt_sample,
         p.max_rtt_sample,
         p.srtt,
         p.rto_expiries,
+        p.retransmissions,
         p.abandoned_packets,
         p.outbound_streams_failed
     )
@@ -752,9 +768,8 @@ fn gate(sc: &'static Scenario, algorithm: CongestionControlAlgorithm) {
     for seed in seeds() {
         // A panic (a connect that fails, a corrupted payload) fails its seed
         // by name and the other seeds still run, instead of ending the test
-        // before its verdict with no seed to rerun. The nightly classifier
-        // (scripts/wan-bench-classify.sh) parses these `seed 0x..: ` lines;
-        // its test pins both format strings.
+        // before its verdict with no seed to rerun. The nightly workflow counts
+        // these `seed 0x..: ` lines in its BBR and LEDBAT++ summary.
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(sc, algorithm, seed))) {
             Ok(report) => reports.push(report),
             Err(payload) => failed.push(format!(
@@ -771,8 +786,8 @@ fn gate(sc: &'static Scenario, algorithm: CongestionControlAlgorithm) {
         eprintln!(
             "{} {:<9} seed={:#x} completed={:?} (ideal {:?}, cap {:?}) margin=[{margin}] \
              recovered_after={:?} left_at_clear={}B pre_spike={:.2}Mbit/s post_clear={:.2}Mbit/s \
-             max_one_way={:?} spike_retransmitted={:.0}% duplicates={} max_queue_delay={:?} \
-             drops(queue={}, random={}) trace={:#018x} sender=[{}] receiver=[{}]",
+             max_one_way={:?} spike_retransmitted={:.0}% duplicates={} reoffered={} \
+             max_queue_delay={:?} drops(queue={}, random={}) trace={:#018x} sender=[{}] receiver=[{}]",
             r.scenario,
             r.algorithm.to_string(),
             r.seed,
@@ -786,6 +801,7 @@ fn gate(sc: &'static Scenario, algorithm: CongestionControlAlgorithm) {
             r.max_one_way_delay,
             r.spike_retransmit_share * 100.0,
             r.duplicate_deliveries,
+            r.reoffered_packets,
             r.max_queueing_delay,
             r.drops_queue_full,
             r.drops_random,
@@ -846,6 +862,33 @@ fn r1_runs_are_reproducible_from_the_seed() {
     );
 }
 
+#[test]
+fn reoffered_packets_counts_only_the_copies() {
+    let offers = [1, 1, 2, 1, 3].map(|content_hash| Offer {
+        at_nanos: 0,
+        content_hash,
+    });
+    assert_eq!(reoffered_packets(&offers), 2);
+}
+
+/// A sender that resends only what was lost delivers no duplicate, and that
+/// must pass (nightly seeds 0x2221 and 0x224a did exactly this). What must
+/// fail is a resend the link did not recognise as a copy.
+#[test]
+fn a_run_with_no_duplicate_delivery_passes_but_an_unrecognised_resend_fails() {
+    let mut report = run(&R1, CongestionControlAlgorithm::FixedRate, GATE_SEEDS[0]);
+    assert!(report.sender.retransmissions > 0, "nothing was resent");
+    report.duplicate_deliveries = 0;
+    assert_eq!(report.failures(&R1), Vec::<String>::new());
+
+    report.reoffered_packets = u64::from(report.sender.retransmissions) - 1;
+    let failures = report.failures(&R1);
+    assert!(
+        matches!(&failures[..], [f] if f.contains("goodput accounting is broken")),
+        "{failures:?}"
+    );
+}
+
 /// Seeds on which the link drops one side's handshake completion ack, so the
 /// other side completes only if the first side's established connection
 /// answers its repeated ack. Each failed every nightly test before
@@ -898,13 +941,13 @@ fn r1_spike_recovery_fixed_rate() {
     gate(&R1, CongestionControlAlgorithm::FixedRate);
 }
 
-// Fails on main (measured 2026-10-18 on seeds 1-20 and the gate seeds): no
-// seed finishes, and 18 of 20 abort the stream on the 3 s cwnd-wait timeout,
-// because no ACK returns for the ~3.15 s the spike holds the data leg. Before
-// the spike it reaches ~3.3 Mbit/s of 8. Without any spike (earlier 10 Mbit/s
-// profile) it reached ~4 Mbit/s clean and was loss-limited at 1% loss.
+// Fails on some seeds: 23 of the 520 nightly seeds from 2026-12-03 to 12-28.
+// Five aborted the stream on the 3 s cwnd-wait timeout, one ran out of time,
+// one completed but recovered its goodput too slowly, and 16 completed without
+// showing that the spike reached the sender. Before #6511 fixed the late
+// resend timer, hardly any seed finished.
 #[test]
-#[ignore = "known failure: BBR aborts the stream (cwnd-wait timeout) during a 3.4 s RTT spike and is slow on this path without one; #5929"]
+#[ignore = "known failure: BBR fails about 4% of seeds, some by aborting the stream (cwnd-wait timeout) during a 3.4 s RTT spike; #5929"]
 fn r1_spike_recovery_bbr() {
     gate(&R1, CongestionControlAlgorithm::Bbr);
 }
@@ -924,15 +967,13 @@ fn r1b_spike_recovery_fixed_rate() {
     gate(&R1B, CongestionControlAlgorithm::FixedRate);
 }
 
-// Fails on main (measured 2026-10-18 on seeds 1-20): the stream survives the
-// shorter stall on every seed (no cwnd-wait abort), yet no seed finishes
-// within 3x ideal and goodput after the path clears averages ~1.2 Mbit/s of
-// 8. So the R1 failure is not only the stream timeout: BBR does not recover.
-// It can still abort here (2 of nightly seeds 7220-7379, e.g. 7228): when the
-// ACK batch for its initial window is lost, nothing is acknowledged until an
-// RTO plus the spike, which outlasts the cwnd-wait timeout.
+// Fails on some seeds: 61 of the 520 nightly seeds from 2026-12-03 to 12-28.
+// 42 did not finish within 3x ideal, 3 aborted the stream (when the ACK batch
+// for the initial window is lost, nothing is acknowledged until an RTO plus
+// the spike, which outlasts the cwnd-wait timeout), and 16 completed without
+// showing that the spike reached the sender.
 #[test]
-#[ignore = "known failure: BBR never recovers to the bottleneck rate after a 2.4 s RTT spike (~1.2 of 8 Mbit/s after it), and rarely aborts the stream during it; #5929"]
+#[ignore = "known failure: BBR fails about 12% of seeds, mostly by not finishing within 3x ideal after a 2.4 s RTT spike; #5929"]
 fn r1b_spike_recovery_bbr() {
     gate(&R1B, CongestionControlAlgorithm::Bbr);
 }
