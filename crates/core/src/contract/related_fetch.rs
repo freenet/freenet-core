@@ -18,7 +18,8 @@
 //! does not free it.
 //!
 //! Concurrent fetches of one related contract id on one node share a single
-//! GET and a single slot.
+//! GET and a single slot, except that this node's own demand and a peer's
+//! ([`FetchDemand`]) each have their own.
 //!
 //! A deferral also holds one slot of its class for its whole life, taken in
 //! `contract::maybe_defer_upsert` before its responder is parked. That slot
@@ -74,6 +75,39 @@ pub(crate) enum FetchClass {
     Unattributed,
 }
 
+/// Whose demand a fetched related contract is hosted for. It decides what the
+/// contract may displace here (`ring::AdmissionPolicy`), and is separate from
+/// [`FetchClass`], which decides whose slots the fetch takes: much of this
+/// node's own work runs on the shared lane and is `Unattributed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum FetchDemand {
+    /// This node's own: its clients, its delegates and its repairs.
+    Own,
+    /// A remote peer's.
+    Peer,
+}
+
+impl FetchDemand {
+    /// For related state of `parent`, named by work a peer sent: still this
+    /// node's own demand when one of its clients is subscribed to `parent`.
+    /// A downstream peer's subscription does not count, because that peer
+    /// chose the contract and so the related ids it names.
+    pub(crate) fn for_parent(ring: &crate::ring::Ring, parent: &ContractKey) -> Self {
+        if ring.has_client_subscriptions(parent) {
+            Self::Own
+        } else {
+            Self::Peer
+        }
+    }
+
+    fn origin(self) -> crate::ring::DemandOrigin {
+        match self {
+            Self::Own => crate::ring::DemandOrigin::RepairSubOp,
+            Self::Peer => crate::ring::DemandOrigin::RemoteSubOp,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Counts {
     total: usize,
@@ -87,7 +121,7 @@ pub(crate) struct RelatedFetches {
     /// One entry per related contract id with a GET in flight: the receiver
     /// that resolves to whether the fetch succeeded.
     /// Bounded by the slots: an entry exists only while its GET holds one.
-    flights: DashMap<ContractInstanceId, tokio::sync::watch::Receiver<FlightState>>,
+    flights: DashMap<(ContractInstanceId, FetchDemand), tokio::sync::watch::Receiver<FlightState>>,
     /// Refusals by class since process start (`Local`, `Remote`, `Unattributed`).
     refused: [std::sync::atomic::AtomicU64; 3],
 }
@@ -124,6 +158,15 @@ pub(crate) struct RelatedFetchSlot {
 }
 
 impl RelatedFetches {
+    /// Whose demand the running GETs of `id` serve.
+    #[cfg(test)]
+    pub(crate) fn demands_in_flight(&self, id: ContractInstanceId) -> Vec<FetchDemand> {
+        [FetchDemand::Own, FetchDemand::Peer]
+            .into_iter()
+            .filter(|demand| self.flights.contains_key(&(id, *demand)))
+            .collect()
+    }
+
     /// Refusals of `class` since process start.
     #[cfg(test)]
     pub(crate) fn refused(&self, class: FetchClass) -> u64 {
@@ -234,17 +277,18 @@ pub(crate) enum FetchOutcome {
 /// Removes a flight's entry when its task ends, however it ends.
 struct FlightGuard {
     fetches: Arc<RelatedFetches>,
-    id: ContractInstanceId,
+    flight: (ContractInstanceId, FetchDemand),
 }
 
 impl Drop for FlightGuard {
     fn drop(&mut self) {
-        self.fetches.flights.remove(&self.id);
+        self.fetches.flights.remove(&self.flight);
     }
 }
 
 /// Fetch related contract `id` into this node's store, sharing one GET among
-/// every concurrent caller on this node, and wait for it until `deadline`.
+/// every concurrent caller with the same `demand`, and wait for it until
+/// `deadline`.
 ///
 /// The first caller takes a slot for `class` (or is [`FetchOutcome::Refused`])
 /// and starts the GET in a task that owns the slot until the GET ends. Later
@@ -253,9 +297,10 @@ pub(crate) async fn fetch_single_flight(
     op_manager: &Arc<crate::node::OpManager>,
     id: ContractInstanceId,
     class: FetchClass,
+    demand: FetchDemand,
     deadline: tokio::time::Instant,
 ) -> FetchOutcome {
-    match fetch_shared(op_manager, id, class, deadline).await {
+    match fetch_shared(op_manager, id, class, demand, deadline).await {
         Ok(Some(_)) => FetchOutcome::Fetched,
         Ok(None) => FetchOutcome::Failed,
         Err(Refused) => FetchOutcome::Refused,
@@ -273,17 +318,20 @@ enum Joined {
     Shared(tokio::sync::watch::Receiver<FlightState>),
 }
 
-/// Share the node's single GET of `id`, starting it when none runs. The GET
-/// task owns a slot of `class` until it ends. `hosted_key`: when set, the task
-/// counts, as it ends, whether this node hosts that contract.
+/// Share the running GET of `id` for `demand`, starting it when none runs. A
+/// peer's GET may be declined for room that this node's own demand would get,
+/// so the two are not shared with each other. The GET task owns a slot of
+/// `class` until it ends. `hosted_key`: when set, the task counts, as it ends,
+/// whether this node hosts that contract.
 fn join_or_start(
     op_manager: &Arc<crate::node::OpManager>,
     id: ContractInstanceId,
     class: FetchClass,
+    demand: FetchDemand,
     hosted_key: Option<ContractKey>,
 ) -> Result<Joined, Refused> {
     let fetches = &op_manager.related_fetches;
-    match fetches.flights.entry(id) {
+    match fetches.flights.entry((id, demand)) {
         dashmap::mapref::entry::Entry::Occupied(entry) => Ok(Joined::Shared(entry.get().clone())),
         dashmap::mapref::entry::Entry::Vacant(entry) => {
             let Some(slot) = fetches.try_acquire(class) else {
@@ -299,7 +347,7 @@ fn join_or_start(
             entry.insert(rx.clone());
             let guard = FlightGuard {
                 fetches: fetches.clone(),
-                id,
+                flight: (id, demand),
             };
             let op_manager = op_manager.clone();
             #[cfg(any(test, feature = "testing"))]
@@ -308,7 +356,7 @@ fn join_or_start(
                 // The slot and the entry live as long as the GET does.
                 let _slot = slot;
                 let _guard = guard;
-                let fetched = run_get(&op_manager, id).await;
+                let fetched = run_get(&op_manager, id, demand).await;
                 if let Some(key) = hosted_key {
                     let hosting = op_manager.ring.is_hosting_contract(&key);
                     let (counter, what) = if hosting {
@@ -338,8 +386,8 @@ static POST_GET_HOSTING: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 static POST_GET_NOT_HOSTING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Start an ordinary GET of `key`'s contract for a hop that forwarded a PUT it
-/// skipped its store for, now that the downstream stored it. Single flight per
-/// contract on this node: a GET already running is shared, not repeated, and
+/// skipped its store for, now that the downstream stored it: a peer's demand.
+/// Single flight per contract on this node: a GET already running is shared, not repeated, and
 /// no task waits for the result. Bounded by the fetch slots of `class`: the
 /// task that runs the GET owns one until the GET ends, and a refusal is
 /// counted. The GET cache path stores and hosts what it returns.
@@ -348,7 +396,7 @@ pub(crate) fn start_hosting_get(
     key: ContractKey,
     class: FetchClass,
 ) {
-    match join_or_start(op_manager, *key.id(), class, Some(key)) {
+    match join_or_start(op_manager, *key.id(), class, FetchDemand::Peer, Some(key)) {
         Ok(Joined::Started(_)) => count_decision(&POST_GET_STARTED, "post_success_get_started"),
         Ok(Joined::Shared(_)) => {
             count_decision(&POST_GET_DEDUPLICATED, "post_success_get_deduplicated")
@@ -365,9 +413,10 @@ pub(crate) async fn fetch_shared(
     op_manager: &Arc<crate::node::OpManager>,
     id: ContractInstanceId,
     class: FetchClass,
+    demand: FetchDemand,
     deadline: tokio::time::Instant,
 ) -> Result<Option<WrappedState>, Refused> {
-    let mut rx = match join_or_start(op_manager, id, class, None)? {
+    let mut rx = match join_or_start(op_manager, id, class, demand, None)? {
         Joined::Started(rx) | Joined::Shared(rx) => rx,
     };
     match tokio::time::timeout_at(deadline, rx.wait_for(|v| v.is_some())).await {
@@ -381,6 +430,7 @@ pub(crate) async fn fetch_shared(
 async fn run_get(
     op_manager: &Arc<crate::node::OpManager>,
     id: ContractInstanceId,
+    demand: FetchDemand,
 ) -> Option<WrappedState> {
     #[cfg(test)]
     if let Some(hook) = GET_HOOKS.get(&id).map(|h| h.clone()) {
@@ -391,7 +441,7 @@ async fn run_get(
         return None;
     }
     use crate::operations::get::op_ctx_task::start_sub_op_get;
-    let (_tx, rx) = start_sub_op_get(op_manager, id, false);
+    let (_tx, rx) = start_sub_op_get(op_manager, id, false, demand.origin());
     // No deadline here: the fetch slot and the flight entry are held by the task
     // that runs this, and must last as long as the sub-op GET does. The GET
     // ends in bounded time (per-attempt `OPERATION_TTL`, `MAX_RETRIES`
@@ -442,6 +492,13 @@ pub(crate) static GET_HOOKS: std::sync::LazyLock<DashMap<ContractInstanceId, Get
 mod tests {
     use super::*;
     use std::net::SocketAddr;
+
+    #[test]
+    fn only_a_peers_fetch_is_remote_demand() {
+        use crate::ring::DemandOrigin;
+        assert_eq!(FetchDemand::Own.origin(), DemandOrigin::RepairSubOp);
+        assert_eq!(FetchDemand::Peer.origin(), DemandOrigin::RemoteSubOp);
+    }
 
     fn src(s: &str) -> Source {
         Source::of(s.parse::<SocketAddr>().unwrap())
@@ -538,6 +595,53 @@ mod tests {
         GET_HOOKS.insert(id, hook);
     }
 
+    /// This node's own caller does not wait on a GET made for a peer, which may
+    /// be declined for room that its own GET gets.
+    /// FALSIFY: key `flights` by the id alone (one GET, and both callers fail).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn own_demand_does_not_share_a_peers_get() {
+        let (op_manager, _rx, _peers, _guards) =
+            crate::operations::route_attempt::driver_test_support::op_manager_with_peers(
+                "related-fetch-own-and-peer",
+                0,
+            )
+            .await;
+        let id = ContractInstanceId::new([8u8; 32]);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = calls.clone();
+        set_get(
+            id,
+            Arc::new(move |_id| {
+                // The first GET, the peer's, ends without a copy.
+                let first = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                Box::pin(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    !first
+                })
+            }),
+        );
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let fetch = |demand| {
+            fetch_single_flight(&op_manager, id, FetchClass::Unattributed, demand, deadline)
+        };
+        let (peer, own, own_again) = tokio::join!(
+            fetch(FetchDemand::Peer),
+            fetch(FetchDemand::Own),
+            fetch(FetchDemand::Own),
+        );
+        GET_HOOKS.remove(&id);
+        assert_eq!(
+            (peer, own, own_again),
+            (
+                FetchOutcome::Failed,
+                FetchOutcome::Fetched,
+                FetchOutcome::Fetched
+            )
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(op_manager.related_fetches.demands_in_flight(id).is_empty());
+    }
+
     /// One GET serves concurrent callers for the same id, and a caller that
     /// gives up at its deadline does not free the slot while the GET runs.
     /// FALSIFY: take the slot in the caller instead of the GET's task (the
@@ -575,11 +679,15 @@ mod tests {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         let first = {
             let op_manager = op_manager.clone();
-            tokio::spawn(async move { fetch_single_flight(&op_manager, id, class, deadline).await })
+            tokio::spawn(async move {
+                fetch_single_flight(&op_manager, id, class, FetchDemand::Peer, deadline).await
+            })
         };
         let second = {
             let op_manager = op_manager.clone();
-            tokio::spawn(async move { fetch_single_flight(&op_manager, id, class, deadline).await })
+            tokio::spawn(async move {
+                fetch_single_flight(&op_manager, id, class, FetchDemand::Peer, deadline).await
+            })
         };
         // Both callers give up at the deadline; the GET is still running.
         assert_eq!(first.await.unwrap(), FetchOutcome::Failed);
@@ -601,7 +709,7 @@ mod tests {
         tokio::time::sleep(super::super::DEFERRED_RELATED_FETCH_TIMEOUT * 2).await;
         let late_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
         assert_eq!(
-            fetch_single_flight(&op_manager, id, class, late_deadline).await,
+            fetch_single_flight(&op_manager, id, class, FetchDemand::Peer, late_deadline).await,
             FetchOutcome::Failed
         );
         assert_eq!(

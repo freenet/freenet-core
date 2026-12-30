@@ -260,13 +260,13 @@ impl HostingObservations {
         self.recent_forwarded_gets.push_back(obs);
     }
 
-    /// Increment the counter of declined transit hosting offers.
+    /// Count a transit offer or a peer's demand that was declined for room.
     #[inline]
     pub fn record_offer_declined(&mut self) {
         self.offer_declined_total = self.offer_declined_total.saturating_add(1);
     }
 
-    /// Current monotonic count of declined transit hosting offers (O(1), no clones).
+    /// Current monotonic count of [`Self::record_offer_declined`] (O(1), no clones).
     #[inline]
     pub fn offer_declined_total(&self) -> u64 {
         self.offer_declined_total

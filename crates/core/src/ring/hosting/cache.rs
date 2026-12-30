@@ -13,7 +13,8 @@
 //!    evicted before downstream-subscribed contracts (Tier 1), which are always
 //!    evicted before locally-subscribed contracts (Tier 2). Passive transit
 //!    [`AdmissionPolicy::Offer`] can only displace strictly lower-value Tier 0
-//!    incumbents (never Tier 1 or Tier 2, fixing `#4735`).
+//!    incumbents (never Tier 1 or Tier 2, fixing `#4735`), and
+//!    [`AdmissionPolicy::RemoteDemand`] any Tier 0 incumbent.
 //! 3. **Zero slack eviction**: when all 6 resource ceilings are satisfied, all
 //!    shadow prices are `0.0` and zero contracts are evicted.
 //! 4. **Disk-sized state budget**: contract state lives on disk, so the default
@@ -530,12 +531,19 @@ fn emit_admission_event(
     );
 }
 
-/// Whether a hosting admission is mandatory or a decline-able transit offer (#6636).
+/// How far a hosting admission may go to make room for a contract (#6636).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AdmissionPolicy {
-    /// Always admit the contract (local demand, PUT terminus, subscribe chain, repair).
+    /// Always admit the contract, evicting subscribed contracts if nothing else
+    /// makes room. Only for this node's own demand: its clients and delegates,
+    /// its own repairs, and contracts already in use here.
     #[default]
     Unconditional,
+    /// Demand a remote peer caused (a relayed SUBSCRIBE or GET+subscribe, a
+    /// fetch made for a peer, the last hop of a relayed PUT): admit if it fits
+    /// or if evicting unsubscribed (Tier 0) contracts, whatever their value,
+    /// makes room. Declined otherwise: it never displaces a subscribed contract.
+    RemoteDemand,
     /// Transit offer: admit only if slack headroom exists or strictly lower-value
     /// unsubscribed (Tier 0) incumbents can make room. Never displaces a
     /// subscribed incumbent (#4735).
@@ -552,7 +560,13 @@ pub enum DemandOrigin {
     ClientPut,
     TransitPut,
     Subscribe,
+    /// A fetch this node makes for itself: repair, its own client's SUBSCRIBE or
+    /// UPDATE, related state for its own client's write.
     RepairSubOp,
+    /// The same kind of fetch, made because of a remote peer's request. Counted
+    /// like [`Self::RepairSubOp`], but admitted under
+    /// [`AdmissionPolicy::RemoteDemand`].
+    RemoteSubOp,
     Other,
 }
 
@@ -613,7 +627,7 @@ impl DemandOrigin {
             | Self::TransitGet
             | Self::ClientPut
             | Self::TransitPut => true,
-            Self::Subscribe | Self::RepairSubOp => false,
+            Self::Subscribe | Self::RepairSubOp | Self::RemoteSubOp => false,
             Self::Other => matches!(access_type, AccessType::Get | AccessType::Put),
         }
     }
@@ -1438,6 +1452,37 @@ impl<T: TimeSource> HostingCache<T> {
         evaluate_offer(&incumbents, &candidate, &capacities)
     }
 
+    /// Whether a not-yet-hosted contract of `size_bytes` fits under
+    /// [`AdmissionPolicy::RemoteDemand`]: beside every subscribed contract, on
+    /// the axes that could otherwise evict one. The other axes only ever shed
+    /// unsubscribed contracts, so they never decline.
+    pub fn would_admit_remote_demand<G>(&self, size_bytes: u64, subscriber_counts: &G) -> bool
+    where
+        G: Fn(&ContractKey) -> (usize, usize),
+    {
+        let fits = |bytes: u64, resident: u64| {
+            bytes.saturating_add(size_bytes) <= self.budget_bytes
+                && resident.saturating_add(HOSTED_ENTRY_BYTES)
+                    <= self.resident_overhead_budget_bytes
+        };
+        if fits(self.current_bytes, self.resident_overhead_bytes()) {
+            return true;
+        }
+        let now = self.time_source.now();
+        let (mut bytes, mut resident) = (0u64, 0u64);
+        for (key, entry) in &self.contracts {
+            if eviction_tier(&self.subscriber_holds, now, key, subscriber_counts(key))
+                != SubscriptionTier::Unsubscribed
+            {
+                bytes = bytes.saturating_add(entry.size_bytes);
+                resident = resident
+                    .saturating_add(HOSTED_ENTRY_BYTES)
+                    .saturating_add(entry.interest_bytes);
+            }
+        }
+        fits(bytes, resident)
+    }
+
     /// Test-only convenience wrapper with neutral cause and unconditional admission.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn record_access<G>(
@@ -1510,7 +1555,10 @@ impl<T: TimeSource> HostingCache<T> {
         let now = self.time_source.now();
         let seq = self.next_seq();
         let is_read = matches!(access_type, AccessType::Get | AccessType::Subscribe)
-            && !matches!(origin, DemandOrigin::RepairSubOp);
+            && !matches!(
+                origin,
+                DemandOrigin::RepairSubOp | DemandOrigin::RemoteSubOp
+            );
         let resets_recency = origin.is_genuine_access(access_type);
         let is_client_read = origin.is_client_read();
         let is_transit_read = origin.is_transit_read();
@@ -1563,9 +1611,16 @@ impl<T: TimeSource> HostingCache<T> {
                 eviction_observations: Vec::new(),
             }
         } else {
-            if matches!(policy, AdmissionPolicy::Offer)
-                && !self.would_admit_offer(&key, size_bytes, own_location, &subscriber_counts)
-            {
+            let admitted = match policy {
+                AdmissionPolicy::Unconditional => true,
+                AdmissionPolicy::RemoteDemand => {
+                    self.would_admit_remote_demand(size_bytes, &subscriber_counts)
+                }
+                AdmissionPolicy::Offer => {
+                    self.would_admit_offer(&key, size_bytes, own_location, &subscriber_counts)
+                }
+            };
+            if !admitted {
                 return RecordAccessResult {
                     admitted: false,
                     is_new: false,
@@ -2478,6 +2533,95 @@ mod tests {
         assert_eq!(res.evicted[0].0, cold);
         assert!(cache.contains(&hot));
         assert!(cache.contains(&fresh));
+    }
+
+    /// `RemoteDemand` takes the place of an unsubscribed contract of any value,
+    /// never of a subscribed one: with only subscribed contracts in the way it
+    /// is declined and evicts nothing. `Unconditional` still evicts one.
+    #[test]
+    fn remote_demand_evicts_unsubscribed_contracts_but_never_a_subscribed_one() {
+        let (mut cache, _) = make_cache(100);
+        let (local, downstream, cold) = (make_key(1), make_key(2), make_key(3));
+        let counts = |k: &ContractKey| {
+            if *k == make_key(1) {
+                (1, 0)
+            } else if *k == make_key(2) {
+                (0, 1)
+            } else {
+                (0, 0)
+            }
+        };
+        for (key, size) in [(local, 40), (downstream, 40), (cold, 20)] {
+            cache.record_access_with_cause(
+                key,
+                size,
+                AccessType::Get,
+                1,
+                HostingCause::ClientGet,
+                counts,
+            );
+        }
+        let mut admit = |key, size, policy| {
+            let res = cache.record_access_with_policy(
+                key,
+                size,
+                AccessType::Get,
+                1,
+                HostingCause::SubOpGet,
+                DemandOrigin::RemoteSubOp,
+                policy,
+                None,
+                counts,
+            );
+            let evicted: Vec<_> = res.evicted.iter().map(|(k, _)| *k).collect();
+            (res.admitted, evicted)
+        };
+
+        // Would need a subscribed contract's space.
+        assert_eq!(
+            admit(make_key(4), 21, AdmissionPolicy::RemoteDemand),
+            (false, vec![])
+        );
+        // Fits in the unsubscribed contract's space, which a client has read.
+        assert_eq!(
+            admit(make_key(5), 20, AdmissionPolicy::RemoteDemand),
+            (true, vec![cold])
+        );
+        let (admitted, evicted) = admit(make_key(6), 60, AdmissionPolicy::Unconditional);
+        assert!(admitted);
+        assert!(evicted.contains(&downstream), "{evicted:?}");
+    }
+
+    /// The same on the resident-memory axis, the other one that can evict a
+    /// subscribed contract.
+    #[test]
+    fn remote_demand_keeps_subscribed_contracts_at_the_resident_memory_limit() {
+        let (mut cache, _) = make_cache(100 * MIB);
+        cache.set_resident_overhead_budget_bytes(2 * HOSTED_ENTRY_BYTES);
+        let (subscribed, cold) = (make_key(1), make_key(2));
+        let one_subscribed = |k: &ContractKey| (usize::from(*k == make_key(1)), 0);
+        let both_subscribed = |_: &ContractKey| (1, 0);
+        for key in [subscribed, cold] {
+            cache.record_access(key, 10, AccessType::Get, 1, one_subscribed);
+        }
+        assert!(!cache.would_admit_remote_demand(10, &both_subscribed));
+        assert!(cache.would_admit_remote_demand(10, &one_subscribed));
+        let res = cache.record_access_with_policy(
+            make_key(3),
+            10,
+            AccessType::Get,
+            1,
+            HostingCause::SubOpGet,
+            DemandOrigin::RemoteSubOp,
+            AdmissionPolicy::RemoteDemand,
+            None,
+            one_subscribed,
+        );
+        assert!(res.admitted);
+        assert_eq!(
+            res.evicted.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+            vec![cold]
+        );
     }
 
     #[test]

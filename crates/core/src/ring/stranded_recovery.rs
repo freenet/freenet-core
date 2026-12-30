@@ -62,8 +62,8 @@
 //! ## Accepted residual: a NotFound is not proof of absence
 //!
 //! The wire answer is `Subscribed` or `NotFound`, nothing finer. A `NotFound`
-//! from deeper in the search can mean a deeper hop ran out of HTL, timed out
-//! or was refused, not that no host exists. So a recovery can create a host
+//! from deeper in the search can mean a deeper hop ran out of HTL, timed out,
+//! was refused or had no room to host, not that no host exists. So a recovery can create a host
 //! while a real one exists past a cut-short search: two mesh components for a
 //! while. That is the case design §5d(a) already accepts ("no closer peers" is
 //! a local statement): the components merge through the contract's

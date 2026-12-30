@@ -478,7 +478,8 @@ async fn report_op_init_error(
         | OpError::OpNotPresent(_)
         | OpError::StreamCancelled
         | OpError::OrphanStreamClaimFailed
-        | OpError::RelayedApplyLostContract { .. } => ErrorKind::OperationError {
+        | OpError::RelayedApplyLostContract { .. }
+        | OpError::HostingFull { .. } => ErrorKind::OperationError {
             cause: format!("{op_name} operation failed: {err}").into(),
         },
     };

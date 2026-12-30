@@ -613,13 +613,16 @@ shared handle_peer_interests_hashes helper):
   → admit-before-register: the downstream subscriber is registered only for a
     contract that is in the hosting cache. finalize_host_subscribe fetches,
     admits (ensure_subscribed_contract_hosted, which returns the pending
-    formation or an UnadmittedCause: lane overload, cannot host, evicted),
+    formation or an UnadmittedCause: lane overload, cannot host, evicted, no room),
     then registers; the registration itself re-checks hosting under the
     hosting-cache lock that eviction takes (add_downstream_subscriber_if_hosted),
     so a contract evicted since admission gains no subscriber. A refused
     admission registers nothing. A requester not answered yet gets the
     fetch-failure answer; one behind a forwarded SUBSCRIBE already has
-    Subscribed. Either way its next renewal retries. A local-hit SUBSCRIBE
+    Subscribed. Either way its next renewal retries; after a no-room decline
+    that renewal gets NotFound before anything is forwarded, for as long as the
+    size is remembered (has_room_for_remote_host, a lease plus a renewal
+    interval), so it tries another peer. A local-hit SUBSCRIBE
     requires state AND code (has_contract_for_relay treats state without code
     as Missing and the request routes onward). The relay GET paths register a subscribe=true
     requester through the same hosted-only call, after the hosting step; that
@@ -644,8 +647,9 @@ shared handle_peer_interests_hashes helper):
     GETs no longer set the flag on the wire).
   → in_use_unhosted_contracts (router snapshot and OTLP) gauges contracts with a
     downstream subscriber that are not in the hosting cache, and
-    subscribe_unadmitted_{lane_overload,cannot_host,evicted}_total count
-    requests that ended unregistered. The gauge should read 0; a persistent
+    subscribe_unadmitted_{overload,cannot_host,evicted,no_room}_total count
+    requests that ended unregistered (no_room: only a contract with subscribers
+    could have made room, see AdmissionPolicy::RemoteDemand). The gauge should read 0; a persistent
     non-zero value means a registration path bypassed admission.
   → a local-hit SUBSCRIBE reaches no upstream, so it must not extend a live
     lease that the renewal gate (reconcile_wants_renewal) wants renewed toward
@@ -657,6 +661,16 @@ shared handle_peer_interests_hashes helper):
     a host with no lease installs a full one, so if the re-root is skipped too
     the upstream link can stay missing until that lease nears expiry (~6 min).
     That lease is ordinary even if the one that expired was provisional (#2524).
+  → AdmissionPolicy::Unconditional may evict a subscribed contract, so use it
+    only for this node's own demand (its clients, delegates and repairs) or a
+    contract already in use here. Work done for a peer uses
+    Ring::remote_demand_policy, or Offer when it merely passes through; a sub-op
+    GET made for a peer passes DemandOrigin::RemoteSubOp. A related-contract
+    fetch says whose demand it is with related_fetch::FetchDemand, apart from
+    the slot class: this node's own for its clients, delegates and repairs and
+    for a contract a local client is subscribed to, a peer's otherwise (a
+    downstream subscriber does not make it our own). A declined relay must
+    say so (NotFound, or the PUT overload cause), never report success.
   → subscription_leases_lapsed_total and subscription_renewals_deferred_total
     (router snapshot and OTLP, #5564) count leases that expired while a client
     or a strictly farther downstream still needed them, and eligible renewals a

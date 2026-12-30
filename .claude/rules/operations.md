@@ -375,7 +375,9 @@ lane) answers `NotFound` and does NOT forward
 `wait_for_contract_with_timeout_for_relay` returns `HandlerOverloaded`;
 relay SUBSCRIBE uses `wait_for_inflight_put_for_relay` so hops without an
 in-flight local PUT forward immediately without sleeping 2 s, #6513); the
-node's own GET and SUBSCRIBE query on the client lane instead. A relay PUT whose permit or local store is refused for
+node's own GET and SUBSCRIBE query on the client lane instead. A relay SUBSCRIBE
+also answers `NotFound` without forwarding when hosting the contract would take
+a subscribed one's place (`Ring::has_room_for_remote_host`). A relay PUT whose permit or local store is refused for
 overload is NOT forwarded: the relay answers `PUT_RELAY_OVERLOADED_CAUSE`. A
 first hop's answer reaches the originator's client driver directly (the
 loopback relay forwards without waiting), which classifies it `Overloaded` and
@@ -429,7 +431,10 @@ also decline local storage under `AdmissionPolicy::Offer` when the hosting cache
 is full of subscribed incumbents (#4735, #6636); if such an unstored transit
 relay hits a transient downstream forward fault, it answers with the retryable
 `PUT_FORWARD_FAILED_NO_LOCAL_COPY_CAUSE` (also matched by
-`is_retryable_put_cause`) rather than fabricating local success.
+`is_retryable_put_cause`) rather than fabricating local success. The hop where
+the chain ends may evict unsubscribed contracts of any value to store the PUT
+(`AdmissionPolicy::RemoteDemand`) but no subscribed one; with no room it fails
+with `OpError::HostingFull`, answered as `PUT_RELAY_OVERLOADED_CAUSE`.
 The node's own PUT whose client-lane store is refused fails at once with
 `ContractQueueFull`. No path reports success without a stored copy.
 
