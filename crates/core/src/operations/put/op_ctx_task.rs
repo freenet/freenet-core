@@ -5590,7 +5590,7 @@ async fn ensure_terminus_store_after_offer_decline(
 ///
 /// A relayed UPDATE needing related state differs: it defers on this node's
 /// own fetch and applies the result in place (`contract.rs::maybe_defer_upsert`,
-/// `refuse_related_deferral == false`), because an UPDATE has no downstream
+/// which gets no `put_origin`), because an UPDATE has no downstream
 /// forward to protect and applies to a contract already hosted here. Both fetch
 /// only what this node itself resolves, and neither applies a peer-supplied map.
 ///
@@ -16794,6 +16794,43 @@ mod relay_sender_bound_tests {
             .remove_client_from_all_subscriptions(client_id);
         assert!(terminus.fetch_and_store(related).await.is_ok());
         assert!(op_manager.ring.is_hosting_contract(&terminus.key));
+    }
+
+    /// The fetches a relayed PUT causes are the peer's demand: the related state
+    /// of its terminus, unless a local client is subscribed to the contract, and
+    /// the GET after a forwarded PUT always.
+    ///
+    /// FALSIFY: pass `FetchDemand::Own` in `RelayPutTerminusStore::fetch` or in
+    /// `related_fetch::start_hosting_get`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_fetches_of_a_relayed_put_are_peer_demand() {
+        use crate::contract::related_fetch::{FetchDemand, GET_HOOKS};
+        let label = "relay-put-fetch-demand";
+        let (op_manager, _rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store(label, 0).await;
+        let terminus = terminus_for(&op_manager, label, Duration::from_secs(5));
+        let related = [45u8, 46].map(|b| ContractInstanceId::new([b; 32]));
+        for id in related.iter().chain([terminus.key.id()]) {
+            GET_HOOKS.insert(*id, Arc::new(|_id| Box::pin(std::future::pending())));
+        }
+        let in_flight = |id| op_manager.related_fetches.demands_in_flight(id);
+
+        assert!(!terminus.fetch(related[0]).await, "gave up at its deadline");
+        assert_eq!(in_flight(related[0]), vec![FetchDemand::Peer]);
+
+        let _ = op_manager
+            .ring
+            .add_client_subscription(terminus.key.id(), crate::client_events::ClientId::next());
+        let terminus = terminus_for(&op_manager, label, Duration::from_secs(5));
+        assert!(!terminus.fetch(related[1]).await, "gave up at its deadline");
+        assert_eq!(in_flight(related[1]), vec![FetchDemand::Own]);
+
+        terminus.note_forwarded(&Some(OpError::UnexpectedOpState));
+        terminus.get_after_success();
+        assert_eq!(in_flight(*terminus.key.id()), vec![FetchDemand::Peer]);
+        for id in related.iter().chain([terminus.key.id()]) {
+            GET_HOOKS.remove(id);
+        }
     }
 
     /// F2 (terminus): when the fetch fails the skip error goes upstream, so

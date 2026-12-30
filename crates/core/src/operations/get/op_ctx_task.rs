@@ -3530,6 +3530,13 @@ async fn cache_contract_locally(
                     %err,
                     "get: PutQuery rejected by executor"
                 );
+                if admission_policy == crate::ring::AdmissionPolicy::RemoteDemand
+                    && let Some(related) = err.missing_related_id()
+                {
+                    op_manager
+                        .ring
+                        .note_remote_host_lacks_related(&key, &related);
+                }
                 (false, false)
             }
             Ok(other) => {
@@ -26484,6 +26491,52 @@ mod code_hash_first_get_tests {
                 crate::contract::PutOrigin::GetCacheWrite,
             ],
         );
+    }
+
+    /// A contract that fits but whose related contract was declined for room
+    /// cannot be hosted for a peer either, and is remembered as such, so that a
+    /// relay does not keep answering `Subscribed` for it.
+    ///
+    /// FALSIFY: drop `note_remote_host_lacks_related` from
+    /// `cache_contract_locally`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_contract_whose_related_state_has_no_room_is_declined_too() {
+        use crate::ring::{DemandOrigin, HostingCause};
+        let label = "get-related-no-room";
+        let (op_manager, _rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store(label, 1).await;
+        op_manager.ring.set_hosting_budget_for_test(1000);
+        let (_, related, _) = clean_contract(97);
+        crate::operations::route_attempt::driver_test_support::missing_related_stores(label);
+        crate::operations::route_attempt::driver_test_support::missing_related_chain(
+            label,
+            vec![*related.id()],
+        );
+        let (contract, key, _code) = clean_contract(98);
+        for related_declined in [false, true] {
+            if related_declined {
+                op_manager.ring.note_remote_host_declined(&related, 1001);
+            }
+            let outcome = cache_contract_locally(
+                &op_manager,
+                key.id(),
+                key,
+                WrappedState::new(vec![1u8; 32]),
+                Some(contract.clone()),
+                false,
+                HostingCause::SubOpGet,
+                false,
+                DemandOrigin::RemoteSubOp,
+                crate::contract::PutOrigin::GetCacheWrite,
+            )
+            .await;
+            assert!(!outcome.local_copy);
+            assert_eq!(
+                op_manager.ring.has_room_for_remote_host(key.id()),
+                !related_declined,
+                "related_declined={related_declined}"
+            );
+        }
     }
 
     /// On a node full of subscribed contracts, a related contract fetched over

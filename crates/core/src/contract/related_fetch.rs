@@ -320,8 +320,9 @@ enum Joined {
 
 /// Share the running GET of `id` for `demand`, starting it when none runs. A
 /// peer's GET may be declined for room that this node's own demand would get,
-/// so the two are not shared with each other. The GET task owns a slot of `class` until it ends. `hosted_key`: when set, the task
-/// counts, as it ends, whether this node hosts that contract.
+/// so the two are not shared with each other. The GET task owns a slot of
+/// `class` until it ends. `hosted_key`: when set, the task counts, as it ends,
+/// whether this node hosts that contract.
 fn join_or_start(
     op_manager: &Arc<crate::node::OpManager>,
     id: ContractInstanceId,

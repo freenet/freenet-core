@@ -713,8 +713,10 @@ MUST:
     what THIS node resolves (its store, or its own sub-op GET) and neither
     applies a peer-supplied related map to validation. They differ in
     shape: a relayed UPDATE defers on the node's own fetch and applies the
-    result in place (`refuse_related_deferral == false`), because it has no
-    downstream forward to protect and a contract already hosted here. A
+    result in place (`maybe_defer_upsert` with no `put_origin`), because it has
+    no downstream forward to protect and a contract already hosted here. The
+    fetch is a peer's demand unless a local client is subscribed to the
+    contract (`FetchDemand::for_parent`), so a full node may decline it. A
     relayed PUT refuses the deferral (`PutOrigin::RelayedPutStore`): the
     hop skips its first store and forwards at once, keeping only the key;
     after the downstream reports success it starts one ordinary GET of the

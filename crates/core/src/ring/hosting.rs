@@ -4362,6 +4362,18 @@ impl HostingManager {
             .put(*key.id(), (size_bytes, self.time_source.now()));
     }
 
+    /// A store of `key` for a peer failed for want of `related`. If that one has
+    /// no room here, neither has `key`, which cannot be hosted without it.
+    pub fn note_remote_host_lacks_related(&self, key: &ContractKey, related: &ContractInstanceId) {
+        if self.has_room_for_remote_host(related) {
+            return;
+        }
+        let mut declines = self.remote_demand_declines.lock();
+        if let Some(declined) = declines.peek(related).copied() {
+            declines.put(*key.id(), declined);
+        }
+    }
+
     /// Whether this node could become a host of `id` for a remote peer, as far
     /// as it can tell without the state: it hosts it already, one of its own
     /// clients wants it, or there is room beside the subscribed contracts for

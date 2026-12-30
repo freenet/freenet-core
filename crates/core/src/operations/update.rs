@@ -5150,5 +5150,13 @@ mod broadcast_dedup_forget_tests {
             !body.contains("PutOrigin::GetCacheWrite"),
             "try_auto_fetch_contract must not pass PutOrigin::GetCacheWrite"
         );
+        let compact: String = body.split_whitespace().collect();
+        assert!(
+            compact.contains(concat!(
+                "AutoFetchReason::Originator=>crate::ring::DemandOrigin::RepairSubOp,",
+                "AutoFetchReason::InboundRelay=>crate::ring::DemandOrigin::RemoteSubOp,"
+            )),
+            "a local client's fetch is this node's own demand, a relayed UPDATE's is a peer's"
+        );
     }
 }

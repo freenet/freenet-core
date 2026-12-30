@@ -4363,6 +4363,12 @@ impl Ring {
             .note_remote_host_declined(key, size_bytes);
     }
 
+    /// See [`HostingManager::note_remote_host_lacks_related`].
+    pub fn note_remote_host_lacks_related(&self, key: &ContractKey, related: &ContractInstanceId) {
+        self.hosting_manager
+            .note_remote_host_lacks_related(key, related);
+    }
+
     /// See [`HostingManager::has_room_for_remote_host`].
     pub fn has_room_for_remote_host(&self, id: &ContractInstanceId) -> bool {
         self.hosting_manager.has_room_for_remote_host(id)
