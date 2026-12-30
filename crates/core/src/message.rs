@@ -663,8 +663,10 @@ pub enum InterestMessage {
 }
 
 impl InterestMessage {
-    /// Length of the longest list of interest hashes in this message, or
-    /// `None` for a variant that carries none.
+    /// Length of the longest list in a message that announces interests, for
+    /// the limit applied on arrival. `None` for the others; those that carry a
+    /// list (`SummaryRequest` among them) are cut to their own limit by their
+    /// handler.
     pub(crate) fn longest_hash_list(&self) -> Option<usize> {
         match self {
             Self::Interests { hashes } => Some(hashes.len()),

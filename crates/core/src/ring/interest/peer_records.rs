@@ -62,10 +62,10 @@ pub struct PeerInterest {
     /// [`Self::was_ours`]. Written only by [`ContractPeers`].
     charged: u64,
 
-    /// Whether [`Self::summary`] was this node's own summary when it was
-    /// stored: we delivered it, or the peer reported being in sync. After our
-    /// summary moves on it is an old version of ours, not something the peer
-    /// chose to send, so it does not use up the peer's share.
+    /// Whether [`Self::summary`] has been this node's own summary while it was
+    /// stored: we delivered it, the peer was in sync, or we caught up with it.
+    /// After our summary moves on it is an old version of ours, so it does not
+    /// use up the peer's share.
     was_ours: bool,
 
     /// When this interest entry was last refreshed.
@@ -538,6 +538,7 @@ impl ContractPeers {
             record.charged = previous.charged;
             record.was_ours = reuse && previous.was_ours;
         }
+        self.mark_holders_of_own();
         self.resync_neighbour_bytes();
         self.peers
             .get_mut(&peer)
@@ -580,7 +581,13 @@ impl ContractPeers {
             .get_mut(peer)
             .expect("presence checked above under the same &mut borrow");
         let previous = interest.summary.replace(shared);
-        interest.was_ours = false;
+        interest.was_ours = std::ptr::eq(
+            Weak::as_ptr(&self.own_shared),
+            interest
+                .summary
+                .as_ref()
+                .map_or(std::ptr::null(), Arc::as_ptr),
+        );
         interest.refresh(now);
         let had_summary = previous.is_some();
         if let Some(old) = previous.as_deref() {
@@ -699,9 +706,11 @@ impl ContractPeers {
     }
 
     /// Record this node's current own summary of the contract (#5781),
-    /// computed fresh by the caller. The marked allocation is forgotten only
-    /// if our bytes changed: the same bytes reported again keep it, so a
-    /// neighbour that is in sync stays uncharged.
+    /// computed fresh by the caller. If our bytes changed, the marked
+    /// allocation is the one already holding the new bytes, if a neighbour sent
+    /// them before we had them (a broadcast we have since applied), and none
+    /// otherwise. The same bytes reported again keep it. Either way a neighbour
+    /// that is in sync is not charged.
     pub(super) fn note_own_summary(&mut self, ours: &[u8]) {
         self.own_len = Some(ours.len());
         let unchanged = self.own_shared.upgrade().is_some_and(|marked| {
@@ -709,7 +718,11 @@ impl ContractPeers {
             marked.len() == ours.len() && marked == ours
         });
         if !unchanged {
-            self.own_shared = Weak::new();
+            self.own_shared = self
+                .summaries
+                .get(ours)
+                .map_or_else(Weak::new, |slot| Arc::downgrade(&slot.shared));
+            self.mark_holders_of_own();
             self.resync_neighbour_bytes();
         }
     }
@@ -733,7 +746,23 @@ impl ContractPeers {
         }
         self.own_len = Some(len);
         self.own_shared = Arc::downgrade(&shared);
+        self.mark_holders_of_own();
         self.resync_neighbour_bytes();
+    }
+
+    /// Mark every record holding our own summary as [`PeerInterest::was_ours`],
+    /// however it got those bytes.
+    fn mark_holders_of_own(&mut self) {
+        let own = Weak::as_ptr(&self.own_shared);
+        for record in self.peers.values_mut() {
+            if record
+                .summary
+                .as_ref()
+                .is_some_and(|shared| std::ptr::eq(own, Arc::as_ptr(shared)))
+            {
+                record.was_ours = true;
+            }
+        }
     }
 
     /// Whether a delivered summary (not authoritative) may be recorded as our

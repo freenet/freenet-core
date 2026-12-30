@@ -240,11 +240,11 @@ pub(crate) const RELATIVE_SUMMARY_SLACK: u64 = 64 * 1024;
 /// second line of defence behind the per-contract cap: it limits how much of
 /// many contracts' caps one identity can fill.
 ///
-/// Checked when a summary is written, so one peer cannot take the room the
-/// others need between sweeps, and again by the sweep. The write check covers
-/// every contract and charges a peer in full for bytes other peers also sent
-/// (the sweep splits those), so a peer's room never depends on other peers. It
-/// leaves out summaries that were ours when stored, which the sweep includes.
+/// Checked when a peer's summary is written, and again by the sweep. The write
+/// check covers every contract and charges a peer in full for bytes other peers
+/// also sent (the sweep splits those), so a peer's room never depends on other
+/// peers. It leaves out old versions of our own summary, which count toward the
+/// node-wide budget and are charged by the sweep.
 pub(crate) const PEER_SUMMARY_SHARE_DIVISOR: u64 = 64;
 
 /// The hosting resident budget divided by this is the most distinct
@@ -518,8 +518,8 @@ pub(crate) const MAX_CACHED_INTEREST_HASHES_PER_PEER: usize = 16_384;
 ///
 /// Eight times [`MAX_CACHED_INTEREST_HASHES_PER_PEER`], because a list over
 /// that cap is legitimate: its sender only loses the digest shortcut. The
-/// hosting cache holds at most half that cap's worth of contracts, so a real
-/// node's list stays far below this.
+/// hosting cache keeps at most half that cap's worth of contracts nobody
+/// subscribes to, so a real node's list stays far below this.
 pub(crate) const MAX_INTEREST_HASHES_PER_MESSAGE: usize = 8 * MAX_CACHED_INTEREST_HASHES_PER_PEER;
 
 /// How many full `Interests` messages one address may have handled in quick
@@ -7664,6 +7664,62 @@ mod tests {
         assert!(manager.summary_ledger.by_peer().is_empty());
     }
 
+    /// Replacing a summary frees what it was charged, so only the new length
+    /// counts. A peer over its share because the share shrank can still make a
+    /// summary smaller, but not larger.
+    #[test]
+    fn replacing_a_summary_counts_only_the_difference() {
+        let (manager, _time) = make_manager();
+        manager.set_peer_summary_share(10_000);
+        let peer = make_unique_peer_key(1);
+        let contract = make_contract_key(1);
+        let write = |fill: u8, len: usize| {
+            manager.upsert_peer_summary(&contract, &peer, StateSummary::from(vec![fill; len]))
+        };
+        assert!(write(1, 6_000));
+        assert!(write(2, 10_000));
+        manager.set_peer_summary_share(1_000);
+        assert!(write(3, 9_000));
+        assert_eq!(manager.summary_ledger.peer_bytes(&peer), 9_000);
+        assert!(!write(4, 9_001));
+        assert_eq!(manager.summary_ledger.peer_bytes(&peer), 0);
+        assert_summary_tables_consistent(&manager);
+    }
+
+    /// Bytes a peer sent before we had them (a broadcast we then applied) stop
+    /// counting once they are our summary, for every peer holding them, and
+    /// stay free after ours moves on. So do our bytes from a write that does
+    /// not say they are ours.
+    #[test]
+    fn summaries_we_catch_up_with_stop_counting_toward_the_share() {
+        let (manager, _time) = make_manager();
+        manager.set_peer_summary_share(10_000);
+        let contract = make_contract_key(1);
+        let (a, b, c) = (
+            make_unique_peer_key(1),
+            make_unique_peer_key(2),
+            make_unique_peer_key(3),
+        );
+        let ahead = StateSummary::from(vec![1u8; 10_000]);
+        for peer in [&a, &b] {
+            assert!(manager.upsert_peer_summary(&contract, peer, ahead.clone()));
+            assert_eq!(manager.summary_ledger.peer_bytes(peer), 10_000);
+        }
+        manager.note_own_summary(&contract, &ahead);
+        // Over C's share, but these are our bytes.
+        manager.set_peer_summary_share(9_000);
+        manager.register_peer_interest(&contract, c.clone(), Some(ahead.clone()), false);
+        assert!(manager.has_peer_summary(&contract, &c));
+        assert_eq!(manager.neighbour_summary_bytes(), 0);
+        assert!(manager.summary_ledger.by_peer().is_empty());
+        assert_summary_tables_consistent(&manager);
+
+        manager.note_own_summary(&contract, &StateSummary::from(vec![2u8; 10_000]));
+        assert_eq!(manager.neighbour_summary_bytes(), 10_000);
+        assert!(manager.summary_ledger.by_peer().is_empty());
+        assert_summary_tables_consistent(&manager);
+    }
+
     /// Bytes another peer already sent count in full toward a peer's share, so
     /// two peers copying each other cannot hold more than two shares.
     #[test]
@@ -7744,6 +7800,19 @@ mod tests {
         );
         manager.register_peer_interest(&contracts[3], peer.clone(), Some(old.clone()), false);
         assert!(manager.has_peer_summary(&contracts[3], &peer));
+        assert_eq!(charged(), 10_000);
+
+        // With the share used up, a delivery of ours is still recorded and
+        // costs the peer nothing.
+        assert_eq!(
+            manager.upsert_peer_summary_from(
+                &contracts[4],
+                &peer,
+                of(5, 9_000),
+                SummaryPopulationSource::Delivery,
+            ),
+            SummaryPopulationOutcome::RefreshedKnown
+        );
         assert_eq!(charged(), 10_000);
 
         // Other bytes on those contracts are the peer's own.
@@ -14014,13 +14083,20 @@ mod tests {
         assert!(admit(a));
         assert!(!admit(a));
 
+        // Time past a refill counts toward the next one.
+        time.advance_time(INTERESTS_REFILL_INTERVAL * 3 / 2);
+        assert!(admit(a));
+        time.advance_time(INTERESTS_REFILL_INTERVAL / 2);
+        assert!(admit(a));
+        assert!(!admit(a));
+
         // A long quiet spell earns the burst back, no more.
         time.advance_time(INTERESTS_REFILL_INTERVAL * 100);
         for _ in 0..INTERESTS_BURST {
             assert!(admit(a));
         }
         assert!(!admit(a));
-        assert_eq!(mgr.interests_throttled.load(Ordering::Relaxed), 4);
+        assert_eq!(mgr.interests_throttled.load(Ordering::Relaxed), 5);
     }
 
     #[test]

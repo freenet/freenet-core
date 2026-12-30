@@ -5781,7 +5781,7 @@ async fn handle_interest_sync_message(
                 //
                 // It is worth doing because bounding the other four loops makes
                 // THIS the cheapest amplification path in the family: `added`
-                // is peer-supplied and uncapped, and every entry costs one
+                // is peer-supplied and long, and every entry costs one
                 // `summary_if_hosted_or_in_use` round trip that re-enters WASM
                 // on a memo miss, sequentially on the handler. Leaving it would
                 // repeat #5155's mistake one level up — bound the paths you
@@ -16686,7 +16686,7 @@ mod tests {
         /// window could defer a newly-added interest indefinitely rather than
         /// by a bounded number of heartbeats. That leaves it as the cheapest
         /// amplification path in the family once the other four are bounded:
-        /// `added` is peer-supplied and uncapped, and every entry costs a
+        /// `added` is peer-supplied and long, and every entry costs a
         /// `summary_if_hosted_or_in_use` round trip.
         ///
         /// Dedup is the part that is free. A window can drop a real new
