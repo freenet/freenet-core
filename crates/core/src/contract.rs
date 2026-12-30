@@ -3614,8 +3614,8 @@ where
         // was silently dropped when the first parked.
         //
         // Nothing about the delegate requires us to stay here. It is already
-        // suspended at the runtime level — `RequestUserInput` breaks out of
-        // `process_outbound` and the WASM `process()` call has returned — and
+        // suspended at the runtime level — `process_outbound` passed
+        // `RequestUserInput` on and the WASM `process()` call has returned — and
         // the deferrable upsert has already rolled back its partial work. All
         // that is needed is to re-enter the delegate when the results arrive.
         if !user_input_requests.is_empty()
@@ -15403,6 +15403,14 @@ mod hol_4391_tests {
             handler,
             crate::contract::user_input::AutoApprovePrompter,
         ));
+        // One loop round-trip first, so that the lane is installed (see
+        // `a_forwarded_request_gives_its_delegate_back_to_the_lane`).
+        put_local(
+            &send,
+            make_contract(b"lane_wrong_variant_warmup"),
+            WrappedState::new(b"w".to_vec()),
+        )
+        .await;
         let response = tokio::time::timeout(
             Duration::from_secs(5),
             send.send_to_handler(delegate_event(&test_delegate_key())),
@@ -15445,6 +15453,16 @@ mod hol_4391_tests {
                 handler,
                 crate::contract::user_input::AutoApprovePrompter,
             ));
+            // One loop round-trip first, so that the lane is installed: a
+            // request sent before that goes to the loop, and `lane = true`
+            // would test the loop again (see
+            // `a_forwarded_request_gives_its_delegate_back_to_the_lane`).
+            put_local(
+                &send,
+                make_contract(b"context_update_warmup"),
+                WrappedState::new(b"w".to_vec()),
+            )
+            .await;
             let response = tokio::time::timeout(
                 Duration::from_secs(5),
                 send.send_to_handler(delegate_event(&test_delegate_key())),

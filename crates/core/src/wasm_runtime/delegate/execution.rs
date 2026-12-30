@@ -1096,7 +1096,8 @@ impl Runtime {
     /// passed on to the caller in `results` or consumed here.
     ///
     /// Consumed: `ContextUpdated`, and every request or `SendDelegateMessage`
-    /// marked `processed`. Each replaces `context`, so the last one wins.
+    /// marked `processed`. Each replaces `context`, so the last one wins. The
+    /// exception is `UnsubscribeContractRequest`, which fails the run (#5600).
     ///
     /// Every message goes through the one `match`, wherever it stands in the
     /// queue. Do not stop early and forward the rest: that loses the context
