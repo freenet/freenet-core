@@ -147,6 +147,8 @@ if [ "$(uname -s)" = "Linux" ] && command -v flock >/dev/null 2>&1; then
                 [ "$st" -ne 0 ] || fail "$case_name" "exited 0 while the node ran"
                 grep -q "The data was not removed" "$home/out.log" ||
                     fail "$case_name" "output: $(cat "$home/out.log")"
+                grep -qx "  pid $node: sleep 60" "$home/out.log" ||
+                    fail "$case_name" "did not name pid $node: $(cat "$home/out.log")"
                 assert_present "$case_name" "$data/$db"
                 assert_present "$case_name" "$home/.config/freenet"
             else
