@@ -206,7 +206,7 @@ test.describe("dashboard when the node stops answering", () => {
     // the end of the third: at 1 s of page time per poll, a busy machine needs
     // all of the 20 s for the rest. The first two steps each end just after a
     // download does, because Firefox sees that it failed only once the clock
-    // stops running. The last step ends about 13 s before the third download.
+    // stops running. The last ends about 13 s before the third download does.
     for (const ms of [66_000, 66_000, 50_000]) {
       await page.clock.runFor(ms);
       await expect(page.locator("#connection-banner")).toBeEmpty();
