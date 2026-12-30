@@ -160,12 +160,16 @@ impl BroadcastDedupCache {
     /// next copy of it is merged instead of dropped as a duplicate.
     ///
     /// `check_and_insert` records a payload BEFORE its merge runs. When the
-    /// merge then fails because the contract was not there (#5809: evicted
-    /// between the hosting gate and the apply), the payload was never applied,
+    /// merge then never happens, because the contract was not there (#5809:
+    /// evicted between the hosting gate and the apply), its queue was full, or
+    /// the merge timed out waiting for a worker, the payload was never applied,
     /// and leaving the entry in place drops every other copy of it for
-    /// `DEDUP_TTL`, including copies that arrive after the contract is hosted
-    /// again. Those drops also count as duplicates against honest senders
-    /// (`maybe_send_prune_on_duplicate`).
+    /// `DEDUP_TTL`, including copies that arrive once the contract is hosted
+    /// again or the load has passed. Those drops also count as duplicates
+    /// against honest senders (`maybe_send_prune_on_duplicate`).
+    ///
+    /// Do not call it for a payload the contract itself failed (rejected, or
+    /// ran past its time limit): repeats of that one must stay suppressed.
     pub fn forget(&self, key: &ContractKey, payload_bytes: &[u8], is_delta: bool) {
         let delta_hash = Self::payload_hash(payload_bytes, is_delta);
         let mut entries = self.entries.lock();
