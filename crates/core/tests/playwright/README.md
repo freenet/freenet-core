@@ -3,8 +3,8 @@
 Browser smoke tests for the Freenet gateway **shell + sandboxed iframe
 postMessage contract** (freenet/freenet-core#3856).
 
-These exercise, against a real headless Chromium, the JavaScript the node
-injects into the shell page and the sandboxed iframe — `SHELL_BRIDGE_JS`,
+These exercise, in real headless Chromium, Firefox and WebKit, the JavaScript
+the node injects into the shell page and the sandboxed iframe — `SHELL_BRIDGE_JS`,
 `WEBSOCKET_SHIM_JS`, `NAVIGATION_INTERCEPTOR_JS` in
 `crates/core/src/server/path_handlers.rs` — and the CSP headers it serves
 (`SHELL_PAGE_CSP`, `sandbox_csp_for_origin` in
@@ -55,7 +55,7 @@ deterministic per fdev version. See `crates/website-contract/README.md` for the
 ```bash
 # one-time, from this directory:
 npm ci
-npx playwright install --with-deps chromium
+npx playwright install --with-deps chromium firefox webkit
 
 # from the workspace root:
 cargo build --bin fdev

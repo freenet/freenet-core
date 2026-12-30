@@ -10,7 +10,7 @@ name: Shell Playwright E2E
 # (#3842, #3849, #3852, #3854) shipped to production through that gap. This job
 # boots a node (via the #[freenet_test] harness in
 # crates/core/tests/playwright_shell.rs), publishes a fixture webapp, and drives
-# the injected JS against headless Chromium with Playwright.
+# the injected JS in headless Chromium, Firefox and WebKit with Playwright.
 #
 # NOT a required check (yet): it is path-filtered to the server JS + the test
 # harness, so it does not run on every PR. A path-filtered workflow does not
