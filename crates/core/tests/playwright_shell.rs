@@ -9,8 +9,8 @@
 //! only guarded by a Rust-level substring assertion on the emitted JS, and
 //! each review note said "this should really be a browser test". This harness
 //! closes that gap: it boots a real node, publishes a fixture webapp, and runs
-//! the injected shell/iframe JavaScript against a headless Chromium via
-//! Playwright.
+//! the injected shell/iframe JavaScript in headless Chromium, Firefox and
+//! WebKit via Playwright.
 //!
 //! ## Architecture
 //!
