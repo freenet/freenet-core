@@ -307,7 +307,8 @@ diag() {
 # What `freenet update` logs, also with --quiet, when GitHub refuses it. The
 # node logs the same sentence from commands::auto_update; that one says nothing
 # about the updater, so it must not match. Pinned to update.rs by
-# install-e2e-linux_test.sh.
+# install-e2e-linux_test.sh. The updater under test is the previous release's,
+# so after a reword keep accepting the old text until that release is replaced.
 UPDATE_REFUSED='commands::update: Update (check )?deferred: GitHub is rate-limiting release checks from this network address'
 
 # True if the updater logged a refusal in file $1 after its first $2 lines.
@@ -335,6 +336,10 @@ check_crash_update() {
     if wait_for 240 crash_settled "$crashed_pid" "$log_file" "$seen"; then
         if [ "$(binary_version)" = "$FREENET_E2E_NEW_VERSION" ]; then return 0; fi
         unverified "the update by $supervisor after a crash"
+        echo "--- logged since the crash:"
+        tail -n "+$((seen + 1))" "$log_file"
+        echo "---"
+        check_installed_version "$FREENET_E2E_OLD_VERSION"
         return 1
     fi
     if update_refused_since "$log_file" "$seen"; then
@@ -356,6 +361,7 @@ check_manual_update() {
     check_no_raw_errors "freenet update" "$up_out"
     if [ "$rc" -eq 2 ] && update_refused_since "$up_out" 0; then
         unverified "a manual 'freenet update' under $init"
+        check_installed_version "$FREENET_E2E_OLD_VERSION"
         run_latest_release "$service"
         return
     fi

@@ -96,6 +96,15 @@ for line in "$REFUSED" "$COOLING_DOWN"; do
     check_status 1
 done
 
+after_crash() { echo "$REFUSED" >>"$LOG"; VERSION=''; PID=101; }
+echo "started" >"$LOG"
+check "a refused update that broke the binary fails" 1 1 "::error::installed freenet reports version ''" \
+    check_crash_update runit "$LOG"
+
+after_crash() { echo "$REFUSED" >>"$LOG"; PID=101; }
+echo "started" >"$LOG"
+check "the refusal is shown" 0 1 $'logged since the crash:\n'"$REFUSED" check_crash_update runit "$LOG"
+
 after_crash() { echo "$REFUSED" >>"$LOG"; PID=''; }
 echo "started" >"$LOG"
 check "a refused update without a restart fails" 1 0 "::error::after a crash, runit did not restart the node" \
@@ -128,6 +137,14 @@ manual_update() { echo "$REFUSED"; return 2; }
 check "a refused manual update is not verified" 0 1 "NOT VERIFIED: GitHub rate-limits this runner, so a manual 'freenet update' under runit" \
     check_manual_update runit service
 check "... and the run goes on with the latest release" 0 1 $'INSTALLED 1.0.1\nSERVICE restart\nnode runs 1.0.1' \
+    check_manual_update runit service
+
+manual_update() { echo "$REFUSED"; VERSION=''; return 2; }
+check "a refused manual update that broke the binary fails" 1 1 "::error::installed freenet reports version ''" \
+    check_manual_update runit service
+
+manual_update() { :; }
+check "a manual update that installs nothing fails" 1 0 "::error::installed freenet reports version '1.0.0', expected 1.0.1" \
     check_manual_update runit service
 
 manual_update() { echo "$REFUSED"; return 1; }
@@ -166,7 +183,7 @@ pinned() { # $1: file; $2: text
     if grep -qF -- "$2" "crates/core/src/bin/commands/$1"; then
         echo "ok - $1 has: $2"
     else
-        echo "not ok - $1 no longer has '$2': adapt UPDATE_REFUSED in scripts/install-e2e-linux.sh and this test"
+        echo "not ok - $1 no longer has '$2': make UPDATE_REFUSED in scripts/install-e2e-linux.sh accept the new text beside the old, and adapt this test"
         failures=$((failures + 1))
     fi
 }
