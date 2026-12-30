@@ -1502,7 +1502,9 @@ fn register_ring_metrics(meter: &opentelemetry::metrics::Meter, sources: RingSou
 
     let _hosting_offer_declined = meter
         .u64_observable_counter("freenet.hosting.offer_declined")
-        .with_description("Passive transit hosting offers declined without displacing incumbents")
+        .with_description(
+            "Transit hosting offers and hosting for peers declined without displacing incumbents",
+        )
         .with_callback(move |observer| {
             if let Some(u) = (sources.unified_hosting)() {
                 observer.observe(u.offer_declined_total, &[]);

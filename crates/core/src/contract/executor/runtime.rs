@@ -1017,7 +1017,12 @@ async fn fetch_related_via_network(
     };
     // `_tx` is named for clarity; not a drop guard. `Transaction` is
     // `Copy` so the binding has no lifetime effect today.
-    let (_tx, rx) = crate::operations::get::op_ctx_task::start_sub_op_get(op_manager, *id, false);
+    let (_tx, rx) = crate::operations::get::op_ctx_task::start_sub_op_get(
+        op_manager,
+        *id,
+        false,
+        crate::ring::DemandOrigin::RepairSubOp,
+    );
     let outcome = rx
         .await
         .map_err(|_| ExecutorError::other(anyhow::anyhow!("sub-op GET task dropped")))?;

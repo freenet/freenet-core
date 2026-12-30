@@ -77,16 +77,22 @@ pub(crate) enum UnadmittedCause {
     /// The contract was evicted from the hosting cache before the
     /// registration completed.
     EvictedDuringRegistration,
+    /// Hosting the contract would have evicted one that has subscribers.
+    NoRoom,
 }
 
 impl UnadmittedCause {
+    /// Number of causes, the length of the per-cause counter arrays.
+    pub(crate) const COUNT: usize = 4;
+
     /// Position in the per-cause counter arrays: `[lane overload, cannot
-    /// host, evicted during registration]`.
+    /// host, evicted during registration, no room]`.
     pub(crate) const fn index(self) -> usize {
         match self {
             Self::LaneOverload => 0,
             Self::CannotHost => 1,
             Self::EvictedDuringRegistration => 2,
+            Self::NoRoom => 3,
         }
     }
 }
@@ -739,6 +745,12 @@ pub(super) async fn fetch_contract_if_missing(
     // about the structured `SubOpGetOutcome`, only the side effect of caching
     // the contract locally. `wait_for_contract_with_timeout_for_relay` (storage
     // poll + wait_for_contract channel + timeout) detects arrival.
+    // A relayed SUBSCRIBE's fetch is the peer's demand, not this node's.
+    let demand_origin = if originator_loopback {
+        crate::ring::DemandOrigin::RepairSubOp
+    } else {
+        crate::ring::DemandOrigin::RemoteSubOp
+    };
     match directed_holder {
         // Placement nudge: fetch the body THROUGH the holder, not greedily.
         // A greedy GET toward the key could dead-end at the close non-hosting
@@ -749,12 +761,17 @@ pub(super) async fn fetch_contract_if_missing(
                 op_manager,
                 instance_id,
                 holder,
+                demand_origin,
                 crate::contract::PutOrigin::GetCacheWrite,
             );
         }
         None => {
-            let (_tx, _rx) =
-                super::get::op_ctx_task::start_sub_op_get(op_manager, instance_id, true);
+            let (_tx, _rx) = super::get::op_ctx_task::start_sub_op_get(
+                op_manager,
+                instance_id,
+                true,
+                demand_origin,
+            );
         }
     }
 
@@ -1266,7 +1283,12 @@ pub(super) async fn finalize_host_subscribe(
     if !have_body {
         // Register-after-state: on fetch-fail we create NO downstream
         // registration, so `contract_in_use` stays false and no phantom exists.
-        return HostFormation::FetchFailed;
+        // A fetch that was declined for room says so.
+        return if !originator_loopback && !op_manager.ring.has_room_for_remote_host(key.id()) {
+            HostFormation::Unadmitted(UnadmittedCause::NoRoom)
+        } else {
+            HostFormation::FetchFailed
+        };
     }
 
     let registered = register_host(
@@ -1499,7 +1521,8 @@ pub(super) async fn announce_local_host(
 /// never evict incumbents or leave code-less entries hosted (#5782).
 ///
 /// Uses `AccessType::Subscribe` / `DemandOrigin::Subscribe` and
-/// `AdmissionPolicy::Unconditional` so subscribe-chain hosts are tracked in
+/// `Ring::remote_demand_policy` on relay paths (`AdmissionPolicy::Unconditional`
+/// on originator paths), so subscribe-chain hosts are tracked in
 /// `HostingCache` without incrementing `client_read_count`, `transit_read_count`,
 /// `recency_seq`, or `last_genuine_access` (legacy `read_count` keeps its
 /// existing `AccessType::Subscribe` behavior for backward-compatible gauges).
@@ -1561,7 +1584,11 @@ async fn ensure_subscribed_contract_hosted(
             crate::ring::AccessType::Subscribe,
             crate::ring::HostingCause::SubOpGet,
             crate::ring::DemandOrigin::Subscribe,
-            crate::ring::AdmissionPolicy::Unconditional,
+            if is_relay {
+                op_manager.ring.remote_demand_policy(&key)
+            } else {
+                crate::ring::AdmissionPolicy::Unconditional
+            },
             false,
             true,
             false,
@@ -1571,11 +1598,14 @@ async fn ensure_subscribed_contract_hosted(
         // The contract is not yet in use, so it can be evicted before the
         // caller registers its subscriber; that insert re-checks under the
         // hosting-cache lock.
-        return if outcome.admitted {
-            Ok(PendingFormation(pending))
-        } else {
-            Err(UnadmittedCause::EvictedDuringRegistration)
-        };
+        if outcome.admitted {
+            return Ok(PendingFormation(pending));
+        }
+        op_manager.ring.note_remote_host_declined(
+            &key,
+            (state.size() as u64).saturating_add(op_manager.ring.params_size(&key)),
+        );
+        return Err(UnadmittedCause::NoRoom);
     }
     Err(UnadmittedCause::CannotHost)
 }
@@ -2040,6 +2070,159 @@ mod pr6636_subscribe_admission_tests {
             !op_manager.ring.is_hosting_contract(&key),
             "code-less subscribed contract must not be admitted to HostingCache"
         );
+    }
+
+    /// A relayed SUBSCRIBE does not take a subscribed contract's place, while
+    /// this node's own does. The declined size is remembered for a while, so
+    /// the next relayed SUBSCRIBE can be refused before it is answered.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relayed_subscribe_does_not_evict_a_subscribed_contract() {
+        let node_id = "sub-admit-no-room";
+        let (op_manager, _rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store(node_id, 1).await;
+        op_manager.ring.set_hosting_budget_for_test(64);
+        let incumbent = crate::operations::test_utils::make_test_contract(b"sub-incumbent").key();
+        op_manager
+            .ring
+            .add_client_subscription(incumbent.id(), crate::client_events::ClientId::next());
+        let _ = op_manager.ring.host_contract(
+            incumbent,
+            32,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+        );
+        let contract = crate::operations::test_utils::make_test_contract(b"sub-newcomer");
+        let key = contract.key();
+        *store.lock() = Some((key, WrappedState::new(vec![1u8; 64])));
+        crate::operations::route_attempt::driver_test_support::set_stored_contract(
+            node_id,
+            Some(contract),
+        );
+        assert!(op_manager.ring.has_room_for_remote_host(key.id()));
+
+        assert_eq!(
+            ensure_subscribed_contract_hosted(&op_manager, key, true).await,
+            Err(UnadmittedCause::NoRoom)
+        );
+        assert!(op_manager.ring.is_hosting_contract(&incumbent));
+        assert!(!op_manager.ring.is_hosting_contract(&key));
+        assert!(!op_manager.ring.has_room_for_remote_host(key.id()));
+        assert!(op_manager.ring.has_room_for_remote_host(incumbent.id()));
+        assert_eq!(
+            op_manager.ring.remote_demand_policy(&incumbent),
+            crate::ring::AdmissionPolicy::Unconditional,
+            "in use here already"
+        );
+        // A requester answered `Subscribed` just before the decline renews in
+        // the last two minutes of its 8-minute lease, and must be refused then.
+        tokio::time::advance(std::time::Duration::from_secs(8 * 60)).await;
+        assert!(!op_manager.ring.has_room_for_remote_host(key.id()));
+        tokio::time::advance(std::time::Duration::from_secs(2 * 60)).await;
+        assert!(op_manager.ring.has_room_for_remote_host(key.id()));
+
+        assert!(
+            ensure_subscribed_contract_hosted(&op_manager, key, false)
+                .await
+                .is_ok()
+        );
+        assert!(op_manager.ring.is_hosting_contract(&key));
+        assert!(!op_manager.ring.is_hosting_contract(&incumbent));
+    }
+
+    /// A relayed SUBSCRIBE whose body fetch is declined for room ends as
+    /// `NoRoom`, registers nobody, and leaves the size behind so that the
+    /// requester's renewal is refused before it is answered.
+    ///
+    /// FALSIFY: drop `note_remote_host_declined` from the pre-check in
+    /// `cache_contract_locally`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_body_fetch_declined_for_room_is_no_room_and_remembered() {
+        use crate::message::{NetMessage, NetMessageV1};
+        use crate::operations::get::{GetMsg, GetMsgResult};
+        use crate::operations::route_attempt::driver_test_support::{Answer, Step, serve_attempts};
+        let (op_manager, rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("sub-fetch-no-room", 2).await;
+        op_manager.ring.set_hosting_budget_for_test(64);
+        let incumbent = crate::operations::test_utils::make_test_contract(b"fetch-incumbent").key();
+        op_manager
+            .ring
+            .add_client_subscription(incumbent.id(), crate::client_events::ClientId::next());
+        let _ = op_manager.ring.host_contract(
+            incumbent,
+            32,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+        );
+        let contract = crate::operations::test_utils::make_test_contract(b"fetch-newcomer");
+        let key = contract.key();
+        let hop = peers[1].clone();
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Get,
+            move |_, msg, _| {
+                let NetMessage::V1(NetMessageV1::Get(GetMsg::Request { id, .. })) = msg else {
+                    return Step {
+                        hop: None,
+                        answer: Answer::DropWaiter,
+                    };
+                };
+                Step {
+                    hop: Some(hop.clone()),
+                    answer: Answer::Reply(NetMessage::from(GetMsg::Response {
+                        id: *id,
+                        instance_id: *key.id(),
+                        result: GetMsgResult::Found {
+                            key,
+                            value: crate::contract::StoreResponse {
+                                state: Some(WrappedState::new(vec![1u8; 64])),
+                                contract: Some(contract.clone()),
+                            },
+                        },
+                        hop_count: 1,
+                    })),
+                }
+            },
+        );
+        let requester = peers[0].socket_addr().expect("peer address");
+        assert!(op_manager.ring.has_room_for_remote_host(key.id()));
+        let formation = finalize_host_subscribe(
+            &op_manager,
+            key,
+            requester,
+            Some(requester),
+            None,
+            false,
+            &Transaction::new::<SubscribeMsg>(),
+            "",
+        )
+        .await;
+        assert_eq!(
+            formation,
+            HostFormation::Unadmitted(UnadmittedCause::NoRoom)
+        );
+        assert!(!op_manager.ring.has_downstream_subscribers(&key));
+        assert!(op_manager.ring.is_hosting_contract(&incumbent));
+        assert!(!op_manager.ring.has_room_for_remote_host(key.id()));
+    }
+
+    /// The body fetch of a relayed SUBSCRIBE is attributed to the peer.
+    ///
+    /// FALSIFY: pass `RepairSubOp` for both in `fetch_contract_if_missing`.
+    #[test]
+    fn relayed_subscribe_fetch_is_remote_demand() {
+        let src = include_str!("subscribe.rs");
+        let body = src
+            .split("async fn fetch_contract_if_missing(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("fetch_contract_if_missing");
+        let compact: String = body.split_whitespace().collect();
+        assert!(compact.contains(concat!(
+            "letdemand_origin=iforiginator_loopback{crate::ring::DemandOrigin::RepairSubOp}",
+            "else{crate::ring::DemandOrigin::RemoteSubOp};"
+        )));
+        assert_eq!(compact.matches("demand_origin,").count(), 2, "{body}");
     }
 
     /// Drive `finalize_host_subscribe` for a relayed request from `requester`
@@ -2704,6 +2887,6 @@ mod pr6636_subscribe_admission_tests {
         {
             let _untouched = UnadmittedRecorder::new(&op_manager);
         }
-        assert_eq!(op_manager.ring.subscribe_unadmitted_totals(), [0, 1, 0]);
+        assert_eq!(op_manager.ring.subscribe_unadmitted_totals(), [0, 1, 0, 0]);
     }
 }

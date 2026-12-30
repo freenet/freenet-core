@@ -3424,40 +3424,54 @@ async fn cache_contract_locally(
         }) if local.as_ref() == state.as_ref(),
     );
 
-    let admission_policy = if is_client_requester
-        || for_subscription
-        || matches!(cause, crate::ring::HostingCause::SubOpGet)
-        || op_manager.ring.contract_in_use(&key)
-    {
+    // `for_subscription` and a `RemoteSubOp` fetch are a peer's demand, so they
+    // may not evict a contract that has subscribers. A loopback relay's store
+    // is never this node's last word: the originating driver stores the reply
+    // again under its own cause.
+    let own_demand = is_client_requester
+        || (matches!(cause, crate::ring::HostingCause::SubOpGet)
+            && demand_origin != crate::ring::DemandOrigin::RemoteSubOp);
+    let admission_policy = if own_demand || op_manager.ring.contract_in_use(&key) {
         crate::ring::AdmissionPolicy::Unconditional
+    } else if for_subscription || matches!(cause, crate::ring::HostingCause::SubOpGet) {
+        crate::ring::AdmissionPolicy::RemoteDemand
     } else {
         crate::ring::AdmissionPolicy::Offer
     };
+    // Not from the policy, which is also `Unconditional` when only a peer is
+    // subscribed.
+    let put_origin = if own_demand {
+        put_origin.for_own_demand()
+    } else {
+        put_origin
+    };
 
-    // For passive transit-GET offers, decline before running PutQuery when the
-    // hosting cache cannot admit without displacing subscribed incumbents
-    // (#4735, #6636). Avoids wasted WASM validation and disk writes; the
-    // upstream requester was already served. Gate on `contract.is_some()` so a
-    // code-less reply (which cannot be cached anyway, #2306) does not inflate
-    // `offer_declined_total`.
-    if admission_policy == crate::ring::AdmissionPolicy::Offer
-        && !state_matches
+    // Decline before running PutQuery when the hosting cache cannot admit
+    // without displacing subscribed incumbents (#4735, #6636). Avoids wasted
+    // WASM validation and disk writes; the upstream requester was already
+    // served. Gate on `contract.is_some()` so a code-less reply (which cannot be
+    // cached anyway, #2306) does not inflate `offer_declined_total`.
+    let reply_size = reply_state_size.saturating_add(
+        contract
+            .as_ref()
+            .map_or(0, crate::operations::put::container_params_size),
+    );
+    if !state_matches
         && contract.is_some()
         && !op_manager.ring.is_hosting_contract(&key)
-        && !op_manager.ring.would_admit_offer(
-            &key,
-            reply_state_size.saturating_add(
-                contract
-                    .as_ref()
-                    .map_or(0, crate::operations::put::container_params_size),
-            ),
-        )
+        && !op_manager
+            .ring
+            .would_admit(&key, reply_size, admission_policy)
     {
         op_manager.ring.record_offer_declined();
+        if admission_policy == crate::ring::AdmissionPolicy::RemoteDemand {
+            op_manager.ring.note_remote_host_declined(&key, reply_size);
+        }
         tracing::debug!(
             %key,
             size_bytes = reply_state_size,
-            "get: declining passive transit-GET hosting offer (insufficient unsubscribed headroom)"
+            policy = ?admission_policy,
+            "get: declining to host (insufficient unsubscribed headroom)"
         );
         return CacheOutcome::default();
     }
@@ -3516,6 +3530,13 @@ async fn cache_contract_locally(
                     %err,
                     "get: PutQuery rejected by executor"
                 );
+                if admission_policy == crate::ring::AdmissionPolicy::RemoteDemand
+                    && let Some(related) = err.missing_related_id()
+                {
+                    op_manager
+                        .ring
+                        .note_remote_host_lacks_related(&key, &related);
+                }
                 (false, false)
             }
             Ok(other) => {
@@ -3610,6 +3631,9 @@ async fn cache_contract_locally(
     )
     .await;
     if !admit.admitted {
+        if admission_policy == crate::ring::AdmissionPolicy::RemoteDemand {
+            op_manager.ring.note_remote_host_declined(&key, reply_size);
+        }
         // Concurrent race after `would_admit_offer`: only reclaim when this
         // PutQuery actually mutated state (`put_state_changed`), targeting
         // `pre_write_gen + 1`. If `state_changed` was false, `state_generation`
@@ -4218,10 +4242,14 @@ pub(crate) enum SubOpGetOutcome {
 /// `subscribe::fetch_contract_if_missing`) may drop the receiver
 /// immediately. Callers that need the resolved `GetResult` (e.g.,
 /// `executor::local_state_or_from_network`) await the receiver.
+///
+/// `demand_origin` says who the fetch is for: `RepairSubOp` for this node
+/// itself, `RemoteSubOp` when a peer's request caused it.
 pub(crate) fn start_sub_op_get(
     op_manager: &OpManager,
     instance_id: ContractInstanceId,
     return_contract_code: bool,
+    demand_origin: crate::ring::DemandOrigin,
 ) -> (Transaction, tokio::sync::oneshot::Receiver<SubOpGetOutcome>) {
     let op_manager = Arc::new(op_manager.clone());
 
@@ -4241,7 +4269,7 @@ pub(crate) fn start_sub_op_get(
         return_contract_code,
         None,
         Some(out_tx),
-        crate::ring::DemandOrigin::RepairSubOp,
+        demand_origin,
         crate::contract::PutOrigin::GetCacheWrite,
     ));
 
@@ -4297,11 +4325,12 @@ pub(crate) fn start_delegate_sub_op_get(
 /// hop (#5846; before that the loopback relay ranked its own first hop and the
 /// target was never asked). If the directed peer responds
 /// `NotFound`, the retry loop falls back to `k_closest_potentially_hosting`
-/// just like a regular sub-op GET.
+/// just like a regular sub-op GET. `demand_origin` as in [`start_sub_op_get`].
 pub(crate) fn start_targeted_sub_op_get(
     op_manager: &OpManager,
     instance_id: ContractInstanceId,
     target: PeerKeyLocation,
+    demand_origin: crate::ring::DemandOrigin,
     put_origin: crate::contract::PutOrigin,
 ) -> Transaction {
     let op_manager = Arc::new(op_manager.clone());
@@ -4323,7 +4352,7 @@ pub(crate) fn start_targeted_sub_op_get(
         true, // auto-fetch always wants the contract code
         Some(target),
         None,
-        crate::ring::DemandOrigin::RepairSubOp,
+        demand_origin,
         put_origin,
     ));
 
@@ -4412,7 +4441,8 @@ pub(crate) fn start_pinned_sub_op_get<G: Send + 'static>(
                 true,
                 Some(target),
                 true,
-                crate::ring::DemandOrigin::RepairSubOp,
+                // The only caller recovers a contract for a remote requester.
+                crate::ring::DemandOrigin::RemoteSubOp,
                 crate::contract::PutOrigin::GetCacheWrite,
             ),
         )
@@ -26358,6 +26388,243 @@ mod code_hash_first_get_tests {
         }
     }
 
+    /// On a node full of subscribed contracts, a fetched contract is hosted only
+    /// for this node's own demand. A relayed GET+subscribe and a fetch made for
+    /// a peer are declined before anything is written, and evict nothing.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn cache_contract_locally_keeps_subscribed_contracts_from_remote_demand() {
+        use crate::ring::{DemandOrigin, HostingCause};
+        let (op_manager, _rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store("get-remote-demand-full", 1).await;
+        op_manager.ring.set_hosting_budget_for_test(32);
+        let (_, sub_key, _) = clean_contract(92);
+        op_manager
+            .ring
+            .add_client_subscription(sub_key.id(), crate::client_events::ClientId::next());
+        let _ = op_manager.ring.host_contract(
+            sub_key,
+            32,
+            crate::ring::AccessType::Get,
+            HostingCause::ClientGet,
+        );
+        let (contract, key, _code) = clean_contract(93);
+        for (cause, subscribe, origin, admitted) in [
+            (
+                HostingCause::TransitGet,
+                true,
+                DemandOrigin::TransitGet,
+                false,
+            ),
+            (
+                HostingCause::ClientGet,
+                true,
+                DemandOrigin::RepairSubOp,
+                false,
+            ),
+            (
+                HostingCause::SubOpGet,
+                false,
+                DemandOrigin::RemoteSubOp,
+                false,
+            ),
+            (
+                HostingCause::SubOpGet,
+                false,
+                DemandOrigin::RepairSubOp,
+                true,
+            ),
+        ] {
+            let outcome = cache_contract_locally(
+                &op_manager,
+                key.id(),
+                key,
+                WrappedState::new(vec![1u8; 32]),
+                Some(contract.clone()),
+                false,
+                cause,
+                subscribe,
+                origin,
+                crate::contract::PutOrigin::GetCacheWrite,
+            )
+            .await;
+            let case = format!("{cause:?} subscribe={subscribe} {origin:?}");
+            assert_eq!(outcome.local_copy, admitted, "{case}");
+            assert_eq!(
+                op_manager.ring.is_hosting_contract(&key),
+                admitted,
+                "{case}"
+            );
+            assert_eq!(
+                op_manager.ring.is_hosting_contract(&sub_key),
+                !admitted,
+                "{case}"
+            );
+            assert_eq!(store.lock().is_some(), admitted, "{case}");
+        }
+        // A contract a peer is subscribed to may displace others too, but the
+        // store is still the peer's demand.
+        let (in_use, in_use_key, _) = clean_contract(94);
+        op_manager.ring.add_downstream_subscriber(
+            &in_use_key,
+            crate::ring::PeerKey::from(crate::transport::TransportPublicKey::from_bytes([9; 32])),
+        );
+        let outcome = cache_contract_locally(
+            &op_manager,
+            in_use_key.id(),
+            in_use_key,
+            WrappedState::new(vec![1u8; 32]),
+            Some(in_use),
+            false,
+            HostingCause::SubOpGet,
+            false,
+            DemandOrigin::RemoteSubOp,
+            crate::contract::PutOrigin::GetCacheWrite,
+        )
+        .await;
+        assert!(outcome.local_copy);
+        assert_eq!(
+            crate::operations::route_attempt::driver_test_support::put_origins(
+                "get-remote-demand-full"
+            ),
+            vec![
+                crate::contract::PutOrigin::OwnGetCacheWrite,
+                crate::contract::PutOrigin::GetCacheWrite,
+            ],
+        );
+    }
+
+    /// A contract that fits but whose related contract was declined for room
+    /// cannot be hosted for a peer either, and is remembered as such, so that a
+    /// relay does not keep answering `Subscribed` for it.
+    ///
+    /// FALSIFY: drop `note_remote_host_lacks_related` from
+    /// `cache_contract_locally`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_contract_whose_related_state_has_no_room_is_declined_too() {
+        use crate::ring::{DemandOrigin, HostingCause};
+        let label = "get-related-no-room";
+        let (op_manager, _rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store(label, 1).await;
+        op_manager.ring.set_hosting_budget_for_test(1000);
+        let (_, related, _) = clean_contract(97);
+        crate::operations::route_attempt::driver_test_support::missing_related_stores(label);
+        crate::operations::route_attempt::driver_test_support::missing_related_chain(
+            label,
+            vec![*related.id()],
+        );
+        let (contract, key, _code) = clean_contract(98);
+        for related_declined in [false, true] {
+            if related_declined {
+                op_manager.ring.note_remote_host_declined(&related, 1001);
+            }
+            let outcome = cache_contract_locally(
+                &op_manager,
+                key.id(),
+                key,
+                WrappedState::new(vec![1u8; 32]),
+                Some(contract.clone()),
+                false,
+                HostingCause::SubOpGet,
+                false,
+                DemandOrigin::RemoteSubOp,
+                crate::contract::PutOrigin::GetCacheWrite,
+            )
+            .await;
+            assert!(!outcome.local_copy);
+            assert_eq!(
+                op_manager.ring.has_room_for_remote_host(key.id()),
+                !related_declined,
+                "related_declined={related_declined}"
+            );
+        }
+    }
+
+    /// On a node full of subscribed contracts, a related contract fetched over
+    /// the network is stored for this node's own demand and declined for a
+    /// peer's, and only the decline is remembered against later subscribers.
+    ///
+    /// FALSIFY: ignore `demand` in `related_fetch::run_get`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_related_fetch_displaces_a_subscribed_contract_only_for_own_demand() {
+        use crate::contract::related_fetch::{
+            FetchClass, FetchDemand, FetchOutcome, fetch_single_flight,
+        };
+        use crate::operations::route_attempt::driver_test_support::{Answer, Step, serve_attempts};
+        let (op_manager, rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("related-fetch-full-node", 1).await;
+        op_manager.ring.set_hosting_budget_for_test(32);
+        let (_, sub_key, _) = clean_contract(95);
+        op_manager
+            .ring
+            .add_client_subscription(sub_key.id(), crate::client_events::ClientId::next());
+        let _ = op_manager.ring.host_contract(
+            sub_key,
+            32,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+        );
+        let (contract, key, _code) = clean_contract(96);
+        let hop = peers[0].clone();
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Get,
+            move |_, msg, _| {
+                let NetMessage::V1(NetMessageV1::Get(GetMsg::Request { id, .. })) = msg else {
+                    return Step {
+                        hop: None,
+                        answer: Answer::DropWaiter,
+                    };
+                };
+                Step {
+                    hop: Some(hop.clone()),
+                    answer: Answer::Reply(NetMessage::from(GetMsg::Response {
+                        id: *id,
+                        instance_id: *key.id(),
+                        result: GetMsgResult::Found {
+                            key,
+                            value: StoreResponse {
+                                state: Some(WrappedState::new(vec![1u8; 32])),
+                                contract: Some(contract.clone()),
+                            },
+                        },
+                        hop_count: 1,
+                    })),
+                }
+            },
+        );
+        for (demand, wanted) in [
+            (FetchDemand::Peer, FetchOutcome::Failed),
+            (FetchDemand::Own, FetchOutcome::Fetched),
+        ] {
+            let outcome = fetch_single_flight(
+                &op_manager,
+                *key.id(),
+                FetchClass::Unattributed,
+                demand,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+            )
+            .await;
+            let stored = wanted == FetchOutcome::Fetched;
+            assert_eq!(outcome, wanted, "{demand:?}");
+            assert_eq!(
+                op_manager.ring.is_hosting_contract(&key),
+                stored,
+                "{demand:?}"
+            );
+            assert_eq!(
+                op_manager.ring.is_hosting_contract(&sub_key),
+                !stored,
+                "{demand:?}"
+            );
+            assert_eq!(
+                op_manager.ring.has_room_for_remote_host(key.id()),
+                stored,
+                "{demand:?}"
+            );
+        }
+    }
+
     /// Regression test: after a zero-subscriber contract is evicted by
     /// `evict_cost_pressure`, a `TransitGet` passing through this node must
     /// NOT immediately re-admit it to the hosting cache (which drove ~9x/hr
@@ -26419,7 +26686,7 @@ mod code_hash_first_get_tests {
             "declined TransitGet must increment offer_declined_total"
         );
 
-        // 2. SubOpGet admits unconditionally and clears post-eviction cost history.
+        // 2. This node's own SubOpGet admits unconditionally and clears post-eviction cost history.
         let sub_op_outcome = cache_contract_locally(
             &op_manager,
             key.id(),
@@ -26444,7 +26711,7 @@ mod code_hash_first_get_tests {
             "unconditional SubOpGet re-admission must consume the post-eviction cost entry"
         );
 
-        // 3. Re-evict and verify subscribe=true TransitGet admits unconditionally.
+        // 3. Re-evict and verify subscribe=true TransitGet is admitted as remote demand.
         assert_eq!(op_manager.ring.trigger_cost_eviction_for_test(&key), 1);
         assert_eq!(
             op_manager
@@ -28575,7 +28842,7 @@ mod not_found_backoff_driver_tests {
         );
         assert_eq!(
             put_origins(inline_label),
-            vec![PutOrigin::UpdateAutoFetch],
+            vec![PutOrigin::OwnUpdateAutoFetch],
             "inline sub-op GET must forward PutOrigin::UpdateAutoFetch to PutQuery"
         );
 
@@ -28651,7 +28918,7 @@ mod not_found_backoff_driver_tests {
         );
         assert_eq!(
             put_origins(stream_label),
-            vec![PutOrigin::UpdateAutoFetch],
+            vec![PutOrigin::OwnUpdateAutoFetch],
             "streaming sub-op GET must forward PutOrigin::UpdateAutoFetch to PutQuery"
         );
     }

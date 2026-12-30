@@ -1012,6 +1012,18 @@ pub(crate) struct RefusedGrowthCounts {
     pub hosted: u64,
 }
 
+/// Contracts [`HostingManager::has_room_for_remote_host`] remembers the declined
+/// size of.
+const REMOTE_DEMAND_DECLINES_REMEMBERED: usize = 1024;
+
+/// How long such a size is believed. A requester may have been told `Subscribed`
+/// before the decline and comes back when its lease nears its end, so the memory
+/// must outlast a lease. Not much longer: the size comes from a peer's reply
+/// that was not validated, and must not turn subscribers away for long.
+const REMOTE_DEMAND_DECLINE_MEMORY: Duration = Duration::from_secs(
+    SUBSCRIPTION_LEASE_DURATION.as_secs() + SUBSCRIPTION_RENEWAL_INTERVAL.as_secs(),
+);
+
 /// Manages contract hosting and subscription state.
 ///
 /// # Subscription Model
@@ -1076,7 +1088,12 @@ pub(crate) struct HostingManager {
     /// Relayed SUBSCRIBEs that registered no downstream subscriber, by cause
     /// (`UnadmittedCause`), at most one per request. Monotonic per-node
     /// scalars, visible in release builds.
-    subscribe_unadmitted: [AtomicU64; 3],
+    subscribe_unadmitted: [AtomicU64; crate::operations::subscribe::UnadmittedCause::COUNT],
+    /// On-disk size of contracts recently declined under
+    /// [`AdmissionPolicy::RemoteDemand`], and when. A relay asked to subscribe
+    /// to one learns from it, before it answers, that it cannot host it.
+    remote_demand_declines:
+        parking_lot::Mutex<lru::LruCache<ContractInstanceId, (u64, tokio::time::Instant)>>,
     /// Subscription leases that expired while something still depended on them
     /// (#5564). Until the contract is re-subscribed its upstream sends it no
     /// UPDATEs. Monotonic per-node scalar.
@@ -1350,7 +1367,16 @@ impl HostingManager {
             hosting_cache: RwLock::new(HostingCache::new(budget_bytes, time_source.clone())),
             local_get_serves: AtomicU64::new(0),
             local_get_forwards: AtomicU64::new(0),
-            subscribe_unadmitted: [const { AtomicU64::new(0) }; 3],
+            subscribe_unadmitted: [const { AtomicU64::new(0) };
+                crate::operations::subscribe::UnadmittedCause::COUNT],
+            remote_demand_declines: parking_lot::Mutex::new(lru::LruCache::sparse(
+                const {
+                    match std::num::NonZeroUsize::new(REMOTE_DEMAND_DECLINES_REMEMBERED) {
+                        Some(n) => n,
+                        None => panic!("REMOTE_DEMAND_DECLINES_REMEMBERED must be non-zero"),
+                    }
+                },
+            )),
             subscription_leases_lapsed: AtomicU64::new(0),
             subscription_renewals_deferred: AtomicU64::new(0),
             notifications_dropped_channel_full: AtomicU64::new(0),
@@ -4237,8 +4263,10 @@ impl HostingManager {
     }
 
     /// Monotonic counts of such SUBSCRIBEs: `[lane overload, cannot host,
-    /// evicted during registration]`.
-    pub(crate) fn subscribe_unadmitted_totals(&self) -> [u64; 3] {
+    /// evicted during registration, no room]`.
+    pub(crate) fn subscribe_unadmitted_totals(
+        &self,
+    ) -> [u64; crate::operations::subscribe::UnadmittedCause::COUNT] {
         std::array::from_fn(|i| self.subscribe_unadmitted[i].load(Ordering::Relaxed))
     }
 
@@ -4315,7 +4343,65 @@ impl HostingManager {
         })
     }
 
-    /// Record a transit hosting offer declined before local storage (#6636).
+    /// Pre-check whether `(key, size_bytes)` can be admitted under
+    /// [`AdmissionPolicy::RemoteDemand`].
+    pub fn would_admit_remote_demand(&self, key: &ContractKey, size_bytes: u64) -> bool {
+        let cache = self.hosting_cache.read();
+        cache.contains(key)
+            || cache.would_admit_remote_demand(size_bytes, &|k: &ContractKey| {
+                self.local_and_downstream_counts(k)
+            })
+    }
+
+    /// Remember, for [`Self::has_room_for_remote_host`], that a fetch or a
+    /// subscribe for a peer was declined at this size. Not called for a PUT,
+    /// whose sender chooses the size.
+    pub fn note_remote_host_declined(&self, key: &ContractKey, size_bytes: u64) {
+        self.remote_demand_declines
+            .lock()
+            .put(*key.id(), (size_bytes, self.time_source.now()));
+    }
+
+    /// A store of `key` for a peer failed for want of `related`. If that one has
+    /// no room here, neither has `key`, which cannot be hosted without it.
+    pub fn note_remote_host_lacks_related(&self, key: &ContractKey, related: &ContractInstanceId) {
+        if self.has_room_for_remote_host(related) {
+            return;
+        }
+        let mut declines = self.remote_demand_declines.lock();
+        if let Some(declined) = declines.peek(related).copied() {
+            declines.put(*key.id(), declined);
+        }
+    }
+
+    /// Whether this node could become a host of `id` for a remote peer, as far
+    /// as it can tell without the state: it hosts it already, one of its own
+    /// clients wants it, or there is room beside the subscribed contracts for
+    /// the size it was last declined at (or for an empty state, if it was not
+    /// declined in the last [`REMOTE_DEMAND_DECLINE_MEMORY`]).
+    pub fn has_room_for_remote_host(&self, id: &ContractInstanceId) -> bool {
+        if self.has_client_subscriptions(id) {
+            return true;
+        }
+        let now = self.time_source.now();
+        let size_bytes = self
+            .remote_demand_declines
+            .lock()
+            .peek(id)
+            .filter(|(_, at)| now.saturating_duration_since(*at) < REMOTE_DEMAND_DECLINE_MEMORY)
+            .map_or(0, |(size, _)| *size);
+        let cache = self.hosting_cache.read();
+        // `ContractKey` equality and hashing use the instance id alone.
+        cache.contains(&ContractKey::from_id_and_code(
+            *id,
+            freenet_stdlib::prelude::CodeHash::new([0u8; 32]),
+        )) || cache.would_admit_remote_demand(size_bytes, &|k: &ContractKey| {
+            self.local_and_downstream_counts(k)
+        })
+    }
+
+    /// Record a transit hosting offer or remote demand declined before local
+    /// storage (#6636).
     pub(crate) fn record_offer_declined(&self) {
         self.observations.lock().record_offer_declined();
     }

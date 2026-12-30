@@ -1197,7 +1197,7 @@ impl Ring {
         // `InterestManager` Arc directly creates no cycle: it references
         // neither the ring nor the hosting manager.
         let interest = op_manager.interest_manager.clone();
-        interest.set_neighbour_summary_budget(self.neighbour_summary_budget());
+        self.install_summary_bounds(&interest);
         self.hosting_manager
             .set_interest_bytes_provider(Arc::new(move |key| interest.resident_bytes_for(key)));
     }
@@ -2432,10 +2432,11 @@ impl Ring {
             snapshot.live_tx_tracked_transactions =
                 Some(ring.live_tx_tracker.tracked_transaction_count() as u64);
             snapshot.live_tx_swept_total = Some(ring.live_tx_tracker.swept_transactions_total());
-            let [overload, cannot_host, evicted] = ring.subscribe_unadmitted_totals();
+            let [overload, cannot_host, evicted, no_room] = ring.subscribe_unadmitted_totals();
             snapshot.subscribe_unadmitted_overload_total = Some(overload);
             snapshot.subscribe_unadmitted_cannot_host_total = Some(cannot_host);
             snapshot.subscribe_unadmitted_evicted_total = Some(evicted);
+            snapshot.subscribe_unadmitted_no_room_total = Some(no_room);
             snapshot.subscription_leases_lapsed_total =
                 Some(ring.subscription_leases_lapsed_total());
             snapshot.subscription_renewals_deferred_total =
@@ -3478,6 +3479,7 @@ impl Ring {
                                 &op_manager,
                                 *key.id(),
                                 true,
+                                DemandOrigin::RepairSubOp,
                             );
                         }
                         crate::ring::hosting::PhantomRepair::Drop(key) => {
@@ -4327,6 +4329,51 @@ impl Ring {
             .would_admit_offer(key, size_bytes, own_loc)
     }
 
+    /// Pre-check whether `(key, size_bytes)` would be admitted under `policy`.
+    /// `size_bytes` as in [`Self::would_admit_offer`].
+    pub fn would_admit(&self, key: &ContractKey, size_bytes: u64, policy: AdmissionPolicy) -> bool {
+        match policy {
+            AdmissionPolicy::Unconditional => true,
+            AdmissionPolicy::RemoteDemand => self
+                .hosting_manager
+                .would_admit_remote_demand(key, size_bytes),
+            AdmissionPolicy::Offer => self.would_admit_offer(key, size_bytes),
+        }
+    }
+
+    /// The policy for a contract a remote peer's request asks this node to
+    /// host: [`AdmissionPolicy::RemoteDemand`], unless it is in use here
+    /// already.
+    pub fn remote_demand_policy(&self, key: &ContractKey) -> AdmissionPolicy {
+        if self.contract_in_use(key) {
+            AdmissionPolicy::Unconditional
+        } else {
+            AdmissionPolicy::RemoteDemand
+        }
+    }
+
+    /// The size of `key`'s parameters on disk, 0 when unknown.
+    pub(crate) fn params_size(&self, key: &ContractKey) -> u64 {
+        self.hosting_manager.params_size(key)
+    }
+
+    /// See [`HostingManager::note_remote_host_declined`].
+    pub fn note_remote_host_declined(&self, key: &ContractKey, size_bytes: u64) {
+        self.hosting_manager
+            .note_remote_host_declined(key, size_bytes);
+    }
+
+    /// See [`HostingManager::note_remote_host_lacks_related`].
+    pub fn note_remote_host_lacks_related(&self, key: &ContractKey, related: &ContractInstanceId) {
+        self.hosting_manager
+            .note_remote_host_lacks_related(key, related);
+    }
+
+    /// See [`HostingManager::has_room_for_remote_host`].
+    pub fn has_room_for_remote_host(&self, id: &ContractInstanceId) -> bool {
+        self.hosting_manager.has_room_for_remote_host(id)
+    }
+
     /// Unified hosting admission chokepoint (#4735, #6636): admits or declines
     /// a contract according to `policy` and records separate local/transit
     /// demand origin plus bounded per-contract eviction observations.
@@ -4487,7 +4534,9 @@ impl Ring {
     }
 
     /// Monotonic counts of such SUBSCRIBEs by cause.
-    pub(crate) fn subscribe_unadmitted_totals(&self) -> [u64; 3] {
+    pub(crate) fn subscribe_unadmitted_totals(
+        &self,
+    ) -> [u64; crate::operations::subscribe::UnadmittedCause::COUNT] {
         self.hosting_manager.subscribe_unadmitted_totals()
     }
 
@@ -4619,9 +4668,7 @@ impl Ring {
         self.hosting_manager
             .recompute_resident_overhead_budget(crate::ring::hosting::hosting_memory_limit());
         if let Some(op_manager) = self.upgrade_op_manager() {
-            op_manager
-                .interest_manager
-                .set_neighbour_summary_budget(self.neighbour_summary_budget());
+            self.install_summary_bounds(&op_manager.interest_manager);
         }
     }
 
@@ -6491,6 +6538,23 @@ impl Ring {
             / crate::ring::interest::NEIGHBOUR_SUMMARY_BUDGET_DIVISOR
     }
 
+    /// Most neighbour-summary bytes one peer may make this node hold (#5781):
+    /// a fixed part of the hosting resident budget, applied when a summary is
+    /// written and at each sweep.
+    fn peer_summary_share(&self) -> u64 {
+        self.hosting_manager.resident_overhead_budget_bytes()
+            / crate::ring::interest::PEER_SUMMARY_SHARE_DIVISOR
+    }
+
+    /// Give the interest manager the current limits for summary writes.
+    fn install_summary_bounds<T: crate::util::time_source::TimeSource + Sync>(
+        &self,
+        interest: &crate::ring::interest::InterestManager<T>,
+    ) {
+        interest.set_neighbour_summary_budget(self.neighbour_summary_budget());
+        interest.set_peer_summary_share(self.peer_summary_share());
+    }
+
     /// Sweep for expired entries in the hosting cache.
     ///
     /// Returns a [`HostingSweepResult`]: the `(ContractKey, write_generation)`
@@ -6511,16 +6575,14 @@ impl Ring {
         // rather than on the interest manager's own timer, means the cache
         // never charges bytes beyond them.
         if let Some(op_manager) = self.upgrade_op_manager() {
-            // The node-wide neighbour-summary budget follows the resident
-            // budget, which the sweep task recomputes each tick.
+            // The bounds follow the resident budget, which the sweep task
+            // recomputes each tick.
+            self.install_summary_bounds(&op_manager.interest_manager);
             op_manager
                 .interest_manager
-                .set_neighbour_summary_budget(self.neighbour_summary_budget());
-            let share = self.hosting_manager.resident_overhead_budget_bytes()
-                / crate::ring::interest::PEER_SUMMARY_SHARE_DIVISOR;
-            op_manager
-                .interest_manager
-                .enforce_summary_bounds(share, |key| self.is_hosting_contract(key));
+                .enforce_summary_bounds(self.peer_summary_share(), |key| {
+                    self.is_hosting_contract(key)
+                });
         }
         let cost_snapshot = self.hosting_cost_snapshot();
         let own_loc = self.connection_manager.own_location().location();
@@ -13291,6 +13353,11 @@ mod cost_pressure_seam_tests {
                 / crate::ring::interest::NEIGHBOUR_SUMMARY_BUDGET_DIVISOR
         );
         assert!(at_attach > 0 && at_attach < u64::MAX);
+        assert_eq!(
+            im.peer_summary_share(),
+            hosting.resident_overhead_budget_bytes()
+                / crate::ring::interest::PEER_SUMMARY_SHARE_DIVISOR
+        );
 
         hosting.configure_resident_overhead_mem_share(0.125);
         assert_eq!(
@@ -13299,6 +13366,44 @@ mod cost_pressure_seam_tests {
         );
         let _ = op_manager.ring.sweep_expired_hosting();
         assert_eq!(im.neighbour_summary_budget(), 16 * MIB);
+        assert_eq!(im.peer_summary_share(), MIB);
+    }
+
+    /// Between two sweeps, one peer writing far more than the node-wide budget
+    /// leaves room for the others: an earlier summary of another peer stays,
+    /// and its next one is stored.
+    #[tokio::test]
+    async fn one_peers_summaries_leave_room_for_the_others_between_sweeps() {
+        use freenet_stdlib::prelude::StateSummary;
+        const MIB: u64 = 1024 * 1024;
+        let op_manager = attached_op_manager("summary-share-at-write").await;
+        let hosting = &op_manager.ring.hosting_manager;
+        hosting.configure_resident_overhead_mem_share(0.125);
+        assert_eq!(
+            hosting.recompute_resident_overhead_budget(512 * MIB),
+            64 * MIB
+        );
+        // Installs the bounds, as the periodic sweep does.
+        let _ = op_manager.ring.sweep_expired_hosting();
+
+        let im = &op_manager.interest_manager;
+        let (busy, other) = (wiring_peer(), wiring_peer());
+        let others_summary = || StateSummary::from(vec![0xEE; 40_000]);
+        assert!(im.upsert_peer_summary(&wiring_key(0), &other, others_summary()));
+        for i in 0..600u32 {
+            let mut bytes = vec![0u8; 60_000];
+            bytes[..4].copy_from_slice(&i.to_le_bytes());
+            im.upsert_peer_summary(&wiring_key(i), &busy, StateSummary::from(bytes));
+        }
+        assert!(im.neighbour_summary_bytes() <= MIB + 40_000);
+        // The other peer's state moves on: its new summary replaces the old.
+        assert!(im.upsert_peer_summary(
+            &wiring_key(0),
+            &other,
+            StateSummary::from(vec![0xEF; 41_000])
+        ));
+        assert!(im.upsert_peer_summary(&wiring_key(599), &other, others_summary()));
+        assert!(im.has_peer_summary(&wiring_key(0), &other));
     }
 
     /// #5781: on a node at capacity the summary budget stays a quarter of the

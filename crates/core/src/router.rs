@@ -779,6 +779,7 @@ pub(crate) struct RouterSnapshotInfo {
     pub subscribe_unadmitted_overload_total: Option<u64>,
     pub subscribe_unadmitted_cannot_host_total: Option<u64>,
     pub subscribe_unadmitted_evicted_total: Option<u64>,
+    pub subscribe_unadmitted_no_room_total: Option<u64>,
     /// Renewal shortfall (#5564): leases that expired while a client or a
     /// strictly farther downstream subscriber still depended on them, and
     /// eligible renewals a tick left for the next one. Lapses together with
@@ -4346,6 +4347,7 @@ impl Router {
             subscribe_unadmitted_overload_total: None,
             subscribe_unadmitted_cannot_host_total: None,
             subscribe_unadmitted_evicted_total: None,
+            subscribe_unadmitted_no_room_total: None,
             subscription_leases_lapsed_total: None,
             subscription_renewals_deferred_total: None,
             // Terminal advertisement-consult counters (piece C, #4646),

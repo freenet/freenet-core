@@ -76,8 +76,12 @@ impl Executor<Runtime> {
             .op_manager
             .as_ref()
             .ok_or_else(|| ExecutorError::other(anyhow::anyhow!("missing op_manager")))?;
-        let (_tx, rx) =
-            operations::get::op_ctx_task::start_sub_op_get(op_manager, *id, return_contract_code);
+        let (_tx, rx) = operations::get::op_ctx_task::start_sub_op_get(
+            op_manager,
+            *id,
+            return_contract_code,
+            crate::ring::DemandOrigin::RepairSubOp,
+        );
         // Outer callers may wrap this with a tighter budget (e.g.,
         // `fetch_related_for_validation_network` uses
         // `RELATED_FETCH_TIMEOUT = 10s`); when that fires first the

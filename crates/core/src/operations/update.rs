@@ -383,6 +383,10 @@ impl OpManager {
                 self,
                 *key.id(),
                 sender_pkl,
+                match reason {
+                    AutoFetchReason::Originator => crate::ring::DemandOrigin::RepairSubOp,
+                    AutoFetchReason::InboundRelay => crate::ring::DemandOrigin::RemoteSubOp,
+                },
                 crate::contract::PutOrigin::UpdateAutoFetch,
             );
         }
@@ -663,6 +667,7 @@ impl OpManager {
             self,
             instance_id,
             /* return_contract_code */ true,
+            crate::ring::DemandOrigin::RepairSubOp,
         );
         true
     }
@@ -5137,6 +5142,14 @@ mod broadcast_dedup_forget_tests {
         assert!(
             !body.contains("PutOrigin::GetCacheWrite"),
             "try_auto_fetch_contract must not pass PutOrigin::GetCacheWrite"
+        );
+        let compact: String = body.split_whitespace().collect();
+        assert!(
+            compact.contains(concat!(
+                "AutoFetchReason::Originator=>crate::ring::DemandOrigin::RepairSubOp,",
+                "AutoFetchReason::InboundRelay=>crate::ring::DemandOrigin::RemoteSubOp,"
+            )),
+            "a local client's fetch is this node's own demand, a relayed UPDATE's is a peer's"
         );
     }
 }

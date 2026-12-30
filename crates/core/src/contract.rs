@@ -618,6 +618,7 @@ async fn fetch_related_off_loop(
     op_manager: Option<Arc<crate::node::OpManager>>,
     missing: Vec<ContractInstanceId>,
     class: related_fetch::FetchClass,
+    demand: related_fetch::FetchDemand,
 ) -> Result<Vec<(ContractInstanceId, WrappedState)>, ExecutorError> {
     #[cfg(test)]
     {
@@ -650,7 +651,9 @@ async fn fetch_related_off_loop(
                 let op_manager = op_manager.clone();
                 async move {
                     let mapped =
-                        match related_fetch::fetch_shared(&op_manager, id, class, deadline).await {
+                        match related_fetch::fetch_shared(&op_manager, id, class, demand, deadline)
+                            .await
+                        {
                             Ok(Some(state)) => Ok(state),
                             Ok(None) | Err(related_fetch::Refused) => {
                                 Err(ExecutorError::missing_related(id))
@@ -3799,6 +3802,9 @@ where
                                             // notifications (Delivery::Apps), which a
                                             // remote peer's UPDATE can trigger.
                                             related_fetch::FetchClass::Unattributed,
+                                            // The delegate's write is this
+                                            // node's own, whatever woke it.
+                                            related_fetch::FetchDemand::Own,
                                         )
                                         .await;
                                         // Bound what is RETAINED against what
@@ -5254,11 +5260,10 @@ async fn maybe_defer_upsert<CH>(
     update: Either<WrappedState, StateDelta<'static>>,
     related_contracts: RelatedContracts<'static>,
     code: Option<ContractContainer>,
-    is_put: bool,
-    // The event is the local store of a PUT relayed by another peer
-    // ([`PutOrigin::RelayedPutStore`]). Set from the event's own provenance,
-    // never from its scheduling priority, which GET cache writes share.
-    refuse_related_deferral: bool,
+    // The PUT's origin, `None` for an UPDATE. Taken from the event's own
+    // provenance, never from its scheduling priority, which GET cache writes
+    // share with the stores of relayed PUTs.
+    put_origin: Option<PutOrigin>,
     broadcast_policy: executor::UpsertBroadcastPolicy,
 ) -> DeferStep
 where
@@ -5305,7 +5310,7 @@ where
     // `MissingRelated` as "skip the local store, keep forwarding". A GET cache
     // write or a local client's PUT is not refused: it fetches the related
     // contract through this node's own fetch.
-    if is_put && refuse_related_deferral {
+    if put_origin == Some(PutOrigin::RelayedPutStore) {
         tracing::debug!(
             contract = %key,
             missing = missing.len(),
@@ -5342,6 +5347,14 @@ where
     // start N GETs at about share / (N + 1).
     let op_manager = contract_handler.executor().op_manager_handle();
     let fetch_class = deferral.fetch_class();
+    let own_work =
+        deferral.event_is_client_local || put_origin.is_some_and(PutOrigin::is_own_demand);
+    let demand = match op_manager.as_ref() {
+        Some(op_manager) if !own_work => {
+            related_fetch::FetchDemand::for_parent(&op_manager.ring, &key)
+        }
+        _ => related_fetch::FetchDemand::Own,
+    };
     let deferral_slot = match take_deferral_slot(op_manager.as_ref(), fetch_class) {
         Ok(slot) => slot,
         Err(()) => {
@@ -5410,13 +5423,13 @@ where
         update,
         related_contracts,
         code,
-        is_put,
+        is_put: put_origin.is_some(),
         broadcast_policy,
     });
     GlobalExecutor::spawn(async move {
         // Held for the life of the deferral.
         let _deferral_slot = deferral_slot;
-        let fetched = fetch_related_off_loop(op_manager, missing, fetch_class).await;
+        let fetched = fetch_related_off_loop(op_manager, missing, fetch_class, demand).await;
         guard.send(fetched);
     });
 
@@ -8013,9 +8026,8 @@ where
                 Either::Left(state.clone()),
                 related_contracts,
                 contract,
-                true,
-                origin == PutOrigin::RelayedPutStore,
-                if origin == PutOrigin::GetCacheWrite {
+                Some(origin),
+                if origin.is_get_cache_write() {
                     executor::UpsertBroadcastPolicy::SuppressFreshInstall
                 } else {
                     executor::UpsertBroadcastPolicy::Always
@@ -8161,8 +8173,7 @@ where
                 update_value,
                 related_contracts,
                 None,
-                false,
-                false,
+                None,
                 executor::UpsertBroadcastPolicy::Always,
             )
             .await
@@ -12313,7 +12324,7 @@ mod hol_4391_tests {
     /// priority: a GET cache write at the same `NetworkRelay` priority is
     /// deferred like a local client's PUT.
     ///
-    /// FALSIFY: drop the `refuse_related_deferral` branch in
+    /// FALSIFY: drop the `RelayedPutStore` branch in
     /// `maybe_defer_upsert` (the relayed PUT is deferred and the off-loop
     /// fetch runs), or pass `priority == NetworkRelay` as the flag (the GET
     /// cache write is refused).
@@ -13532,6 +13543,145 @@ mod hol_4391_tests {
         handle.abort();
     }
 
+    /// The related state a write needs is fetched as this node's own demand for
+    /// its own work, and for a contract one of its clients is subscribed to; as
+    /// a peer's demand otherwise. A downstream subscriber does not count.
+    ///
+    /// FALSIFY: take the demand in `maybe_defer_upsert` from the event's lane
+    /// alone, or use `contract_in_use` in `FetchDemand::for_parent`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn related_state_is_fetched_for_whoever_needs_the_write() {
+        use crate::contract::executor::mock_wasm_runtime::UpdateOverride;
+        use related_fetch::FetchDemand::{Own, Peer};
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Subscriber {
+            None,
+            Client,
+            Downstream,
+        }
+        let _guard = TEST_GUARD.lock().await;
+        set_off_loop_fetch_override(None);
+        let (op_manager, _notifications, _guards) =
+            build_op_manager_for_gcw("related-demand").await;
+        // `None` for an UPDATE.
+        let cases = [
+            (Some(PutOrigin::GetCacheWrite), Subscriber::None, Peer),
+            (Some(PutOrigin::GetCacheWrite), Subscriber::Downstream, Peer),
+            (Some(PutOrigin::GetCacheWrite), Subscriber::Client, Own),
+            (Some(PutOrigin::OwnGetCacheWrite), Subscriber::None, Own),
+            (
+                Some(PutOrigin::UpdateAutoFetch),
+                Subscriber::Downstream,
+                Peer,
+            ),
+            (Some(PutOrigin::OwnUpdateAutoFetch), Subscriber::None, Own),
+            (Some(PutOrigin::LocalClient), Subscriber::None, Own),
+            (None, Subscriber::Downstream, Peer),
+            (None, Subscriber::Client, Own),
+        ];
+        let (send, rcv, _) = handler::contract_handler_channel();
+        let send = Arc::new(send);
+        let mut handler =
+            MockWasmContractHandler::new_test(rcv, Some(op_manager.clone()), "related_demand")
+                .await;
+        let mut prepared = Vec::new();
+        for (n, (origin, subscriber, wanted)) in cases.into_iter().enumerate() {
+            let parent = make_contract(format!("related_demand_parent_{n}").as_bytes());
+            let key = parent.key();
+            let related = *make_contract(format!("related_demand_related_{n}").as_bytes())
+                .key()
+                .id();
+            related_fetch::GET_HOOKS
+                .insert(related, Arc::new(|_id| Box::pin(std::future::pending())));
+            let runtime = handler.runtime_mut();
+            if origin.is_some() {
+                runtime
+                    .validate_overrides
+                    .insert(*key.id(), ValidateOverride::RequestRelated(vec![related]));
+            } else {
+                runtime
+                    .update_overrides
+                    .insert(*key.id(), UpdateOverride::RequiresRelated(vec![related]));
+            }
+            match subscriber {
+                Subscriber::None => {}
+                Subscriber::Client => {
+                    let _ = op_manager
+                        .ring
+                        .add_client_subscription(key.id(), crate::client_events::ClientId::next());
+                }
+                Subscriber::Downstream => {
+                    let _ = op_manager.ring.add_downstream_subscriber(
+                        &key,
+                        crate::ring::PeerKey::from(
+                            crate::transport::TransportPublicKey::from_bytes([0x52; 32]),
+                        ),
+                    );
+                }
+            }
+            prepared.push((origin, subscriber, wanted, parent, related));
+        }
+        let handle = GlobalExecutor::spawn(contract_handling(
+            handler,
+            crate::contract::user_input::AutoApprovePrompter,
+        ));
+        for (origin, subscriber, wanted, parent, related) in prepared {
+            let key = parent.key();
+            let event = match origin {
+                Some(origin) => ContractHandlerEvent::PutQuery {
+                    key,
+                    state: WrappedState::new(vec![1]),
+                    related_contracts: RelatedContracts::default(),
+                    contract: Some(parent),
+                    origin,
+                },
+                None => {
+                    put_local(send.as_ref(), parent, WrappedState::new(vec![0])).await;
+                    ContractHandlerEvent::UpdateQuery {
+                        key,
+                        data: freenet_stdlib::prelude::UpdateData::Delta(StateDelta::from(vec![1]))
+                            .into(),
+                        related_contracts: RelatedContracts::default(),
+                    }
+                }
+            };
+            let sender = send.clone();
+            let write = tokio::spawn(async move {
+                sender
+                    .send_to_handler_prioritized(event, fair_queue::Priority::NetworkRelay)
+                    .await
+            });
+            let demands = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let demands = op_manager.related_fetches.demands_in_flight(related);
+                    if !demands.is_empty() {
+                        return demands;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_default();
+            write.abort();
+            related_fetch::GET_HOOKS.remove(&related);
+            assert_eq!(demands, vec![wanted], "{origin:?} {subscriber:?}");
+        }
+        handle.abort();
+    }
+
+    /// A delegate's write fetches its related state as this node's own demand,
+    /// though it runs in the unattributed class.
+    #[test]
+    fn a_delegates_related_fetch_is_own_demand() {
+        let code: String = tests::strip_comments(include_str!("contract.rs"))
+            .split_whitespace()
+            .collect();
+        assert!(code.contains(concat!(
+            "pending.missing.clone(),related_fetch::FetchClass::Unattributed,",
+            "related_fetch::FetchDemand::Own,"
+        )));
+    }
+
     /// An UPDATE-path deferral whose off-loop fetch FAILS surfaces an
     /// UpdateResponse error (not a hang, not a PUT response).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -14082,6 +14232,7 @@ mod hol_4391_tests {
             Some(op_manager.clone()),
             ids.clone(),
             related_fetch::FetchClass::Unattributed,
+            related_fetch::FetchDemand::Peer,
         ));
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert_eq!(op_manager.related_fetches.in_flight(), 3, "one slot per id");
@@ -14123,6 +14274,7 @@ mod hol_4391_tests {
             Some(op_manager.clone()),
             ids.clone(),
             related_fetch::FetchClass::Unattributed,
+            related_fetch::FetchDemand::Peer,
         ));
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert_eq!(
@@ -14209,8 +14361,13 @@ mod hol_4391_tests {
         let _guard = TEST_GUARD.lock().await;
         set_off_loop_fetch_override(None);
         let id = instance_id(b"off_loop_none");
-        let result =
-            fetch_related_off_loop(None, vec![id], related_fetch::FetchClass::Unattributed).await;
+        let result = fetch_related_off_loop(
+            None,
+            vec![id],
+            related_fetch::FetchClass::Unattributed,
+            related_fetch::FetchDemand::Peer,
+        )
+        .await;
         assert!(
             result.is_err(),
             "no op_manager must surface MissingRelated, got {result:?}"

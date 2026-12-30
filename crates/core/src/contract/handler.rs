@@ -1591,14 +1591,48 @@ pub(crate) enum PutOrigin {
     /// `ChangeInterests` / summary sync), while overwrites/merges of
     /// already-hosted state and in-use contracts still broadcast.
     GetCacheWrite,
+    /// [`PutOrigin::GetCacheWrite`] for a GET this node ran for itself (a
+    /// client's, a delegate's or a repair), not for a peer.
+    OwnGetCacheWrite,
     /// Auto-fetch triggered when an inbound UPDATE/Broadcast arrives for a
     /// contract this node does not yet hold (`OpManager::try_auto_fetch_contract`).
     /// Unlike [`PutOrigin::GetCacheWrite`], a fresh install here MUST still emit
     /// `BroadcastStateChange` so downstream subscribers waiting on this relay
     /// receive the fetched update.
     UpdateAutoFetch,
+    /// [`PutOrigin::UpdateAutoFetch`] for this node's own client's UPDATE.
+    OwnUpdateAutoFetch,
     /// The local store of a PUT relayed by another peer.
     RelayedPutStore,
+}
+
+impl PutOrigin {
+    /// The same store, made for this node's own demand.
+    pub(crate) fn for_own_demand(self) -> Self {
+        match self {
+            Self::GetCacheWrite => Self::OwnGetCacheWrite,
+            Self::UpdateAutoFetch => Self::OwnUpdateAutoFetch,
+            Self::LocalClient
+            | Self::OwnGetCacheWrite
+            | Self::OwnUpdateAutoFetch
+            | Self::RelayedPutStore => self,
+        }
+    }
+
+    /// Whether the store is this node's own demand, so that the related state
+    /// it needs is too (`related_fetch::FetchDemand`).
+    pub(crate) fn is_own_demand(self) -> bool {
+        match self {
+            Self::LocalClient | Self::OwnGetCacheWrite | Self::OwnUpdateAutoFetch => true,
+            Self::GetCacheWrite | Self::UpdateAutoFetch | Self::RelayedPutStore => false,
+        }
+    }
+
+    /// Whether a fresh install by this store may skip its broadcast (see
+    /// [`Self::GetCacheWrite`]).
+    pub(crate) fn is_get_cache_write(self) -> bool {
+        matches!(self, Self::GetCacheWrite | Self::OwnGetCacheWrite)
+    }
 }
 
 /// What a [`ContractHandlerEvent::UpdateQuery`] applies.

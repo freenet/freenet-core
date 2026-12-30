@@ -4797,6 +4797,10 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     "subscribe_unadmitted_evicted_total".to_string(),
                     serde_json::json!(snapshot.subscribe_unadmitted_evicted_total),
                 );
+                obj.insert(
+                    "subscribe_unadmitted_no_room_total".to_string(),
+                    serde_json::json!(snapshot.subscribe_unadmitted_no_room_total),
+                );
                 // Renewal shortfall (#5564). Hand-mirrored; pinned by
                 // `router_snapshot_json_includes_renewal_shortfall_counters`.
                 obj.insert(
@@ -6378,6 +6382,7 @@ mod tests {
         info.subscribe_unadmitted_overload_total = Some(5);
         info.subscribe_unadmitted_cannot_host_total = Some(6);
         info.subscribe_unadmitted_evicted_total = Some(7);
+        info.subscribe_unadmitted_no_room_total = Some(8);
         let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info)));
         assert_eq!(
             json["subscribe_unadmitted_overload_total"], 5,
@@ -6385,6 +6390,7 @@ mod tests {
         );
         assert_eq!(json["subscribe_unadmitted_cannot_host_total"], 6);
         assert_eq!(json["subscribe_unadmitted_evicted_total"], 7);
+        assert_eq!(json["subscribe_unadmitted_no_room_total"], 8);
     }
 
     /// Pin: the version-gate refusal counters (#5156) must reach the
