@@ -136,6 +136,10 @@ jobs:
           toolchain: 1.100.1
           targets: wasm32-unknown-unknown
 
+      - name: Keep only the pinned Rust toolchain
+        shell: bash
+        run: bash .github/scripts/keep_pinned_toolchain.sh
+
       # Restore-only on PRs. The main-scoped entry is written only by this
       # workflow's own runs on main (the nightly): ci-cache-warm.yml does not
       # build the same targets, so a PR run may start from a cold cache until
