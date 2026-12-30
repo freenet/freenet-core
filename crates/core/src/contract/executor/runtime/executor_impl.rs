@@ -1633,8 +1633,10 @@ where
                 .unwrap_or_else(|| synthetic_key(instance_id))
         })?;
         if let Some(idx) = existing {
-            // No other request can change this index under the standalone executor's
-            // exclusive borrow. Keep the original owner when the channel changes.
+            // We hold &mut self with no await between the lookup and get_mut,
+            // so this index stays valid. RuntimePool must keep one guard across
+            // both steps because other tasks can change its shared map.
+            // Keep the original owner when the channel changes.
             if let Some(channels) = self.update_notifications.get_mut(&instance_id)
                 && !channels[idx].sender.same_channel(&notification_ch)
             {

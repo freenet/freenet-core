@@ -84,9 +84,14 @@ fn op(client: ClientId, request: ContractRequest<'static>) -> OpenRequest<'stati
     OpenRequest::new(client, Box::new(ClientRequest::ContractOp(request)))
 }
 
-fn contract(code: &[u8], params: u8) -> ContractContainer {
+fn contract(params: u8) -> ContractContainer {
+    // Build once so parallel tests cannot replace the WASM file while another reads it.
+    static CODE: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+        crate::wasm_runtime::tests::get_test_module_release("test_contract_mock_aligned")
+            .expect("build the test contract")
+    });
     ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
-        Arc::new(ContractCode::from(code.to_vec())),
+        Arc::new(ContractCode::from(CODE.clone())),
         Parameters::from(vec![params]),
     )))
 }
@@ -137,10 +142,8 @@ fn assert_only_subscriber(
 async fn clients_that_disconnect_in_local_mode_leave_no_subscriptions() {
     const RECONNECTS: usize = 16;
 
-    let code = crate::wasm_runtime::tests::get_test_module_release("test_contract_mock_aligned")
-        .expect("build the test contract");
-    let updated = contract(&code, 1);
-    let never_updated = contract(&code, 2);
+    let updated = contract(1);
+    let never_updated = contract(2);
     let keys = [updated.key(), never_updated.key()];
     let mut f = fixture().await;
 
@@ -235,9 +238,7 @@ async fn clients_that_disconnect_in_local_mode_leave_no_subscriptions() {
 /// requests record `user: None`.
 #[tokio::test(flavor = "multi_thread")]
 async fn serve_local_clients_forwards_hosted_user_to_executor() {
-    let code = crate::wasm_runtime::tests::get_test_module_release("test_contract_mock_aligned")
-        .expect("build the test contract");
-    let c = contract(&code, 9);
+    let c = contract(9);
     let key = c.key();
     let mut f = fixture().await;
 
@@ -310,10 +311,8 @@ async fn serve_local_clients_forwards_hosted_user_to_executor() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn local_get_and_put_subscribe_to_the_next_update() {
-    let code = crate::wasm_runtime::tests::get_test_module_release("test_contract_mock_aligned")
-        .expect("build the test contract");
     let mut f = fixture().await;
-    let c = contract(&code, 3);
+    let c = contract(3);
     let key = c.key();
     let writer = ClientId::next();
     let reader = ClientId::next();
@@ -372,10 +371,8 @@ async fn local_subscription_limits_apply_before_put() {
     use crate::contract::executor::MAX_SUBSCRIPTIONS_PER_CLIENT;
     use freenet_stdlib::client_api::{ContractError, RequestError};
 
-    let code = crate::wasm_runtime::tests::get_test_module_release("test_contract_mock_aligned")
-        .expect("build the test contract");
     let mut f = fixture().await;
-    let c = contract(&code, 4);
+    let c = contract(4);
     let key = c.key();
     let client = ClientId::next();
     let (tx, _rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
@@ -447,4 +444,58 @@ async fn local_subscription_limits_apply_before_put() {
     let entry = &executor.update_notifications[key.id()][0];
     assert_eq!(entry.user, Some(owner));
     assert!(entry.sender.same_channel(&fresh));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(subscriber_logs)]
+async fn local_get_at_subscription_limit_only_rejects_subscribed_reads() {
+    use crate::contract::executor::MAX_SUBSCRIPTIONS_PER_CLIENT;
+    use freenet_stdlib::client_api::{ContractError, RequestError};
+
+    let mut f = fixture().await;
+    let contract = contract(5);
+    let key = contract.key();
+    let put = ContractRequest::Put {
+        contract,
+        state: WrappedState::new(vec![1]),
+        related_contracts: RelatedContracts::default(),
+        subscribe: false,
+        blocking_subscribe: false,
+    };
+    let executor = &mut f.executor;
+    run_locally(executor, vec![op(ClientId::next(), put)]).await;
+
+    let client = ClientId::next();
+    executor
+        .client_subscription_counts
+        .insert(client, MAX_SUBSCRIPTIONS_PER_CLIENT);
+    let get = |subscribe| ContractRequest::Get {
+        key: *key.id(),
+        return_contract_code: false,
+        subscribe,
+        blocking_subscribe: false,
+    };
+    let (tx, _rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+    let error = executor
+        .contract_requests(get(true), client, Some(tx), None)
+        .await
+        .expect_err("a subscribed GET must report the subscription limit");
+    assert!(matches!(
+        error.unwrap_request(),
+        RequestError::ContractError(ContractError::Subscribe { key: refused, .. })
+            if refused == key && refused.code_hash() == key.code_hash()
+    ));
+    assert!(executor.update_notifications.is_empty());
+    assert!(executor.subscriber_summaries.is_empty());
+    assert_eq!(
+        executor.client_subscription_counts[&client],
+        MAX_SUBSCRIPTIONS_PER_CLIENT
+    );
+
+    let replies = run_locally(executor, vec![op(client, get(false))]).await;
+    assert!(matches!(
+        replies.as_slice(),
+        [HostResponse::ContractResponse(ContractResponse::GetResponse { state, .. })]
+            if state.as_ref() == [1]
+    ));
 }
