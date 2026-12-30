@@ -795,8 +795,8 @@ pub enum SummariesEmitter {
     /// is not a clean proxy for "this is a notification", which the R4b
     /// agreement-rate instrument depends on.
     ChangeInterestsReply,
-    /// `operations::update::send_summary_back_on_rejection` — one entry, only
-    /// when a rejected broadcast's summary already matched ours.
+    /// `operations::update::send_summary_back_on_rejection_and_check_match`:
+    /// one entry, only when a rejected broadcast's summary already matched ours.
     Rejection,
     /// `node::handle_interest_sync_message`, replying to a `SummaryRequest`
     /// with the bytes a digest could not settle (#4965).

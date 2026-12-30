@@ -3519,7 +3519,7 @@ const MAX_BROADCAST_STREAM_BYTES: u64 =
 /// 8. On success: telemetry + proactive summary notification.
 /// 9. On failure: classify via `log_broadcast_to_streaming_failure`;
 ///    `try_auto_fetch_contract` on real failure,
-///    `send_summary_back_on_rejection` on benign stale-version.
+///    `send_summary_back_on_rejection_and_check_match` on benign stale-version.
 #[allow(clippy::too_many_arguments)]
 async fn drive_relay_broadcast_to_streaming(
     op_manager: &OpManager,
@@ -3967,12 +3967,27 @@ async fn apply_streaming_broadcast(
             ) {
                 return Ok(());
             }
+            // Same check as the non-streaming driver: a stale-version rejection
+            // from a sender whose summary equals ours is benign, so send our
+            // summary back and do not count it toward the merge backoff.
+            let summary_already_matches = err.is_invalid_update_rejection()
+                && super::send_summary_back_on_rejection_and_check_match(
+                    op_manager,
+                    &key,
+                    sender_addr,
+                    &sender_summary_bytes,
+                )
+                .await;
+
             // Record poison-contract merge failures for the backoff (#4861),
             // same classification as the non-streaming driver: only genuine
             // contract-exec rejections, timeout → longer cooldown. #4864 round-6:
             // exclude a scheduler timeout (guest never ran) just like the
             // non-streaming driver — it must not quarantine the contract.
-            if err.is_contract_exec_rejection() && !err.is_scheduler_timeout() {
+            if err.is_contract_exec_rejection()
+                && !err.is_scheduler_timeout()
+                && !summary_already_matches
+            {
                 let class = if err.is_wasm_timeout() {
                     crate::ring::merge_backoff::MergeFailureClass::Timeout
                 } else {
@@ -4001,10 +4016,8 @@ async fn apply_streaming_broadcast(
                     .forget(&key, state_for_telemetry.as_ref(), false);
             }
 
-            // Classify failure: real failure → self-heal via
-            // try_auto_fetch_contract; benign stale-version rejection →
-            // send_summary_back_on_rejection. Mirrors legacy at
-            // update.rs:1336-1361.
+            // Real failure: self-heal via try_auto_fetch_contract. A benign
+            // stale-version rejection was already answered above.
             if super::log_broadcast_to_streaming_failure(&incoming_tx, &key, &err) {
                 // Inbound broadcast relay path → gated on `contract_in_use` (#4473).
                 op_manager.try_auto_fetch_contract(
@@ -4012,19 +4025,6 @@ async fn apply_streaming_broadcast(
                     sender_addr,
                     AutoFetchReason::InboundRelay,
                 );
-            } else if err.is_invalid_update_rejection() {
-                let op_mgr = op_manager.clone();
-                let contract_key = key;
-                let sender_summary_bytes = sender_summary_bytes.clone();
-                GlobalExecutor::spawn(async move {
-                    super::send_summary_back_on_rejection(
-                        &op_mgr,
-                        &contract_key,
-                        sender_addr,
-                        sender_summary_bytes,
-                    )
-                    .await;
-                });
             } else if queue_full {
                 // Issue #4857 on the STREAMING full-state path: identical
                 // poisoning to the non-streaming driver. A delivered streaming
@@ -4471,8 +4471,8 @@ mod tests {
     }
 
     /// Pin: on `is_invalid_update_rejection()` (benign stale-version
-    /// rejection, NOT OOG/traps/validation failures), the driver MUST spawn
-    /// `send_summary_back_on_rejection` so the sender's cached peer
+    /// rejection, NOT OOG/traps/validation failures), the driver MUST call
+    /// `send_summary_back_on_rejection_and_check_match` so the sender's cached peer
     /// summary of us converges. Without this, the sender keeps
     /// full-state-ing identical content to us every interest cycle; see
     /// PR description for the production evidence and the
@@ -4500,8 +4500,8 @@ mod tests {
              attacker-inducible and must not amplify into summary-back"
         );
         assert!(
-            driver_src.contains("send_summary_back_on_rejection"),
-            "drive_relay_broadcast_to must spawn send_summary_back_on_rejection \
+            driver_src.contains("send_summary_back_on_rejection_and_check_match("),
+            "drive_relay_broadcast_to must call send_summary_back_on_rejection_and_check_match \
              when the WASM merge rejects — otherwise the sender's cached view \
              of us stays wrong and it keeps full-state-broadcasting identical \
              content"
@@ -5260,6 +5260,22 @@ mod tests {
         crate::node::EventLoopNotificationsReceiver,
         Box<dyn std::any::Any>,
     ) {
+        build_test_node_with_summary(id, override_clock, respond, held_state, Vec::new()).await
+    }
+
+    /// As [`build_test_node_with_update_response`], but every
+    /// `GetSummaryQuery` is answered with `local_summary`.
+    async fn build_test_node_with_summary(
+        id: &str,
+        override_clock: Option<crate::util::time_source::DynTimeSource>,
+        respond: UpdateResponder,
+        held_state: Option<WrappedState>,
+        local_summary: Vec<u8>,
+    ) -> (
+        Arc<OpManager>,
+        crate::node::EventLoopNotificationsReceiver,
+        Box<dyn std::any::Any>,
+    ) {
         // Distinct `id` per caller: `ConfigArgs::build` derives a Local-mode data
         // directory from it, so two concurrently-running tests sharing an id race
         // on that directory (flaky "No such file or directory").
@@ -5322,7 +5338,7 @@ mod tests {
                     ContractHandlerEvent::GetSummaryQuery { key } => {
                         ContractHandlerEvent::GetSummaryResponse {
                             key,
-                            summary: Ok(StateSummary::from(Vec::new())),
+                            summary: Ok(StateSummary::from(local_summary.clone())),
                         }
                     }
                     other => panic!("unexpected handler event in stand-in: {other:?}"),
@@ -5495,6 +5511,118 @@ mod tests {
             "a second streaming queue-full drop within the throttle window MUST \
              NOT emit another ResyncRequest (bounds #4251 amplification)"
         );
+    }
+
+    /// The streaming twin of
+    /// `broadcast_to_skips_resync_when_invalid_update_summary_matches_and_emits_when_differs`:
+    /// a benign stale-version rejection
+    /// from a sender whose summary equals ours must not count toward the
+    /// contract's merge backoff, while a differing summary or any other exec
+    /// failure still must.
+    #[tokio::test]
+    async fn streaming_broadcast_strikes_backoff_unless_invalid_update_summary_matches() {
+        use freenet_stdlib::client_api::{ContractError as StdContractError, RequestError};
+
+        use crate::ring::merge_backoff::{MergeDecision, merge_payload_hash};
+
+        let make_key = |id: u8| {
+            ContractKey::from_id_and_code(
+                ContractInstanceId::new([id; 32]),
+                CodeHash::new([id + 1; 32]),
+            )
+        };
+        let oog_key = make_key(205);
+        let local_summary = vec![0xAAu8, 0xBB, 0xCC, 0xDD];
+        let (op_manager, mut notification_rx, _guard) = build_test_node_with_summary(
+            "streaming-reject-summary-match",
+            None,
+            Box::new(move |_, key| {
+                let cause = if key == oog_key {
+                    "out of gas"
+                } else {
+                    "invalid contract update"
+                };
+                let req: RequestError = StdContractError::update_exec_error(key, cause).into();
+                ContractHandlerEvent::UpdateResponse {
+                    new_value: Err(req.into()),
+                    state_changed: false,
+                }
+            }),
+            None,
+            local_summary.clone(),
+        )
+        .await;
+        let sender_addr: SocketAddr = "127.0.0.1:13520".parse().unwrap();
+        let state_bytes = vec![10u8, 20, 30];
+        let payload_hash = merge_payload_hash(false, &state_bytes);
+
+        // (case, key, sender summary, decision afterwards, summary sent back).
+        // A key per case keeps the per-contract summary throttle clear.
+        let cases = [
+            (
+                "stale version, same summary",
+                make_key(201),
+                local_summary.clone(),
+                MergeDecision::Allow,
+                true,
+            ),
+            (
+                "stale version, different summary",
+                make_key(203),
+                vec![0x11, 0x22],
+                MergeDecision::KnownFailedPayload,
+                false,
+            ),
+            (
+                "out of gas, same summary",
+                oog_key,
+                local_summary,
+                MergeDecision::KnownFailedPayload,
+                false,
+            ),
+        ];
+        for (case, key, sender_summary, expected, summary_sent) in cases {
+            host_for_test(&op_manager, key);
+            let result = apply_streaming_broadcast(
+                &op_manager,
+                Transaction::new::<UpdateMsg>(),
+                key,
+                state_bytes.clone(),
+                sender_summary,
+                sender_addr,
+                crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            )
+            .await;
+            assert!(result.is_err(), "{case}: the merge must be rejected");
+            assert_eq!(
+                op_manager
+                    .ring
+                    .merge_backoff
+                    .check(key.id(), sender_addr, payload_hash),
+                expected,
+                "{case}: wrong merge backoff decision"
+            );
+
+            let mut summary_targets = Vec::new();
+            while let Ok(event) = notification_rx.notifications_receiver.try_recv() {
+                if let Either::Right(NodeEvent::SendInterestMessage {
+                    target,
+                    message: InterestMessage::Summaries { .. },
+                }) = event
+                {
+                    summary_targets.push(target);
+                }
+            }
+            let expected_targets = if summary_sent {
+                vec![sender_addr]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(
+                summary_targets, expected_targets,
+                "{case}: wrong summary sent back"
+            );
+        }
     }
 
     /// #6143: a receiver skipping a broadcast before the merge logs at debug,
@@ -9884,9 +10012,9 @@ mod tests {
              on real (non-benign) failures for self-heal"
         );
         assert!(
-            driver_src.contains("send_summary_back_on_rejection"),
-            "apply_streaming_broadcast must spawn \
-             send_summary_back_on_rejection on is_invalid_update_rejection"
+            driver_src.contains("send_summary_back_on_rejection_and_check_match("),
+            "apply_streaming_broadcast must call \
+             send_summary_back_on_rejection_and_check_match on is_invalid_update_rejection"
         );
     }
 
