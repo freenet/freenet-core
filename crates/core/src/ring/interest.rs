@@ -116,19 +116,36 @@ pub(crate) const PEER_INTEREST_ENTRY_BYTES: u64 = (std::mem::size_of::<PeerKey>(
     + std::mem::size_of::<ContractKey>()
     + 2 * std::mem::size_of::<u64>()) as u64;
 
+/// The node-wide limits a summary write is checked against.
+#[derive(Clone, Copy)]
+struct SummaryWriteBounds {
+    /// Most distinct neighbour-summary bytes the node may hold (#5781).
+    node_budget: u64,
+    /// Most summary bytes one peer may be charged for across all contracts.
+    peer_share: u64,
+}
+
 /// Whether storing `summary` as `peer`'s neighbour summary would exceed a
-/// bound (#5647, #5781): the legal maximum, the contract's distinct bytes
-/// going over [`summary_cap_for_len`], or the node-wide distinct
-/// neighbour-summary bytes going over `node_budget`. Bytes this contract
-/// already holds add nothing, so they are never refused.
+/// bound (#5647, #5781): the legal maximum, the peer's share, the contract's
+/// distinct bytes going over [`summary_cap_for_len`], or the node-wide distinct
+/// neighbour-summary bytes going over the node budget. Bytes this contract
+/// already holds add nothing to the last two, so only the first two can refuse
+/// them.
 fn summary_over_bound(
     peers: &ContractPeers,
     peer: &PeerKey,
     summary: &StateSummary<'_>,
-    node_budget: u64,
+    bounds: SummaryWriteBounds,
 ) -> bool {
+    let SummaryWriteBounds {
+        node_budget,
+        peer_share,
+    } = bounds;
     let bytes = summary.as_ref();
     if bytes.len() > crate::wasm_runtime::MAX_STATE_SIZE {
+        return true;
+    }
+    if peers.exceeds_peer_share(peer, bytes, peer_share) {
         return true;
     }
     if peers.holds_bytes(bytes) {
@@ -222,6 +239,12 @@ pub(crate) const RELATIVE_SUMMARY_SLACK: u64 = 64 * 1024;
 /// own. At the default 256 MiB budget of a 2 GiB node that is 4 MiB. A
 /// second line of defence behind the per-contract cap: it limits how much of
 /// many contracts' caps one identity can fill.
+///
+/// Checked when a summary is written, so one peer cannot take the room the
+/// others need between sweeps, and again by the sweep. The write check covers
+/// every contract and charges a peer in full for bytes other peers also sent
+/// (the sweep splits those), so a peer's room never depends on other peers. It
+/// leaves out summaries that were ours when stored, which the sweep includes.
 pub(crate) const PEER_SUMMARY_SHARE_DIVISOR: u64 = 64;
 
 /// The hosting resident budget divided by this is the most distinct
@@ -489,6 +512,23 @@ const PEER_INTEREST_HASH_CACHE_SIZE: usize = 256;
 /// exact payload in a sorted `Box<[u32]>`). Above this cap the peer's cache
 /// entry is dropped and future digests fall back safely to `InterestsRequest`.
 pub(crate) const MAX_CACHED_INTEREST_HASHES_PER_PEER: usize = 16_384;
+
+/// Most interest hashes one `Interests` or `ChangeInterests` list may carry
+/// (131,072 hashes, 512 KiB). A message with a longer list is dropped unread.
+///
+/// Eight times [`MAX_CACHED_INTEREST_HASHES_PER_PEER`], because a list over
+/// that cap is legitimate: its sender only loses the digest shortcut. The
+/// hosting cache holds at most half that cap's worth of contracts, so a real
+/// node's list stays far below this.
+pub(crate) const MAX_INTEREST_HASHES_PER_MESSAGE: usize = 8 * MAX_CACHED_INTEREST_HASHES_PER_PEER;
+
+/// How many full `Interests` messages one address may have handled in quick
+/// succession, and how often it earns another. A peer sends one when it
+/// connects, one per heartbeat (every 5 minutes) if it predates digests, and
+/// one per `InterestsRequest`, which we send at most every
+/// [`INTERESTS_DIGEST_MIN_INTERVAL`]. The burst covers quick reconnects.
+pub(crate) const INTERESTS_BURST: u32 = 4;
+pub(crate) const INTERESTS_REFILL_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Hard byte cap for `InterestManager::peer_interest_hashes` (2 MiB, matching
 /// the `<= 2 MiB` ceiling of `VERDICT_CACHE_MAX_BYTES`; holds ~524k `u32`
@@ -1625,14 +1665,19 @@ pub struct InterestManager<T: TimeSource> {
     /// concurrent racers, not fixed at one).
     missing_summary_active: DashMap<(ContractKey, PeerKey), u16>,
     interest_lifecycle_metrics: InterestLifecycleMetrics,
-    /// Distinct neighbour-summary bytes held across all contracts, excluding
-    /// our own summaries' allocations (#5781). Shared with every
-    /// `ContractPeers`, which keeps its contribution exact.
-    neighbour_summary_bytes: std::sync::Arc<AtomicU64>,
-    /// Most bytes `neighbour_summary_bytes` may reach through a write
+    /// Neighbour-summary bytes held across all contracts, excluding our own
+    /// summaries' allocations: distinct bytes in total, and bytes per peer
+    /// (#5781). Shared with every `ContractPeers`, which keeps its
+    /// contribution exact.
+    summary_ledger: Arc<peer_records::SummaryLedger>,
+    /// Most distinct bytes `summary_ledger` may reach through a write
     /// (#5781): a quarter of the hosting resident budget, installed by
     /// `Ring`. `u64::MAX` until installed.
     neighbour_summary_budget: AtomicU64,
+    /// Most bytes one peer may be charged in `summary_ledger` through a write:
+    /// the hosting resident budget over [`PEER_SUMMARY_SHARE_DIVISOR`],
+    /// installed by `Ring`. `u64::MAX` until installed.
+    peer_summary_share: AtomicU64,
     /// Summaries dropped by [`Self::enforce_summary_bounds`] (#5781).
     summary_bound_trims: AtomicU64,
     /// Distinct bytes those drops freed.
@@ -1664,10 +1709,19 @@ pub struct InterestManager<T: TimeSource> {
     /// CPU and summary-probe amplification from flooded 16-byte digest packets.
     interests_digest_throttle: Mutex<LruCache<PeerKey, Instant>>,
 
+    /// Token bucket per source address for full `Interests` messages:
+    /// `(tokens left, last refill)`. Keyed by address, not `PeerKey`, so it
+    /// also covers a connection that has not joined the ring.
+    interests_buckets: Mutex<LruCache<std::net::SocketAddr, (u32, Instant)>>,
+
     /// Release-visible counters for #5157 digest-cache caps and rate limits.
     peer_interest_hashes_over_cap: AtomicU64,
     interests_request_throttled: AtomicU64,
     interests_digest_throttled: AtomicU64,
+    /// `Interests` messages dropped by `interests_buckets`.
+    interests_throttled: AtomicU64,
+    /// Messages dropped for a list over [`MAX_INTEREST_HASHES_PER_MESSAGE`].
+    interest_lists_over_limit: AtomicU64,
 }
 
 /// Delivery-gated lifecycle accounting. Dropping an unmarked guard records no
@@ -1746,8 +1800,9 @@ impl<T: TimeSource + Sync> InterestManager<T> {
             )),
             missing_summary_active: crate::util::compact_dashmap(),
             interest_lifecycle_metrics: InterestLifecycleMetrics::new(),
-            neighbour_summary_bytes: std::sync::Arc::new(AtomicU64::new(0)),
+            summary_ledger: Arc::default(),
             neighbour_summary_budget: AtomicU64::new(u64::MAX),
+            peer_summary_share: AtomicU64::new(u64::MAX),
             summary_bound_trims: AtomicU64::new(0),
             summary_bound_trimmed_bytes: AtomicU64::new(0),
             futile_repair: FutileRepairDetector::new(),
@@ -1772,6 +1827,13 @@ impl<T: TimeSource + Sync> InterestManager<T> {
             peer_interest_hashes_over_cap: AtomicU64::new(0),
             interests_request_throttled: AtomicU64::new(0),
             interests_digest_throttled: AtomicU64::new(0),
+            interests_buckets: Mutex::new(LruCache::sparse(
+                // infallible: RESYNC_THROTTLE_CACHE_SIZE is 4096 (> 0).
+                NonZeroUsize::new(RESYNC_THROTTLE_CACHE_SIZE)
+                    .expect("RESYNC_THROTTLE_CACHE_SIZE must be > 0"),
+            )),
+            interests_throttled: AtomicU64::new(0),
+            interest_lists_over_limit: AtomicU64::new(0),
         }
     }
 
@@ -2333,17 +2395,16 @@ impl<T: TimeSource + Sync> InterestManager<T> {
         let mut entry = self
             .interested_peers
             .entry(*contract)
-            .or_insert_with(|| ContractPeers::with_counter(self.neighbour_summary_bytes.clone()));
+            .or_insert_with(|| ContractPeers::with_ledger(self.summary_ledger.clone()));
         let is_new = !entry.contains_key(&peer);
         // A summary over the contract's bound is dropped and counted; the
         // interest itself is still recorded, as if the peer had sent no
         // summary (#5647, #5781). A registration replaces the whole record,
         // so any summary it held is gone either way, as when an oversized
         // upsert clears it.
-        let node_budget = self.neighbour_summary_budget.load(Ordering::Relaxed);
         let refused = summary
             .as_ref()
-            .is_some_and(|s| summary_over_bound(&entry, &peer, s, node_budget));
+            .is_some_and(|s| summary_over_bound(&entry, &peer, s, self.summary_write_bounds()));
         let summary = if refused { None } else { summary };
 
         // Cap distinct interested peers per contract to bound an adversarial
@@ -2535,12 +2596,7 @@ impl<T: TimeSource + Sync> InterestManager<T> {
             if !entry.contains_key(peer) {
                 return;
             }
-            if summary_over_bound(
-                &entry,
-                peer,
-                &summary,
-                self.neighbour_summary_budget.load(Ordering::Relaxed),
-            ) {
+            if summary_over_bound(&entry, peer, &summary, self.summary_write_bounds()) {
                 // Not stored (#5647): the record stays and its TTL is
                 // refreshed, but the peer's previous summary is dropped too,
                 // since it no longer describes what the peer holds.
@@ -2549,6 +2605,18 @@ impl<T: TimeSource + Sync> InterestManager<T> {
                 return;
             }
             entry.set_summary(peer, summary, now);
+        }
+    }
+
+    /// The node-wide limits in force for a summary write now.
+    ///
+    /// Writers for different contracts check and then store under different
+    /// shard guards, so together they can overshoot by what is in flight; the
+    /// next [`Self::enforce_summary_bounds`] trims that.
+    fn summary_write_bounds(&self) -> SummaryWriteBounds {
+        SummaryWriteBounds {
+            node_budget: self.neighbour_summary_budget.load(Ordering::Relaxed),
+            peer_share: self.peer_summary_share.load(Ordering::Relaxed),
         }
     }
 
@@ -2639,7 +2707,8 @@ impl<T: TimeSource + Sync> InterestManager<T> {
     /// recorded as holding our summary.
     ///
     /// A summary that would take the contract's distinct summary bytes over
-    /// its cap is not stored and is counted as
+    /// its cap, the node over its budget, or the peer over its share
+    /// ([`PEER_SUMMARY_SHARE_DIVISOR`]) is not stored and is counted as
     /// [`SummaryPopulationOutcome::RejectedOversized`]. An existing record
     /// stays, its TTL is refreshed and its previous summary is dropped
     /// ([`SummaryMissingReason::ClearedOverSizeBound`]), so the peer is not
@@ -2666,7 +2735,7 @@ impl<T: TimeSource + Sync> InterestManager<T> {
         let mut entry = self
             .interested_peers
             .entry(*contract)
-            .or_insert_with(|| ContractPeers::with_counter(self.neighbour_summary_bytes.clone()));
+            .or_insert_with(|| ContractPeers::with_ledger(self.summary_ledger.clone()));
         if let Some(ours) = ours {
             entry.note_own_summary(ours.as_ref());
         }
@@ -2675,20 +2744,22 @@ impl<T: TimeSource + Sync> InterestManager<T> {
         // after our summary has moved on.
         let authoritative = matches!(source, SummaryPopulationSource::DigestAgreement)
             || ours.is_some_and(|o| o.as_ref() == summary.as_ref());
-        let node_budget = self.neighbour_summary_budget.load(Ordering::Relaxed);
+        let bounds = self.summary_write_bounds();
         let over = if is_ours {
             let bytes = summary.as_ref();
             // A delivery that will not be recorded as our own summary (ours
             // has moved on since) is counted like a neighbour's, so it must
-            // fit the node-wide budget (#5781).
+            // fit the node-wide budget (#5781). The peer's share does not
+            // refuse it: these are bytes this node chose to send.
             let counted = !authoritative
                 && !entry.delivery_marks_ours()
                 && !entry.is_own_bytes(bytes)
                 && !entry.holds_bytes(bytes);
             bytes.len() > crate::wasm_runtime::MAX_STATE_SIZE
-                || (counted && entry.projected_node_neighbour_bytes(peer, bytes) > node_budget)
+                || (counted
+                    && entry.projected_node_neighbour_bytes(peer, bytes) > bounds.node_budget)
         } else {
-            summary_over_bound(&entry, peer, &summary, node_budget)
+            summary_over_bound(&entry, peer, &summary, bounds)
         };
         if over {
             entry.clear_summary(peer, SummaryMissingReason::ClearedOverSizeBound, now);
@@ -3131,10 +3202,24 @@ impl<T: TimeSource + Sync> InterestManager<T> {
         self.neighbour_summary_budget.load(Ordering::Relaxed)
     }
 
+    /// Install the most summary bytes one peer may be charged for through
+    /// writes. `Ring` calls this with the hosting resident budget over
+    /// [`PEER_SUMMARY_SHARE_DIVISOR`], whenever it installs the node-wide
+    /// budget.
+    pub(crate) fn set_peer_summary_share(&self, share: u64) {
+        self.peer_summary_share.store(share, Ordering::Relaxed);
+    }
+
+    /// The installed per-peer share.
+    #[cfg(test)]
+    pub(crate) fn peer_summary_share(&self) -> u64 {
+        self.peer_summary_share.load(Ordering::Relaxed)
+    }
+
     /// Distinct neighbour-summary bytes held across all contracts, excluding
     /// our own summaries (#5781).
     pub(crate) fn neighbour_summary_bytes(&self) -> u64 {
-        self.neighbour_summary_bytes.load(Ordering::Relaxed)
+        self.summary_ledger.total()
     }
 
     /// Summaries and bytes dropped by [`Self::enforce_summary_bounds`] since
@@ -4315,6 +4400,75 @@ impl<T: TimeSource + Sync> InterestManager<T> {
         }
         cache.put(peer.clone(), now);
         true
+    }
+
+    /// Whether to handle `message` from `source` at all, decided before
+    /// anything is copied or looked up: its hash lists must be within
+    /// [`MAX_INTEREST_HASHES_PER_MESSAGE`], and `Interests` within the
+    /// address's token bucket ([`INTERESTS_BURST`]).
+    ///
+    /// A dropped message changes no state. If a real peer's is dropped, its
+    /// next digest does not match our view, so we ask for the full list again.
+    pub(crate) fn admit_interest_message(
+        &self,
+        source: std::net::SocketAddr,
+        message: &crate::message::InterestMessage,
+    ) -> bool {
+        let Some(longest) = message.longest_hash_list() else {
+            return true;
+        };
+        if longest > MAX_INTEREST_HASHES_PER_MESSAGE {
+            let count = self
+                .interest_lists_over_limit
+                .fetch_add(1, Ordering::Relaxed)
+                + 1;
+            if count.is_power_of_two() {
+                tracing::warn!(
+                    from = %source,
+                    hashes = longest,
+                    limit = MAX_INTEREST_HASHES_PER_MESSAGE,
+                    dropped_total = count,
+                    "InterestSync: dropped a message with too many interest hashes (logged at power-of-two counts)"
+                );
+            }
+            return false;
+        }
+        !matches!(message, crate::message::InterestMessage::Interests { .. })
+            || self.take_interests_token(source)
+    }
+
+    /// Take one token from `source`'s `Interests` bucket, if it has one.
+    fn take_interests_token(&self, source: std::net::SocketAddr) -> bool {
+        let now = self.time_source.now();
+        let mut buckets = self.interests_buckets.lock();
+        let (tokens, last) = buckets
+            .get(&source)
+            .copied()
+            .unwrap_or((INTERESTS_BURST, now));
+        let elapsed = now.saturating_duration_since(last);
+        let earned = u32::try_from(elapsed.as_secs() / INTERESTS_REFILL_INTERVAL.as_secs())
+            .unwrap_or(u32::MAX);
+        let tokens = tokens.saturating_add(earned);
+        let (tokens, last) = if tokens >= INTERESTS_BURST {
+            (INTERESTS_BURST, now)
+        } else {
+            // `earned` < INTERESTS_BURST here. Time towards the next token is kept.
+            (tokens, last + INTERESTS_REFILL_INTERVAL * earned)
+        };
+        let allowed = tokens > 0;
+        buckets.put(source, (tokens.saturating_sub(1), last));
+        drop(buckets);
+        if !allowed {
+            let count = self.interests_throttled.fetch_add(1, Ordering::Relaxed) + 1;
+            if count.is_power_of_two() {
+                tracing::info!(
+                    from = %source,
+                    throttled_total = count,
+                    "InterestSync: throttled repeat Interests message (logged at power-of-two counts)"
+                );
+            }
+        }
+        allowed
     }
 
     /// Contracts that have at least one neighbour record, sorted (#5780 sim
@@ -5509,6 +5663,18 @@ mod tests {
             manager.neighbour_summary_bytes(),
             neighbour_bytes,
             "node-wide neighbour-summary counter drifted"
+        );
+        // And so is what each peer is charged across all contracts.
+        let mut charged = std::collections::HashMap::new();
+        for entry in &manager.interested_peers {
+            for (peer, bytes) in entry.value().charges().filter(|(_, b)| *b > 0) {
+                *charged.entry(peer.clone()).or_insert(0) += bytes;
+            }
+        }
+        assert_eq!(
+            manager.summary_ledger.by_peer(),
+            charged,
+            "per-peer neighbour-summary totals drifted"
         );
     }
 
@@ -7037,12 +7203,11 @@ mod tests {
         assert_eq!(manager.distinct_summary_bytes_for(&room), 2 * 43_000);
     }
 
-    /// The per-record charge used in `resident_bytes_for` is the size the PR
-    /// description states for it. If the stored types change size, update
-    /// the description too.
+    /// The per-record charge used in `resident_bytes_for`, pinned so that a
+    /// change to what every neighbour record costs in memory is deliberate.
     #[test]
-    fn peer_interest_entry_bytes_is_160() {
-        assert_eq!(PEER_INTEREST_ENTRY_BYTES, 160);
+    fn peer_interest_entry_bytes_is_168() {
+        assert_eq!(PEER_INTEREST_ENTRY_BYTES, 168);
     }
 
     /// #5647, #5781: an oversized summary is not stored and is counted. An
@@ -7438,6 +7603,163 @@ mod tests {
             SummaryPopulationOutcome::CreatedUntracked
         );
         assert_eq!(manager.neighbour_summary_bytes(), 100_000);
+        assert_summary_tables_consistent(&manager);
+    }
+
+    /// A peer is refused once it holds its share, on whichever contract it
+    /// writes next. Other peers keep what they stored and can store more.
+    #[test]
+    fn a_peer_over_its_share_is_refused_at_write_time_and_others_are_not() {
+        let (manager, _time) = make_manager();
+        manager.set_neighbour_summary_budget(150_000);
+        manager.set_peer_summary_share(100_000);
+        let (a, b) = (make_unique_peer_key(1), make_unique_peer_key(2));
+        let of = |fill: u8, len: usize| StateSummary::from(vec![fill; len]);
+
+        let early = make_contract_key(0);
+        assert!(manager.upsert_peer_summary(&early, &b, of(0xB0, 10_000)));
+        for i in 1..=10 {
+            assert!(manager.upsert_peer_summary(&make_contract_key(i), &a, of(i, 10_000)));
+        }
+        assert_eq!(manager.summary_ledger.peer_bytes(&a), 100_000);
+
+        // Every write path refuses one more byte.
+        let next = make_contract_key(11);
+        assert!(!manager.upsert_peer_summary(&next, &a, of(1, 1)));
+        assert!(manager.get_peer_interest(&next, &a).is_none());
+        manager.register_peer_interest(&next, a.clone(), Some(of(1, 1)), false);
+        assert!(
+            !manager.has_peer_summary(&next, &a),
+            "registered without it"
+        );
+        manager.update_peer_summary(&next, &a, of(1, 1));
+        assert!(!manager.has_peer_summary(&next, &a));
+        assert_eq!(
+            manager
+                .get_peer_interest(&next, &a)
+                .and_then(|r| r.summary_missing_reason()),
+            Some(SummaryMissingReason::ClearedOverSizeBound)
+        );
+
+        // Resending or shrinking what it holds is still accepted, and what a
+        // shrink frees can be used elsewhere.
+        assert!(manager.upsert_peer_summary(&make_contract_key(1), &a, of(1, 10_000)));
+        assert!(manager.upsert_peer_summary(&make_contract_key(1), &a, of(1, 9_000)));
+        assert!(manager.upsert_peer_summary(&next, &a, of(1, 1_000)));
+        assert!(!manager.upsert_peer_summary(&next, &a, of(1, 1_001)));
+
+        // The other peer kept its summary and has room for more.
+        assert!(manager.has_peer_summary(&early, &b));
+        for i in 1..=4 {
+            assert!(manager.upsert_peer_summary(&make_contract_key(i), &b, of(0xB0 + i, 10_000)));
+        }
+        assert!(manager.has_peer_summary(&early, &b));
+        assert_summary_tables_consistent(&manager);
+
+        manager.remove_all_peer_interests(&a);
+        assert_eq!(manager.summary_ledger.peer_bytes(&a), 0);
+        assert_eq!(manager.summary_ledger.peer_bytes(&b), 50_000);
+        manager.remove_all_peer_interests(&b);
+        assert_eq!(manager.neighbour_summary_bytes(), 0);
+        assert!(manager.summary_ledger.by_peer().is_empty());
+    }
+
+    /// Bytes another peer already sent count in full toward a peer's share, so
+    /// two peers copying each other cannot hold more than two shares.
+    #[test]
+    fn copying_another_peers_summaries_uses_up_the_share() {
+        let (manager, _time) = make_manager();
+        manager.set_peer_summary_share(30_000);
+        let (a, b) = (make_unique_peer_key(1), make_unique_peer_key(2));
+        let of = |i: u8| StateSummary::from(vec![i; 10_000]);
+        for i in 1..=3 {
+            assert!(manager.upsert_peer_summary(&make_contract_key(i), &a, of(i)));
+            assert!(manager.upsert_peer_summary(&make_contract_key(i), &b, of(i)));
+        }
+        // A moves on to other contracts; B cannot follow.
+        for i in 1..=3 {
+            manager.remove_peer_interest(&make_contract_key(i), &a);
+            assert!(manager.upsert_peer_summary(&make_contract_key(i + 3), &a, of(i + 3)));
+            assert!(!manager.upsert_peer_summary(&make_contract_key(i + 3), &b, of(i + 3)));
+        }
+        assert_eq!(manager.neighbour_summary_bytes(), 60_000);
+        assert_summary_tables_consistent(&manager);
+    }
+
+    /// Summaries that were ours when stored, whether we delivered them or the
+    /// peer reported being in sync, never use up the peer's share, also after
+    /// ours moves on. Otherwise a peer in sync with us on many busy contracts
+    /// would be refused. What it reports beyond them is charged as usual.
+    #[test]
+    fn summaries_that_were_ours_do_not_use_up_a_peers_share() {
+        let (manager, _time) = make_manager();
+        manager.set_peer_summary_share(10_000);
+        let peer = make_unique_peer_key(1);
+        let of = |fill: u8, len: usize| StateSummary::from(vec![fill; len]);
+        let (old, new) = (of(1, 8_000), of(2, 8_000));
+        let report = |c: &ContractKey, s: &StateSummary<'static>, ours: &StateSummary<'static>| {
+            manager.upsert_peer_summary_bounded(
+                c,
+                &peer,
+                s.clone(),
+                SummaryPopulationSource::InterestSummary,
+                Some(ours),
+            )
+        };
+        let charged = || manager.summary_ledger.peer_bytes(&peer);
+        let contracts: Vec<ContractKey> = (1..=6).map(make_contract_key).collect();
+        let (in_sync, delivered) = contracts.split_at(3);
+
+        for c in in_sync {
+            report(c, &old, &old);
+            manager.note_own_summary(c, &new);
+        }
+        for c in delivered {
+            // Ours is already known, so the delivery is not marked as ours.
+            report(c, &of(9, 1), &new);
+            assert_ne!(
+                manager.upsert_peer_summary_from(
+                    c,
+                    &peer,
+                    old.clone(),
+                    SummaryPopulationSource::Delivery,
+                ),
+                SummaryPopulationOutcome::RejectedOversized
+            );
+        }
+        assert_eq!(manager.neighbour_summary_bytes(), 6 * 8_000);
+        assert_eq!(charged(), 0);
+        assert_summary_tables_consistent(&manager);
+
+        // The peer uses its whole share elsewhere, and can still repeat the
+        // old bytes, by a report or a registration, without being charged.
+        let elsewhere = make_contract_key(7);
+        assert_eq!(
+            report(&elsewhere, &of(3, 10_000), &new),
+            SummaryPopulationOutcome::CreatedUntracked
+        );
+        assert_eq!(
+            report(&contracts[0], &old, &new),
+            SummaryPopulationOutcome::RefreshedKnown
+        );
+        manager.register_peer_interest(&contracts[3], peer.clone(), Some(old.clone()), false);
+        assert!(manager.has_peer_summary(&contracts[3], &peer));
+        assert_eq!(charged(), 10_000);
+
+        // Other bytes on those contracts are the peer's own.
+        assert_eq!(
+            report(&contracts[0], &of(4, 1), &new),
+            SummaryPopulationOutcome::RejectedOversized
+        );
+        manager.remove_peer_interest(&elsewhere, &peer);
+        assert_eq!(
+            report(&contracts[1], &of(4, 8_000), &new),
+            SummaryPopulationOutcome::RefreshedKnown
+        );
+        assert_eq!(charged(), 8_000);
+        // Reporting our current summary is free again.
+        report(&contracts[1], &new, &new);
+        assert_eq!(charged(), 0);
         assert_summary_tables_consistent(&manager);
     }
 
@@ -13632,6 +13954,73 @@ mod tests {
         mgr.remove_all_peer_interests(&peer_a);
         assert!(mgr.try_allow_interests_request_reply(&peer_a));
         assert!(mgr.try_allow_interests_digest_reply(&peer_a));
+    }
+
+    /// A hash list at the per-message limit is admitted and one longer is
+    /// not, in each list of each message that carries one.
+    #[test]
+    fn messages_with_too_many_interest_hashes_are_refused() {
+        use crate::message::InterestMessage;
+        let (mgr, _time) = make_manager();
+        let from: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let list = |over: usize| vec![7u32; MAX_INTEREST_HASHES_PER_MESSAGE + over];
+        for (over, admitted) in [(0, true), (1, false)] {
+            for message in [
+                InterestMessage::Interests { hashes: list(over) },
+                InterestMessage::ChangeInterests {
+                    added: list(over),
+                    removed: vec![],
+                },
+                InterestMessage::ChangeInterests {
+                    added: vec![],
+                    removed: list(over),
+                },
+            ] {
+                assert_eq!(mgr.admit_interest_message(from, &message), admitted);
+            }
+        }
+        assert_eq!(mgr.interest_lists_over_limit.load(Ordering::Relaxed), 3);
+        assert_eq!(mgr.interests_throttled.load(Ordering::Relaxed), 0);
+    }
+
+    /// `Interests` is limited per address to a burst, then one per refill
+    /// interval; other addresses and other messages are not affected.
+    #[test]
+    fn repeated_interests_messages_are_limited_per_address() {
+        use crate::message::InterestMessage;
+        let (mgr, time) = make_manager();
+        let a: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let b: std::net::SocketAddr = "127.0.0.1:2".parse().unwrap();
+        let interests = InterestMessage::Interests { hashes: vec![1] };
+        let admit = |from| mgr.admit_interest_message(from, &interests);
+
+        for _ in 0..INTERESTS_BURST {
+            assert!(admit(a));
+        }
+        assert!(!admit(a));
+        assert!(admit(b));
+        assert!(mgr.admit_interest_message(
+            a,
+            &InterestMessage::ChangeInterests {
+                added: vec![1],
+                removed: vec![]
+            }
+        ));
+
+        // Refused attempts do not postpone the next token.
+        time.advance_time(INTERESTS_REFILL_INTERVAL - Duration::from_millis(1));
+        assert!(!admit(a));
+        time.advance_time(Duration::from_millis(1));
+        assert!(admit(a));
+        assert!(!admit(a));
+
+        // A long quiet spell earns the burst back, no more.
+        time.advance_time(INTERESTS_REFILL_INTERVAL * 100);
+        for _ in 0..INTERESTS_BURST {
+            assert!(admit(a));
+        }
+        assert!(!admit(a));
+        assert_eq!(mgr.interests_throttled.load(Ordering::Relaxed), 4);
     }
 
     #[test]
