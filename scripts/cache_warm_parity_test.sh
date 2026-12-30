@@ -80,6 +80,14 @@ check "flags the run step that recompiled Simulation" "$RC" "1"
 check "names test_simulation's compile commands" \
     "$(grep -cF "job \`test_simulation\`: compile commands" <<<"$OUT")" "1"
 
+# mixed-version.yml is checked only for the step that makes its cache key the
+# same on every runner image, so this also covers the linter's extra arguments.
+grep -v 'keep_pinned_toolchain\.sh' "$MIXED_YML" > "$TEST_TMP/mixed-version.yml"
+RC=0
+OUT=$(python3 "$LINTER" "$CI_YML" "$WARM_YML" "$PLAYWRIGHT_YML" "$TEST_TMP/mixed-version.yml" 2>&1) || RC=$?
+check "flags a job that keeps the runner image's toolchains" \
+    "$RC $(grep -cF "job \`mixed_version\`: between its" <<<"$OUT")" "1 1"
+
 # Wiring: Rule Lint runs both the self-test and the real-file check, as live
 # steps that can fail the job. Parsed with the linter's own YAML helpers rather
 # than grepped, so a commented-out step, an `if:` or `continue-on-error` on it,

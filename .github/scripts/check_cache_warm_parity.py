@@ -720,6 +720,10 @@ def check_single_toolchain(text: str, name: str) -> list[str]:
     different ages are in use at once and preinstall different Rust versions,
     so without this a job finds only entries written on an image like its own.
     """
+    def condition(step):
+        value, block = _step_key(step, "if")
+        return value, [l.strip() for l in block if _is_content(l)]
+
     errors = []
     for job_id in job_ids(text):
         # Steps between the last toolchain install and the cache step.
@@ -729,10 +733,10 @@ def check_single_toolchain(text: str, name: str) -> list[str]:
             if action == "dtolnay/rust-toolchain":
                 between = []
             elif action == "Swatinem/rust-cache":
-                cond = _step_key(step, "if")[0]
+                cond = condition(step)
                 if not any(_step_key(s, "run")[0] == SINGLE_TOOLCHAIN_RUN
                            and _step_key(s, "shell")[0] == "bash"
-                           and _step_key(s, "if")[0] == cond for s in between or []):
+                           and condition(s) == cond for s in between or []):
                     errors.append(
                         f"{name}: job `{job_id}`: between its dtolnay/rust-toolchain "
                         f"and rust-cache steps it needs a step with `shell: bash`, "
@@ -1204,6 +1208,10 @@ def _single_toolchain_cases() -> list[tuple[str, str, str | None]]:
     ("removal commented out", _sub(t, "        run: bash", "        # run: bash"), bad),
     ("removal has another condition than the cache step",
      _sub(t, keep, keep.replace("'true'", "'false'")), bad),
+    ("the conditions differ only inside a block",
+     _sub(t, keep, keep.replace("env.go == 'true'", "|\n          env.go == 'false'"))
+     .replace("rust-cache@v2\n        if: ", "rust-cache@v2\n        if: |\n          "), bad),
+    ("no toolchain step at all", _sub(t, toolchain, ""), bad),
     ("removal not run with bash (Windows defaults to PowerShell)",
      _sub(t, "        shell: bash\n", ""), bad),
     ]

@@ -47,7 +47,8 @@ on:
   schedule:
     - cron: "0 4 * * *"
   # Re-warm when what the cached dependencies depend on changes on main: the
-  # lockfile and manifests, the toolchain and cargo config, and this file.
+  # lockfile and manifests, the toolchain and cargo config, this file, and the
+  # script that decides which toolchains are left to enter the key.
   # ci.yml is deliberately absent: any ci.yml change that matters to the cache
   # (job env, toolchain, compile commands) must be mirrored here -- the parity
   # linter enforces it -- and the cache `key` is this file's hash, so a
@@ -62,6 +63,7 @@ on:
       - "rust-toolchain.toml"
       - ".cargo/config.toml"
       - ".github/workflows/ci-cache-warm.yml"
+      - ".github/scripts/keep_pinned_toolchain.sh"
   workflow_dispatch:
 
 # Finish the running warm, then run only the latest queued one (GitHub keeps

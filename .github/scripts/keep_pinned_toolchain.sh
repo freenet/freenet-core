@@ -20,11 +20,15 @@ give_up() {
     exit 0
 }
 
-# Both commands print the toolchain's name first, then notes about it.
-active=$(rustup show active-toolchain | awk 'NR == 1 { print $1 }') || active=""
-[[ -n "$active" ]] || give_up "Could not tell which Rust toolchain is active"
-installed=$(rustup toolchain list | awk '{ print $1 }') \
+# Both commands print a toolchain's name first on the line, then notes about it.
+# `tr` in case rustup.exe ends lines the Windows way.
+active=$(rustup show active-toolchain | tr -d '\r' | awk 'NR == 1 { print $1 }') \
+    || give_up "Could not tell which Rust toolchain is active"
+installed=$(rustup toolchain list | tr -d '\r' | awk '{ print $1 }') \
     || give_up "Could not list the installed Rust toolchains"
+# Otherwise the loop would remove the pinned toolchain too.
+grep -qxF -- "$active" <<<"$installed" \
+    || give_up "The active Rust toolchain '$active' is not among those installed"
 
 for toolchain in $installed; do
     [[ "$toolchain" == "$active" ]] || rustup toolchain uninstall "$toolchain" \
