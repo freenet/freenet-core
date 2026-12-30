@@ -662,6 +662,26 @@ pub enum InterestMessage {
     InterestsRequest,
 }
 
+impl InterestMessage {
+    /// Length of the longest list in a message that announces interests, for
+    /// the limit applied on arrival. `None` for the others; those that carry a
+    /// list (`SummaryRequest` among them) are cut to their own limit by their
+    /// handler.
+    pub(crate) fn longest_hash_list(&self) -> Option<usize> {
+        match self {
+            Self::Interests { hashes } => Some(hashes.len()),
+            Self::ChangeInterests { added, removed } => Some(added.len().max(removed.len())),
+            Self::Summaries { .. }
+            | Self::SummaryDigests { .. }
+            | Self::SummaryRequest { .. }
+            | Self::ResyncRequest { .. }
+            | Self::ResyncResponse { .. }
+            | Self::InterestsDigest { .. }
+            | Self::InterestsRequest => None,
+        }
+    }
+}
+
 impl std::fmt::Debug for InterestMessage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         use crate::util::bounded_debug::{BytesPreview, SliceCount};

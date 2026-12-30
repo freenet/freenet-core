@@ -572,6 +572,15 @@ shared handle_peer_interests_hashes helper):
     neighbors), while still charging the `#5338` summarize budget and passing
     covered window positions to `record_summary_cursor`. Never call
     `into_local_summary()` in a reply producer.
+  → A message off the wire enters through `receive_interest_sync_message`,
+    which applies `InterestManager::admit_interest_message` before anything is
+    copied or looked up. A new `InterestMessage` variant that carries a
+    peer-supplied list needs its length limit there. Never clone the message.
+  → Every summary a peer reports goes through `summary_over_bound` (contract
+    cap, node-wide budget, per-peer share); one that is ours (a delivery, a
+    digest match) has its own check in `upsert_peer_summary_bounded`. The
+    totals are kept by `ContractPeers`, so change a record's summary only
+    through it.
   → #4612 (root fix for the phantoms the #4610 gate only filters): the 30s
     recovery loop reconciles the downstream-driven in-use set against the
     state store (HostingManager::reconcile_phantom_in_use). A contract in_use

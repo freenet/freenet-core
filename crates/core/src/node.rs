@@ -3144,7 +3144,7 @@ where
             }
             return Ok(());
         }
-        NetMessageV1::InterestSync { ref message } => {
+        NetMessageV1::InterestSync { message } => {
             let Some(source) = source_addr else {
                 tracing::warn!("Received InterestSync message without source address");
                 return Ok(());
@@ -3156,7 +3156,7 @@ where
 
             // Handle interest synchronization for delta-based updates
             if let Some(response) =
-                handle_interest_sync_message(&op_manager, source, message.clone()).await
+                receive_interest_sync_message(&op_manager, source, message).await
             {
                 let response_msg = NetMessage::V1(NetMessageV1::InterestSync { message: response });
                 if let Err(err) = conn_manager.send(source, response_msg).await {
@@ -4519,6 +4519,22 @@ pub mod stale_peer_heal_observations {
     }
 }
 
+/// Entry point for an InterestSync message off the wire: refuses one that is
+/// over the per-message or per-address limits, then handles it.
+async fn receive_interest_sync_message(
+    op_manager: &Arc<OpManager>,
+    source: std::net::SocketAddr,
+    message: crate::message::InterestMessage,
+) -> Option<crate::message::InterestMessage> {
+    if !op_manager
+        .interest_manager
+        .admit_interest_message(source, &message)
+    {
+        return None;
+    }
+    handle_interest_sync_message(op_manager, source, message).await
+}
+
 /// Handle incoming InterestSync messages for delta-based state synchronization.
 ///
 /// This function processes the interest exchange protocol:
@@ -5765,7 +5781,7 @@ async fn handle_interest_sync_message(
                 //
                 // It is worth doing because bounding the other four loops makes
                 // THIS the cheapest amplification path in the family: `added`
-                // is peer-supplied and uncapped, and every entry costs one
+                // is peer-supplied and long, and every entry costs one
                 // `summary_if_hosted_or_in_use` round trip that re-enters WASM
                 // on a memo miss, sequentially on the handler. Leaving it would
                 // repeat #5155's mistake one level up — bound the paths you
@@ -8014,7 +8030,7 @@ mod tests {
             .find("NetMessageV1::NeighborHosting { ref message } => {")
             .expect("NeighborHosting dispatch arm not found in production code");
         let arm_len = production[arm_start..]
-            .find("NetMessageV1::InterestSync { ref message } => {")
+            .find("NetMessageV1::InterestSync { message } => {")
             .expect("InterestSync arm not found after the NeighborHosting arm");
         production[arm_start..arm_start + arm_len]
             .split_whitespace()
@@ -14468,6 +14484,98 @@ mod tests {
             );
         }
 
+        /// A message whose hash list is over the per-message limit changes
+        /// nothing and gets no reply, although it names a contract we share;
+        /// a list over the digest-cache cap but within the limit is handled
+        /// in full, since its sender is a legitimate peer.
+        #[tokio::test]
+        async fn interest_messages_over_the_hash_limit_are_dropped_whole() {
+            use crate::ring::interest::{
+                MAX_CACHED_INTEREST_HASHES_PER_PEER, MAX_INTEREST_HASHES_PER_MESSAGE,
+            };
+            let h = build_harness("hf-hash-limit", 17950, vec![9u8; 64]).await;
+            let hash = contract_hash(&h.key);
+            let pk = h.peer_key_of(h.new_peer);
+            let im = &h.op_manager.interest_manager;
+            // `len` hashes of contracts we do not have, `ours` among them.
+            let list = |len: usize, ours: Option<u32>| {
+                let mut hashes: Vec<u32> = (0..).filter(|x| *x != hash).take(len).collect();
+                if let Some(ours) = ours {
+                    hashes[len / 2] = ours;
+                }
+                hashes
+            };
+            let receive =
+                |message| receive_interest_sync_message(&h.op_manager, h.new_peer, message);
+            let too_long = MAX_INTEREST_HASHES_PER_MESSAGE + 1;
+            let long = MAX_CACHED_INTEREST_HASHES_PER_PEER + 1;
+
+            for message in [
+                InterestMessage::Interests {
+                    hashes: list(too_long, Some(hash)),
+                },
+                InterestMessage::ChangeInterests {
+                    added: list(too_long, Some(hash)),
+                    removed: vec![],
+                },
+            ] {
+                assert!(receive(message).await.is_none());
+                assert!(
+                    im.get_peer_interest(&h.key, &pk).is_none(),
+                    "not registered"
+                );
+            }
+
+            let reply = receive(InterestMessage::Interests {
+                hashes: list(long, Some(hash)),
+            })
+            .await;
+            assert!(
+                matches!(reply, Some(InterestMessage::SummaryDigests { ref entries, .. }) if entries.len() == 1 && entries[0].hash == hash),
+                "got {reply:?}"
+            );
+            assert!(im.get_peer_interest(&h.key, &pk).is_some());
+
+            for message in [
+                InterestMessage::Interests {
+                    hashes: list(too_long, None),
+                },
+                InterestMessage::ChangeInterests {
+                    added: vec![],
+                    removed: list(too_long, Some(hash)),
+                },
+            ] {
+                assert!(receive(message).await.is_none());
+                assert!(im.get_peer_interest(&h.key, &pk).is_some(), "not removed");
+            }
+
+            receive(InterestMessage::ChangeInterests {
+                added: vec![],
+                removed: list(long, Some(hash)),
+            })
+            .await;
+            assert!(im.get_peer_interest(&h.key, &pk).is_none(), "removed");
+        }
+
+        /// Beyond the burst, repeated `Interests` from one address are not
+        /// handled: no reply and no summarize calls.
+        #[tokio::test]
+        async fn repeated_interests_stop_costing_summaries_after_the_burst() {
+            let h = build_harness("hf-interests-burst", 17955, vec![9u8; 64]).await;
+            let hash = contract_hash(&h.key);
+            let mut replies = 0;
+            for _ in 0..20 {
+                let message = InterestMessage::Interests { hashes: vec![hash] };
+                if receive_interest_sync_message(&h.op_manager, h.new_peer, message)
+                    .await
+                    .is_some()
+                {
+                    replies += 1;
+                }
+            }
+            assert_eq!(replies, crate::ring::interest::INTERESTS_BURST);
+        }
+
         /// End-to-end #5157 digest-first `Interests` exchange:
         /// 1. Cold `InterestsDigest` triggers `InterestsRequest`, and immediate repeats are
         ///    per-peer rate-limited (`None`).
@@ -16578,7 +16686,7 @@ mod tests {
         /// window could defer a newly-added interest indefinitely rather than
         /// by a bounded number of heartbeats. That leaves it as the cheapest
         /// amplification path in the family once the other four are bounded:
-        /// `added` is peer-supplied and uncapped, and every entry costs a
+        /// `added` is peer-supplied and long, and every entry costs a
         /// `summary_if_hosted_or_in_use` round trip.
         ///
         /// Dedup is the part that is free. A window can drop a real new

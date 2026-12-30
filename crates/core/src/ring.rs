@@ -1197,7 +1197,7 @@ impl Ring {
         // `InterestManager` Arc directly creates no cycle: it references
         // neither the ring nor the hosting manager.
         let interest = op_manager.interest_manager.clone();
-        interest.set_neighbour_summary_budget(self.neighbour_summary_budget());
+        self.install_summary_bounds(&interest);
         self.hosting_manager
             .set_interest_bytes_provider(Arc::new(move |key| interest.resident_bytes_for(key)));
     }
@@ -4619,9 +4619,7 @@ impl Ring {
         self.hosting_manager
             .recompute_resident_overhead_budget(crate::ring::hosting::hosting_memory_limit());
         if let Some(op_manager) = self.upgrade_op_manager() {
-            op_manager
-                .interest_manager
-                .set_neighbour_summary_budget(self.neighbour_summary_budget());
+            self.install_summary_bounds(&op_manager.interest_manager);
         }
     }
 
@@ -6491,6 +6489,23 @@ impl Ring {
             / crate::ring::interest::NEIGHBOUR_SUMMARY_BUDGET_DIVISOR
     }
 
+    /// Most neighbour-summary bytes one peer may make this node hold (#5781):
+    /// a fixed part of the hosting resident budget, applied when a summary is
+    /// written and at each sweep.
+    fn peer_summary_share(&self) -> u64 {
+        self.hosting_manager.resident_overhead_budget_bytes()
+            / crate::ring::interest::PEER_SUMMARY_SHARE_DIVISOR
+    }
+
+    /// Give the interest manager the current limits for summary writes.
+    fn install_summary_bounds<T: crate::util::time_source::TimeSource + Sync>(
+        &self,
+        interest: &crate::ring::interest::InterestManager<T>,
+    ) {
+        interest.set_neighbour_summary_budget(self.neighbour_summary_budget());
+        interest.set_peer_summary_share(self.peer_summary_share());
+    }
+
     /// Sweep for expired entries in the hosting cache.
     ///
     /// Returns a [`HostingSweepResult`]: the `(ContractKey, write_generation)`
@@ -6511,16 +6526,14 @@ impl Ring {
         // rather than on the interest manager's own timer, means the cache
         // never charges bytes beyond them.
         if let Some(op_manager) = self.upgrade_op_manager() {
-            // The node-wide neighbour-summary budget follows the resident
-            // budget, which the sweep task recomputes each tick.
+            // The bounds follow the resident budget, which the sweep task
+            // recomputes each tick.
+            self.install_summary_bounds(&op_manager.interest_manager);
             op_manager
                 .interest_manager
-                .set_neighbour_summary_budget(self.neighbour_summary_budget());
-            let share = self.hosting_manager.resident_overhead_budget_bytes()
-                / crate::ring::interest::PEER_SUMMARY_SHARE_DIVISOR;
-            op_manager
-                .interest_manager
-                .enforce_summary_bounds(share, |key| self.is_hosting_contract(key));
+                .enforce_summary_bounds(self.peer_summary_share(), |key| {
+                    self.is_hosting_contract(key)
+                });
         }
         let cost_snapshot = self.hosting_cost_snapshot();
         let own_loc = self.connection_manager.own_location().location();
@@ -13291,6 +13304,11 @@ mod cost_pressure_seam_tests {
                 / crate::ring::interest::NEIGHBOUR_SUMMARY_BUDGET_DIVISOR
         );
         assert!(at_attach > 0 && at_attach < u64::MAX);
+        assert_eq!(
+            im.peer_summary_share(),
+            hosting.resident_overhead_budget_bytes()
+                / crate::ring::interest::PEER_SUMMARY_SHARE_DIVISOR
+        );
 
         hosting.configure_resident_overhead_mem_share(0.125);
         assert_eq!(
@@ -13299,6 +13317,44 @@ mod cost_pressure_seam_tests {
         );
         let _ = op_manager.ring.sweep_expired_hosting();
         assert_eq!(im.neighbour_summary_budget(), 16 * MIB);
+        assert_eq!(im.peer_summary_share(), MIB);
+    }
+
+    /// Between two sweeps, one peer writing far more than the node-wide budget
+    /// leaves room for the others: an earlier summary of another peer stays,
+    /// and its next one is stored.
+    #[tokio::test]
+    async fn one_peers_summaries_leave_room_for_the_others_between_sweeps() {
+        use freenet_stdlib::prelude::StateSummary;
+        const MIB: u64 = 1024 * 1024;
+        let op_manager = attached_op_manager("summary-share-at-write").await;
+        let hosting = &op_manager.ring.hosting_manager;
+        hosting.configure_resident_overhead_mem_share(0.125);
+        assert_eq!(
+            hosting.recompute_resident_overhead_budget(512 * MIB),
+            64 * MIB
+        );
+        // Installs the bounds, as the periodic sweep does.
+        let _ = op_manager.ring.sweep_expired_hosting();
+
+        let im = &op_manager.interest_manager;
+        let (busy, other) = (wiring_peer(), wiring_peer());
+        let others_summary = || StateSummary::from(vec![0xEE; 40_000]);
+        assert!(im.upsert_peer_summary(&wiring_key(0), &other, others_summary()));
+        for i in 0..600u32 {
+            let mut bytes = vec![0u8; 60_000];
+            bytes[..4].copy_from_slice(&i.to_le_bytes());
+            im.upsert_peer_summary(&wiring_key(i), &busy, StateSummary::from(bytes));
+        }
+        assert!(im.neighbour_summary_bytes() <= MIB + 40_000);
+        // The other peer's state moves on: its new summary replaces the old.
+        assert!(im.upsert_peer_summary(
+            &wiring_key(0),
+            &other,
+            StateSummary::from(vec![0xEF; 41_000])
+        ));
+        assert!(im.upsert_peer_summary(&wiring_key(599), &other, others_summary()));
+        assert!(im.has_peer_summary(&wiring_key(0), &other));
     }
 
     /// #5781: on a node at capacity the summary budget stays a quarter of the
