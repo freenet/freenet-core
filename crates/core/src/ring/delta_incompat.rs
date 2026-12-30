@@ -73,7 +73,9 @@
 //! locally-verified rejections of deltas from **at least two distinct
 //! senders** in the same cycle escalate along [`DELTA_INCOMPAT_TTL_LADDER`]
 //! (`10m -> 30m -> 2h -> 12h`). Senders are told apart by host
-//! ([`Source`]: an IPv4 address or IPv6 /64), not by port.
+//! ([`Source`]: an IPv4 address or IPv6 /64), not by port. One of the strikes
+//! coming from a second host is enough; a machine with two such addresses
+//! counts as two. Any delta that applies cleanly resets all of it.
 //!
 //! While armed, [`DeltaIncompat::suppress_deltas`] tells the broadcast path
 //! (`broadcast_queue::broadcast_to_single_peer`) to skip delta computation
@@ -568,6 +570,14 @@ impl DeltaIncompat {
             self.contracts_size
                 .fetch_sub(removed_contracts, Ordering::Relaxed);
         }
+    }
+
+    /// How far up [`DELTA_INCOMPAT_TTL_LADDER`] `contract` has climbed.
+    #[cfg(test)]
+    pub(crate) fn local_arm_count(&self, contract: &ContractInstanceId) -> u32 {
+        self.contracts
+            .get(contract)
+            .map_or(0, |e| e.local_arm_count)
     }
 
     /// Total times the memo armed (telemetry/testing).

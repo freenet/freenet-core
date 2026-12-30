@@ -1315,7 +1315,7 @@ pub(crate) async fn update_contract(
             // Try to fetch current state from store (same priority as
             // the rest of this update — keep the ClientLocal lane for a
             // client UPDATE that CRDT-merges to no change; #4534).
-            let fetched_state = notify_contract_handler_for_priority(
+            let fetched = notify_contract_handler_for_priority(
                 op_manager,
                 ContractHandlerEvent::GetQuery {
                     instance_id: *key.id(),
@@ -1324,12 +1324,15 @@ pub(crate) async fn update_contract(
                 priority,
             )
             .await
-            .ok()
+            .map_err(OpError::from)
             .and_then(|event| match event {
                 ContractHandlerEvent::GetResponse {
                     response: Ok(StoreResponse { state, .. }),
                     ..
-                } => state,
+                } => Ok(state),
+                ContractHandlerEvent::GetResponse {
+                    response: Err(err), ..
+                } => Err(err.into()),
                 ContractHandlerEvent::DelegateRequest { .. }
                 | ContractHandlerEvent::DelegateResponse(_)
                 | ContractHandlerEvent::ExportUserSecrets { .. }
@@ -1339,7 +1342,6 @@ pub(crate) async fn update_contract(
                 | ContractHandlerEvent::PutQuery { .. }
                 | ContractHandlerEvent::PutResponse { .. }
                 | ContractHandlerEvent::GetQuery { .. }
-                | ContractHandlerEvent::GetResponse { .. }
                 | ContractHandlerEvent::UpdateQuery { .. }
                 | ContractHandlerEvent::UpdateResponse { .. }
                 | ContractHandlerEvent::UpdateNoChange { .. }
@@ -1358,12 +1360,15 @@ pub(crate) async fn update_contract(
                 | ContractHandlerEvent::ClientDisconnect { .. }
                 | ContractHandlerEvent::EvictContract { .. }
                 | ContractHandlerEvent::FetchCodeByHash { .. }
-                | ContractHandlerEvent::FetchCodeByHashResponse { .. } => None,
+                | ContractHandlerEvent::FetchCodeByHashResponse { .. } => Ok(None),
             });
 
-            let resolved_state = match fetched_state.or(incoming_state) {
-                Some(state) => state,
-                None => {
+            let resolved_state = match (fetched, incoming_state) {
+                (Ok(Some(state)), _) | (_, Some(state)) => state,
+                // A busy handler stays recognizable as one: callers must not
+                // read it as a failed merge.
+                (Err(err), None) => return Err(err),
+                (Ok(None), None) => {
                     tracing::error!(
                         %key,
                         "UpdateNoChange: no stored state, and the update carried no full state"
@@ -3531,6 +3536,8 @@ mod tests {
         Changed,
         /// `UpdateNoChange`.
         NoChange,
+        /// `UpdateNoChange`, with every state read refused as queue-full.
+        NoChangeStoreBusy,
         /// `UpdateResponse { new_value: Ok, state_changed: false }`: the
         /// executor's `CurrentWon` reply, where the merge kept our state.
         CurrentWon,
@@ -3586,10 +3593,14 @@ mod tests {
                 let response = match ev {
                     ContractHandlerEvent::GetQuery { .. } => ContractHandlerEvent::GetResponse {
                         key: None,
-                        response: Ok(StoreResponse {
-                            state: Some(handler_state.clone()),
-                            contract: None,
-                        }),
+                        response: if matches!(update_reply, StandInUpdateReply::NoChangeStoreBusy) {
+                            Err(ExecutorError::other(crate::contract::ContractQueueFull))
+                        } else {
+                            Ok(StoreResponse {
+                                state: Some(handler_state.clone()),
+                                contract: None,
+                            })
+                        },
                     },
                     ContractHandlerEvent::GetSummaryQuery { key } => {
                         ContractHandlerEvent::GetSummaryResponse {
@@ -3609,7 +3620,7 @@ mod tests {
                         // The merged-to-no-change reply. `update_contract`
                         // answers this by re-fetching state via GetQuery,
                         // which this stand-in already serves.
-                        StandInUpdateReply::NoChange => {
+                        StandInUpdateReply::NoChange | StandInUpdateReply::NoChangeStoreBusy => {
                             ContractHandlerEvent::UpdateNoChange { key }
                         }
                         StandInUpdateReply::CurrentWon => ContractHandlerEvent::UpdateResponse {
@@ -3633,6 +3644,39 @@ mod tests {
             wait_for_event,
         ));
         (op_manager, merged_state, contract_summary, guard)
+    }
+
+    /// The no-change fallback when the stored state cannot be read: a full
+    /// state answers with itself, and a delta reports the busy handler as
+    /// queue-full, which the relay drivers do not treat as a failed merge.
+    #[tokio::test]
+    async fn no_change_fallback_without_a_stored_state() {
+        let (op_manager, _, _, _guard) = build_summary_test_node_with(
+            "update-no-change-busy",
+            true,
+            StandInUpdateReply::NoChangeStoreBusy,
+        )
+        .await;
+        let key = crate::operations::test_utils::make_contract_key(91);
+        let apply = |data: UpdateInput| {
+            update_contract(
+                &op_manager,
+                key,
+                data,
+                RelatedContracts::default(),
+                crate::contract::Priority::NetworkRelay,
+                crate::node::ApplyOrigin::NetworkRelay,
+                BroadcastOrigin::local(),
+            )
+        };
+        let state = WrappedState::from(vec![5u8; 32]);
+        let result = apply(state.clone().into()).await.expect("full state");
+        assert!(!result.changed);
+        assert_eq!(result.value, state);
+
+        let delta = UpdateData::Delta(StateDelta::from(vec![1]));
+        let err = apply(delta.into()).await.err().expect("no state to return");
+        assert!(err.is_contract_queue_full(), "{err:?}");
     }
 
     /// The head of the #4923 chain, against the real production functions.

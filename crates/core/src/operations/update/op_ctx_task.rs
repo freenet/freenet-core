@@ -1653,6 +1653,9 @@ pub(crate) enum DroppedBroadcastReason {
     /// Refused by the relay driver admission (`relay_admission`,
     /// ANT-2026-K0YQ8CG4) before any driver ran.
     RelayAdmission,
+    /// The transport refused the broadcast's stream, for example because the
+    /// sender's streams already waiting here fill its inbound allowance.
+    StreamRefused,
 }
 
 impl DroppedBroadcastReason {
@@ -1664,6 +1667,7 @@ impl DroppedBroadcastReason {
             DroppedBroadcastReason::RateLimited => "rate_limited",
             DroppedBroadcastReason::MergeBudget => "merge_budget",
             DroppedBroadcastReason::RelayAdmission => "relay_admission",
+            DroppedBroadcastReason::StreamRefused => "stream_refused",
         }
     }
 }
@@ -1672,7 +1676,7 @@ impl DroppedBroadcastReason {
 /// sender so it clears its poisoned summary cache of us and re-sends the change
 /// it believes we already have (#4857, #5510).
 ///
-/// Three distinct drops land here, and the reason they need the SAME repair is
+/// Several distinct drops land here, and the reason they need the SAME repair is
 /// the reason they are handled by one helper:
 ///
 /// - `ContractQueueFull` at the executor (#4857) — the delta / full state
@@ -1681,6 +1685,9 @@ impl DroppedBroadcastReason {
 ///   never even reached a driver.
 /// - Refusal by the per-contract merge budget in `node.rs` (#6190), likewise
 ///   before any driver ran.
+/// - Refusal of the broadcast's stream by the transport. The stream stays
+///   charged to the sender until its merge ends, so a slow handler shows up
+///   here as well as in its own queue.
 ///
 /// `reason` distinguishes them in telemetry; see `DroppedBroadcastReason`.
 ///
@@ -2264,11 +2271,14 @@ fn seed_sender_summary_from_broadcast(
 ///
 /// Empty already means "no usable summary" (see
 /// [`seed_sender_summary_from_broadcast`]), so the update itself still
-/// applies; only its oversized summary is not held through the merge.
+/// applies; only its oversized summary is not held through the merge. The
+/// interest table still sees the summary first, because refusing it there also
+/// clears the sender's previous one, which no longer describes what it holds.
 fn usable_sender_summary(
     op_manager: &OpManager,
     key: &ContractKey,
     sender_summary_bytes: Vec<u8>,
+    sender_addr: SocketAddr,
 ) -> Vec<u8> {
     let cap = op_manager.interest_manager.neighbour_summary_len_cap(key);
     if sender_summary_bytes.len() as u64 <= cap {
@@ -2280,6 +2290,18 @@ fn usable_sender_summary(
         cap,
         "Streamed broadcast carried an oversized sender summary; ignoring the summary"
     );
+    if let Some(sender) = op_manager
+        .ring
+        .connection_manager
+        .get_peer_by_addr(sender_addr)
+    {
+        op_manager.interest_manager.upsert_peer_summary_from(
+            key,
+            &crate::ring::PeerKey::from(sender.pub_key().clone()),
+            StateSummary::from(sender_summary_bytes),
+            crate::ring::interest::SummaryPopulationSource::InboundBroadcast,
+        );
+    }
     Vec::new()
 }
 
@@ -3369,8 +3391,9 @@ async fn drive_relay_request_update_streaming(
     // Step 2: assemble stream, then trade the handle for its charge: the
     // transport buffer is freed before deserialization and WASM merge, while
     // the connection's `InboundStreamBudget` stays charged until this driver
-    // ends, since the payload is in memory (or in the handler's queue) until
-    // then.
+    // ends, since the payload stays in memory at least that long. (After a
+    // handler timeout the queued merge outlives the driver, and the handler's
+    // queue limits are what bound it.)
     let stream_data = match stream_handle.assemble().await {
         Ok(data) => {
             tracing::debug!(
@@ -3653,6 +3676,20 @@ async fn drive_relay_broadcast_to_streaming(
                 error = %e,
                 "UPDATE relay (driver streaming): failed to claim stream from orphan registry (broadcast)"
             );
+            // The sender may count the broadcast as delivered all the same, so
+            // repair it like the other drops.
+            if matches!(e, OrphanStreamError::Refused)
+                && op_manager.ring.may_merge_relayed_update(&key)
+            {
+                send_dropped_broadcast_resync_request(
+                    op_manager,
+                    key,
+                    sender_addr,
+                    incoming_tx,
+                    DroppedBroadcastReason::StreamRefused,
+                )
+                .await;
+            }
             return Err(OpError::OrphanStreamClaimFailed);
         }
     };
@@ -3679,8 +3716,9 @@ async fn drive_relay_broadcast_to_streaming(
     // Step 2: assemble stream, then trade the handle for its charge: the
     // transport buffer is freed before deserialization and WASM merge, while
     // the connection's `InboundStreamBudget` stays charged until this driver
-    // ends, since the payload is in memory (or in the handler's queue) until
-    // then.
+    // ends, since the payload stays in memory at least that long. (After a
+    // handler timeout the queued merge outlives the driver, and the handler's
+    // queue limits are what bound it.)
     let stream_data = match stream_handle.assemble().await {
         Ok(data) => {
             tracing::debug!(
@@ -3766,7 +3804,8 @@ async fn drive_relay_broadcast_to_streaming(
         );
         return Err(OpError::invalid_transition(incoming_tx));
     }
-    let sender_summary_bytes = usable_sender_summary(op_manager, &key, sender_summary_bytes);
+    let sender_summary_bytes =
+        usable_sender_summary(op_manager, &key, sender_summary_bytes, sender_addr);
 
     if is_delta {
         drive_relay_broadcast_to(
@@ -5567,6 +5606,52 @@ mod tests {
         );
     }
 
+    /// A broadcast whose stream the transport refused is repaired like one the
+    /// handler's queue refused: the sender may believe it was delivered. The
+    /// repair shares their throttle, and a contract not hosted here gets none.
+    #[tokio::test]
+    async fn refused_broadcast_stream_emits_throttled_resync_request() {
+        let (op_manager, mut notification_rx, _guard) =
+            build_queue_full_test_node("refused-stream-resync").await;
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([87u8; 32]),
+            CodeHash::new([88u8; 32]),
+        );
+        let sender: SocketAddr = "127.0.0.1:12201".parse().unwrap();
+        for (hosted, is_delta, want) in [
+            (false, false, vec![]),
+            (true, false, vec![sender]),
+            (true, true, vec![]), // throttled
+        ] {
+            if hosted {
+                host_for_test(&op_manager, key);
+            }
+            let sid = StreamId::next();
+            op_manager.orphan_stream_registry().fail_stream(
+                sender,
+                sid,
+                crate::operations::orphan_streams::OrphanStreamError::Refused,
+            );
+            let result = drive_relay_broadcast_to_streaming(
+                &op_manager,
+                Transaction::new::<UpdateMsg>(),
+                key,
+                sid,
+                128 * 1024,
+                sender,
+                crate::ring::broadcast_coverage::CoveredPeers::empty(),
+                is_delta,
+            )
+            .await;
+            assert_eq!(result.is_err(), hosted, "{result:?}");
+            assert_eq!(
+                drain_resync_targets(&mut notification_rx, key),
+                want,
+                "hosted={hosted} is_delta={is_delta}"
+            );
+        }
+    }
+
     /// The streaming twin of
     /// `broadcast_to_skips_resync_when_invalid_update_summary_matches_and_emits_when_differs`:
     /// a benign stale-version rejection
@@ -7050,6 +7135,39 @@ mod tests {
             "rejected streamed delta must record local delta_incompat strike"
         );
 
+        // The driver names the delta's real sender: two strikes from that
+        // sender plus this one are one host, so the arm did not escalate. The
+        // same with the first two from another host does.
+        assert_eq!(op_rej.ring.delta_incompat.local_arm_count(key.id()), 0);
+        let key_two = ContractKey::from_id_and_code(
+            ContractInstanceId::new([77u8; 32]),
+            CodeHash::new([78u8; 32]),
+        );
+        host_for_test(&op_rej, key_two);
+        let other_host: SocketAddr = "10.0.0.1:12373".parse().unwrap();
+        for _ in 0..(crate::ring::delta_incompat::INCOMPAT_TRIP_THRESHOLD - 1) {
+            op_rej
+                .ring
+                .delta_incompat
+                .note_delta_apply_failed(*key_two.id(), other_host);
+        }
+        let (sid_two, total_two) =
+            register_payload(&op_rej, sender_rej, vec![0xD4u8; 80 * 1024], vec![0xBB; 16]);
+        drive_relay_broadcast_to_streaming(
+            &op_rej,
+            Transaction::new::<UpdateMsg>(),
+            key_two,
+            sid_two,
+            total_two,
+            sender_rej,
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            true,
+        )
+        .await
+        .expect_err("the handler rejects deltas");
+        assert_eq!(op_rej.ring.delta_incompat.local_arm_count(key_two.id()), 1);
+        let queries_before_full = queries_rej.load(Ordering::Relaxed);
+
         // Counterfactual: `is_delta = false` on the same ExecReject node succeeds.
         let (sid_full, total_full) =
             register_payload(&op_rej, sender_rej, vec![0xF4u8; 80 * 1024], vec![0xCC; 16]);
@@ -7065,7 +7183,7 @@ mod tests {
         )
         .await
         .expect("counterfactual is_delta = false must apply as full state and succeed");
-        assert_eq!(queries_rej.load(Ordering::Relaxed), 2);
+        assert_eq!(queries_rej.load(Ordering::Relaxed), queries_before_full + 1);
     }
 
     /// What the contract handler saw when a merge reached it.
@@ -7248,9 +7366,31 @@ mod tests {
             CodeHash::new([86u8; 32]),
         );
         let cap = crate::ring::interest::FALLBACK_CONTRACT_SUMMARY_CAP as usize;
-        let usable = |len| usable_sender_summary(&op_manager, &key, vec![1; len]).len();
+        let (sender, sender_key) = connect_test_peer(&op_manager, 12383, 0.3);
+        let usable = |len| usable_sender_summary(&op_manager, &key, vec![1; len], sender).len();
         assert_eq!(usable(cap), cap);
         assert_eq!(usable(cap + 1), 0);
+
+        // The bound follows our own summary's length once that is known.
+        let cached = || {
+            op_manager
+                .interest_manager
+                .get_peer_summary(&key, &sender_key)
+        };
+        assert!(seed_sender_summary_from_broadcast(
+            &op_manager,
+            &key,
+            &[2; 16],
+            sender
+        ));
+        let ours = StateSummary::from(vec![3u8; 100 * 1024]);
+        op_manager.interest_manager.note_own_summary(&key, &ours);
+        assert_eq!(usable(cap + 1), cap + 1);
+        assert!(cached().is_some());
+
+        // Dropping an oversized summary also drops the sender's previous one.
+        assert_eq!(usable(1024 * 1024), 0);
+        assert_eq!(cached(), None, "a stale summary was kept");
     }
 
     /// Receiver-side DoS bounds for `drive_relay_broadcast_to_streaming`:

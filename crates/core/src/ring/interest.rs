@@ -3119,7 +3119,8 @@ impl<T: TimeSource + Sync> InterestManager<T> {
     }
 
     /// Longest summary of `contract` a neighbour can usefully report: a longer
-    /// one alone exceeds [`contract_summary_cap`], so it is never stored.
+    /// one alone exceeds [`contract_summary_cap`], so it is not stored unless
+    /// the contract already holds the same bytes.
     pub(crate) fn neighbour_summary_len_cap(&self, contract: &ContractKey) -> u64 {
         contract_summary_cap(
             self.interested_peers
