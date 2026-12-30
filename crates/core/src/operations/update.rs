@@ -383,6 +383,10 @@ impl OpManager {
                 self,
                 *key.id(),
                 sender_pkl,
+                match reason {
+                    AutoFetchReason::Originator => crate::ring::DemandOrigin::RepairSubOp,
+                    AutoFetchReason::InboundRelay => crate::ring::DemandOrigin::RemoteSubOp,
+                },
                 crate::contract::PutOrigin::UpdateAutoFetch,
             );
         }
@@ -663,6 +667,7 @@ impl OpManager {
             self,
             instance_id,
             /* return_contract_code */ true,
+            crate::ring::DemandOrigin::RepairSubOp,
         );
         true
     }

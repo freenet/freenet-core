@@ -429,7 +429,10 @@ also decline local storage under `AdmissionPolicy::Offer` when the hosting cache
 is full of subscribed incumbents (#4735, #6636); if such an unstored transit
 relay hits a transient downstream forward fault, it answers with the retryable
 `PUT_FORWARD_FAILED_NO_LOCAL_COPY_CAUSE` (also matched by
-`is_retryable_put_cause`) rather than fabricating local success.
+`is_retryable_put_cause`) rather than fabricating local success. The hop where
+the chain ends may evict unsubscribed contracts of any value to store the PUT
+(`AdmissionPolicy::RemoteDemand`) but no subscribed one; with no room it fails
+with `OpError::HostingFull`, answered as `PUT_RELAY_OVERLOADED_CAUSE`.
 The node's own PUT whose client-lane store is refused fails at once with
 `ContractQueueFull`. No path reports success without a stored copy.
 

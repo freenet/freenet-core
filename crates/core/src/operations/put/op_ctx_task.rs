@@ -3130,7 +3130,7 @@ async fn try_forward_put_code_hash(
 ///
 /// [`PUT_RELAY_OVERLOADED_CAUSE`]: crate::operations::relay_admission::PUT_RELAY_OVERLOADED_CAUSE
 fn relay_put_error_cause(err: &OpError) -> String {
-    if err.is_contract_queue_full() {
+    if err.is_contract_queue_full() || matches!(err, OpError::HostingFull { .. }) {
         crate::operations::relay_admission::PUT_RELAY_OVERLOADED_CAUSE.to_string()
     } else if err.is_missing_related() {
         // Only a hop that was not the node's own client reaches here (the
@@ -3661,7 +3661,7 @@ fn put_forward_failure_finalizes_locally(
 /// Unlogged pre-store terminus probe for `drive_relay_put` (#4735, #6636).
 ///
 /// Determines whether this hop is expected to finalize locally (so it must use
-/// `AdmissionPolicy::Unconditional`) or forward downstream (so a transit relay
+/// `AdmissionPolicy::RemoteDemand`) or forward downstream (so a transit relay
 /// may use `AdmissionPolicy::Offer`) without emitting a `DecisionLog::Joinable`
 /// dataset row before `relay_put_store_or_skip().await?` can fail.
 fn probe_put_will_finalize_locally(
@@ -3743,7 +3743,7 @@ where
     );
 
     // ── Step 0: Unlogged terminus probe so we know whether this hop will
-    // finalize locally (terminus -> `Unconditional`) or forward onward as a
+    // finalize locally (terminus -> `RemoteDemand`) or forward onward as a
     // transit relay (`Offer`, #4735, #6636). Uses `DecisionLog::Unlogged` so a
     // failed local store never emits an unjoined router decision; the joinable
     // pick runs in Step 2 after local storage succeeds.
@@ -3773,7 +3773,9 @@ where
     // unsaturated relays pass `Offer` without touching the router twice (avoiding
     // double-counting router selection stats or shifting RNG streams), and any
     // concurrent race where a terminus declines an offer is caught by the
-    // `if offer_declined` unconditional store fallback in Step 2.
+    // `if offer_declined` terminus store fallback in Step 2. A terminus may
+    // evict any unsubscribed contract, but never a subscribed one: with no room
+    // it answers the overload cause, not a success it did not earn.
     let admission_policy = if originator_loopback || op_manager.ring.contract_in_use(&key) {
         crate::ring::AdmissionPolicy::Unconditional
     } else if op_manager.ring.would_admit_offer(
@@ -3790,7 +3792,7 @@ where
         &first_hop_exclusions,
         &hop_ctx,
     ) {
-        crate::ring::AdmissionPolicy::Unconditional
+        crate::ring::AdmissionPolicy::RemoteDemand
     } else {
         crate::ring::AdmissionPolicy::Offer
     };
@@ -3827,7 +3829,7 @@ where
     drop(inflight_put_guard);
     let offer_declined = !stored_here
         && store_skipped.is_none()
-        && admission_policy == crate::ring::AdmissionPolicy::Offer;
+        && admission_policy != crate::ring::AdmissionPolicy::Unconditional;
     // `stored_here` is the store's own outcome: false when a non-terminus
     // transit offer was declined (#4735), when the experiment-only
     // scatter-disabled path returned Ok without storing a copy, or when the
@@ -3914,8 +3916,8 @@ where
             if hop.terminate {
                 // Ring drift or concurrent cache fill between Step 0/1 (offer
                 // declined) and Step 2 (became terminus): admit already-written
-                // state directly (disarming deferred reclamation) or store
-                // unconditionally BEFORE replication so we validate/merge first
+                // state directly (disarming deferred reclamation) or store as
+                // the terminus BEFORE replication so we validate/merge first
                 // and never race `EvictContract` against a second `PutQuery`.
                 let (merged_value, store_skipped, terminus) =
                     ensure_terminus_store_after_offer_decline(
@@ -5409,10 +5411,13 @@ impl RelayPutTerminusStore {
                 self.priority,
                 self.cause,
                 crate::contract::PutOrigin::RelayedPutStore,
-                crate::ring::AdmissionPolicy::Unconditional,
+                self.op_manager.ring.remote_demand_policy(&self.key),
             )
             .await
             {
+                Ok((_, false, _)) if !scatter_disabled() => {
+                    return Err(Some(OpError::HostingFull { key: self.key }));
+                }
                 Ok((stored, _, _)) => return Ok(stored),
                 Err(err) if err.is_missing_related() => match err.missing_related_id() {
                     Some(next) => id = next,
@@ -5448,9 +5453,9 @@ impl RelayPutTerminusStore {
 ///
 /// Deferring reclamation until Step 2 closes the `EvictContract` vs `PutQuery`
 /// ghost-hosting race: if Step 2 turns out to be a terminus, disarming this
-/// guard and calling `admit_hosted_contract(..., Unconditional)` directly
-/// keeps the already-persisted `merged_value` without a second `put_contract`
-/// or a racing `EvictContract`. On forwarding or any early exit, `Drop`
+/// guard once `admit_hosted_contract` has admitted it as the terminus keeps the
+/// already-persisted `merged_value` without a second `put_contract` or a racing
+/// `EvictContract`. On forwarding, a terminus with no room, or any early exit, `Drop`
 /// automatically dispatches `reclaim_evicted_contract`.
 struct DeferredOfferReclaim {
     op_manager: Arc<OpManager>,
@@ -5477,8 +5482,18 @@ impl Drop for DeferredOfferReclaim {
     }
 }
 
-/// Complete unconditional terminus admission when Step 1 declined an `Offer`
-/// (due to ring drift, concurrent cache saturation, or post-merge size growth).
+/// Whether the findability experiment suppresses every-hop stores, so that a
+/// store which reports `false` was not declined. Never in a release build.
+fn scatter_disabled() -> bool {
+    #[cfg(any(test, feature = "testing"))]
+    return crate::operations::findability_probe::scatter_disabled();
+    #[cfg(not(any(test, feature = "testing")))]
+    false
+}
+
+/// Complete terminus admission when Step 1 declined to store (due to ring
+/// drift, concurrent cache saturation, or post-merge size growth). A terminus
+/// for a remote peer that still has no room fails with [`OpError::HostingFull`].
 #[allow(clippy::too_many_arguments)]
 async fn ensure_terminus_store_after_offer_decline(
     op_manager: &Arc<OpManager>,
@@ -5496,33 +5511,41 @@ async fn ensure_terminus_store_after_offer_decline(
     store_skipped: Option<OpError>,
     terminus: RelayPutTerminusStore,
 ) -> Result<(WrappedState, Option<OpError>, RelayPutTerminusStore), OpError> {
+    let policy = if originator_loopback {
+        crate::ring::AdmissionPolicy::Unconditional
+    } else {
+        op_manager.ring.remote_demand_policy(&key)
+    };
     if let Some(reclaim) = deferred_reclaim {
         // Step 1 already validated, merged, and persisted `merged_value` on
-        // disk (`state_changed == true`). Disarm reclamation and admit
-        // unconditionally with the exact post-merge byte size.
-        reclaim.disarm();
+        // disk (`state_changed == true`). Admit it with the exact post-merge
+        // byte size, and disarm reclamation only if that succeeds.
         let cause = put_store_cause(originator_loopback);
         let demand_origin =
             crate::ring::DemandOrigin::from_cause_and_access(cause, crate::ring::AccessType::Put);
         let is_relay = matches!(cause, crate::ring::HostingCause::TransitPut);
-        let _admit = crate::operations::admit_hosted_contract(
+        let admit = crate::operations::admit_hosted_contract(
             op_manager,
             key,
             merged_value.size() as u64,
             crate::ring::AccessType::Put,
             cause,
             demand_origin,
-            crate::ring::AdmissionPolicy::Unconditional,
+            policy,
             false,
             true,
             false,
             is_relay,
         )
         .await;
+        if !admit.admitted {
+            return Err(OpError::HostingFull { key });
+        }
+        reclaim.disarm();
         return Ok((merged_value, store_skipped, terminus));
     }
     if offer_declined {
-        let (v, _, skipped, t, _) = relay_put_store_or_skip(
+        let (v, stored, skipped, t, _) = relay_put_store_or_skip(
             op_manager,
             incoming_tx,
             key,
@@ -5533,9 +5556,12 @@ async fn ensure_terminus_store_after_offer_decline(
             originator_loopback,
             upstream_addr,
             entered,
-            crate::ring::AdmissionPolicy::Unconditional,
+            policy,
         )
         .await?;
+        if !stored && skipped.is_none() && !scatter_disabled() {
+            return Err(OpError::HostingFull { key });
+        }
         return Ok((v, skipped, t));
     }
     Ok((merged_value, store_skipped, terminus))
@@ -5672,13 +5698,14 @@ async fn relay_put_store_or_skip(
 /// Store a relayed PUT's contract locally via `put_contract` and the shared
 /// `admit_hosted_contract` chokepoint (#4735, #4903, #5780, #6636).
 ///
-/// Originators, termini, and in-use contracts admit unconditionally;
-/// non-terminus transit relays evaluate `AdmissionPolicy::Offer` and decline
-/// rather than displacing subscribed incumbents. Shared between
+/// Originators and in-use contracts admit unconditionally; termini use
+/// `AdmissionPolicy::RemoteDemand` and non-terminus transit relays
+/// `AdmissionPolicy::Offer`, and both decline rather than displacing subscribed
+/// incumbents. Shared between
 /// `drive_relay_put` and `drive_relay_put_streaming`; returns the post-merge
 /// `WrappedState`, whether the contract was admitted, and an optional
-/// [`DeferredOfferReclaim`] if `put_contract` mutated disk state before an
-/// `Offer` declined.
+/// [`DeferredOfferReclaim`] if `put_contract` mutated disk state before the
+/// admission was declined.
 #[allow(clippy::too_many_arguments)]
 async fn relay_put_store_locally(
     op_manager: &Arc<OpManager>,
@@ -5710,17 +5737,17 @@ async fn relay_put_store_locally(
     if crate::operations::findability_probe::scatter_disabled() {
         return Ok((value, false, None));
     }
-    // Non-terminus transit PUT offers decline before running `put_contract`
+    // Every policy but `Unconditional` declines before running `put_contract`
     // when the hosting cache cannot admit without displacing subscribed
     // incumbents (#4735, #6636). Avoids wasted WASM validation and disk writes;
     // the caller still forwards the PUT downstream and does not finalize
     // locally without a stored copy.
-    if admission_policy == crate::ring::AdmissionPolicy::Offer
-        && !op_manager.ring.is_hosting_contract(&key)
-        && !op_manager.ring.would_admit_offer(
+    if !op_manager.ring.is_hosting_contract(&key)
+        && !op_manager.ring.would_admit(
             &key,
             (value.size() as u64)
                 .saturating_add(crate::operations::put::container_params_size(contract)),
+            admission_policy,
         )
     {
         op_manager.ring.record_offer_declined();
@@ -5728,7 +5755,8 @@ async fn relay_put_store_locally(
             tx = %incoming_tx,
             contract = %key,
             size_bytes = value.size(),
-            "PUT relay: declining transit-PUT hosting offer (insufficient unsubscribed headroom)"
+            policy = ?admission_policy,
+            "PUT relay: declining to host (insufficient unsubscribed headroom)"
         );
         return Ok((value, false, None));
     }
@@ -6574,7 +6602,9 @@ async fn run_relay_put_streaming<CB>(
         // A store refused for overload at a REMOTE hop gets the cause the
         // originator retries on, as in `run_relay_put` (ANT-2026-K0YQ8CG4).
         // The node's own streaming PUT keeps the terminal error.
-        let cause = if err.is_contract_queue_full() && !originator_loopback {
+        let cause = if !originator_loopback
+            && (err.is_contract_queue_full() || matches!(err, OpError::HostingFull { .. }))
+        {
             crate::operations::relay_admission::PUT_RELAY_OVERLOADED_CAUSE.to_string()
         } else if err.is_missing_related() && !originator_loopback {
             // The chain's end could not get the related state: the same
@@ -7204,15 +7234,16 @@ where
     let replicate_payload =
         terminus_replicate_to.map(|addr| (addr, contract.clone(), related_contracts.clone()));
     // Non-terminus streaming transit relays use `AdmissionPolicy::Offer` (#4735,
-    // #6636) so they never displace subscribed incumbents; originators, termini
-    // (no downstream waiter), and hops whose `pipe_stream` failed store
-    // unconditionally.
-    let admission_policy =
-        if originator_loopback || !downstream_piped || op_manager.ring.contract_in_use(&key) {
-            crate::ring::AdmissionPolicy::Unconditional
-        } else {
-            crate::ring::AdmissionPolicy::Offer
-        };
+    // #6636); termini (no downstream waiter) and hops whose `pipe_stream`
+    // failed use `RemoteDemand`. Neither displaces subscribed incumbents.
+    // Originators store unconditionally.
+    let admission_policy = if originator_loopback || op_manager.ring.contract_in_use(&key) {
+        crate::ring::AdmissionPolicy::Unconditional
+    } else if !downstream_piped {
+        crate::ring::AdmissionPolicy::RemoteDemand
+    } else {
+        crate::ring::AdmissionPolicy::Offer
+    };
     // Originator-loopback client PUT -> ClientLocal reserved lane (#4534), and
     // the same explicit provenance names the hosting cause.
     let (merged_value, stored_here, store_skipped, terminus, deferred_reclaim) =
@@ -7235,6 +7266,18 @@ where
     // immediately so any declined post-write offer reclaims without delay.
     drop(deferred_reclaim);
     let may_store_here = stored_here || store_skipped.is_some();
+    // The PUT ends here with no copy: say so, instead of finalizing or
+    // replicating onward as a storer. (A hop that still has a downstream
+    // waiter goes on to wait, and `!may_store_here` covers its failures.)
+    if !may_store_here
+        && downstream_reply_rx.is_none()
+        && admission_policy == crate::ring::AdmissionPolicy::RemoteDemand
+        && !scatter_disabled()
+    {
+        return Err(RelayStreamingFailure::BeforeReply(OpError::HostingFull {
+            key,
+        }));
+    }
     // Release the in-flight PUT guard once local storage completes or skips
     // (#6513); `RelayPutTerminusStore::fetch_and_store` re-acquires if needed.
     drop(inflight_put_guard);
@@ -14765,6 +14808,73 @@ mod streaming_relay_failure_tests {
         );
     }
 
+    /// A streaming PUT whose chain ends at a node full of subscribed contracts
+    /// is refused with the overload cause and evicts nothing. Once the incumbent
+    /// has no subscriber, the same PUT is stored and answered.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn streaming_terminus_with_no_room_answers_overloaded() {
+        let label = "put-stream-terminus-no-room";
+        // The only peer is the upstream, so the chain ends here.
+        let (op_manager, rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store(label, 1).await;
+        let upstream = peers[0].socket_addr().expect("peer address");
+        let sent = record_sends(rx, None);
+        op_manager.ring.set_hosting_budget_for_test(64);
+        let sub_key = contract(b"put-stream-terminus-incumbent").key();
+        let client_id = crate::client_events::ClientId::next();
+        op_manager
+            .ring
+            .add_client_subscription(sub_key.id(), client_id);
+        let _ = op_manager.ring.host_contract(
+            sub_key,
+            64,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+        );
+        let announced = contract(label.as_bytes());
+        let bytes = payload(&announced, 64);
+        for has_room in [false, true] {
+            if has_room {
+                op_manager
+                    .ring
+                    .remove_client_from_all_subscriptions(client_id);
+            }
+            let stream_id = StreamId::next();
+            op_manager.orphan_stream_registry().register_test_orphan(
+                upstream,
+                stream_id,
+                complete_stream(stream_id, &bytes),
+            );
+            let (replies, _) = run_relay(
+                &op_manager,
+                &sent,
+                stream_id,
+                announced.key(),
+                bytes.len() as u64,
+                upstream,
+            )
+            .await;
+            assert_eq!(replies.len(), 1, "has_room={has_room}: {replies:?}");
+            if has_room {
+                assert!(
+                    matches!(&replies[0], PutMsg::Response { .. }),
+                    "{replies:?}"
+                );
+            } else {
+                assert!(
+                    matches!(&replies[0], PutMsg::Error { cause, .. }
+                        if cause == crate::operations::relay_admission::PUT_RELAY_OVERLOADED_CAUSE),
+                    "{replies:?}"
+                );
+            }
+            assert_eq!(op_manager.ring.is_hosting_contract(&sub_key), !has_room);
+            assert_eq!(
+                op_manager.ring.is_hosting_contract(&announced.key()),
+                has_room
+            );
+        }
+    }
+
     /// A failure to dispatch the upstream reply itself is `ReplyDispatch`,
     /// which `run_relay_put_streaming` never follows with an error: the reply
     /// was the one message owed upstream, and the channel it needed is gone.
@@ -20219,8 +20329,9 @@ mod relay_probe_admission_tests {
     /// `htl > 0`) declines when the cache is filled by subscribed incumbents,
     /// preserves the incumbent, forwards the PUT downstream, and on downstream
     /// failure replies upstream with retryable `PUT_FORWARD_FAILED_NO_LOCAL_COPY_CAUSE`
-    /// instead of fabricating `PutMsg::Response`. At a terminus (`htl == 0`),
-    /// the PUT stores unconditionally.
+    /// instead of fabricating `PutMsg::Response`. At a terminus (`htl == 0`) a
+    /// node full of subscribed contracts keeps them and answers the overload
+    /// cause; it stores once an unsubscribed one can make room.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn non_streaming_transit_put_offer_declines_forwards_and_reports_retryable_on_fault() {
         use crate::operations::route_attempt::driver_test_support::op_manager_with_peers_and_store;
@@ -20330,8 +20441,45 @@ mod relay_probe_admission_tests {
             1
         );
 
-        // 2. Terminus PUT (htl=0): must store unconditionally even when cache
-        //    is full of subscribed incumbents, and reply `PutMsg::Response`.
+        // 2. Terminus PUT (htl=0) with only subscribed incumbents: nothing is
+        //    evicted or written, and the originator is told to try another peer.
+        let tx_full = Transaction::new::<PutMsg>();
+        start_relay_put(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx_full,
+            term_c.clone(),
+            RelatedContracts::new(),
+            WrappedState::new(vec![4u8; 32]),
+            0,
+            HashSet::new(),
+            upstream,
+            false,
+        )
+        .await
+        .expect("full terminus start_relay_put spawned");
+        let (_cb, full_reply, full_target) =
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("full terminus reply")
+                .expect("channel open");
+        assert_eq!(full_target, Some(upstream));
+        assert!(
+            matches!(
+                &full_reply,
+                NetMessage::V1(NetMessageV1::Put(PutMsg::Error { cause, .. }))
+                    if cause == crate::operations::relay_admission::PUT_RELAY_OVERLOADED_CAUSE
+            ),
+            "a terminus with no room must answer the overload cause, got {full_reply:?}"
+        );
+        assert!(op_manager.ring.is_hosting_contract(&sub_key));
+        assert!(!op_manager.ring.is_hosting_contract(&term_key));
+        assert!(store.lock().is_none(), "nothing may be written");
+
+        // 3. The same PUT once the incumbent has no subscriber: stored.
+        op_manager
+            .ring
+            .remove_client_from_all_subscriptions(client_id);
         let tx_term = Transaction::new::<PutMsg>();
         start_relay_put(
             op_manager.clone(),
@@ -20359,7 +20507,7 @@ mod relay_probe_admission_tests {
                 term_reply,
                 NetMessage::V1(NetMessageV1::Put(PutMsg::Response { key, .. })) if key == term_key
             ),
-            "terminus PUT must store unconditionally and reply PutMsg::Response, got {term_reply:?}"
+            "terminus PUT with room must store and reply PutMsg::Response, got {term_reply:?}"
         );
         assert!(op_manager.ring.is_hosting_contract(&term_key));
     }
@@ -20371,9 +20519,11 @@ mod relay_probe_admission_tests {
     ///    `EvictContract(key, pre_write_gen + 1)`.
     /// 2. Passing an armed `DeferredOfferReclaim` to
     ///    `ensure_terminus_store_after_offer_decline` disarms reclamation (no
-    ///    `EvictContract`) and admits unconditionally with `merged_value.size()`.
-    /// 3. `offer_declined=true` with `deferred_reclaim=None` re-stores
-    ///    unconditionally on the terminus fallback.
+    ///    `EvictContract`) and admits with `merged_value.size()` if an
+    ///    unsubscribed contract can make room; if not, it fails with
+    ///    `HostingFull` and reclaims.
+    /// 3. `offer_declined=true` with `deferred_reclaim=None` re-stores on the
+    ///    terminus fallback under the same rule.
     /// 4. When `state_changed=false`, no `DeferredOfferReclaim` is armed and no
     ///    `EvictContract` is queued.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -20453,7 +20603,7 @@ mod relay_probe_admission_tests {
         );
 
         // 2. Disarm via `ensure_terminus_store_after_offer_decline`: no EvictContract,
-        //    and admits unconditionally with exact `merged_value.size()`.
+        //    and admits with exact `merged_value.size()` once there is room.
         let node_disarm = "put-deferred-reclaim-disarm";
         let (op_disarm, _rx2, _peers2, _guards2, _store2) =
             op_manager_with_peers_and_store(node_disarm, 1).await;
@@ -20503,6 +20653,45 @@ mod relay_probe_admission_tests {
             store_task2.await.unwrap().unwrap();
         assert!(!stored2 && deferred2.is_some());
 
+        // Only the subscribed incumbent could make room: fails and reclaims.
+        let declined = ensure_terminus_store_after_offer_decline(
+            &op_disarm,
+            Transaction::new::<PutMsg>(),
+            offer_key2,
+            merged2.clone(),
+            &offer_c2,
+            RelatedContracts::new(),
+            3,
+            false,
+            upstream,
+            tokio::time::Instant::now(),
+            true,
+            Some(DeferredOfferReclaim {
+                op_manager: op_disarm.clone(),
+                key: offer_key2,
+                expected_gen: 7,
+                armed: true,
+            }),
+            None,
+            terminus2.clone(),
+        )
+        .await
+        .map(|_| ());
+        assert!(
+            matches!(&declined, Err(OpError::HostingFull { key }) if *key == offer_key2),
+            "{declined:?}"
+        );
+        assert!(op_disarm.ring.is_hosting_contract(&sub_key2));
+        tokio::task::yield_now().await;
+        assert_eq!(
+            recorded_evict_contracts(node_disarm),
+            vec![(offer_key2, 7)],
+            "a declined terminus must reclaim what it wrote"
+        );
+
+        op_disarm
+            .ring
+            .remove_client_from_all_subscriptions(client_id2);
         let (final_val, _, _) = ensure_terminus_store_after_offer_decline(
             &op_disarm,
             Transaction::new::<PutMsg>(),
@@ -20532,16 +20721,17 @@ mod relay_probe_admission_tests {
             40
         );
         tokio::task::yield_now().await;
-        // Only the evicted incumbent `sub_key2` (NOT `offer_key2`) may be reclaimed.
+        // Only the evicted incumbent `sub_key2` (NOT `offer_key2` again) may be reclaimed.
         assert!(
             recorded_evict_contracts(node_disarm)
                 .iter()
+                .skip(1)
                 .all(|(k, _)| *k != offer_key2),
             "disarmed DeferredOfferReclaim must never queue EvictContract for offer_key2"
         );
 
         // 3. `offer_declined=true` with `deferred_reclaim=None` (pre-check decline)
-        //    re-stores unconditionally on the terminus fallback.
+        //    re-stores on the terminus fallback, if there is room.
         let node_fallback = "put-precheck-decline-fallback";
         let (op_fb, _rx3, _peers3, _guards3, _store3) =
             op_manager_with_peers_and_store(node_fallback, 1).await;
@@ -20577,6 +20767,31 @@ mod relay_probe_admission_tests {
         .unwrap();
         assert!(!stored3 && deferred3.is_none());
         assert!(!op_fb.ring.is_hosting_contract(&offer_key3));
+
+        let declined = ensure_terminus_store_after_offer_decline(
+            &op_fb,
+            Transaction::new::<PutMsg>(),
+            offer_key3,
+            merged3.clone(),
+            &offer_c3,
+            RelatedContracts::new(),
+            3,
+            false,
+            upstream,
+            tokio::time::Instant::now(),
+            true,
+            None,
+            None,
+            terminus3.clone(),
+        )
+        .await
+        .map(|_| ());
+        assert!(
+            matches!(&declined, Err(OpError::HostingFull { .. })),
+            "{declined:?}"
+        );
+        assert!(op_fb.ring.is_hosting_contract(&sub_key3));
+        op_fb.ring.remove_client_from_all_subscriptions(client_id3);
 
         let _fb_res = ensure_terminus_store_after_offer_decline(
             &op_fb,

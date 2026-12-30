@@ -2153,6 +2153,31 @@ async fn drive_relay_subscribe(
         .await;
     }
 
+    // A relay that passes `Subscribed` back must become a host, or the requester
+    // gets no updates through it. One that would have to evict a subscribed
+    // contract for that says so now, while the requester can still try another
+    // peer: its renewals would otherwise keep coming back here for nothing.
+    if !originator_loopback && !op_manager.ring.has_room_for_remote_host(&instance_id) {
+        unadmitted.note(super::UnadmittedCause::NoRoom);
+        tracing::debug!(
+            tx = %incoming_tx,
+            %instance_id,
+            %upstream_addr,
+            phase = "relay_subscribe_no_room",
+            "SUBSCRIBE relay: no room beside subscribed contracts, replying NotFound"
+        );
+        let hop_count = op_manager.ring.max_hops_to_live.saturating_sub(htl);
+        return relay_subscribe_send_response(
+            op_manager,
+            incoming_tx,
+            instance_id,
+            SubscribeMsgResult::NotFound,
+            upstream_addr,
+            hop_count,
+        )
+        .await;
+    }
+
     // Restore hash keys after deserialization + mark ourselves + upstream
     // as visited so we never loop back.
     let own_addr = op_manager.ring.connection_manager.peer_addr()?;
@@ -7251,7 +7276,7 @@ mod relay_subscribe_admission_tests {
         assert_eq!(forwarded_request_count(&msgs), 0);
         assert!(op_manager.ring.is_hosting_contract(&key));
         assert!(op_manager.ring.has_downstream_subscribers(&key));
-        assert_eq!(op_manager.ring.subscribe_unadmitted_totals(), [0, 0, 0]);
+        assert_eq!(op_manager.ring.subscribe_unadmitted_totals(), [0, 0, 0, 0]);
     }
 
     /// A local copy without code is not a local hit: it is a miss and the
@@ -7296,7 +7321,7 @@ mod relay_subscribe_admission_tests {
         );
         assert!(!op_manager.ring.has_downstream_subscribers(&key));
         // The lookup itself was refused, so no held contract is known: not counted.
-        assert_eq!(op_manager.ring.subscribe_unadmitted_totals(), [0, 0, 0]);
+        assert_eq!(op_manager.ring.subscribe_unadmitted_totals(), [0, 0, 0, 0]);
     }
 
     /// A first admission on a local hit must not hold the reply behind the
@@ -7313,6 +7338,79 @@ mod relay_subscribe_admission_tests {
         );
         assert!(op_manager.ring.has_downstream_subscribers(&key));
         assert!(op_manager.ring.is_hosting_contract(&key));
+    }
+
+    /// A relay with no room beside its subscribed contracts answers `NotFound`
+    /// without forwarding, whether it holds the contract's state or not, and
+    /// keeps every contract it hosts.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_with_no_room_answers_not_found_and_evicts_nothing() {
+        for on_disk in [true, false] {
+            let label = format!("relay-subscribe-no-room-{on_disk}");
+            let (op_manager, mut rx, peers, _guards, store) =
+                op_manager_with_peers_and_store(&label, 3).await;
+            op_manager.ring.set_hosting_budget_for_test(32);
+            let incumbent =
+                crate::operations::test_utils::make_test_contract(b"no-room-incumbent").key();
+            op_manager
+                .ring
+                .add_client_subscription(incumbent.id(), crate::client_events::ClientId::next());
+            let _ = op_manager.ring.host_contract(
+                incumbent,
+                if on_disk { 16 } else { 33 },
+                crate::ring::AccessType::Get,
+                crate::ring::HostingCause::ClientGet,
+            );
+            let container = crate::operations::test_utils::make_test_contract(label.as_bytes());
+            let key = container.key();
+            if on_disk {
+                *store.lock() = Some((key, WrappedState::new(vec![5u8; 32])));
+                crate::operations::route_attempt::driver_test_support::set_stored_contract(
+                    &label,
+                    Some(container),
+                );
+            }
+            let requester = peers[0].socket_addr().expect("peer addr");
+            let tx = Transaction::new::<SubscribeMsg>();
+            start_relay_subscribe(
+                op_manager.clone(),
+                tx,
+                *key.id(),
+                5,
+                VisitedPeers::new(&tx),
+                false,
+                requester,
+                false,
+            )
+            .await
+            .expect("relay subscribe spawned");
+            let mut msgs = Vec::new();
+            while let Ok(Some((_cb, msg, target))) =
+                tokio::time::timeout(Duration::from_secs(5), rx.recv()).await
+            {
+                if *crate::message::MessageStats::id(&msg) == tx {
+                    msgs.push((msg, target));
+                }
+            }
+            assert_eq!(msgs.len(), 1, "on_disk={on_disk}: {msgs:?}");
+            assert!(
+                matches!(
+                    &msgs[0],
+                    (
+                        NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Response {
+                            result: SubscribeMsgResult::NotFound,
+                            ..
+                        })),
+                        Some(to)
+                    ) if *to == requester
+                ),
+                "on_disk={on_disk}: {msgs:?}"
+            );
+            assert!(op_manager.ring.is_hosting_contract(&incumbent));
+            assert!(!op_manager.ring.is_hosting_contract(&key));
+            assert!(!op_manager.ring.has_downstream_subscribers(&key));
+            assert_eq!(op_manager.ring.subscribe_unadmitted_totals(), [0, 0, 0, 1]);
+        }
     }
 
     /// The same when the lane refuses the admission query that follows a
@@ -7335,7 +7433,7 @@ mod relay_subscribe_admission_tests {
             "{msgs:?}"
         );
         assert!(!op_manager.ring.has_downstream_subscribers(&key));
-        assert_eq!(op_manager.ring.subscribe_unadmitted_totals(), [1, 0, 0]);
+        assert_eq!(op_manager.ring.subscribe_unadmitted_totals(), [1, 0, 0, 0]);
     }
 
     /// The forwarded path fetches the code when only the state is on disk,

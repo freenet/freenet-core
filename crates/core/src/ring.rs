@@ -2432,10 +2432,11 @@ impl Ring {
             snapshot.live_tx_tracked_transactions =
                 Some(ring.live_tx_tracker.tracked_transaction_count() as u64);
             snapshot.live_tx_swept_total = Some(ring.live_tx_tracker.swept_transactions_total());
-            let [overload, cannot_host, evicted] = ring.subscribe_unadmitted_totals();
+            let [overload, cannot_host, evicted, no_room] = ring.subscribe_unadmitted_totals();
             snapshot.subscribe_unadmitted_overload_total = Some(overload);
             snapshot.subscribe_unadmitted_cannot_host_total = Some(cannot_host);
             snapshot.subscribe_unadmitted_evicted_total = Some(evicted);
+            snapshot.subscribe_unadmitted_no_room_total = Some(no_room);
             snapshot.subscription_leases_lapsed_total =
                 Some(ring.subscription_leases_lapsed_total());
             snapshot.subscription_renewals_deferred_total =
@@ -3478,6 +3479,7 @@ impl Ring {
                                 &op_manager,
                                 *key.id(),
                                 true,
+                                DemandOrigin::RepairSubOp,
                             );
                         }
                         crate::ring::hosting::PhantomRepair::Drop(key) => {
@@ -4327,6 +4329,34 @@ impl Ring {
             .would_admit_offer(key, size_bytes, own_loc)
     }
 
+    /// Pre-check whether `(key, size_bytes)` would be admitted under `policy`.
+    /// `size_bytes` as in [`Self::would_admit_offer`].
+    pub fn would_admit(&self, key: &ContractKey, size_bytes: u64, policy: AdmissionPolicy) -> bool {
+        match policy {
+            AdmissionPolicy::Unconditional => true,
+            AdmissionPolicy::RemoteDemand => self
+                .hosting_manager
+                .would_admit_remote_demand(key, size_bytes),
+            AdmissionPolicy::Offer => self.would_admit_offer(key, size_bytes),
+        }
+    }
+
+    /// The policy for a contract a remote peer's request asks this node to
+    /// host: [`AdmissionPolicy::RemoteDemand`], unless it is in use here
+    /// already.
+    pub fn remote_demand_policy(&self, key: &ContractKey) -> AdmissionPolicy {
+        if self.contract_in_use(key) {
+            AdmissionPolicy::Unconditional
+        } else {
+            AdmissionPolicy::RemoteDemand
+        }
+    }
+
+    /// See [`HostingManager::has_room_for_remote_host`].
+    pub fn has_room_for_remote_host(&self, id: &ContractInstanceId) -> bool {
+        self.hosting_manager.has_room_for_remote_host(id)
+    }
+
     /// Unified hosting admission chokepoint (#4735, #6636): admits or declines
     /// a contract according to `policy` and records separate local/transit
     /// demand origin plus bounded per-contract eviction observations.
@@ -4487,7 +4517,9 @@ impl Ring {
     }
 
     /// Monotonic counts of such SUBSCRIBEs by cause.
-    pub(crate) fn subscribe_unadmitted_totals(&self) -> [u64; 3] {
+    pub(crate) fn subscribe_unadmitted_totals(
+        &self,
+    ) -> [u64; crate::operations::subscribe::UnadmittedCause::COUNT] {
         self.hosting_manager.subscribe_unadmitted_totals()
     }
 

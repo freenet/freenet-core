@@ -635,8 +635,9 @@ shared handle_peer_interests_hashes helper):
     GETs no longer set the flag on the wire).
   → in_use_unhosted_contracts (router snapshot and OTLP) gauges contracts with a
     downstream subscriber that are not in the hosting cache, and
-    subscribe_unadmitted_{lane_overload,cannot_host,evicted}_total count
-    requests that ended unregistered. The gauge should read 0; a persistent
+    subscribe_unadmitted_{overload,cannot_host,evicted,no_room}_total count
+    requests that ended unregistered (no_room: only a contract with subscribers
+    could have made room, see AdmissionPolicy::RemoteDemand). The gauge should read 0; a persistent
     non-zero value means a registration path bypassed admission.
   → a local-hit SUBSCRIBE reaches no upstream, so it must not extend a live
     lease that the renewal gate (reconcile_wants_renewal) wants renewed toward
@@ -648,6 +649,12 @@ shared handle_peer_interests_hashes helper):
     a host with no lease installs a full one, so if the re-root is skipped too
     the upstream link can stay missing until that lease nears expiry (~6 min).
     That lease is ordinary even if the one that expired was provisional (#2524).
+  → AdmissionPolicy::Unconditional may evict a subscribed contract, so use it
+    only for this node's own demand (its clients, delegates and repairs) or a
+    contract already in use here. Work done for a peer uses
+    Ring::remote_demand_policy, or Offer when it merely passes through; a sub-op
+    GET made for a peer passes DemandOrigin::RemoteSubOp. A declined relay must
+    say so (NotFound, or the PUT overload cause), never report success.
   → subscription_leases_lapsed_total and subscription_renewals_deferred_total
     (router snapshot and OTLP, #5564) count leases that expired while a client
     or a strictly farther downstream still needed them, and eligible renewals a

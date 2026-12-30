@@ -74,6 +74,18 @@ pub(crate) enum FetchClass {
     Unattributed,
 }
 
+impl FetchClass {
+    /// Whose demand the fetched contract is hosted for. A fetch started for a
+    /// peer may not evict a subscribed contract; a local caller that joins such
+    /// a flight shares its outcome.
+    fn demand_origin(self) -> crate::ring::DemandOrigin {
+        match self {
+            Self::Local => crate::ring::DemandOrigin::RepairSubOp,
+            Self::Remote(_) | Self::Unattributed => crate::ring::DemandOrigin::RemoteSubOp,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Counts {
     total: usize,
@@ -308,7 +320,7 @@ fn join_or_start(
                 // The slot and the entry live as long as the GET does.
                 let _slot = slot;
                 let _guard = guard;
-                let fetched = run_get(&op_manager, id).await;
+                let fetched = run_get(&op_manager, id, class).await;
                 if let Some(key) = hosted_key {
                     let hosting = op_manager.ring.is_hosting_contract(&key);
                     let (counter, what) = if hosting {
@@ -381,6 +393,7 @@ pub(crate) async fn fetch_shared(
 async fn run_get(
     op_manager: &Arc<crate::node::OpManager>,
     id: ContractInstanceId,
+    class: FetchClass,
 ) -> Option<WrappedState> {
     #[cfg(test)]
     if let Some(hook) = GET_HOOKS.get(&id).map(|h| h.clone()) {
@@ -391,7 +404,7 @@ async fn run_get(
         return None;
     }
     use crate::operations::get::op_ctx_task::start_sub_op_get;
-    let (_tx, rx) = start_sub_op_get(op_manager, id, false);
+    let (_tx, rx) = start_sub_op_get(op_manager, id, false, class.demand_origin());
     // No deadline here: the fetch slot and the flight entry are held by the task
     // that runs this, and must last as long as the sub-op GET does. The GET
     // ends in bounded time (per-attempt `OPERATION_TTL`, `MAX_RETRIES`
@@ -442,6 +455,18 @@ pub(crate) static GET_HOOKS: std::sync::LazyLock<DashMap<ContractInstanceId, Get
 mod tests {
     use super::*;
     use std::net::SocketAddr;
+
+    #[test]
+    fn only_a_local_fetch_is_this_nodes_own_demand() {
+        use crate::ring::DemandOrigin;
+        assert_eq!(FetchClass::Local.demand_origin(), DemandOrigin::RepairSubOp);
+        for class in [
+            FetchClass::Unattributed,
+            FetchClass::Remote(src("192.0.2.1:1")),
+        ] {
+            assert_eq!(class.demand_origin(), DemandOrigin::RemoteSubOp);
+        }
+    }
 
     fn src(s: &str) -> Source {
         Source::of(s.parse::<SocketAddr>().unwrap())

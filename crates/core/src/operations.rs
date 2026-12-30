@@ -159,6 +159,12 @@ pub(crate) enum OpError {
     /// reported as the original error (the pre-#5809 behaviour).
     #[error("contract {key} was evicted before the relayed update could be merged")]
     RelayedApplyLostContract { key: ContractKey },
+
+    /// The last hop of a relayed PUT cannot store the contract without evicting
+    /// one that has subscribers. Answered upstream as an overload, so the
+    /// originator tries another peer.
+    #[error("no room to host contract {key} beside the contracts with subscribers")]
+    HostingFull { key: ContractKey },
 }
 
 impl OpError {
@@ -334,7 +340,8 @@ pub(crate) fn stored_state_and_code_match(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AdmitHostedOutcome {
     /// True if the contract is hosted after this call (inserted or refreshed);
-    /// false when an [`crate::ring::AdmissionPolicy::Offer`] was declined.
+    /// false when an [`crate::ring::AdmissionPolicy::Offer`] or
+    /// [`crate::ring::AdmissionPolicy::RemoteDemand`] was declined.
     pub admitted: bool,
     /// True if this call newly inserted the contract into `HostingCache`.
     pub is_new: bool,
