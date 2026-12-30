@@ -2498,6 +2498,13 @@ async fn drive_relay_broadcast_to(
     // amplification or clear the sender's cached summary. Complete exactly like
     // the dedup-skip path above. Cleared the instant a merge succeeds (below).
     //
+    // A cooldown says nothing about THIS payload, which was not merged, so its
+    // dedup entry from step 2 is forgotten: a copy from a host that is not in
+    // cooldown, or one arriving after a contract-wide cooldown ends, must be
+    // merged, not dropped as a duplicate. This gate still skips the repeats
+    // that arrive during the cooldown. A known-failed payload fails for every
+    // host, so its entry stays.
+    //
     // The payload hash is computed EAGERLY even on the common Allow path (#4864
     // review declined lazy-hash suggestion): a single ahash of the payload bytes
     // is negligible next to the WASM merge it gates, and the hash is reused
@@ -2513,6 +2520,11 @@ async fn drive_relay_broadcast_to(
         decision @ (crate::ring::merge_backoff::MergeDecision::InBackoff
         | crate::ring::merge_backoff::MergeDecision::KnownFailedPayload) => {
             receiver_terminal.mark_backoff();
+            if decision == crate::ring::merge_backoff::MergeDecision::InBackoff {
+                op_manager
+                    .broadcast_dedup_cache
+                    .forget(&key, &payload_bytes, is_delta);
+            }
             count_receiver_skip(
                 op_manager,
                 &key,
@@ -3861,9 +3873,11 @@ async fn apply_streaming_broadcast(
         op_manager.ring.time_source.now(),
     );
 
-    // Step 5b: merge-failure backoff gate (#4861). Streaming broadcasts are
-    // always full state (`is_delta = false`) and never emit a ResyncRequest, so
-    // only the merge-skip applies. Cleared the instant a merge succeeds (below).
+    // Step 5b: merge-failure backoff gate (#4861). Same rule as the
+    // non-streaming driver's step 3b, including when the dedup entry is
+    // forgotten; streaming is always full state (`is_delta = false`). A skip
+    // here sends no ResyncRequest. The only one this driver sends is for a
+    // merge that never ran (queue full or scheduler timeout, below).
     let stream_payload_hash = crate::ring::merge_backoff::merge_payload_hash(false, &state_bytes);
     match op_manager
         .ring
@@ -3874,6 +3888,11 @@ async fn apply_streaming_broadcast(
         decision @ (crate::ring::merge_backoff::MergeDecision::InBackoff
         | crate::ring::merge_backoff::MergeDecision::KnownFailedPayload) => {
             receiver_terminal.mark_backoff();
+            if decision == crate::ring::merge_backoff::MergeDecision::InBackoff {
+                op_manager
+                    .broadcast_dedup_cache
+                    .forget(&key, &state_bytes, false);
+            }
             count_receiver_skip(
                 op_manager,
                 &key,
@@ -5821,6 +5840,169 @@ mod tests {
                     "{case}: the second copy must be a dedup hit"
                 );
             }
+        }
+    }
+
+    /// A hosted contract on a node whose merges all succeed without changing
+    /// state, for the tests of deliveries the merge backoff skips.
+    struct BackoffSkipNode {
+        op_manager: Arc<OpManager>,
+        key: ContractKey,
+        merges: Arc<std::sync::atomic::AtomicUsize>,
+        _notification_rx: crate::node::EventLoopNotificationsReceiver,
+        _guard: Box<dyn std::any::Any>,
+    }
+
+    impl BackoffSkipNode {
+        const PAYLOAD: [u8; 3] = [7, 8, 9];
+
+        async fn new(id: &str) -> Self {
+            let merges = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counter = merges.clone();
+            let (op_manager, notification_rx, guard) = build_test_node_with_update_response(
+                id,
+                None,
+                Box::new(move |_, _| {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    ContractHandlerEvent::UpdateResponse {
+                        new_value: Ok(WrappedState::from(vec![1u8, 2, 3])),
+                        state_changed: false,
+                    }
+                }),
+                None,
+            )
+            .await;
+            let key = ContractKey::from_id_and_code(
+                ContractInstanceId::new([67u8; 32]),
+                CodeHash::new([68u8; 32]),
+            );
+            host_for_test(&op_manager, key);
+            Self {
+                op_manager,
+                key,
+                merges,
+                _notification_rx: notification_rx,
+                _guard: guard,
+            }
+        }
+
+        fn host(n: u16) -> SocketAddr {
+            SocketAddr::from(([127, 0, 0, 1], 12740 + n))
+        }
+
+        /// Host `n` delivers [`Self::PAYLOAD`]; returns the totals so far of
+        /// `(merges run, backoff skips, dedup hits)`.
+        async fn deliver(&self, route: BroadcastRoute, n: u16) -> (usize, u64, u64) {
+            use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+            let result = route
+                .deliver(&self.op_manager, self.key, &Self::PAYLOAD, Self::host(n))
+                .await;
+            assert!(result.is_ok(), "{route:?}, host {n}: {result:?}");
+            let mix = &self.op_manager.payload_mix;
+            (
+                self.merges.load(std::sync::atomic::Ordering::Relaxed),
+                mix.propagation_event_for_test(Ev::RxBackoff),
+                mix.propagation_event_for_test(Ev::RxDedup),
+            )
+        }
+
+        fn fail_merges(
+            &self,
+            n: u16,
+            class: crate::ring::merge_backoff::MergeFailureClass,
+            payload_hashes: [u64; 3],
+        ) {
+            for hash in payload_hashes {
+                self.op_manager.ring.merge_backoff.record_failure(
+                    self.key.id(),
+                    Self::host(n),
+                    class,
+                    hash,
+                );
+            }
+        }
+    }
+
+    /// A sender in its own merge cooldown has its copy skipped, not merged, so
+    /// a healthy host's copy of the same payload must be merged, not dropped as
+    /// a duplicate. The skip, not the dedup cache, keeps the first sender's
+    /// repeats away from the contract.
+    #[tokio::test]
+    async fn payload_skipped_by_sender_backoff_is_merged_from_another_host() {
+        use crate::ring::merge_backoff::MergeFailureClass;
+
+        for route in BroadcastRoute::ALL {
+            let node = BackoffSkipNode::new(&format!("backoff-skip-sender-{route:?}")).await;
+            node.fail_merges(0, MergeFailureClass::Invalid, [0x31, 0x32, 0x33]);
+
+            assert_eq!(node.deliver(route, 0).await, (0, 1, 0), "{route:?}");
+            assert_eq!(
+                node.deliver(route, 0).await,
+                (0, 2, 0),
+                "{route:?}: a repeat from the sender in cooldown must not be merged"
+            );
+            assert_eq!(
+                node.deliver(route, 1).await,
+                (1, 2, 0),
+                "{route:?}: the healthy host's copy must be merged"
+            );
+            assert_eq!(
+                node.deliver(route, 2).await,
+                (1, 2, 1),
+                "{route:?}: after a copy merged, the next one is a duplicate"
+            );
+        }
+    }
+
+    /// The contract-wide timeout cooldown skips every host. Those copies were
+    /// not merged either, so they are no duplicates of each other, and the
+    /// first copy to arrive after the cooldown ends must be merged.
+    #[tokio::test]
+    async fn payload_skipped_by_contract_backoff_is_merged_once_it_ends() {
+        use crate::ring::merge_backoff::MergeFailureClass;
+
+        for route in BroadcastRoute::ALL {
+            let node = BackoffSkipNode::new(&format!("backoff-skip-contract-{route:?}")).await;
+            node.fail_merges(0, MergeFailureClass::Timeout, [0x31, 0x32, 0x33]);
+
+            assert_eq!(node.deliver(route, 1).await, (0, 1, 0), "{route:?}");
+            assert_eq!(
+                node.deliver(route, 2).await,
+                (0, 2, 0),
+                "{route:?}: every host is skipped, and none counts as a duplicate"
+            );
+            // A local client's update that changes the state ends the cooldown.
+            node.op_manager
+                .ring
+                .merge_backoff
+                .record_success_local(node.key.id(), true);
+            assert_eq!(
+                node.deliver(route, 1).await,
+                (1, 2, 0),
+                "{route:?}: the cooldown is over, so the payload must be merged"
+            );
+        }
+    }
+
+    /// Control for the two tests above: a payload that already failed fails for
+    /// every host, so its copies stay duplicates, also when the host that
+    /// delivers it is in cooldown itself.
+    #[tokio::test]
+    async fn known_failed_payload_skipped_by_backoff_stays_deduped() {
+        use crate::ring::merge_backoff::{MergeFailureClass, merge_payload_hash};
+
+        for route in BroadcastRoute::ALL {
+            let node = BackoffSkipNode::new(&format!("backoff-skip-known-{route:?}")).await;
+            let is_delta = matches!(route, BroadcastRoute::InlineDelta);
+            let hash = merge_payload_hash(is_delta, &BackoffSkipNode::PAYLOAD);
+            node.fail_merges(0, MergeFailureClass::Invalid, [hash; 3]);
+
+            assert_eq!(node.deliver(route, 0).await, (0, 1, 0), "{route:?}");
+            assert_eq!(
+                node.deliver(route, 1).await,
+                (0, 1, 1),
+                "{route:?}: the known-failed payload must stay suppressed"
+            );
         }
     }
 
