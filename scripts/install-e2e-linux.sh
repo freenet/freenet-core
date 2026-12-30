@@ -48,6 +48,14 @@
 # Known gaps are reported as `::warning::` lines and do not fail the run:
 #   - `freenet update` does not restart a runit or OpenRC node (it only knows systemd
 #     and launchd), so the old version keeps running until a restart.
+#
+# `freenet update` makes one GitHub API request without a token. GitHub allows
+# 60 an hour per address, and hosted runners share addresses. An update that
+# GitHub refused for that reason is reported as a `NOT VERIFIED` warning, not as
+# a broken updater, and the run goes on with the latest release put in by
+# install.sh. It does not wait: GitHub's window can outlast the job.
+#
+# install-e2e-linux_test.sh sources this file to test how that is judged.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -61,6 +69,12 @@ fail() {
     FAILED=1
 }
 warn_gap() { printf '::warning::%s\n' "$*"; }
+
+UNVERIFIED=()
+unverified() {
+    printf '::warning::NOT VERIFIED: GitHub rate-limits this runner, so %s was not tested.\n' "$*"
+    UNVERIFIED+=("$*")
+}
 
 # ---------------------------------------------------------------- host side
 
@@ -290,6 +304,94 @@ diag() {
     echo "---"
 }
 
+# What `freenet update` logs, also with --quiet, when GitHub refuses it. The
+# node logs the same sentence from commands::auto_update; that one says nothing
+# about the updater, so it must not match. Pinned to update.rs by
+# install-e2e-linux_test.sh. The updater under test is the previous release's,
+# so after a reword keep accepting the old text until that release is replaced.
+UPDATE_REFUSED='commands::update: Update (check )?deferred: GitHub is rate-limiting release checks from this network address'
+
+# True if the updater logged a refusal in file $1 after its first $2 lines.
+# Not `grep -q` in the pipe: under pipefail an early close fails it.
+update_refused_since() {
+    tail -n "+$(($2 + 1))" "$1" 2>/dev/null | grep -E "$UPDATE_REFUSED" >/dev/null
+}
+
+# True once a crash has played out: the node runs the latest release, or GitHub
+# refused the update and the node runs again. $1: PID of the crashed node.
+crash_settled() {
+    new_node_running "$1" \
+        || { update_refused_since "$2" "$3" && restarted_node_running "$1"; }
+}
+
+# Crash the node: its supervisor $1, whose updater logs to file $2, must update
+# it to the latest release and restart it. Returns 1 if the node was not
+# updated, whether that is a failure or not verified.
+check_crash_update() {
+    local supervisor=$1 log_file=$2 crashed_pid seen
+    # An earlier refusal in the log must not excuse this step.
+    seen=$(wc -l 2>/dev/null < "$log_file" || echo 0)
+    crashed_pid=$(node_pid)
+    kill -KILL "$crashed_pid"
+    if wait_for 240 crash_settled "$crashed_pid" "$log_file" "$seen"; then
+        if [ "$(binary_version)" = "$FREENET_E2E_NEW_VERSION" ]; then return 0; fi
+        unverified "the update by $supervisor after a crash"
+        echo "--- logged since the crash:"
+        tail -n "+$((seen + 1))" "$log_file"
+        echo "---"
+        check_installed_version "$FREENET_E2E_OLD_VERSION"
+        return 1
+    fi
+    if update_refused_since "$log_file" "$seen"; then
+        fail "after a crash, $supervisor did not restart the node (GitHub refused the update, which must not stop the restart)"
+    else
+        fail "after a crash, $supervisor did not update to $FREENET_E2E_NEW_VERSION and restart the node"
+    fi
+    diag
+    return 1
+}
+
+# A manual `freenet update` of the old release under init system $1, whose
+# service $2 (svc or openrc_svc) controls. Leaves the latest release running.
+check_manual_update() {
+    local init=$1 service=$2 old_pid up_out=/tmp/update.log rc=0
+    old_pid=$(node_pid)
+    as_user "$BIN" update > "$up_out" 2>&1 || rc=$?
+    cat "$up_out"
+    check_no_raw_errors "freenet update" "$up_out"
+    if [ "$rc" -eq 2 ] && update_refused_since "$up_out" 0; then
+        unverified "a manual 'freenet update' under $init"
+        check_installed_version "$FREENET_E2E_OLD_VERSION"
+        run_latest_release "$service"
+        return
+    fi
+    [ "$rc" -eq 0 ] || fail "freenet update exited $rc"
+    check_installed_version "$FREENET_E2E_NEW_VERSION"
+    if ! wait_for 30 new_node_running "$old_pid"; then
+        warn_gap "Known gap: 'freenet update' did not restart the $init service, so the node still runs $FREENET_E2E_OLD_VERSION until 'sudo freenet service restart'."
+        "$service" restart || fail "service restart failed"
+        wait_for 60 new_node_running "$old_pid" || fail "node did not run $FREENET_E2E_NEW_VERSION after a service restart"
+    fi
+}
+
+# Stand-ins for an update that did not happen: later steps need the latest
+# release, because an older node exits 42 for its update first.
+install_latest_release() {
+    local version out rc  # run_installer sets them; callers use their own
+    run_installer "$FREENET_E2E_NEW_VERSION" /tmp/install-latest.log
+    check_installed_version "$FREENET_E2E_NEW_VERSION"
+}
+run_latest_release() {
+    local service=$1 old_pid
+    old_pid=$(node_pid)
+    install_latest_release
+    "$service" restart || fail "service restart failed"
+    if ! wait_for 60 new_node_running "$old_pid"; then
+        fail "node did not run $FREENET_E2E_NEW_VERSION after install.sh and a service restart"
+        diag
+    fi
+}
+
 # The full binary path as install.sh prints it after `sudo`.
 printed_sudo_line() {
     grep -E "^  sudo .*/freenet $1\$" "$2" | head -n1 | sed 's/^  //'
@@ -485,19 +587,7 @@ test_runit() {
     log "Void: re-install $FREENET_E2E_OLD_VERSION, then a manual 'freenet update'"
     out2=/tmp/install-old.log
     runit_downgrade "$out2" || return
-    old_pid=$(node_pid)
-    up_out=/tmp/update.log
-    rc=0
-    as_user "$BIN" update > "$up_out" 2>&1 || rc=$?
-    cat "$up_out"
-    [ "$rc" -eq 0 ] || fail "freenet update exited $rc"
-    check_no_raw_errors "freenet update" "$up_out"
-    check_installed_version "$FREENET_E2E_NEW_VERSION"
-    if ! wait_for 30 new_node_running "$old_pid"; then
-        warn_gap "Known gap: 'freenet update' did not restart the runit service, so the node still runs $FREENET_E2E_OLD_VERSION until 'sudo freenet service restart'."
-        svc restart || fail "service restart failed"
-        wait_for 60 new_node_running "$old_pid" || fail "node did not run $FREENET_E2E_NEW_VERSION after a service restart"
-    fi
+    check_manual_update runit svc
 
     log "Void: 'service disable --system' keeps the node off, 'enable' brings it back"
     test_disable_system
@@ -506,12 +596,7 @@ test_runit() {
     runit_downgrade /tmp/install-old-again.log || return
 
     log "Void: crash the node; runit's finish script must update it and restart"
-    old_pid=$(node_pid)
-    kill -KILL "$old_pid"
-    if ! wait_for 240 new_node_running "$old_pid"; then
-        fail "after a crash, runit did not update to $FREENET_E2E_NEW_VERSION and restart the node"
-        diag
-    fi
+    check_crash_update runit /var/log/freenet/current || run_latest_release svc
 
     # With the latest release installed: an older node exits 42 for its
     # update before it ever checks the port.
@@ -643,19 +728,7 @@ test_openrc() {
     log "Alpine: re-install $FREENET_E2E_OLD_VERSION, then a manual 'freenet update'"
     out2=/tmp/install-old.log
     openrc_downgrade "$out2" || return
-    old_pid=$(node_pid)
-    up_out=/tmp/update.log
-    rc=0
-    as_user "$BIN" update > "$up_out" 2>&1 || rc=$?
-    cat "$up_out"
-    [ "$rc" -eq 0 ] || fail "freenet update exited $rc"
-    check_no_raw_errors "freenet update" "$up_out"
-    check_installed_version "$FREENET_E2E_NEW_VERSION"
-    if ! wait_for 30 new_node_running "$old_pid"; then
-        warn_gap "Known gap: 'freenet update' did not restart the OpenRC service, so the node still runs $FREENET_E2E_OLD_VERSION until 'sudo freenet service restart'."
-        openrc_svc restart || fail "service restart failed"
-        wait_for 60 new_node_running "$old_pid" || fail "node did not run $FREENET_E2E_NEW_VERSION after a service restart"
-    fi
+    check_manual_update OpenRC openrc_svc
 
     log "Alpine: 'service disable --system' keeps the node off, 'enable' brings it back"
     test_disable_system
@@ -664,12 +737,7 @@ test_openrc() {
     openrc_downgrade /tmp/install-old-again.log || return
 
     log "Alpine: crash the node; the supervisor must update it and restart"
-    old_pid=$(node_pid)
-    kill -KILL "$old_pid"
-    if ! wait_for 240 new_node_running "$old_pid"; then
-        fail "after a crash, the supervisor did not update to $FREENET_E2E_NEW_VERSION and restart the node"
-        diag
-    fi
+    check_crash_update "the supervisor" "$sup_log" || run_latest_release openrc_svc
 
     log "Alpine: kill the supervisor; its node must not be left behind beside a new one"
     old_pid=$(node_pid)
@@ -777,12 +845,8 @@ test_hand_run_loop() {
         cat /tmp/loop1.log
         return
     fi
-    old_pid=$(node_pid)
-    kill -KILL "$old_pid"
-    if ! wait_for 240 new_node_running "$old_pid"; then
-        fail "after a crash, the loop did not update to $FREENET_E2E_NEW_VERSION and restart the node"
-        diag
-    fi
+    updated=1
+    check_crash_update "the loop" /tmp/loop1.log || updated=0
     # Stop the loop, then the node. Not by a TERM to the node: one that
     # lands before the node installs its handler, which can be well after its
     # client API answers, ends it with 143 and the loop runs the updater.
@@ -792,8 +856,9 @@ test_hand_run_loop() {
     wait_for 30 node_gone || fail "could not stop the node started by the loop"
     cat /tmp/loop1.log
 
-    # With the latest release installed by the crash test: an older node exits
-    # 42 for its update before it ever checks the port.
+    # With the latest release installed, by the crash test or here: an older
+    # node exits 42 for its update before it ever checks the port.
+    if [ "$updated" -eq 0 ]; then install_latest_release; fi
     log "$distro: exit 47 (port held by another program) must check for a release once, then end the loop"
     start_port_holder
     rc=0
@@ -845,14 +910,25 @@ inner_main() {
         alpine) test_openrc || true ;;
         devuan) test_hand_run_loop devuan sysvinit || true ;;
     esac
+    if [ "${#UNVERIFIED[@]}" -ne 0 ]; then
+        echo "NOT VERIFIED on $distro, because GitHub rate-limits this runner:"
+        printf '  - %s\n' "${UNVERIFIED[@]}"
+    fi
     if [ "$FAILED" -ne 0 ]; then
         echo "FAILED: install.sh end-to-end on $distro"
         exit 1
     fi
-    echo "PASSED: install.sh end-to-end on $distro"
+    if [ "${#UNVERIFIED[@]}" -ne 0 ]; then
+        echo "PASSED except for the steps NOT VERIFIED above: install.sh end-to-end on $distro"
+    else
+        echo "PASSED: install.sh end-to-end on $distro"
+    fi
 }
 
-case "${1:-}" in
-    --inner) inner_main "$2" ;;
-    *) host_main "${1:-}" ;;
-esac
+# Not when sourced by the test.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    case "${1:-}" in
+        --inner) inner_main "$2" ;;
+        *) host_main "${1:-}" ;;
+    esac
+fi
