@@ -1444,8 +1444,10 @@ async fn try_summary_first_put(
         }
     };
 
+    let mut our_state_size = merged_value.size();
+
     // (b) Compute our own summary of what we just stored.
-    let our_summary = match op_manager
+    let mut our_summary = match op_manager
         .interest_manager
         .get_contract_summary(op_manager, &key)
         .await
@@ -1671,7 +1673,7 @@ async fn try_summary_first_put(
         )
         .await
         {
-            Ok(_) => {
+            Ok(merged) => {
                 tracing::debug!(
                     tx = %client_tx,
                     contract = %key,
@@ -1679,6 +1681,39 @@ async fn try_summary_first_put(
                     "PUT summary-first: applied holder's reverse delta to local \
                      copy (originator converged in the same round-trip)"
                 );
+                // `compute_delta` below asks the store for a delta of the
+                // merged state, and caches it under `our_summary`. Both inputs
+                // must describe that state, not the one we probed with.
+                if merged.changed {
+                    our_state_size = merged.value.size();
+                    our_summary = match op_manager
+                        .interest_manager
+                        .get_contract_summary(op_manager, &key)
+                        .await
+                    {
+                        Some(summary) => summary,
+                        None => {
+                            super::path_log::log_summary_first_outcome(
+                                client_tx,
+                                key,
+                                "merged_summary_failed",
+                                Some(true),
+                                Some(target_addr),
+                                target.location(),
+                                crate::ring::Location::from(&key),
+                                true,
+                            );
+                            tracing::debug!(
+                                tx = %client_tx,
+                                contract = %key,
+                                phase = "summary_first_merged_summary_failed",
+                                "PUT summary-first: failed to summarize the merged \
+                                 state; falling through to full-state driver"
+                            );
+                            return SummaryFirstOutcome::FallThrough;
+                        }
+                    };
+                }
             }
             Err(err) => {
                 tracing::debug!(
@@ -1720,7 +1755,6 @@ async fn try_summary_first_put(
         return SummaryFirstOutcome::FallThrough;
     }
 
-    let our_state_size = merged_value.size();
     let delta = match op_manager
         .interest_manager
         .compute_delta(
@@ -9517,9 +9551,10 @@ mod tests {
         let body = extract_fn_body(src, "async fn try_summary_first_put(");
         assert_eq!(
             path_log_calls(body, "log_summary_first_outcome"),
-            8,
+            9,
             "probe_failed, unexpected_reply, new_contract, missing_holder_summary, \
-             delta_suppressed_incompat, delta_failed, delta_too_large, reconciled_existing"
+             merged_summary_failed, delta_suppressed_incompat, delta_failed, \
+             delta_too_large, reconciled_existing"
         );
         let code = without_line_comments(body);
         for outcome in [
@@ -14842,6 +14877,8 @@ mod relay_probe_failure_tests {
         WrongReply,
         /// A `ProbeResponse` for another contract reports a holder.
         OtherKeyProbe,
+        /// A holder that is ahead answers with a reverse delta this long.
+        HolderAhead { reverse_delta_len: usize },
     }
 
     fn upstream() -> SocketAddr {
@@ -14853,6 +14890,11 @@ mod relay_probe_failure_tests {
             ContractInstanceId::new([58u8; 32]),
             CodeHash::new([39u8; 32]),
         )
+    }
+
+    /// The summary a [`Downstream::HolderAhead`] holder reports.
+    fn holder_summary() -> StateSummary<'static> {
+        StateSummary::from(vec![2u8; 16])
     }
 
     /// Play the event loop: record every PUT message, and fail a forwarded
@@ -14902,6 +14944,30 @@ mod relay_probe_failure_tests {
                             },
                         )))
                         .expect("the forward's waiter accepts its reply"),
+                    Downstream::HolderAhead { reverse_delta_len } => {
+                        let NetMessage::V1(NetMessageV1::Put(PutMsg::ProbeRequest {
+                            contract_key,
+                            ..
+                        })) = &msg
+                        else {
+                            unreachable!("only a forwarded probe gets here");
+                        };
+                        reply_tx
+                            .try_send(WaiterReply::Reply(NetMessage::from(
+                                PutMsg::ProbeResponse {
+                                    id: *msg.id(),
+                                    key: *contract_key,
+                                    holder_found: true,
+                                    hop_count: 1,
+                                    holder_summary: Some(holder_summary()),
+                                    reverse_delta: Some(StateDelta::from(vec![
+                                        9u8;
+                                        reverse_delta_len
+                                    ])),
+                                },
+                            )))
+                            .expect("the forward's waiter accepts its reply")
+                    }
                     Downstream::WrongReply => reply_tx
                         .try_send(WaiterReply::Reply(NetMessage::from(
                             PutMsg::ForwardingAck {
@@ -15234,6 +15300,133 @@ mod relay_probe_failure_tests {
             "the originator must give up after the probe budget {budget:?}, \
              not the payload-scaled {payload_timeout:?}; gave up after {elapsed:?}"
         );
+    }
+
+    /// The client's state in [`originator_with_holder_ahead`].
+    const CLIENT_STATE: [u8; 8] = [7u8; 8];
+
+    /// A summary-first PUT of [`CLIENT_STATE`] whose holder is ahead and sends
+    /// back a reverse delta of `reverse_delta_len` bytes. The stub contract
+    /// merges by appending, summarizes a state as its own bytes, and computes
+    /// the whole state as every delta.
+    ///
+    /// Returns the outcome, the delta cached for the holder under the summary
+    /// of the state before the merge and after it, and the reconcile delta sent
+    /// to the holder.
+    async fn originator_with_holder_ahead(
+        label: &str,
+        reverse_delta_len: usize,
+    ) -> (
+        SummaryFirstOutcome,
+        Option<StateDelta<'static>>,
+        Option<StateDelta<'static>>,
+        Option<StateDelta<'static>>,
+    ) {
+        use crate::operations::route_attempt::driver_test_support::{
+            answer_summaries, merge_updates, op_manager_with_peers_and_store,
+        };
+
+        answer_summaries(label);
+        merge_updates(label);
+        let (op_manager, rx, peers, _guards, store) =
+            op_manager_with_peers_and_store(label, 1).await;
+        let target = peers[0].clone();
+        let target_addr = target.socket_addr().expect("peer address");
+        let sent = stub_event_loop(rx, Downstream::HolderAhead { reverse_delta_len });
+        let contract = crate::operations::test_utils::make_test_contract(label.as_bytes());
+        let key = contract.key();
+
+        let outcome = try_summary_first_put(
+            &op_manager,
+            Transaction::new::<PutMsg>(),
+            key,
+            &contract,
+            &RelatedContracts::default(),
+            &WrappedState::new(CLIENT_STATE.to_vec()),
+            op_manager.ring.max_hops_to_live,
+            &target,
+            target_addr,
+        )
+        .await;
+        // Let the stubbed event loop record the last send.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let merged = merged_state(reverse_delta_len);
+        assert_eq!(
+            store
+                .lock()
+                .as_ref()
+                .map(|(_, state)| state.as_ref().to_vec()),
+            Some(merged.clone()),
+            "the reverse delta must have been merged, or this test exercises nothing"
+        );
+        let cached = |our_summary: &[u8]| {
+            op_manager.interest_manager.get_cached_delta(
+                &key,
+                holder_summary().as_ref(),
+                our_summary,
+            )
+        };
+        let reconcile = sent.lock().iter().find_map(|(msg, to)| match msg {
+            NetMessage::V1(NetMessageV1::Put(PutMsg::ProbeReconcile { delta, .. }))
+                if *to == Some(target_addr) =>
+            {
+                Some(delta.clone())
+            }
+            _ => None,
+        });
+        (outcome, cached(&CLIENT_STATE), cached(&merged), reconcile)
+    }
+
+    /// [`CLIENT_STATE`] with the holder's reverse delta merged in.
+    fn merged_state(reverse_delta_len: usize) -> Vec<u8> {
+        [CLIENT_STATE.to_vec(), vec![9u8; reverse_delta_len]].concat()
+    }
+
+    /// Once the holder's reverse delta is merged, the reconcile delta is
+    /// computed from the merged state, so it is cached under the merged state's
+    /// summary and not under the summary the probe carried.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn originator_caches_reconcile_delta_under_the_merged_summary() {
+        let (outcome, under_old, under_merged, reconcile) =
+            originator_with_holder_ahead("originator-merged-summary", 8).await;
+        assert!(matches!(
+            outcome,
+            SummaryFirstOutcome::ReconciledExisting { .. }
+        ));
+        let merged = StateDelta::from(merged_state(8));
+        assert_eq!(reconcile.as_ref(), Some(&merged));
+        assert_eq!(
+            under_old, None,
+            "a delta of the merged state must not be cached under the old summary"
+        );
+        assert_eq!(under_merged.as_ref(), Some(&merged));
+    }
+
+    /// The reconcile delta is weighed against the merged state's size. Against
+    /// the client's much smaller state it would look larger than full state,
+    /// and the PUT would ship full state.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn originator_weighs_reconcile_delta_against_the_merged_state() {
+        let (outcome, _, _, reconcile) =
+            originator_with_holder_ahead("originator-merged-size", 4096).await;
+        assert!(matches!(
+            outcome,
+            SummaryFirstOutcome::ReconciledExisting { .. }
+        ));
+        assert_eq!(reconcile, Some(StateDelta::from(merged_state(4096))));
+    }
+
+    /// Without a summary of the merged state there is no key to cache a delta
+    /// under, so the PUT ships full state.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn originator_falls_through_when_the_merged_state_has_no_summary() {
+        let label = "originator-merged-no-summary";
+        crate::operations::route_attempt::driver_test_support::stop_summaries_after_update(label);
+        let (outcome, under_old, _, reconcile) = originator_with_holder_ahead(label, 8).await;
+        assert!(matches!(outcome, SummaryFirstOutcome::FallThrough));
+        assert_eq!(reconcile, None);
+        assert_eq!(under_old, None);
     }
 
     /// A reverse delta larger than the streaming threshold is dropped, so the

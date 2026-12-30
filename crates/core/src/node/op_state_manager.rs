@@ -1503,6 +1503,18 @@ impl OpManager {
         // this node, and the drop below logs at debug only. Count it in the
         // propagation summary so release builds can see it.
         let dropped_event = propagation_drop_event(&msg);
+        // The events for which the event loop would take #5147 coverage.
+        let takes_coverage = if let NodeEvent::BroadcastStateChange {
+            key,
+            is_retry: false,
+            is_reemit: false,
+            ..
+        } = &msg
+        {
+            Some(*key.id())
+        } else {
+            None
+        };
         let result = try_notify_node_event_on(
             self.to_event_listener.notifications_sender(),
             self.to_event_listener.notification_channel_pending(),
@@ -1514,6 +1526,12 @@ impl OpManager {
                 crate::operations::update::propagation_stats::record_propagation_event(
                     self, &contract, ev,
                 );
+            }
+            // The fan-out this event asked for will never run, so take its
+            // coverage here. Otherwise the store waits for it, and meanwhile
+            // narrows the coverage of every later apply of this contract.
+            if let Some(contract) = takes_coverage {
+                self.broadcast_coverage.take(&contract);
             }
         }
         result
@@ -6454,6 +6472,63 @@ mod tests {
             elapsed < Duration::from_millis(100),
             "try-variant must complete near-instantly, took {elapsed:?}"
         );
+    }
+
+    /// A fan-out event dropped on a full channel must still release the coverage
+    /// its apply left for it. Otherwise the entry waits for a fan-out that
+    /// never comes and narrows every later apply of the contract, so suppression
+    /// fades just when the node is overloaded.
+    #[tokio::test]
+    async fn a_dropped_fan_out_event_releases_its_coverage() {
+        use crate::operations::route_attempt::driver_test_support::op_manager_with_peers_and_store_on;
+        use crate::ring::PeerKey;
+        use crate::ring::broadcast_coverage::{BroadcastOrigin, CoverageRegistration};
+        use crate::transport::TransportKeypair;
+
+        let (op_manager, _rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store_on("dropped-fan-out-coverage", 0, Some(1)).await;
+        while op_manager
+            .to_event_listener
+            .notifications_sender()
+            .try_send(Either::Right(NodeEvent::TransactionCompleted(
+                Transaction::ttl_transaction(),
+            )))
+            .is_ok()
+        {}
+
+        let key = crate::operations::test_utils::make_contract_key(1);
+        let store = &op_manager.broadcast_coverage;
+        let relayed = |sender: &str| {
+            let peer = PeerKey::from(TransportKeypair::new().public().clone());
+            BroadcastOrigin::relayed(sender.parse().unwrap(), HashSet::from([peer]))
+        };
+        let emit = |is_retry, is_reemit| {
+            op_manager.try_notify_node_event(NodeEvent::BroadcastStateChange {
+                key,
+                new_state: WrappedState::new(vec![1]),
+                is_retry,
+                is_reemit,
+            })
+        };
+
+        // The executor emits before `update_contract` resumes and keeps.
+        let dropped = CoverageRegistration::new(store, *key.id(), relayed("127.0.0.1:1"));
+        assert!(emit(false, false).is_err(), "premise: the channel is full");
+        dropped.keep();
+        assert_eq!(
+            store.resident_entries(),
+            0,
+            "no fan-out is coming, so nothing may wait for it"
+        );
+
+        // A dropped retry or re-emission belongs to no registered apply, so it
+        // must leave another apply's coverage alone.
+        let next_origin = relayed("127.0.0.1:2");
+        CoverageRegistration::new(store, *key.id(), next_origin.clone()).keep();
+        assert!(emit(true, false).is_err());
+        assert!(emit(false, true).is_err());
+        assert_eq!(store.take(key.id()), next_origin);
+        assert_eq!(store.resident_entries(), 0);
     }
 
     #[tokio::test]

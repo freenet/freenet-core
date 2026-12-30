@@ -276,39 +276,196 @@ fn idle_workers() -> Option<Vec<u64>> {
     counts.iter().all(|count| count % 2 == 1).then_some(counts)
 }
 
-/// How long a QUIC test may run, in real time, before it is failed.
+/// How long, in real time, a QUIC test's main future may go without being
+/// polled before the test is failed ([`bounded`]).
 const WATCHDOG: Duration = Duration::from_secs(120);
 
+/// How long a QUIC test may run in all, in real time, however busy its main
+/// future is. Only a test that loops without finishing should get here: it is
+/// far above what the slowest one needs on a machine with many times more work
+/// than cores. It serves plain `cargo test`: in CI, nextest ends any test
+/// sooner (`slow-timeout` in `.config/nextest.toml`), without this message.
+const WATCHDOG_TOTAL: Duration = Duration::from_secs(20 * 60);
+
 /// Run an async test on its own thread and current-thread runtime, failing
-/// it if it has not finished within [`WATCHDOG`]. A quinn driver that spins
-/// (a poller that says writable while every send is refused) never yields,
-/// so a test on the test's own runtime would hang `cargo test` forever
+/// it if its main future is not polled for [`WATCHDOG`]. A quinn driver that
+/// spins (a poller that says writable while every send is refused) never
+/// yields, so a test on the test's own runtime would hang `cargo test` forever
 /// instead of failing; the spinning thread is left behind and dies with the
 /// test process.
+///
+/// The limit is on time without progress, not on the whole run, because a
+/// busy machine makes an honest test arbitrarily slow. The runtime has one
+/// thread, so a task that never yields stops the main future's polls, while
+/// [`drive`] yields to the runtime many times per step of the virtual clock and
+/// so keeps them coming at any speed. A test that spins but does yield is
+/// polled all the while; [`WATCHDOG_TOTAL`] ends that one.
 pub(in crate::transport::quic) fn bounded<F, Fut>(test: F)
 where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()>,
 {
+    bounded_within(WATCHDOG, WATCHDOG_TOTAL, test)
+}
+
+/// [`bounded`] with its two limits: `stall` without a poll of the main future,
+/// and `total` for the whole run.
+fn bounded_within<F, Fut>(stall: Duration, total: Duration, test: F)
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()>,
+{
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc::RecvTimeoutError;
+
+    // Time is counted in waits of `step`, each at least that long, rather than
+    // read from a clock: neither limit can fire early, and a pause of the whole
+    // process counts as one step.
+    const STALL_STEPS: u32 = 20;
+    let step = stall / STALL_STEPS;
+
     let (done, finished) = std::sync::mpsc::channel();
+    let polls = Arc::new(AtomicU64::new(0));
+    let counter = polls.clone();
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("test runtime");
-        let outcome =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(test())));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut test = Box::pin(test());
+            // Counted here and not by a task of the watchdog's own, which would
+            // change the order the test's tasks run in.
+            runtime.block_on(std::future::poll_fn(move |cx| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                test.as_mut().poll(cx)
+            }))
+        }));
         // The receiver is gone only if the watchdog already failed the test.
         done.send(outcome).ok();
     });
-    match finished.recv_timeout(WATCHDOG) {
-        Ok(Ok(())) => {}
-        Ok(Err(panic)) => std::panic::resume_unwind(panic),
-        Err(_) => panic!(
-            "the test did not finish within {WATCHDOG:?}; a QUIC driver is probably \
-             spinning without yielding"
-        ),
+
+    let (mut seen, mut quiet, mut waited) = (0, 0, Duration::ZERO);
+    loop {
+        match finished.recv_timeout(step) {
+            Ok(Ok(())) => return,
+            Ok(Err(panic)) => std::panic::resume_unwind(panic),
+            Err(RecvTimeoutError::Disconnected) => {
+                panic!("the test's thread ended without reporting an outcome")
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        waited += step;
+        let now = polls.load(Ordering::Relaxed);
+        quiet = if now == seen { quiet + 1 } else { 0 };
+        seen = now;
+        assert!(
+            quiet < STALL_STEPS,
+            "the test's main future was not polled for {stall:?} ({seen} polls in all, \
+             {waited:?} into the test): a QUIC driver or the test is spinning without \
+             yielding, or the test waits for something that never comes"
+        );
+        assert!(
+            waited < total,
+            "the test did not finish within {total:?} ({seen} polls of its main future in \
+             all, none in the last {:?}): it loops without getting anywhere, or this \
+             machine is extremely slow",
+            quiet * step
+        );
     }
+}
+
+/// The message [`bounded_within`] fails `test` with.
+fn watchdog_failure<F, Fut>(stall: Duration, total: Duration, test: F) -> String
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()>,
+{
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        bounded_within(stall, total, test)
+    }))
+    .expect_err("the watchdog fails the test");
+    match failure.downcast::<String>() {
+        Ok(message) => *message,
+        Err(other) => (*other.downcast::<&str>().expect("a text panic")).to_string(),
+    }
+}
+
+/// A test that takes several times the stall limit but keeps being polled is
+/// slow, not stuck: a machine at load 100 made honest matrix tests look like a
+/// spinning driver.
+#[test]
+fn the_watchdog_lets_a_slow_test_that_progresses_finish() {
+    let stall = Duration::from_secs(2);
+    bounded_within(stall, 60 * stall, || async {
+        for _ in 0..600 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+}
+
+/// A task that never yields keeps the main future from being polled, though it
+/// is ready to run all the while, and the failure says so.
+#[test]
+fn the_watchdog_fails_a_test_whose_driver_spins_without_yielding() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    let message = watchdog_failure(
+        Duration::from_millis(500),
+        Duration::from_secs(60),
+        || async move {
+            let spinning = stopped.clone();
+            tokio::spawn(async move {
+                while !spinning.load(Ordering::Relaxed) {
+                    std::thread::yield_now();
+                }
+            });
+            while !stopped.load(Ordering::Relaxed) {
+                tokio::task::yield_now().await;
+            }
+        },
+    );
+    // Lets the thread left behind end instead of using a core until the test
+    // process does.
+    stop.store(true, Ordering::Relaxed);
+    // Not the count itself: on a busy machine the test's thread may not have
+    // started within the limit.
+    assert!(message.contains("was not polled for 500ms"), "{message}");
+    assert!(message.contains("polls in all"), "{message}");
+    assert!(message.contains("spinning without yielding"), "{message}");
+}
+
+/// A test that yields for ever is polled all the while, so only the limit on
+/// the whole run ends it, and the failure does not blame a stalled driver. The
+/// stall limit is the shorter one, so it would come first if polls stopped.
+#[test]
+fn the_watchdog_ends_a_test_that_yields_for_ever() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    let message = watchdog_failure(
+        Duration::from_secs(2),
+        Duration::from_secs(4),
+        || async move {
+            while !stopped.load(Ordering::Relaxed) {
+                tokio::task::yield_now().await;
+            }
+        },
+    );
+    stop.store(true, Ordering::Relaxed);
+    assert!(message.contains("did not finish within 4s"), "{message}");
+    assert!(message.contains("loops without getting"), "{message}");
+}
+
+/// A failed assertion in the test reaches the caller as it was raised.
+#[test]
+fn the_watchdog_passes_on_a_panic_in_the_test() {
+    let message = watchdog_failure(WATCHDOG, WATCHDOG_TOTAL, || async {
+        tokio::task::yield_now().await;
+        panic!("raised by the test");
+    });
+    assert_eq!(message, "raised by the test");
 }
 
 /// The value of field `name` in a `{:?}` rendering, matched exactly: the
@@ -5131,9 +5288,11 @@ fn run_child(name: &str) -> (String, std::process::Output) {
     // under `bounded`'s own watchdog, so only a wedged child gets here. It
     // counts poll intervals rather than reading a clock (the rule lint bans
     // `std::time::Instant` here); each interval sleeps at least `POLL`, so
-    // the guard fires no earlier than `2 * WATCHDOG`.
+    // the guard fires no earlier than `CHILD_LIMIT`, after the child's own
+    // watchdog.
     const POLL: Duration = Duration::from_millis(20);
-    let max_polls = (2 * WATCHDOG).as_millis() / POLL.as_millis();
+    const CHILD_LIMIT: Duration = WATCHDOG_TOTAL.saturating_add(WATCHDOG);
+    let max_polls = CHILD_LIMIT.as_millis() / POLL.as_millis();
     let mut polls = 0u128;
     let status = loop {
         if let Some(status) = child.try_wait().expect("wait for the child") {
@@ -5143,10 +5302,7 @@ fn run_child(name: &str) -> (String, std::process::Output) {
         if polls > max_polls {
             child.kill().ok();
             child.wait().ok();
-            panic!(
-                "the child running {test} did not finish within {:?}",
-                2 * WATCHDOG
-            );
+            panic!("the child running {test} did not finish within {CHILD_LIMIT:?}");
         }
         std::thread::sleep(POLL);
     };

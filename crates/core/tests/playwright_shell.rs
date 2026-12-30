@@ -9,8 +9,8 @@
 //! only guarded by a Rust-level substring assertion on the emitted JS, and
 //! each review note said "this should really be a browser test". This harness
 //! closes that gap: it boots a real node, publishes a fixture webapp, and runs
-//! the injected shell/iframe JavaScript against a headless Chromium via
-//! Playwright.
+//! the injected shell/iframe JavaScript in headless Chromium, Firefox and
+//! WebKit via Playwright.
 //!
 //! ## Architecture
 //!
@@ -42,12 +42,15 @@
 //!
 //! ```text
 //! # one-time, in crates/core/tests/playwright/:
-//! npm ci && npx playwright install --with-deps chromium
+//! npm ci && npx playwright install --with-deps chromium firefox webkit
 //! # then, from the workspace root:
 //! cargo build --bin fdev
 //! FREENET_PLAYWRIGHT=1 cargo nextest run -p freenet \
-//!   --features testing --test playwright_shell
+//!   --features testing --test playwright_shell --no-capture
 //! ```
+//!
+//! `--no-capture` also makes nextest run the passes one after another. Side by
+//! side they slow each other down and delete each other's `test-results/`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -314,6 +317,34 @@ enum SpecSet {
     Ipv6Loopback,
 }
 
+impl SpecSet {
+    /// How many spec files run at once, each in its own browser against the
+    /// pass's one node; the same file can run in two engines at once. Only the
+    /// long pass runs in parallel: it took about 11 minutes one file at a time.
+    /// Three workers leave the 8-core CI runner room for the node (the passes
+    /// themselves run one after another: nextest is given `--no-capture`).
+    ///
+    /// A spec in the parallel pass must not change what the node shows to other
+    /// browsers, and must not rely on finishing a step before the dashboard's
+    /// next 5 s refresh, which removes anything the test added to `<main>`.
+    ///
+    /// Two passes must stay at 1. `BusyPage`: its node admits a single active
+    /// user, so one engine's visitor would lock out another's.
+    /// `IdentityHandoff`: the shell gives a source 1 s to reply
+    /// (`REPLY_GRACE_MS`) and then goes on without its key, so a browser slowed
+    /// by the others can end up with a different key than the test expects.
+    fn workers(self) -> u8 {
+        match self {
+            SpecSet::NotHosted => 3,
+            SpecSet::Hosted
+            | SpecSet::IdentityHandoff
+            | SpecSet::CustomDomain
+            | SpecSet::BusyPage
+            | SpecSet::Ipv6Loopback => 1,
+        }
+    }
+}
+
 /// Run `npx playwright test` against the shell URL. Assumes deps + browsers are
 /// already installed (the CI workflow / local README handle that). Returns an
 /// error if the suite fails so the Rust test fails too.
@@ -337,6 +368,7 @@ fn run_playwright_with(
         .env("FREENET_SHELL_URL", shell_url)
         .envs(env.iter().map(|(k, v)| (*k, v.as_str())))
         .args(["playwright", "test"])
+        .arg(format!("--workers={}", specs.workers()))
         .args(match specs {
             SpecSet::NotHosted => [
                 "--grep-invert",
@@ -373,17 +405,16 @@ fn run_playwright_with(
 // — it was previously bounded only by fdev's 300s default, which is what made
 // this test hit nextest's cap when #5432 widened the node-side stall window),
 // the shell-readiness poll (up to 120s), and the Playwright suite (every spec
-// under tests/playwright/tests). Measured in CI (ubicloud-standard-8): 243s on
-// main before geolocation.spec.ts, 357s with it; a loaded workstation took
-// 581s, and the node went away under a 600s limit when a run took longer
-// (every later test then failed with "connection refused"). By 2026-12-23 CI
-// took 472s to 530s, and dashboard-connection.spec.ts adds about 100s; a
-// workstation that was also compiling went past 900s, so 1200s leaves room for
-// a slow runner and stays inside the job's 30 minutes. When the limit passes
-// the harness stops the node, not the Playwright child, which keeps running
-// against a dead node; the Playwright suite has no overall limit of its own
-// (each test has 60s, each expectation 20s, in playwright.config.ts), so the
-// job's timeout is what ends a run that never ends.
+// under tests/playwright/tests). One spec file at a time, this test had grown to
+// between 714s and 793s in CI (ubicloud-standard-8) by 2026-12-29, so the suite
+// now runs three at a time (`SpecSet::workers`). 1200s leaves room for a slow
+// runner, or a workstation that is also compiling, and stays inside the job's 45
+// minutes even after a slow cache restore. When the limit
+// passes, the harness stops the node, not the Playwright child, which keeps
+// running against a dead node (every later test then fails with "connection
+// refused"); the Playwright suite has no overall limit of its own (each test has
+// 60s, each expectation 20s, in playwright.config.ts), so the job's timeout is
+// what ends a run that never ends.
 #[freenet_test(
     health_check_readiness = true,
     nodes = ["gateway"],
@@ -393,6 +424,8 @@ fn run_playwright_with(
     tokio_worker_threads = 4,
 )]
 async fn shell_smoke_via_playwright(ctx: &mut TestContext) -> TestResult {
+    // The node is already up by now.
+    let started = tokio::time::Instant::now();
     let node = ctx.node("gateway")?;
 
     // Isolate the website signing key in a temp config dir so we never touch
@@ -440,6 +473,12 @@ async fn shell_smoke_via_playwright(ctx: &mut TestContext) -> TestResult {
         wait_for_shell(&shell_url_b, Duration::from_secs(120)).await?,
         "second fixture shell never became ready at {shell_url_b}"
     );
+
+    // A node without peers changes the dashboard's title and banner once it has
+    // been up for more than 60 s. Get past that first, so that it cannot happen
+    // in the middle of a spec that compares the two. Publishing usually takes
+    // this long anyway.
+    tokio::time::sleep_until(started + Duration::from_secs(62)).await;
 
     // tokio is multi-threaded here; the blocking `npx` child is fine on a
     // worker thread for a one-shot suite run.

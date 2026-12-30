@@ -299,10 +299,15 @@ EXIT_CODE_PORT_IN_USE=47
 # (EXIT_CODE_ALREADY_UP_TO_DATE in crates/core/src/bin/commands/update.rs).
 # Gate B reads it as a possible stale releases/latest answer when the binary's
 # version did not change (gate_b_stale_read_retry), unless the output carries
-# MARKER_UPDATE_DISABLED, the #6664 exit that uses the same code. Both are
-# source-pinned in auto-update-canary_test.sh.
+# the text of one of two other exits that use the same code:
+# MARKER_UPDATE_DISABLED (#6664), or MARKER_UPDATE_RATE_LIMITED, GitHub refusing
+# this IP (GithubRateLimitedError::user_message in auto_update.rs, logged at
+# WARN even under --quiet). All three are source-pinned in
+# auto-update-canary_test.sh. They are matched against the PREVIOUS release's
+# output, so keep an old wording accepted for one release after a reword.
 EXIT_CODE_ALREADY_UP_TO_DATE=2
 MARKER_UPDATE_DISABLED='auto-update is disabled for this binary'
+MARKER_UPDATE_RATE_LIMITED='GitHub is rate-limiting release checks from this network address'
 
 # THIS SCRIPT's exit code for "the run was environmental; nothing was learned
 # about the updater". Gate B only. `cross-compile.yml` keys the WORDING of its
@@ -317,10 +322,10 @@ MARKER_UPDATE_DISABLED='auto-update is disabled for this binary'
 # reusing it here would make "the canary exited 43" mean either "another process
 # held the port" or "the node started fine and GitHub was unreachable" --
 # indistinguishable at the one moment someone is reading it under time pressure,
-# on a release. The port collision is one of the three things that produce a
-# 75 (with the node's corroborated fetch failure, and the runner failing to
-# connect while waiting for GitHub to serve the release, #5715); it is not what
-# 75 means.
+# on a release. The port collision is one of the four things that produce a
+# 75 (with the node's corroborated fetch failure, the runner failing to connect
+# while waiting for GitHub to serve the release, #5715, and GitHub rate-limiting
+# the previous release's download or install); it is not what 75 means.
 #
 # The job still goes RED on a 75. Unverified is not verified, and reporting green
 # on a run that proved nothing is the vacuous pass this whole file exists to
@@ -1692,10 +1697,11 @@ gate_b_unverified_class() {
 # CANARY_STALE_LATEST exactly; a truncated, constant or otherwise different
 # version is still rc=1 and ends the gate on that boot. The install kinds are
 # reached only for exit 2 with the version unchanged and without the #6664
-# "auto-update is disabled" text; any other exit, or exit 2 with the version
-# changed, fails as before. rc=2 and its latch (`saw_unexplained`) are
-# untouched: a stale read is not folded into that classification, and an
-# indeterminate attempt after one is folded exactly as it was before.
+# "auto-update is disabled" text or the rate-limit text (gate_b_rate_limited);
+# any other exit, or exit 2 with the version changed, fails as before. rc=2 and
+# its latch (`saw_unexplained`) are untouched: a stale read is not folded into
+# that classification, and an indeterminate attempt after one is folded exactly
+# as it was before.
 #
 # Updates the caller's `stale_since`, `stale_reads` and `stale_boots`.
 # Returns 0 to try again, 1 to end the gate.
@@ -1738,6 +1744,22 @@ gate_b_stale_read_retry() {
   local CANARY_LATEST_WAIT_AFTER_BOOT="Gate B had already run v$prev, which read its own version ($prev) as the latest release $stale_reads time(s) (the STALE READ lines above), so this is not a pre-boot wait failure and not environmental: v$expected has NOT been shown to be reachable from v$prev"
   CANARY_LATEST_WAIT_SECS="$budget" wait_for_release_to_be_latest "$expected" || return 1
   return 0
+}
+
+# gate_b_rate_limited <message>
+#
+# Ends Gate B because GitHub rate-limited this runner's IP while v<prev-version>
+# was downloading or installing the release. Environmental, unless a stale read
+# came earlier in the run: nothing after one is quiet (gate_b_stale_read_retry).
+# <message> says what was refused. Reads the caller's `stale_reads` and
+# `prev_version`; returns the gate's exit code.
+gate_b_rate_limited() {
+  if [ "$stale_reads" -gt 0 ]; then
+    fail "UNVERIFIED: $1 The rate limit is environmental, but v$prev_version also read its own version as the latest release $stale_reads time(s) earlier in this run (the STALE READ lines above), so this run is not reported as noise. Re-run the job."
+    return 1
+  fi
+  fail "UNVERIFIED (ENVIRONMENTAL): $1 That says nothing about the updater. Re-run the job."
+  return "$EXIT_UNVERIFIED_ENVIRONMENTAL"
 }
 
 # ---------------------------------------------------------------------------
@@ -2305,9 +2327,10 @@ cmd_selfupdate() {
     # staging check below, and must still be called environmental. Only a rate
     # limit on a staging failure line itself counts, not one anywhere in the log.
     if [[ "$staging_failure" == *"$MARKER_RATE_LIMITED"* ]]; then
-      fail "UNVERIFIED: v$prev_version could not download v$expected_version (#5790) because GitHub rate-limited this runner's IP, so it stayed on its current version instead of exiting 42 (#5799). That is environmental, not a staging bug; re-run the job. The node's staging lines follow."
+      rc=0
+      gate_b_rate_limited "v$prev_version could not download v$expected_version (#5790) because GitHub rate-limited this runner's IP, so it stayed on its current version instead of exiting 42 (#5799). The node's staging lines follow this message." || rc=$?
       log_lines "$work/logs" "the update" | head -8 >&2
-      return "$EXIT_UNVERIFIED_ENVIRONMENTAL"
+      return "$rc"
     fi
     if [ -n "$staging_failure" ]; then
       fail "v$prev_version decided to update but could not download v$expected_version (#5790), so it stayed on its current version (#5799) instead of exiting 42. On a runner that can reach GitHub this is a staging bug. The node's staging lines follow."
@@ -2337,9 +2360,10 @@ cmd_selfupdate() {
       # Only a rate limit on a staging failure line itself (the tag lookup or
       # the download), not one anywhere in the log.
       if [[ "$staging_failure" == *"$MARKER_RATE_LIMITED"* ]]; then
-        fail "UNVERIFIED: v$prev_version could not download v$expected_version before exiting 42 (#5790) because GitHub rate-limited this runner's IP. That is environmental, not a staging bug; re-run the job. The node's staging lines follow."
+        rc=0
+        gate_b_rate_limited "v$prev_version could not download v$expected_version before exiting 42 (#5790) because GitHub rate-limited this runner's IP. The node's staging lines follow this message." || rc=$?
         log_lines "$work/logs" "the update" | head -8 >&2
-        return "$EXIT_UNVERIFIED_ENVIRONMENTAL"
+        return "$rc"
       else
         fail "v$prev_version prepared to download v$expected_version before exiting 42 (#5790) but did not finish: the installer will download it inside systemd's TimeoutStopSec instead, which loops on slow links. On a runner that can reach GitHub this is a staging bug. The node's staging lines follow."
       fi
@@ -2388,6 +2412,10 @@ cmd_selfupdate() {
     ) || update_rc=$?
     cat "$work/update.err" >&2
     [ "$update_rc" -ne 0 ] || break
+    if update_was_rate_limited "$update_rc" "$work/update.err" "$work/bin/freenet" "$prev_version"; then
+      gate_b_rate_limited "GitHub rate-limited this runner's IP, so \`freenet update\` after exit 42 installed nothing and left the binary on $prev_version. v$expected_version was detected, but its install was NOT tested."
+      return $?
+    fi
     if update_read_stale_latest "$update_rc" "$work/update.err" "$work/bin/freenet" "$prev_version"; then
       gate_b_stale_read_retry "$prev_version" "$expected_version" install || return 1
       rm -rf "${work:?}/home" "${work:?}/tmp"
@@ -2435,6 +2463,10 @@ cmd_selfupdate() {
         "$fb/bin/freenet" update --quiet 2>"$work/update-fallback.err" || fb_rc=$?
       cat "$work/update-fallback.err" >&2
       [ "$fb_rc" -ne 0 ] || break
+      if update_was_rate_limited "$fb_rc" "$work/update-fallback.err" "$fb/bin/freenet" "$prev_version"; then
+        gate_b_rate_limited "GitHub rate-limited this runner's IP, so \`freenet update\` without a staged download installed nothing and left the binary on $prev_version. The install from the node's own download worked, but this second path was NOT tested."
+        return $?
+      fi
       if update_read_stale_latest "$fb_rc" "$work/update-fallback.err" "$fb/bin/freenet" "$prev_version"; then
         gate_b_stale_read_retry "$prev_version" "$expected_version" fallback || return 1
         continue
@@ -2468,15 +2500,28 @@ cmd_selfupdate() {
 # True when a Gate B `freenet update` run looks like it read a stale
 # releases/latest: it exited EXIT_CODE_ALREADY_UP_TO_DATE, the binary still
 # reports <prev-version>, and its output does not carry the #6664
-# auto-update-disabled text, which exits with the same code. Anything else
-# (another exit code, or exit 2 with the version changed) is not a stale read,
-# and the caller fails as before. `--quiet` suppresses the "already running the
+# auto-update-disabled text, which exits with the same code. A rate limit does
+# too, so callers ask update_was_rate_limited first. Anything else (another exit
+# code, or exit 2 with the version changed) is not a stale read, and the caller
+# fails as before. `--quiet` suppresses the "already running the
 # latest version" line, so the version is the evidence.
 update_read_stale_latest() {
   [ "$1" = "$EXIT_CODE_ALREADY_UP_TO_DATE" ] || return 1
   if grep -aqF -- "$MARKER_UPDATE_DISABLED" "$2"; then
     return 1
   fi
+  [ "$("$3" --version | head -1 | awk '{print $3}')" = "$4" ]
+}
+
+# update_was_rate_limited <exit-code> <stderr-file> <binary> <prev-version>
+#
+# True when a Gate B `freenet update` run installed nothing because GitHub
+# rate-limited this IP: EXIT_CODE_ALREADY_UP_TO_DATE, the rate-limit text, and
+# the binary still on <prev-version>. On v1.0.1 (2026-12-29) every run was
+# refused this way and Gate B reported it as a stale read that never converged.
+update_was_rate_limited() {
+  [ "$1" = "$EXIT_CODE_ALREADY_UP_TO_DATE" ] || return 1
+  grep -aqF -- "$MARKER_UPDATE_RATE_LIMITED" "$2" || return 1
   [ "$("$3" --version | head -1 | awk '{print $3}')" = "$4" ]
 }
 

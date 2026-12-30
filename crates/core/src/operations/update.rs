@@ -160,12 +160,19 @@ impl BroadcastDedupCache {
     /// next copy of it is merged instead of dropped as a duplicate.
     ///
     /// `check_and_insert` records a payload BEFORE its merge runs. When the
-    /// merge then fails because the contract was not there (#5809: evicted
-    /// between the hosting gate and the apply), the payload was never applied,
-    /// and leaving the entry in place drops every other copy of it for
-    /// `DEDUP_TTL`, including copies that arrive after the contract is hosted
-    /// again. Those drops also count as duplicates against honest senders
-    /// (`maybe_send_prune_on_duplicate`).
+    /// merge then never happens, because the contract was not there (#5809:
+    /// evicted between the hosting gate and the apply), its queue was full, the
+    /// merge timed out waiting for a worker, or the sender or contract was in a
+    /// merge-failure cooldown (`MergeDecision::InBackoff`), the payload was
+    /// never applied, and leaving the entry in place drops every other copy of
+    /// it for `DEDUP_TTL`, including copies that arrive once the contract is
+    /// hosted again or the load or cooldown has passed, and copies from hosts
+    /// that are not in cooldown. Those drops also count as duplicates
+    /// against honest senders (`maybe_send_prune_on_duplicate`).
+    ///
+    /// Do not call it for a payload the contract itself failed (rejected, or
+    /// ran past its time limit; `MergeDecision::KnownFailedPayload`): repeats of
+    /// that one must stay suppressed.
     pub fn forget(&self, key: &ContractKey, payload_bytes: &[u8], is_delta: bool) {
         let delta_hash = Self::payload_hash(payload_bytes, is_delta);
         let mut entries = self.entries.lock();
@@ -1205,7 +1212,7 @@ pub(crate) async fn update_contract(
     // Registered BEFORE the UpdateQuery enters the contract handler, which is
     // what makes the ordering sound: the fan-out can only run after that query
     // commits, so the entry is always present when its own fan-out reads it.
-    // The guard discards it again unless the apply actually changed state.
+    // The guard releases it again unless the apply actually changed state.
     let coverage = crate::ring::broadcast_coverage::CoverageRegistration::new(
         &op_manager.broadcast_coverage,
         *key.id(),
@@ -1436,8 +1443,8 @@ pub(crate) async fn update_contract(
 /// redundant broadcasts.
 ///
 /// Fetches the contract's REAL summary itself (like its sibling
-/// [`send_summary_back_on_rejection`]) rather than accepting a precomputed one
-/// from the caller. An earlier version took `UpdateExecution.summary` as a
+/// [`send_summary_back_on_rejection_and_check_match`]) rather than accepting a
+/// precomputed one from the caller. An earlier version took `UpdateExecution.summary` as a
 /// parameter "to avoid an extra WASM `summarize_state` call" — that rationale
 /// is obsolete: the 100ms per-contract throttle below bounds the call rate,
 /// and the broadcast fan-out already issues the identical
@@ -1852,14 +1859,23 @@ pub(crate) struct ProactiveSummaryRecipients {
 /// case, not OOG / `MaxComputeTimeExceeded` / WASM traps / validation
 /// failures — which are attacker-inducible and shouldn't amplify into
 /// extra messages.
-pub(crate) async fn send_summary_back_on_rejection(
+///
+/// Returns whether the summaries matched. `false` also covers an empty
+/// `sender_summary_bytes`, a throttled lookup and a missing local summary, so
+/// callers fall through to normal failure handling and never drop a needed
+/// resync.
+pub(crate) async fn send_summary_back_on_rejection_and_check_match(
     op_manager: &OpManager,
     key: &ContractKey,
     target_addr: SocketAddr,
-    sender_summary_bytes: Vec<u8>,
-) {
+    sender_summary_bytes: &[u8],
+) -> bool {
     use crate::message::{SummariesEmitter, SummaryEntry};
     use crate::ring::interest::contract_hash;
+
+    if sender_summary_bytes.is_empty() {
+        return false;
+    }
 
     // Throttle BEFORE the WASM `summarize_state` call. Even with call
     // sites gated on `is_invalid_update_rejection`, a flood of
@@ -1875,7 +1891,7 @@ pub(crate) async fn send_summary_back_on_rejection(
         .interest_manager
         .should_send_summary_notification(key)
     {
-        return;
+        return false;
     }
 
     let Some(our_summary) = op_manager
@@ -1886,9 +1902,9 @@ pub(crate) async fn send_summary_back_on_rejection(
         tracing::debug!(
             contract = %key,
             peer = %target_addr,
-            "Skipping summary-back on rejection — no local summary available"
+            "Skipping summary-back on rejection: no local summary available"
         );
-        return;
+        return false;
     };
 
     // Critical: only proceed when summaries match. See function docs for
@@ -1896,14 +1912,13 @@ pub(crate) async fn send_summary_back_on_rejection(
     // peer is genuinely out of sync, in which case the 5-min heartbeat
     // is the right convergence mechanism — firing Summaries here would
     // escalate into a per-rejection state ping-pong.
-    if our_summary.as_ref() != sender_summary_bytes.as_slice() {
+    if our_summary.as_ref() != sender_summary_bytes {
         tracing::debug!(
             contract = %key,
             peer = %target_addr,
-            "Skipping summary-back on rejection — sender's summary differs \
-             from ours (peer is genuinely out of sync; heartbeat will converge)"
+            "Skipping summary-back on rejection: sender summary differs from ours (peer is out of sync; resync or heartbeat will converge)"
         );
-        return;
+        return false;
     }
 
     let hash = contract_hash(key);
@@ -1947,80 +1962,6 @@ pub(crate) async fn send_summary_back_on_rejection(
         // info! not debug! — debug! is stripped in release builds via
         // `tracing_max_level_info`, so a saturated event-loop channel
         // would fail silently in production.
-        tracing::info!(
-            contract = %key,
-            peer = %target_addr,
-            error = %e,
-            "Failed to send summary-back after broadcast rejection"
-        );
-    }
-}
-
-/// Variant of [`send_summary_back_on_rejection`] that performs a single
-/// throttled summary lookup, sends `InterestMessage::Summaries` when our local
-/// summary matches `sender_summary_bytes`, and returns whether the summaries
-/// matched.
-///
-/// Returns `false` when `sender_summary_bytes` is empty, when
-/// `should_send_summary_notification` throttles the lookup (preventing
-/// unthrottled rejection-triggered `summarize_state` floods), when no local
-/// summary is available, or when summaries differ. Callers that get `false`
-/// fall through conservatively to normal failure handling so needed resyncs
-/// are never dropped.
-pub(crate) async fn send_summary_back_on_rejection_and_check_match(
-    op_manager: &OpManager,
-    key: &ContractKey,
-    target_addr: SocketAddr,
-    sender_summary_bytes: &[u8],
-) -> bool {
-    use crate::message::{SummariesEmitter, SummaryEntry};
-    use crate::ring::interest::contract_hash;
-
-    if sender_summary_bytes.is_empty() {
-        return false;
-    }
-
-    if !op_manager
-        .interest_manager
-        .should_send_summary_notification(key)
-    {
-        return false;
-    }
-
-    let Some(our_summary) = op_manager
-        .interest_manager
-        .get_contract_summary(op_manager, key)
-        .await
-    else {
-        tracing::debug!(
-            contract = %key,
-            peer = %target_addr,
-            "Skipping summary-back on rejection: no local summary available"
-        );
-        return false;
-    };
-
-    if our_summary.as_ref() != sender_summary_bytes {
-        tracing::debug!(
-            contract = %key,
-            peer = %target_addr,
-            "Skipping summary-back on rejection: sender summary differs from ours (peer is out of sync; resync or heartbeat will converge)"
-        );
-        return false;
-    }
-
-    let hash = contract_hash(key);
-    let full_entry = SummaryEntry::from_summary(hash, Some(&our_summary));
-    let message =
-        crate::node::full_summaries_message(vec![full_entry], SummariesEmitter::Rejection);
-
-    if let Err(e) = op_manager
-        .notify_node_event(NodeEvent::SendInterestMessage {
-            target: target_addr,
-            message,
-        })
-        .await
-    {
         tracing::info!(
             contract = %key,
             peer = %target_addr,
@@ -3367,7 +3308,7 @@ mod tests {
         }
     }
 
-    /// Pin: `send_summary_back_on_rejection` helper MUST gate on
+    /// Pin: `send_summary_back_on_rejection_and_check_match` MUST gate on
     /// `sender_summary_bytes` matching our current summary before sending
     /// `InterestMessage::Summaries`. Without this gate, a mismatch triggers
     /// `SyncStateToPeer` at `node.rs:1791-1839` which re-sends the sender's
@@ -3379,16 +3320,16 @@ mod tests {
     fn summary_back_helper_gates_on_summary_equality() {
         let src = include_str!("update.rs");
         let fn_start = src
-            .find("pub(crate) async fn send_summary_back_on_rejection(")
-            .expect("send_summary_back_on_rejection fn not found");
+            .find("pub(crate) async fn send_summary_back_on_rejection_and_check_match(")
+            .expect("send_summary_back_on_rejection_and_check_match fn not found");
         let fn_end_offset = src[fn_start..]
             .find("\n}\n")
-            .expect("send_summary_back_on_rejection fn close not found");
+            .expect("send_summary_back_on_rejection_and_check_match fn close not found");
         let fn_body = &src[fn_start..fn_start + fn_end_offset];
 
         assert!(
             fn_body.contains("sender_summary_bytes"),
-            "send_summary_back_on_rejection must take sender_summary_bytes \
+            "send_summary_back_on_rejection_and_check_match must take sender_summary_bytes \
              as a parameter"
         );
 
@@ -3412,14 +3353,14 @@ mod tests {
         // when they differ"), the helper reintroduces the SyncStateToPeer
         // loop that this PR fixes.
         let inequality_check_pos = fn_body
-            .find("our_summary.as_ref() != sender_summary_bytes.as_slice()")
+            .find("our_summary.as_ref() != sender_summary_bytes")
             .expect(
-                "helper MUST use `our_summary.as_ref() != sender_summary_bytes.as_slice()` \
+                "helper MUST use `our_summary.as_ref() != sender_summary_bytes` \
                  as the gate condition (reversed direction reintroduces the SyncStateToPeer \
                  loop — see node.rs:1791-1839)",
             );
         let after_check = &fn_body[inequality_check_pos..];
-        let return_pos = after_check.find("return;").expect(
+        let return_pos = after_check.find("return false;").expect(
             "gate must early-return on inequality (reversed direction would bypass \
              the SyncStateToPeer safeguard)",
         );

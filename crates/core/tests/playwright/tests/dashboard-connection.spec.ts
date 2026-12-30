@@ -202,9 +202,15 @@ test.describe("dashboard when the node stops answering", () => {
           ),
         );
     });
-    // Three downloads of up to a minute each, plus the waits between them.
-    await page.clock.runFor(100_000);
-    await expect(page.locator("#connection-banner")).toBeEmpty();
+    // Three downloads of a minute each, with 5 s before each one. Skip all but
+    // the end of the third: at 1 s of page time per poll, a busy machine needs
+    // all of the 20 s for the rest. The first two steps each end just after a
+    // download does, because Firefox sees that it failed only once the clock
+    // stops running. The last ends about 13 s before the third download does.
+    for (const ms of [66_000, 66_000, 50_000]) {
+      await page.clock.runFor(ms);
+      await expect(page.locator("#connection-banner")).toBeEmpty();
+    }
     await untilBanner(page);
   });
 
@@ -318,6 +324,12 @@ test.describe("dashboard when the node stops answering", () => {
     const link = await openWithLink(page);
     link.then = "refuse";
     const start = await page.evaluate(() => Date.now());
+    // The first refresh is a minute away. Skip most of that: at 1 s of page time
+    // per poll, a busy machine needs all of the 20 s for it. The steps are
+    // shorter than the page's 10 s limit for a reply, so that an early refresh
+    // is refused, and counted, instead of timing out unseen.
+    for (let i = 0; i < 10; i++) await page.clock.runFor(5000);
+    expect(link.attempts).toBe(0);
     await untilBanner(page);
     const took = (await page.evaluate(() => Date.now())) - start;
     expect(took).toBeGreaterThan(55_000); // it really was on the slow cadence

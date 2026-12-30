@@ -58,11 +58,15 @@ the warm job's key through ``shared-key`` (playwright-shell.yml does, see
 ``check_borrower``). It never writes the entry, so only the key inputs, and what
 keeps the restored dependencies usable, are compared.
 
+Separately, every rust-cache job in the files given must first remove the
+toolchains its runner image came with (see ``check_single_toolchain``).
+
 Standard library only, like the other Rule Lint scripts: the subset of YAML
 these files use is parsed by indentation.
 
 Usage:
     check_cache_warm_parity.py <ci.yml> <ci-cache-warm.yml> <playwright-shell.yml>
+                               [<other workflow.yml> ...]
     check_cache_warm_parity.py --self-test
 """
 
@@ -75,6 +79,7 @@ from pathlib import Path
 
 SAVE_IF_MAIN = "${{ github.ref == 'refs/heads/main' }}"
 WARM_NAME_PREFIX = "Warm cache:"
+SINGLE_TOOLCHAIN_RUN = "bash .github/scripts/keep_pinned_toolchain.sh"
 
 # Env that rust-cache hashes into its key.
 KEY_ENV_RE = re.compile(r"^(CARGO|CC|CFLAGS|CXX|CMAKE|RUST)")
@@ -708,6 +713,42 @@ def check_borrower(text: str, warm_text: str, name: str = "playwright-shell.yml"
     return errors
 
 
+def check_single_toolchain(text: str, name: str) -> list[str]:
+    """Each rust-cache job must remove the image's own toolchains first.
+
+    rust-cache hashes every installed toolchain into the key. Runner images of
+    different ages are in use at once and preinstall different Rust versions,
+    so without this a job finds only entries written on an image like its own.
+    """
+    def condition(step):
+        value, block = _step_key(step, "if")
+        return value, [l.strip() for l in block if _is_content(l)]
+
+    errors = []
+    for job_id in job_ids(text):
+        # Steps between the last toolchain install and the cache step.
+        between = None
+        for step in _steps(extract_job(text, job_id) or []):
+            action = (_step_key(step, "uses")[0] or "").split("@")[0]
+            if action == "dtolnay/rust-toolchain":
+                between = []
+            elif action == "Swatinem/rust-cache":
+                cond = condition(step)
+                if not any(_step_key(s, "run")[0] == SINGLE_TOOLCHAIN_RUN
+                           and _step_key(s, "shell")[0] == "bash"
+                           and condition(s) == cond for s in between or []):
+                    errors.append(
+                        f"{name}: job `{job_id}`: between its dtolnay/rust-toolchain "
+                        f"and rust-cache steps it needs a step with `shell: bash`, "
+                        f"`run: {SINGLE_TOOLCHAIN_RUN}` and the same `if:` as the "
+                        f"rust-cache step. Otherwise its cache key depends on which "
+                        f"Rust versions the runner image preinstalls, and it misses "
+                        f"entries written on another image.")
+            elif between is not None:
+                between.append(step)
+    return errors
+
+
 # --- self-test ---------------------------------------------------------------
 
 _CI = """\
@@ -1134,10 +1175,54 @@ def _borrower_cases() -> list[tuple[str, str, str, str | None]]:
     ]
 
 
+_SINGLE_TOOLCHAIN = """\
+jobs:
+  lint:
+    steps:
+      - run: echo no cache here
+  build:
+    steps:
+      - uses: dtolnay/rust-toolchain@stable
+        if: env.go == 'true'
+      - name: Keep only the pinned Rust toolchain
+        if: env.go == 'true'
+        shell: bash
+        run: bash .github/scripts/keep_pinned_toolchain.sh
+      - uses: Swatinem/rust-cache@v2
+        if: env.go == 'true'
+"""
+
+
+def _single_toolchain_cases() -> list[tuple[str, str, str | None]]:
+    """(description, workflow text, expected as in ``_cases``)."""
+    t = _SINGLE_TOOLCHAIN
+    keep = t[t.index("      - name: Keep"):t.index("      - uses: Swatinem")]
+    toolchain = t[t.index("      - uses: dtolnay"):t.index("      - name: Keep")]
+    bad = "job `build`: between its"
+    return [
+    ("other toolchains removed before the cache step", t, None),
+    ("other toolchains not removed", _sub(t, keep, ""), bad),
+    ("removed only after the cache step", _sub(t, keep, "") + keep, bad),
+    ("removed before the toolchain is installed",
+     _sub(_sub(t, keep, ""), toolchain, keep + toolchain), bad),
+    ("removal commented out", _sub(t, "        run: bash", "        # run: bash"), bad),
+    ("removal has another condition than the cache step",
+     _sub(t, keep, keep.replace("'true'", "'false'")), bad),
+    ("the conditions differ only inside a block",
+     _sub(t, keep, keep.replace("env.go == 'true'", "|\n          env.go == 'false'"))
+     .replace("rust-cache@v2\n        if: ", "rust-cache@v2\n        if: |\n          "), bad),
+    ("no toolchain step at all", _sub(t, toolchain, ""), bad),
+    ("removal not run with bash (Windows defaults to PowerShell)",
+     _sub(t, "        shell: bash\n", ""), bad),
+    ]
+
+
 def self_test() -> int:
     failures = 0
     results = [(d, check(ci, warm), e) for d, ci, warm, e in _cases()]
     results += [(d, check_borrower(b, warm), e) for d, b, warm, e in _borrower_cases()]
+    results += [(d, check_single_toolchain(t, "x.yml"), e)
+                for d, t, e in _single_toolchain_cases()]
     for desc, errors, expect in results:
         joined = "\n".join(errors)
         ok = (not errors) if expect is None else (expect in joined)
@@ -1164,15 +1249,17 @@ def self_test() -> int:
 def main(argv: list[str]) -> int:
     if argv[1:] == ["--self-test"]:
         return self_test()
-    if len(argv) != 4:
+    if len(argv) < 4:
         print(__doc__)
         return 2
-    ci_path, warm_path, borrower_path = map(Path, argv[1:])
+    ci_path, warm_path, borrower_path = map(Path, argv[1:4])
     warm_text = warm_path.read_text(encoding="utf-8")
     errors = check(ci_path.read_text(encoding="utf-8"),
                    warm_text, str(ci_path), str(warm_path))
     errors += check_borrower(borrower_path.read_text(encoding="utf-8"), warm_text,
                              str(borrower_path), str(warm_path))
+    for path in argv[1:]:
+        errors += check_single_toolchain(Path(path).read_text(encoding="utf-8"), path)
     for e in errors:
         print(f"ERROR: {e}\n")
     if errors:

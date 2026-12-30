@@ -699,7 +699,9 @@ pub(crate) mod driver_test_support {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use freenet_stdlib::prelude::{ContractInstanceId, StateSummary, WrappedState};
+    use freenet_stdlib::prelude::{
+        ContractInstanceId, StateDelta, StateSummary, UpdateData, WrappedState,
+    };
 
     use crate::contract::{ContractHandlerEvent, StoreResponse};
     use crate::message::{MessageStats, NetMessage};
@@ -836,6 +838,7 @@ pub(crate) mod driver_test_support {
     /// Configure the contract code returned by the stub handler of node `id`
     /// when a `GetQuery` requests `return_contract_code: true` and the stored
     /// key matches.
+    /// An accepted `PutQuery` sets it too, as a real store keeps the code.
     pub(crate) fn set_stored_contract(
         id: &str,
         contract: Option<freenet_stdlib::prelude::ContractContainer>,
@@ -1003,6 +1006,30 @@ pub(crate) mod driver_test_support {
         summary_answerers().insert(id.to_string());
     }
 
+    fn update_mergers() -> &'static dashmap::DashSet<String> {
+        static MERGERS: std::sync::OnceLock<dashmap::DashSet<String>> = std::sync::OnceLock::new();
+        MERGERS.get_or_init(dashmap::DashSet::new)
+    }
+
+    /// Make the stub contract handler of the test node built with `id` merge a
+    /// delta `UpdateQuery` by appending its bytes to the stored state, and
+    /// answer a `GetDeltaQuery` with the whole stored state. By default both
+    /// are left unanswered.
+    pub(crate) fn merge_updates(id: &str) {
+        update_mergers().insert(id.to_string());
+    }
+
+    fn summaries_ending_with_update() -> &'static dashmap::DashSet<String> {
+        static ENDING: std::sync::OnceLock<dashmap::DashSet<String>> = std::sync::OnceLock::new();
+        ENDING.get_or_init(dashmap::DashSet::new)
+    }
+
+    /// The stub of node `id` stops answering `GetSummaryQuery` once it has
+    /// merged an update ([`merge_updates`]).
+    pub(crate) fn stop_summaries_after_update(id: &str) {
+        summaries_ending_with_update().insert(id.to_string());
+    }
+
     /// The pre-#5657 non-router inputs for `peer`: its `peer_health`
     /// `(successes, failures)` and the topology manager's outbound-request
     /// count.
@@ -1153,7 +1180,7 @@ pub(crate) mod driver_test_support {
         (op_manager, rx, peers, guards)
     }
 
-    // The stub contract handler answers two events and leaves every other
+    // The stub contract handler answers a few events and leaves every other
     // variant unanswered on purpose, so its wildcard arm is the point.
     #[allow(clippy::wildcard_enum_match_arm)]
     async fn build_op_manager(
@@ -1271,7 +1298,7 @@ pub(crate) mod driver_test_support {
                     ContractHandlerEvent::PutQuery {
                         key,
                         state,
-                        contract: Some(_),
+                        contract: Some(code),
                         origin,
                         ..
                     } => {
@@ -1296,6 +1323,7 @@ pub(crate) mod driver_test_support {
                         } else {
                             if !store_losses().contains(&node_id) {
                                 *handler_store.lock() = Some((key, state.clone()));
+                                stored_contracts().insert(node_id.clone(), code);
                             }
                             Ok(state)
                         };
@@ -1336,6 +1364,49 @@ pub(crate) mod driver_test_support {
                                 .ok_or_else(|| {
                                     crate::contract::ExecutorError::other(anyhow::anyhow!(
                                         "no stored state to summarize"
+                                    ))
+                                }),
+                        };
+                        let _answered = ch_channel.send_to_sender(id, response).await;
+                    }
+                    ContractHandlerEvent::UpdateQuery {
+                        key,
+                        data: UpdateData::Delta(delta),
+                        ..
+                    } if update_mergers().contains(&node_id) => {
+                        let merged = {
+                            let mut store = handler_store.lock();
+                            let (_, state) = store
+                                .as_mut()
+                                .filter(|(stored_key, _)| *stored_key == key)
+                                .expect("the test stores the contract before updating it");
+                            let merged = [state.as_ref(), delta.as_ref()].concat();
+                            *state = WrappedState::new(merged);
+                            state.clone()
+                        };
+                        if summaries_ending_with_update().contains(&node_id) {
+                            summary_answerers().remove(&node_id);
+                        }
+                        let response = ContractHandlerEvent::UpdateResponse {
+                            new_value: Ok(merged),
+                            state_changed: true,
+                        };
+                        let _answered = ch_channel.send_to_sender(id, response).await;
+                    }
+                    ContractHandlerEvent::GetDeltaQuery { key, .. }
+                        if update_mergers().contains(&node_id) =>
+                    {
+                        let stored = handler_store
+                            .lock()
+                            .clone()
+                            .filter(|(stored_key, _)| *stored_key == key);
+                        let response = ContractHandlerEvent::GetDeltaResponse {
+                            key,
+                            delta: stored
+                                .map(|(_, state)| StateDelta::from(state.as_ref().to_vec()))
+                                .ok_or_else(|| {
+                                    crate::contract::ExecutorError::other(anyhow::anyhow!(
+                                        "no stored state to compute a delta from"
                                     ))
                                 }),
                         };

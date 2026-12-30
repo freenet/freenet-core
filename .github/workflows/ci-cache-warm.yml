@@ -15,12 +15,13 @@ name: CI Cache Warm
 #
 # HOW THE KEYS LINE UP. Swatinem/rust-cache keys on
 #   <prefix>-<key input>-<GITHUB_JOB>-<OS>-<arch>-<hash>-<lockfile hash>
-# where <hash> covers the installed rustc versions and every env var whose
-# name starts with CARGO, CC, CFLAGS, CXX, CMAKE or RUST, and a PR restores by
-# the key minus the lockfile hash. The `key` input is THIS file's hash on both
-# sides: rust-cache skips the save on an exact key hit, so a change to what
-# the PR jobs compile (which must be mirrored here) has to yield a new key for
-# this workflow to fill. So each job below MUST keep:
+# where <hash> covers every installed Rust toolchain (hence the step that keeps
+# only the pinned one, whatever the runner image came with) and every env var
+# whose name starts with CARGO, CC, CFLAGS, CXX, CMAKE or RUST, and a PR
+# restores by the key minus the lockfile hash. The `key` input is THIS file's
+# hash on both sides: rust-cache skips the save on an exact key hit, so a
+# change to what the PR jobs compile (which must be mirrored here) has to yield
+# a new key for this workflow to fill. So each job below MUST keep:
 #   - the SAME job id as its ci.yml counterpart (test_unit, test_simulation,
 #     macos_unit, windows_unit) -- the display `name:` is deliberately
 #     different, so these never masquerade as the required status contexts;
@@ -41,14 +42,13 @@ name: CI Cache Warm
 on:
   # Daily backstop, for what no path filter sees: eviction (Ubicloud's policy
   # is not documented; this does not rely on PR restores keeping an entry
-  # alive), and a runner-image update. rust-cache hashes EVERY installed rustup
-  # toolchain into the key, so an image that bumps its preinstalled stable
-  # orphans the entries until the next warm. On an exact key hit a run only
-  # rebuilds the workspace crates and skips the save, so it is cheap.
+  # alive). On an exact key hit a run only rebuilds the workspace crates and
+  # skips the save, so it is cheap.
   schedule:
     - cron: "0 4 * * *"
   # Re-warm when what the cached dependencies depend on changes on main: the
-  # lockfile and manifests, the toolchain and cargo config, and this file.
+  # lockfile and manifests, the toolchain and cargo config, this file, and the
+  # script that decides which toolchains are left to enter the key.
   # ci.yml is deliberately absent: any ci.yml change that matters to the cache
   # (job env, toolchain, compile commands) must be mirrored here -- the parity
   # linter enforces it -- and the cache `key` is this file's hash, so a
@@ -63,6 +63,7 @@ on:
       - "rust-toolchain.toml"
       - ".cargo/config.toml"
       - ".github/workflows/ci-cache-warm.yml"
+      - ".github/scripts/keep_pinned_toolchain.sh"
   workflow_dispatch:
 
 # Finish the running warm, then run only the latest queued one (GitHub keeps
@@ -100,6 +101,10 @@ jobs:
         with:
           toolchain: 1.100.1
           targets: wasm32-unknown-unknown
+
+      - name: Keep only the pinned Rust toolchain
+        shell: bash
+        run: bash .github/scripts/keep_pinned_toolchain.sh
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -158,6 +163,10 @@ jobs:
         with:
           toolchain: 1.100.1
 
+      - name: Keep only the pinned Rust toolchain
+        shell: bash
+        run: bash .github/scripts/keep_pinned_toolchain.sh
+
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -212,6 +221,10 @@ jobs:
           toolchain: 1.100.1
           targets: wasm32-unknown-unknown
 
+      - name: Keep only the pinned Rust toolchain
+        shell: bash
+        run: bash .github/scripts/keep_pinned_toolchain.sh
+
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -255,6 +268,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.100.1
+
+      - name: Keep only the pinned Rust toolchain
+        shell: bash
+        run: bash .github/scripts/keep_pinned_toolchain.sh
 
       - uses: Swatinem/rust-cache@v2
         with:

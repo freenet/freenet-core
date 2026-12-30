@@ -1435,15 +1435,64 @@ fn ensure_no_node_uses<'a>(
             })? {
                 anyhow::ensure!(
                     Instant::now() < deadline,
-                    "Freenet's data was not removed. A running Freenet node is using {}. \
+                    "Freenet's data was not removed. A running Freenet node is using {}{}\
                      Stop it, then {after_stopping}",
-                    dir.display()
+                    dir.display(),
+                    name_processes_using(&database)
                 );
                 std::thread::sleep(Duration::from_millis(200));
             }
         }
     }
     Ok(())
+}
+
+/// The end of the sentence that says a node uses `file`: a line for each process
+/// that has it open, or just a full stop if none can be named, such as a node of
+/// another user.
+fn name_processes_using(file: &Path) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        let lines: String = processes_using(file)
+            .into_iter()
+            .map(|(pid, command)| format!("\n  pid {pid}: {command}"))
+            .collect();
+        if !lines.is_empty() {
+            return format!(":{lines}\n");
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = file;
+    ". ".into()
+}
+
+/// The pid and command line of each process that has `file` open, as far as this
+/// user may see.
+#[cfg(target_os = "linux")]
+fn processes_using(file: &Path) -> Vec<(u32, String)> {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(file) = std::fs::metadata(file) else {
+        return Vec::new();
+    };
+    let is_file = |fd: std::fs::DirEntry| {
+        std::fs::metadata(fd.path())
+            .is_ok_and(|open| (open.dev(), open.ino()) == (file.dev(), file.ino()))
+    };
+    let mut found = Vec::new();
+    for process in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = process.file_name().to_str().and_then(|n| n.parse().ok()) else {
+            continue;
+        };
+        let Ok(fds) = std::fs::read_dir(process.path().join("fd")) else {
+            continue;
+        };
+        if fds.flatten().any(is_file) {
+            let command = std::fs::read(process.path().join("cmdline")).unwrap_or_default();
+            let command = String::from_utf8_lossy(&command).replace('\0', " ");
+            found.push((pid, command.trim_end().to_owned()));
+        }
+    }
+    found
 }
 
 /// Whether a process has the redb database at `path` open.
@@ -1844,6 +1893,25 @@ mod database_lock_tests {
             return; // root may read anything
         }
         assert_refused(purge_leaves_and_collapse(&leaves), tmp.path());
+    }
+
+    /// The user has to know what to stop. Here the "node" is this test's process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_purge_names_the_process_that_uses_the_database() {
+        let tmp = tempfile::tempdir().unwrap();
+        let leaves = seeded_leaves(tmp.path());
+        let _node = redb::Database::create(tmp.path().join("data/db/db")).unwrap();
+
+        let error = purge_leaves_and_collapse(&leaves).unwrap_err().to_string();
+
+        let program = std::env::args().next().unwrap();
+        let named = format!("\n  pid {}: {program}", std::process::id());
+        assert!(error.contains(&named), "{error}");
+        assert!(
+            error.ends_with("\nStop it, then run this again."),
+            "{error}"
+        );
     }
 
     /// `sudo freenet uninstall --purge` for a system service. Its unit is gone by

@@ -148,9 +148,9 @@ pub(crate) const MAX_COVERED_PEERS: usize = 64;
 ///
 /// This is a backstop, not the normal lifetime. In the normal case an entry
 /// lives from `update_contract`'s registration until the fan-out takes it —
-/// one contract-handler round trip — and `CoverageRegistration` discards it
+/// one contract-handler round trip — and `CoverageRegistration` releases it
 /// eagerly if the apply turns out not to change state (so no fan-out will ever
-/// come for it). The TTL only catches entries orphaned by a dropped task.
+/// come for it). The TTL only catches entries whose fan-out never came.
 ///
 /// Short on purpose: an orphaned entry is the one way a peer could be excluded
 /// from a fan-out it actually needed, so it should not outlive its apply by
@@ -305,6 +305,26 @@ fn peer_hash(tx: &Transaction, pub_key: &TransportPublicKey) -> PeerHash {
 /// already spending; over-suppression silently withholds an update until the
 /// ~5-minute heartbeat.
 ///
+/// The intersection only protects an apply while the entry holding it exists,
+/// so the entry must stay until every apply that narrowed it is done: finished
+/// without changing state, or finished AND served by its fan-out. Removing it
+/// any earlier (when one apply finishes, or one fan-out takes it) lets the next
+/// registration fill the empty slot with its own list, and an apply still in
+/// flight, such as a client's own update, is then suppressed against it.
+///
+/// [`CoverageEntry`] therefore counts `active` applies and `owed` fan-outs, and
+/// is removed when `active == 0 && owed <= 0`. A fan-out can take before its
+/// apply finishes, so `owed` is (finished but not yet taken) minus (taken but
+/// not yet finished). Each apply in the second group is still `active`, so once
+/// `active` is 0 that group is empty and `owed` counts exactly the fan-outs
+/// still to come.
+///
+/// A fan-out event dropped on a full channel is taken by the sender
+/// (`OpManager::try_notify_node_event`), so it does not stay owed.
+///
+/// For these applies the price is suppression, never delivery: while applies of
+/// one contract keep overlapping, the entry keeps the intersection of them all.
+///
 /// Three things keep the intersection from being merely decorative rather than
 /// the common case:
 ///
@@ -313,7 +333,7 @@ fn peer_hash(tx: &Transaction, pub_key: &TransportPublicKey) -> PeerHash {
 /// * Duplicate copies of the same broadcast are dropped by
 ///   `broadcast_dedup_cache` BEFORE `update_contract`, so the ~18 duplicates of
 ///   one update register once between them, not 18 times.
-/// * An apply that does not change state discards its entry immediately
+/// * An apply that does not change state releases its entry immediately
 ///   ([`CoverageRegistration`]) rather than leaving it to expire. No-change
 ///   applies are the common case (97% of received contract bytes change
 ///   nothing), so without this the store would be full of entries that no
@@ -321,32 +341,36 @@ fn peer_hash(tx: &Transaction, pub_key: &TransportPublicKey) -> PeerHash {
 ///
 /// # Residual, stated rather than hidden
 ///
-/// Every path that emits `BroadcastStateChange` WITHOUT registering can take an
+/// Only `update_contract` registers. Every other path that commits a state write
+/// emits `BroadcastStateChange` WITHOUT registering, so its fan-out can take an
 /// entry belonging to a concurrent relay apply of the same contract. That IS
-/// over-suppression. The complete list, which must be kept complete — a partial
-/// one is worse than none, because it reads as an audit:
+/// over-suppression. Such a take is also counted against `owed`, so the entry
+/// can go one fan-out too early. The complete list, which must be kept complete
+/// — a partial one is worse than none, because it reads as an audit:
 ///
-/// * `contract_ops.rs`'s two PUT commit sites and the executor-internal replay
-///   at `executor_impl.rs`, none of which route through `update_contract`.
-/// * `executor_impl.rs`'s standalone `broadcast_state_change`.
-/// * The no-target retry re-emission (`p2p_protoc/broadcast.rs`, `is_retry`).
-///   Its own claim was consumed by the attempt that scheduled it, so it takes
-///   whatever a concurrent apply has since registered.
-/// * The #4359 stash flush (`op_state_manager.rs`'s
-///   `emit_pending_broadcast_reemit_on`). This is the worst victim of the set:
-///   the state it re-drives is by definition one that reached NOBODY, so
-///   suppressing its fan-out against someone else's claim withholds content
-///   that has never propagated at all.
+/// * Every PUT: `ContractHandlerEvent::PutQuery` (network PUTs and states cached
+///   by a GET) and the client PUT commit sites in `contract_ops.rs`.
+/// * Delegate PUT and UPDATE requests, which `contract.rs` upserts directly.
+/// * The full-state `ResyncResponse` apply in `node.rs`, which sends its own
+///   `UpdateQuery`.
+/// * The executor-internal replay in `executor_impl.rs`.
+/// * An `update_contract` call that ends (its wait for the handler timed out, or
+///   its task was dropped) while its `UpdateQuery` is still queued: the guard
+///   releases the entry, and the query can commit and emit afterwards.
+/// * A registered apply whose event waits in the event loop for longer than
+///   [`COVERAGE_TTL`]: its expired entry can be replaced by a later apply's.
 ///
-/// Each needs a same-contract emission concurrent with a relayed update inside
-/// one contract-handler round trip. All are bounded by [`COVERAGE_TTL`] and
-/// healed by the interest heartbeat. Closing them means either threading
+/// The no-target retry and the #4359 stash flush also emit without registering,
+/// but the event loop gives them [`BroadcastOrigin::local`] without a take
+/// (unless the contract is banned, when nothing is sent).
+///
+/// Each needs a same-contract emission while a relayed update's entry is held:
+/// from its registration until it and every apply that overlaps it are done.
+/// The interest heartbeat heals the result. Closing them means either threading
 /// provenance through the WASM/contract-handler layer — the tradeoff #5147
 /// chose against — or having each of these paths register
-/// [`BroadcastOrigin::local`], which is cheap and would collapse the whole
-/// class; the latter is the better fix and is not done here only because it
-/// touches five call sites in three modules that this change otherwise leaves
-/// alone.
+/// [`BroadcastOrigin::local`], which is cheap and is the better fix for the
+/// commit sites. Neither is done yet.
 pub(crate) struct BroadcastCoverageStore {
     entries: DashMap<ContractInstanceId, CoverageEntry>,
 }
@@ -355,34 +379,42 @@ pub(crate) struct BroadcastCoverageStore {
 /// entries before inserting a new contract.
 ///
 /// `expires_at` governs an entry's VALIDITY on read, but nothing governed its
-/// RESIDENCY: the only removals are `take`, `discard`, and same-key
-/// replacement, so an entry that is registered, `keep()`-ed, and then never
-/// consumed stays forever. Two paths produce exactly that, and both fire
-/// hardest under load:
-///
-/// * `handle_broadcast_state_change` returns early for a BANNED contract
-///   BEFORE it takes the coverage, so every applying broadcast on such a
-///   contract leaks an entry, precisely during the storm conditions that set
-///   the ban (#4861 / #4903 shape; a broken-invariant flag had the same
-///   early return until #6190);
-/// * the `BroadcastStateChange` notification is best-effort by design (#4145),
-///   so a dropped event leaves a kept entry with no consumer.
+/// RESIDENCY: an entry is otherwise removed only once its last apply has
+/// finished and its last fan-out has taken it, so one that is registered,
+/// `keep()`-ed, and then never consumed stays forever. No known path does that
+/// today: the event loop takes the coverage for a banned contract too, and a
+/// `BroadcastStateChange` dropped on a full channel (#4145) is taken by its
+/// sender. Both used to leak an entry, hardest under load, so the sweep stays
+/// as the backstop.
 ///
 /// (Phrased without naming the emitting helper as a call: the shared
 /// `EMISSION_SITES` allowlist walker in `op_state_manager.rs` scrapes for that
 /// token textually and does not skip comments, so writing it here would demand
 /// an allowlist entry for a file that emits nothing.)
 ///
-/// Each leaked entry holds up to [`MAX_COVERED_PEERS`] public keys, so the
-/// growth is monotonic in distinct contract ids touched. Sweeping only when
+/// A leaked entry holds up to [`MAX_COVERED_PEERS`] public keys, so the
+/// growth would be monotonic in distinct contract ids touched. Sweeping only when
 /// the map is already large keeps the hot path (a live contract re-registering
 /// under its own key) free of the O(n) scan — that path hits the Occupied arm
 /// and never reaches this check.
 const SWEEP_THRESHOLD: usize = 512;
 
 struct CoverageEntry {
+    /// What every apply counted below agrees is covered.
     origin: BroadcastOrigin,
     expires_at: Instant,
+    /// Applies registered and not yet finished: live [`CoverageRegistration`]s.
+    active: u32,
+    /// Fan-outs still to come from finished applies. Negative while a fan-out
+    /// has run before its own apply finished.
+    owed: i32,
+}
+
+impl CoverageEntry {
+    /// No apply is in flight and no fan-out is still to come.
+    fn is_done(&self) -> bool {
+        self.active == 0 && self.owed <= 0
+    }
 }
 
 /// Who already has the update this node is about to fan out.
@@ -497,39 +529,52 @@ impl BroadcastCoverageStore {
     /// do: it intersects everything to empty, so a concurrent local update
     /// disables suppression for the window rather than inheriting a relayed
     /// peer's list.
-    pub(crate) fn register(&self, key: &ContractInstanceId, origin: BroadcastOrigin) {
+    ///
+    /// Marks one apply as in flight, which only [`CoverageRegistration`]'s drop
+    /// ends, so production code registers through that guard.
+    fn register(&self, key: &ContractInstanceId, origin: BroadcastOrigin) {
         let now = Instant::now();
         let expires_at = now + COVERAGE_TTL;
         let mut inserted_new_contract = false;
         match self.entries.entry(*key) {
             dashmap::mapref::entry::Entry::Occupied(mut occupied) => {
                 let existing = occupied.get_mut();
-                if existing.expires_at <= now {
-                    // Stale: the apply that wrote it was orphaned. Replace
-                    // rather than narrow — narrowing against a claim that no
-                    // live apply stands behind would discard this apply's
-                    // coverage for no reason.
-                    //
-                    // The deadline must be REPLACED too, not `min`-ed. The
-                    // existing one is by definition in the past here, so
-                    // keeping the earlier of the two would leave the fresh
-                    // entry born already expired: `take` checks
-                    // `expires_at > now`, fails, and hands back
-                    // `BroadcastOrigin::local()`. That silently made this whole
-                    // branch dead — safe in direction (under-suppression) but
-                    // the exact opposite of what it says it does. Pinned by
-                    // `replacing_a_stale_entry_yields_a_live_claim`.
-                    existing.origin = origin;
-                    existing.expires_at = expires_at;
-                } else {
+                if existing.expires_at > now {
+                    // Keep the existing deadline, the EARLIER one. The merged
+                    // claim is only valid for as long as its shortest-lived
+                    // contributor.
                     existing.origin.narrow(&origin);
-                    // Keep the EARLIER deadline. The merged claim is only valid
-                    // for as long as its shortest-lived contributor.
-                    existing.expires_at = existing.expires_at.min(expires_at);
+                } else {
+                    if existing.active == 0 {
+                        // Stale: its fan-out never came. Replace rather than
+                        // narrow — narrowing against a claim that no live
+                        // apply stands behind would discard this apply's
+                        // coverage for no reason.
+                        existing.origin = origin;
+                        existing.owed = 0;
+                    } else {
+                        // A slow apply still stands behind it, so its barrier
+                        // must hold.
+                        existing.origin.narrow(&origin);
+                    }
+                    // Either way the deadline must be REPLACED. The existing
+                    // one is in the past, so keeping it would make `take` hand
+                    // back `BroadcastOrigin::local()` and this claim useless:
+                    // safe in direction (under-suppression), but permanent for
+                    // a contract whose applies always overlap. Pinned by
+                    // `replacing_a_stale_entry_yields_a_live_claim` and
+                    // `an_expired_entry_with_an_apply_in_flight_is_narrowed_not_replaced`.
+                    existing.expires_at = expires_at;
                 }
+                existing.active = existing.active.saturating_add(1);
             }
             dashmap::mapref::entry::Entry::Vacant(vacant) => {
-                vacant.insert(CoverageEntry { origin, expires_at });
+                vacant.insert(CoverageEntry {
+                    origin,
+                    expires_at,
+                    active: 1,
+                    owed: 0,
+                });
                 inserted_new_contract = true;
             }
         }
@@ -549,31 +594,57 @@ impl BroadcastCoverageStore {
     /// See that constant for why residency needs its own mechanism at all.
     /// Bounded work: `retain` visits each shard once, and it runs only on the
     /// insertion of a contract not already tracked.
+    ///
+    /// An entry with an apply in flight is spared, because that apply still
+    /// relies on it. The exemption ends with the apply: `active` is only raised
+    /// by a [`CoverageRegistration`], whose drop lowers it however the apply
+    /// ends, including cancellation.
     fn sweep_expired(&self, now: Instant) {
         if self.entries.len() <= SWEEP_THRESHOLD {
             return;
         }
-        self.entries.retain(|_, entry| entry.expires_at > now);
+        self.entries
+            .retain(|_, entry| entry.active > 0 || entry.expires_at > now);
     }
 
-    /// Take the coverage for a contract's fan-out, if any is live.
+    /// Take the coverage for one fan-out of a contract, if any is live.
     ///
-    /// Removes it: coverage belongs to one fan-out. A no-target retry
-    /// re-emission that arrives later finds nothing and suppresses nothing,
-    /// which is the safe direction.
+    /// Each apply that changed state has one fan-out. The entry is removed when
+    /// no other apply still relies on it; see the type rustdoc.
     pub(crate) fn take(&self, key: &ContractInstanceId) -> BroadcastOrigin {
-        match self.entries.remove(key) {
-            Some((_, entry)) if entry.expires_at > Instant::now() => entry.origin,
-            _ => BroadcastOrigin::local(),
+        let dashmap::mapref::entry::Entry::Occupied(mut occupied) = self.entries.entry(*key) else {
+            return BroadcastOrigin::local();
+        };
+        let entry = occupied.get_mut();
+        entry.owed = entry.owed.saturating_sub(1);
+        let live = entry.expires_at > Instant::now();
+        let origin = if entry.is_done() {
+            occupied.remove().origin
+        } else {
+            entry.origin.clone()
+        };
+        if live {
+            origin
+        } else {
+            BroadcastOrigin::local()
         }
     }
 
-    /// Drop a contract's coverage without consuming it as a fan-out would.
+    /// Record that one registered apply has finished.
     ///
-    /// Called when an apply completes without changing state (or fails), so no
-    /// `BroadcastStateChange` will ever come for it.
-    pub(crate) fn discard(&self, key: &ContractInstanceId) {
-        self.entries.remove(key);
+    /// `changed` means it changed state, so a `BroadcastStateChange` was
+    /// emitted and its fan-out will take the coverage, or already has.
+    fn finish(&self, key: &ContractInstanceId, changed: bool) {
+        if let dashmap::mapref::entry::Entry::Occupied(mut occupied) = self.entries.entry(*key) {
+            let entry = occupied.get_mut();
+            entry.active = entry.active.saturating_sub(1);
+            if changed {
+                entry.owed = entry.owed.saturating_add(1);
+            }
+            if entry.is_done() {
+                occupied.remove();
+            }
+        }
     }
 
     /// Age every entry past [`COVERAGE_TTL`].
@@ -611,7 +682,8 @@ impl BroadcastCoverageStore {
         self.entries.len()
     }
 
-    /// Insert an entry with an explicit deadline.
+    /// Insert an entry with an explicit deadline, left by an apply that has
+    /// finished and whose fan-out has not come.
     ///
     /// `Instant` is not injectable here (no `TimeSource` on this path), so
     /// without a seam there is no way to construct an EXPIRED entry, and the
@@ -625,8 +697,15 @@ impl BroadcastCoverageStore {
         origin: BroadcastOrigin,
         expires_at: Instant,
     ) {
-        self.entries
-            .insert(*key, CoverageEntry { origin, expires_at });
+        self.entries.insert(
+            *key,
+            CoverageEntry {
+                origin,
+                expires_at,
+                active: 0,
+                owed: 1,
+            },
+        );
     }
 }
 
@@ -639,15 +718,13 @@ impl Default for BroadcastCoverageStore {
 /// Scope guard tying a registered coverage entry to the apply that wrote it.
 ///
 /// Held across `update_contract`'s `UpdateQuery` round trip. If the apply
-/// changes state, [`Self::keep`] hands the entry to the fan-out that is about
-/// to run; otherwise the drop discards it, so an entry never outlives an apply
+/// changes state, [`Self::keep`] leaves the entry for the fan-out that is about
+/// to run; otherwise the drop releases it, so an entry never outlives an apply
 /// that will not produce a `BroadcastStateChange`.
 ///
-/// Discarding the whole contract key rather than just this apply's contribution
-/// is deliberate: a concurrent apply may have intersected into the same entry,
-/// and dropping its work costs suppression (safe) whereas trying to subtract
-/// only our own contribution would risk leaving coverage that no live apply
-/// stands behind (unsafe).
+/// Only the count is released, not this apply's narrowing: the entry stays, as
+/// narrow as it is, while another apply relies on it. That costs suppression
+/// (safe), whereas deleting it would drop the other apply's barrier (unsafe).
 pub(crate) struct CoverageRegistration<'a> {
     store: &'a BroadcastCoverageStore,
     key: ContractInstanceId,
@@ -676,9 +753,7 @@ impl<'a> CoverageRegistration<'a> {
 
 impl Drop for CoverageRegistration<'_> {
     fn drop(&mut self) {
-        if !self.keep {
-            self.store.discard(&self.key);
-        }
+        self.store.finish(&self.key, self.keep);
     }
 }
 
@@ -779,9 +854,10 @@ mod tests {
     /// Orphaned entries must not accumulate without bound.
     ///
     /// `expires_at` governs validity on READ, but until the sweeper existed
-    /// nothing governed RESIDENCY: `take`, `discard` and same-key replacement
-    /// were the only removals, so a contract that registered coverage and then
-    /// never fanned out (banned contract, dropped best-effort event) left an entry holding up to MAX_COVERED_PEERS keys
+    /// nothing governed RESIDENCY: finishing, being taken and same-key
+    /// replacement were the only removals, so a contract that registered
+    /// coverage and then never fanned out (then: banned contract, dropped
+    /// best-effort event) left an entry holding up to MAX_COVERED_PEERS keys
     /// forever — worst exactly under the storm conditions that cause it.
     ///
     /// Mutation that must make this red: make `sweep_expired` a no-op.
@@ -966,7 +1042,7 @@ mod tests {
         let key = instance_id();
         let peer = PeerKey::from(pub_key());
 
-        store.register(&key, relayed(HashSet::from([peer.clone()])));
+        CoverageRegistration::new(&store, key, relayed(HashSet::from([peer.clone()]))).keep();
         assert_eq!(store.take(&key), relayed(HashSet::from([peer])));
         assert_eq!(
             store.take(&key),
@@ -1016,7 +1092,7 @@ mod tests {
     }
 
     #[test]
-    fn a_no_change_apply_discards_its_registration() {
+    fn a_no_change_apply_releases_its_registration() {
         let store = BroadcastCoverageStore::new();
         let key = instance_id();
         let peer = PeerKey::from(pub_key());
@@ -1066,7 +1142,7 @@ mod tests {
         let orphaned = PeerKey::from(pub_key());
         let live = PeerKey::from(pub_key());
 
-        store.register(&key, relayed(HashSet::from([orphaned.clone()])));
+        CoverageRegistration::new(&store, key, relayed(HashSet::from([orphaned.clone()]))).keep();
         store.expire_all_for_test();
         store.register(&key, relayed(HashSet::from([live.clone()])));
 
@@ -1170,5 +1246,266 @@ mod tests {
 
         store.register(&first, relayed(HashSet::from([PeerKey::from(pub_key())])));
         assert_eq!(store.take(&second), BroadcastOrigin::local());
+    }
+
+    /// A no-change apply must not drop the barrier of an apply still in flight.
+    ///
+    /// A client's own update registers `local()` so that nothing can suppress
+    /// its fan-out. A relayed no-change apply (about 97% of relayed applies)
+    /// then used to delete the shared entry when it finished, a third apply
+    /// registered its list in the empty slot, and the client update's fan-out
+    /// took that list and skipped peers that had never seen the update.
+    #[test]
+    fn no_change_apply_does_not_drop_a_concurrent_applys_barrier() {
+        let store = BroadcastCoverageStore::new();
+        let key = instance_id();
+        let claim = || relayed(HashSet::from([PeerKey::from(pub_key())]));
+
+        let local = CoverageRegistration::new(&store, key, BroadcastOrigin::local());
+        let no_change = CoverageRegistration::new(&store, key, claim());
+        drop(no_change);
+        let _third = CoverageRegistration::new(&store, key, claim());
+        local.keep();
+
+        assert_eq!(
+            store.take(&key),
+            BroadcastOrigin::local(),
+            "the client update's fan-out must not use another apply's claim"
+        );
+    }
+
+    /// The same barrier must survive another apply's fan-out, which used to
+    /// delete the shared entry when it took its coverage.
+    #[test]
+    fn fan_out_take_does_not_drop_an_in_flight_applys_barrier() {
+        let store = BroadcastCoverageStore::new();
+        let key = instance_id();
+        let claim = || relayed(HashSet::from([PeerKey::from(pub_key())]));
+
+        let local = CoverageRegistration::new(&store, key, BroadcastOrigin::local());
+        CoverageRegistration::new(&store, key, claim()).keep();
+        assert_eq!(store.take(&key), BroadcastOrigin::local());
+        let third = CoverageRegistration::new(&store, key, claim());
+        local.keep();
+
+        assert_eq!(
+            store.take(&key),
+            BroadcastOrigin::local(),
+            "the client update's fan-out must not use another apply's claim"
+        );
+        drop(third);
+        assert_eq!(store.resident_entries(), 0);
+    }
+
+    /// The event loop can take the coverage before `update_contract` resumes
+    /// and calls `keep`. That order must not leave an entry behind.
+    #[test]
+    fn a_take_before_keep_leaves_no_entry() {
+        let store = BroadcastCoverageStore::new();
+        let key = instance_id();
+        let origin = relayed(HashSet::from([PeerKey::from(pub_key())]));
+
+        let registration = CoverageRegistration::new(&store, key, origin.clone());
+        assert_eq!(store.take(&key), origin);
+        registration.keep();
+
+        assert_eq!(store.resident_entries(), 0);
+        assert_eq!(store.take(&key), BroadcastOrigin::local());
+    }
+
+    /// Replacing a stale entry must also forget the fan-out that never came, or
+    /// the entry outlives the new apply and narrows every later one.
+    #[test]
+    fn replacing_a_stale_entry_forgets_its_missing_fan_out() {
+        let store = BroadcastCoverageStore::new();
+        let key = instance_id();
+
+        CoverageRegistration::new(&store, key, BroadcastOrigin::local()).keep();
+        store.expire_all_for_test();
+        let origin = relayed(HashSet::from([PeerKey::from(pub_key())]));
+        CoverageRegistration::new(&store, key, origin.clone()).keep();
+
+        assert_eq!(store.take(&key), origin);
+        assert_eq!(store.resident_entries(), 0);
+    }
+
+    /// A fan-out from a path that never registered, such as a PUT, counts one
+    /// take too many. That must not leave the entry behind.
+    #[test]
+    fn an_unregistered_take_leaves_no_entry() {
+        let store = BroadcastCoverageStore::new();
+        let key = instance_id();
+        let claim = relayed(HashSet::from([PeerKey::from(pub_key())]));
+
+        let no_change = CoverageRegistration::new(&store, key, claim);
+        store.take(&key);
+        drop(no_change);
+
+        assert_eq!(store.resident_entries(), 0);
+    }
+
+    /// An apply can wait in the contract handler for longer than the TTL. Its
+    /// barrier must outlast that: the next registration narrows the expired
+    /// entry instead of replacing it, and gives it a new deadline so that the
+    /// coverage both applies agree on is still used.
+    #[test]
+    fn an_expired_entry_with_an_apply_in_flight_is_narrowed_not_replaced() {
+        let store = BroadcastCoverageStore::new();
+        let key = instance_id();
+        let shared = PeerKey::from(pub_key());
+        let only_slow = PeerKey::from(pub_key());
+        let only_next = PeerKey::from(pub_key());
+
+        let slow = CoverageRegistration::new(
+            &store,
+            key,
+            relayed(HashSet::from([shared.clone(), only_slow])),
+        );
+        store.expire_all_for_test();
+        let next = CoverageRegistration::new(
+            &store,
+            key,
+            relayed(HashSet::from([shared.clone(), only_next])),
+        );
+        slow.keep();
+        next.keep();
+
+        let agreed = relayed(HashSet::from([shared]));
+        assert_eq!(store.take(&key), agreed);
+        assert_eq!(store.take(&key), agreed);
+        assert_eq!(store.resident_entries(), 0);
+    }
+
+    /// The sweep must not reclaim the barrier of an apply still in flight, and
+    /// the exemption must end with the apply.
+    #[test]
+    fn the_sweep_spares_an_expired_entry_only_while_its_apply_is_in_flight() {
+        let store = BroadcastCoverageStore::new();
+        let key = instance_id();
+        let in_flight = CoverageRegistration::new(&store, key, BroadcastOrigin::local());
+        for i in 0..=SWEEP_THRESHOLD {
+            let mut bytes = [0u8; 32];
+            bytes[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+            CoverageRegistration::new(
+                &store,
+                ContractInstanceId::new(bytes),
+                BroadcastOrigin::local(),
+            )
+            .keep();
+        }
+        store.expire_all_for_test();
+
+        store.sweep_expired(Instant::now());
+        assert_eq!(
+            store.resident_entries(),
+            1,
+            "only the entry with an apply in flight may survive the sweep"
+        );
+
+        drop(in_flight);
+        assert_eq!(store.resident_entries(), 0);
+    }
+
+    /// Every interleaving of three applies to one contract: no fan-out may use
+    /// coverage its own apply did not claim, and nothing stays behind.
+    ///
+    /// Each apply registers, then finishes. One that changed state also has a
+    /// fan-out, which can take the coverage before or after the apply finishes.
+    #[test]
+    fn no_interleaving_of_applies_over_suppresses_or_leaks() {
+        #[derive(Clone, Copy, Debug)]
+        enum Step {
+            Register,
+            Take,
+            Finish,
+        }
+        use Step::{Finish, Register, Take};
+        // (steps, whether the apply changed state)
+        const APPLIES: [(&[Step], bool); 3] = [
+            (&[Register, Finish], false),
+            (&[Register, Finish, Take], true),
+            (&[Register, Take, Finish], true),
+        ];
+
+        /// Every order in which three applies' steps can be merged.
+        fn schedules(
+            remaining: [usize; 3],
+            prefix: &mut Vec<usize>,
+            visit: &mut impl FnMut(&[usize]),
+        ) {
+            if remaining == [0; 3] {
+                visit(prefix);
+                return;
+            }
+            for apply in 0..3 {
+                if remaining[apply] > 0 {
+                    let mut rest = remaining;
+                    rest[apply] -= 1;
+                    prefix.push(apply);
+                    schedules(rest, prefix, visit);
+                    prefix.pop();
+                }
+            }
+        }
+
+        let key = instance_id();
+        let shared = PeerKey::from(pub_key());
+        // The first apply is a client's own update; the others are relayed by
+        // different peers with overlapping lists.
+        let origins = [
+            BroadcastOrigin::local(),
+            BroadcastOrigin::relayed(
+                "127.0.0.1:1".parse().unwrap(),
+                HashSet::from([shared.clone(), PeerKey::from(pub_key())]),
+            ),
+            BroadcastOrigin::relayed(
+                "127.0.0.1:2".parse().unwrap(),
+                HashSet::from([shared, PeerKey::from(pub_key())]),
+            ),
+        ];
+
+        let mut checked = 0usize;
+        for kinds in 0..APPLIES.len().pow(3) {
+            let applies = [kinds % 3, kinds / 3 % 3, kinds / 9].map(|kind| APPLIES[kind]);
+            let lengths = applies.map(|(steps, _)| steps.len());
+            schedules(lengths, &mut Vec::new(), &mut |schedule| {
+                let store = BroadcastCoverageStore::new();
+                let mut guards = [None, None, None];
+                let mut next_step = [0usize; 3];
+                for &apply in schedule {
+                    let (steps, changed) = applies[apply];
+                    let own = &origins[apply];
+                    match steps[next_step[apply]] {
+                        Register => {
+                            guards[apply] =
+                                Some(CoverageRegistration::new(&store, key, own.clone()));
+                        }
+                        Take => {
+                            let taken = store.take(&key);
+                            assert!(
+                                taken.covered.is_subset(&own.covered)
+                                    && (taken.sender.is_none() || taken.sender == own.sender),
+                                "apply {apply} used a claim that is not its own: \
+                                 applies {applies:?}, schedule {schedule:?}"
+                            );
+                        }
+                        Finish => {
+                            let guard = guards[apply].take().expect("registered first");
+                            if changed {
+                                guard.keep();
+                            }
+                        }
+                    }
+                    next_step[apply] += 1;
+                }
+                assert_eq!(
+                    store.resident_entries(),
+                    0,
+                    "entry left behind: applies {applies:?}, schedule {schedule:?}"
+                );
+                checked += 1;
+            });
+        }
+        assert!(checked > 10_000, "premise: only {checked} schedules ran");
     }
 }

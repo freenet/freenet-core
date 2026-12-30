@@ -786,9 +786,9 @@ async fn drive_client_get_inner(
             // empty because those estimators are fed exclusively from
             // `RouteOutcome::Success`. The success flag tracks the
             // actual client-visible outcome (`host_result.is_ok()`), not
-            // the wire-level reply — if the store re-query returned
-            // nothing and there was no fetched copy to answer from, the
-            // client sees `OperationError` and telemetry must agree.
+            // the wire-level reply — if the stream never assembled, or the
+            // store and the fetched copy together lack what was asked for,
+            // the client sees `OperationError` and telemetry must agree.
             let contract_location = Location::from(&reply_key);
             let timed_outcome = if matches!(terminal, Terminal::LocalCompletion) {
                 None
@@ -905,7 +905,8 @@ async fn drive_client_get_inner(
             // non-blocking / no-subscribe hand-off returns immediately
             // (fire-and-forget spawn or no-op), so its emit stays BEFORE the
             // hand-off, unchanged. Exactly one of the two guarded emits runs.
-            let blocking_hand_off = subscribe && blocking_subscribe;
+            let succeeded = host_result.is_ok();
+            let blocking_hand_off = succeeded && subscribe && blocking_subscribe;
             if !blocking_hand_off {
                 emit_get_terminal_event(
                     op_manager,
@@ -938,15 +939,18 @@ async fn drive_client_get_inner(
             // `subscribe=true`; it is now the ONLY subscribe path on GET
             // (piece E removed the AUTO_SUBSCRIBE_ON_GET fallback above —
             // a subscribe=false GET hosts under the demand gauge but does
-            // not subscribe).
-            maybe_subscribe_child(
-                op_manager,
-                client_tx,
-                reply_key,
-                subscribe,
-                blocking_subscribe,
-            )
-            .await;
+            // not subscribe). A failed GET subscribes to nothing, as when the
+            // retry loop is exhausted: the client gets its error at once.
+            if succeeded {
+                maybe_subscribe_child(
+                    op_manager,
+                    client_tx,
+                    reply_key,
+                    subscribe,
+                    blocking_subscribe,
+                )
+                .await;
+            }
 
             if blocking_hand_off {
                 emit_get_terminal_event(
@@ -3112,16 +3116,19 @@ pub mod assembly_fault_injection {
 /// Query the local contract store for `(state, contract)` and package
 /// a client-facing `HostResponse::ContractResponse::GetResponse`.
 ///
-/// If the store no longer has the contract, answer from `fetched`, the copy
-/// this GET stored a moment ago. Without a copy, or when the lookup fails for
-/// another reason, synthesize an operation error matching the shape
-/// `to_host_result` produces on NotFound.
+/// If the store no longer has the contract, or lacks the code the client asked
+/// for, fill in from `fetched`, the copy this GET stored a moment ago. Without a
+/// copy, or when the lookup fails for another reason, synthesize an operation
+/// error matching the shape `to_host_result` produces on NotFound. A client that
+/// asked for the code never gets a success without it.
 ///
 /// `assembly_error` carries the last stream-assembly failure cause when
 /// the streaming path exhausted its retry budget without ever caching
-/// the state (#4345). It makes the synthesized client error diagnostic
-/// — "stream assembly failed: …" — instead of the generic store-lookup
-/// message that conflates assembly failures with eviction races.
+/// the state (#4345). The GET then failed, whatever the store holds: nothing
+/// here tells a copy that a concurrent write just stored from one that has not
+/// been updated for days, and serving the latter would report a stale state as
+/// a fresh one. (A copy the loopback relay vouches for, because it still
+/// receives updates, arrives as an inline reply and clears the error.)
 async fn build_host_response(
     op_manager: &OpManager,
     instance_id: &ContractInstanceId,
@@ -3129,6 +3136,22 @@ async fn build_host_response(
     assembly_error: Option<&str>,
     fetched: Option<FetchedCopy>,
 ) -> HostResult {
+    let failed = |cause: String| -> HostResult {
+        tracing::warn!(
+            contract = %instance_id,
+            %cause,
+            "get: terminal reply classified success but the contract cannot \
+             be delivered; synthesizing client error"
+        );
+        Err(ErrorKind::OperationError {
+            cause: cause.into(),
+        }
+        .into())
+    };
+    if assembly_error.is_some() {
+        return failed(synthesized_get_error_cause(instance_id, assembly_error));
+    }
+
     let lookup = op_manager
         .notify_contract_handler(ContractHandlerEvent::GetQuery {
             instance_id: *instance_id,
@@ -3144,7 +3167,7 @@ async fn build_host_response(
                     state: Some(state),
                     contract,
                 }),
-        }) => {
+        }) if !return_contract_code || contract.is_some() => {
             // Strip contract code if client didn't ask for it. The
             // node always pulls WASM for local caching/validation,
             // but the client-facing payload obeys their flag.
@@ -3159,38 +3182,33 @@ async fn build_host_response(
         }
         // The store accepted the contract and no longer has it: a node at its
         // limit of unsubscribed contracts can evict one within a second of
-        // fetching it. Any other failure is still an error, since the store may
-        // hold newer state than the copy.
+        // fetching it. Or it has the state but not the code: the reply's code
+        // is not stored when its state is the one already held. A state the
+        // store does hold wins over the copy's, since it may be newer; for the
+        // same reason any other failure is still an error.
         Ok(ContractHandlerEvent::GetResponse {
-            response: Ok(StoreResponse { state: None, .. }),
+            response: Ok(StoreResponse { state, .. }),
             ..
         }) if let Some(copy) = fetched.and_then(FetchedCopy::verified) => {
             tracing::debug!(
                 contract = %instance_id,
-                "get: fetched contract already gone from the local store; \
+                state_in_store = state.is_some(),
+                "get: fetched contract not complete in the local store; \
                  answering the client from the fetched copy"
             );
             Ok(HostResponse::ContractResponse(
                 ContractResponse::GetResponse {
                     key: copy.key,
                     contract: return_contract_code.then_some(copy.contract),
-                    state: copy.state,
+                    state: state.unwrap_or(copy.state),
                 },
             ))
         }
-        _ => {
-            let cause = synthesized_get_error_cause(instance_id, assembly_error);
-            tracing::warn!(
-                contract = %instance_id,
-                %cause,
-                "get: terminal reply classified success but local \
-                 store lookup returned no state; synthesizing client error"
-            );
-            Err(ErrorKind::OperationError {
-                cause: cause.into(),
-            }
-            .into())
-        }
+        Ok(ContractHandlerEvent::GetResponse {
+            response: Ok(StoreResponse { state: Some(_), .. }),
+            ..
+        }) => failed(missing_code_cause(instance_id)),
+        _ => failed(synthesized_get_error_cause(instance_id, None)),
     }
 }
 
@@ -4690,8 +4708,8 @@ async fn drive_sub_op_get(
                 }
                 // Stream assembly (with per-candidate retry, #4345)
                 // already ran inside `drive_get_with_assembly_retry`;
-                // on persistent failure the store re-query below
-                // returns NotFound with the assembly cause attached.
+                // persistent failure is answered below with NotFound
+                // and the assembly cause.
                 Terminal::Streaming { .. } => {}
                 Terminal::LocalCompletion => {}
                 Terminal::InlineCodeHash { .. } | Terminal::StreamingCodeHash { .. } => {}
@@ -4717,32 +4735,38 @@ async fn drive_sub_op_get(
 
             // Resolve a GetResult by re-querying the local store. Mirrors
             // `build_host_response` but returns the raw `GetResult` shape
-            // instead of a HostResponse.
-            let lookup = op_manager
-                .notify_contract_handler(ContractHandlerEvent::GetQuery {
-                    instance_id,
-                    return_contract_code,
-                })
-                .await;
-            let result = match lookup {
-                Ok(ContractHandlerEvent::GetResponse {
-                    key: Some(_),
-                    response:
-                        Ok(StoreResponse {
-                            state: Some(state),
-                            contract,
-                        }),
-                }) => {
-                    let client_contract = if return_contract_code { contract } else { None };
-                    SubOpGetOutcome::Found(crate::operations::get::GetResult::new(
-                        state,
-                        client_contract,
-                    ))
+            // instead of a HostResponse. As there, a failed assembly is a
+            // failed GET even if the store holds an older copy, and a caller
+            // that asked for the code never gets `Found` without it.
+            let result = if let Some(error) = streaming_assembly.error.as_deref() {
+                SubOpGetOutcome::NotFound(sub_op_not_found_cause(&instance_id, Some(error)))
+            } else {
+                let lookup = op_manager
+                    .notify_contract_handler(ContractHandlerEvent::GetQuery {
+                        instance_id,
+                        return_contract_code,
+                    })
+                    .await;
+                match lookup {
+                    Ok(ContractHandlerEvent::GetResponse {
+                        key: Some(_),
+                        response:
+                            Ok(StoreResponse {
+                                state: Some(state),
+                                contract,
+                            }),
+                    }) => {
+                        if return_contract_code && contract.is_none() {
+                            SubOpGetOutcome::NotFound(missing_code_cause(&instance_id))
+                        } else {
+                            SubOpGetOutcome::Found(crate::operations::get::GetResult::new(
+                                state,
+                                contract.filter(|_| return_contract_code),
+                            ))
+                        }
+                    }
+                    _ => SubOpGetOutcome::NotFound(sub_op_not_found_cause(&instance_id, None)),
                 }
-                _ => SubOpGetOutcome::NotFound(sub_op_not_found_cause(
-                    &instance_id,
-                    streaming_assembly.error.as_deref(),
-                )),
             };
             if matches!(result, SubOpGetOutcome::Found(_)) {
                 // The contract exists: end any NotFound backoff for it.
@@ -4819,14 +4843,20 @@ fn synthesized_get_error_cause(
     }
 }
 
-/// Sub-op variant of [`synthesized_get_error_cause`]: the store-miss
-/// cause with the assembly failure appended when one occurred (#4345).
+/// Cause string for a GET that asked for the contract code when only the
+/// state could be obtained.
+fn missing_code_cause(instance_id: &ContractInstanceId) -> String {
+    format!("GET found the state of {instance_id} but not the contract code the request asked for")
+}
+
+/// Sub-op variant of [`synthesized_get_error_cause`]: the assembly failure
+/// when one occurred (#4345), otherwise the store-miss cause.
 fn sub_op_not_found_cause(
     instance_id: &ContractInstanceId,
     assembly_error: Option<&str>,
 ) -> String {
     match assembly_error {
-        Some(e) => format!("{}: {e}", missing_state_cause(instance_id)),
+        Some(e) => format!("sub-op GET response stream assembly failed for {instance_id}: {e}"),
         None => missing_state_cause(instance_id),
     }
 }
@@ -9872,7 +9902,8 @@ mod tests {
              one runs per op) plus the Exhausted arm (found {emits})"
         );
         assert!(
-            inner_body.contains("let blocking_hand_off = subscribe && blocking_subscribe;"),
+            inner_body
+                .contains("let blocking_hand_off = succeeded && subscribe && blocking_subscribe;"),
             "Done arm must gate the terminal-event emit on blocking_hand_off so a \
              blocking subscribe hand-off emits AFTER the inline subscribe wait \
              (so elapsed_ms includes the wait and a cancellation records no success)"
@@ -11308,9 +11339,8 @@ mod tests {
 
         let sub_with = sub_op_not_found_cause(&instance_id, Some("injected failure"));
         assert!(
-            sub_with.contains(&missing_state_cause(&instance_id))
-                && sub_with.contains("injected failure"),
-            "sub-op cause must append the assembly failure: {sub_with}"
+            sub_with.contains("stream assembly failed") && sub_with.contains("injected failure"),
+            "sub-op cause must name the assembly failure: {sub_with}"
         );
         assert_eq!(
             sub_op_not_found_cause(&instance_id, None),
@@ -21238,6 +21268,339 @@ mod route_attempt_driver_tests {
                     "{label}: must exhaust without extra recovery attempts: {hops:?}"
                 );
                 assert!(driver.terminal_hop.is_none(), "{label}");
+            }
+        }
+    }
+
+    /// Pass `rx` through, counting the SUBSCRIBE messages sent.
+    fn count_subscribes(
+        mut rx: tokio::sync::mpsc::Receiver<crate::node::OpExecutionPayload>,
+    ) -> (
+        tokio::sync::mpsc::Receiver<crate::node::OpExecutionPayload>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let (tx, tapped) = tokio::sync::mpsc::channel(64);
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = sent.clone();
+        tokio::spawn(async move {
+            while let Some(payload) = rx.recv().await {
+                if payload.1.id().transaction_type() == crate::message::TransactionType::Subscribe {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+                if tx.send(payload).await.is_err() {
+                    break;
+                }
+            }
+        });
+        (tapped, sent)
+    }
+
+    /// The network of a GET whose only stream fails to assemble: the first
+    /// request is answered with a stream header, every later one with NotFound.
+    /// Other searches arm the contract's NotFound backoff meanwhile.
+    fn serve_one_failing_stream(
+        op_manager: &Arc<OpManager>,
+        rx: tokio::sync::mpsc::Receiver<crate::node::OpExecutionPayload>,
+        peers: Vec<PeerKeyLocation>,
+        instance_id: ContractInstanceId,
+    ) {
+        assembly_fault_injection::inject_failures(key_for(instance_id), 1);
+        let stream_id = StreamId::next();
+        let view = op_manager.clone();
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Get,
+            move |i, msg, _| {
+                if !is_request(msg) {
+                    return Step {
+                        hop: None,
+                        answer: Answer::DropWaiter,
+                    };
+                }
+                if i == 0 {
+                    // Now, since an armed backoff stops a GET from starting.
+                    for _ in 0..crate::operations::not_found_backoff::ARMING_RECORDS {
+                        view.ring
+                            .not_found_backoff()
+                            .record_not_found(instance_id, tokio::time::Instant::now());
+                    }
+                }
+                Step {
+                    hop: Some(peers[i % peers.len()].clone()),
+                    answer: Answer::Reply(if i == 0 {
+                        streaming_header(msg, instance_id, stream_id, 64)
+                    } else {
+                        not_found(msg, instance_id)
+                    }),
+                }
+            },
+        );
+    }
+
+    fn backoff_is_running(op_manager: &OpManager, instance_id: &ContractInstanceId) -> bool {
+        op_manager
+            .ring
+            .not_found_backoff()
+            .remaining(instance_id, tokio::time::Instant::now())
+            .is_some()
+    }
+
+    /// A client GET whose stream never assembled is an error that names the
+    /// assembly failure, even though the node holds an older copy. It starts no
+    /// subscription and does not end the contract's NotFound backoff.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn failed_stream_is_an_error_despite_an_older_local_copy() {
+        for (label, seed, blocking) in [
+            ("get-stale-spawned-sub", 0xa8, false),
+            ("get-stale-blocking-sub", 0xa9, true),
+        ] {
+            let (op_manager, rx, peers, _guards, store) =
+                op_manager_with_peers_and_store(label, 3).await;
+            let instance_id = ContractInstanceId::new([seed; 32]);
+            *store.lock() = Some((key_for(instance_id), WrappedState::new(vec![7])));
+            let (rx, subscribes) = count_subscribes(rx);
+            serve_one_failing_stream(&op_manager, rx, peers, instance_id);
+
+            let started = tokio::time::Instant::now();
+            let outcome = drive_client_get_inner(
+                &op_manager,
+                Transaction::new::<GetMsg>(),
+                instance_id,
+                false,
+                true,
+                blocking,
+            )
+            .await
+            .expect("driver returns an outcome");
+            let took = started.elapsed();
+            let DriverOutcome::Publish(Err(err)) = outcome else {
+                panic!("{label}: the older copy must not be served, got {outcome:?}");
+            };
+            assert!(
+                err.to_string().contains("stream assembly failed"),
+                "{label}: {err}"
+            );
+            assert!(
+                took < std::time::Duration::from_secs(5),
+                "{label}: the error must not wait for a subscribe, took {took:?}"
+            );
+            assert!(
+                backoff_is_running(&op_manager, &instance_id),
+                "{label}: a failed GET must not end the NotFound backoff"
+            );
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            assert_eq!(
+                subscribes.load(Ordering::SeqCst),
+                0,
+                "{label}: a failed GET must not subscribe"
+            );
+        }
+    }
+
+    /// The counterpart: a GET that succeeds does subscribe when asked to.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn successful_get_starts_the_requested_subscription() {
+        let (op_manager, rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("get-ok-sub", 3).await;
+        let instance_id = coded_id();
+        let (rx, subscribes) = count_subscribes(rx);
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Get,
+            move |_, msg, _| Step {
+                hop: Some(peers[0].clone()),
+                answer: if is_request(msg) {
+                    Answer::Reply(found_with_code(msg, instance_id))
+                } else {
+                    Answer::DropWaiter
+                },
+            },
+        );
+        let outcome = drive_client_get_inner(
+            &op_manager,
+            Transaction::new::<GetMsg>(),
+            instance_id,
+            false,
+            true,
+            false,
+        )
+        .await
+        .expect("driver returns an outcome");
+        assert!(
+            matches!(outcome, DriverOutcome::Publish(Ok(_))),
+            "{outcome:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(subscribes.load(Ordering::SeqCst) >= 1);
+    }
+
+    /// The sub-op side of [`failed_stream_is_an_error_despite_an_older_local_copy`].
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn sub_op_failed_stream_is_not_found_despite_an_older_local_copy() {
+        let (op_manager, rx, peers, _guards, store) =
+            op_manager_with_peers_and_store("get-subop-stale", 3).await;
+        let instance_id = ContractInstanceId::new([0xaa; 32]);
+        *store.lock() = Some((key_for(instance_id), WrappedState::new(vec![7])));
+        let first = peers[0].clone();
+        serve_one_failing_stream(&op_manager, rx, peers, instance_id);
+        let outcome = drive_sub_op_get(
+            &op_manager,
+            Transaction::new::<GetMsg>(),
+            instance_id,
+            false,
+            Some(first),
+            false,
+            crate::ring::DemandOrigin::RepairSubOp,
+            crate::contract::PutOrigin::GetCacheWrite,
+        )
+        .await;
+        let SubOpGetOutcome::NotFound(cause) = outcome else {
+            panic!("the older copy must not be served, got {outcome:?}");
+        };
+        assert!(cause.contains("stream assembly failed"), "{cause}");
+        assert!(backoff_is_running(&op_manager, &instance_id));
+    }
+
+    /// A node that holds a contract's state but not its code, and one peer
+    /// that answers with the same state, `with_code` or without. Also returns
+    /// the count of SUBSCRIBE messages the node sends.
+    async fn node_missing_the_code(
+        label: &str,
+        with_code: bool,
+    ) -> (
+        Arc<OpManager>,
+        PeerKeyLocation,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Box<dyn std::any::Any>,
+    ) {
+        let (op_manager, rx, peers, guards, store) =
+            op_manager_with_peers_and_store(label, 1).await;
+        let (rx, subscribes) = count_subscribes(rx);
+        let instance_id = coded_id();
+        *store.lock() = Some((key_for(instance_id), WrappedState::new(vec![1, 2, 3])));
+        let hop = peers[0].clone();
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Get,
+            move |_, msg, _| Step {
+                hop: Some(hop.clone()),
+                answer: if !is_request(msg) {
+                    Answer::DropWaiter
+                } else if with_code {
+                    Answer::Reply(found_with_code(msg, instance_id))
+                } else {
+                    Answer::Reply(found(msg, instance_id))
+                },
+            },
+        );
+        (op_manager, peers[0].clone(), subscribes, guards)
+    }
+
+    /// A client that asked for the code gets it or an error, never a success
+    /// without it. Code the reply carried is used when the store has none. Only
+    /// a success starts the subscription.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn client_get_never_succeeds_without_the_requested_code() {
+        for (label, want_code, reply_has_code) in [
+            ("get-code-absent", true, false),
+            ("get-code-from-reply", true, true),
+            ("get-code-unwanted", false, false),
+        ] {
+            let (op_manager, _peer, subscribes, _guards) =
+                node_missing_the_code(label, reply_has_code).await;
+            let outcome = drive_client_get_inner(
+                &op_manager,
+                Transaction::new::<GetMsg>(),
+                coded_id(),
+                want_code,
+                true,
+                false,
+            )
+            .await
+            .expect("driver returns an outcome");
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            assert_eq!(
+                subscribes.load(Ordering::SeqCst) > 0,
+                matches!(outcome, DriverOutcome::Publish(Ok(_))),
+                "{label}: subscribed exactly when the GET succeeded"
+            );
+            match outcome {
+                DriverOutcome::Publish(Ok(HostResponse::ContractResponse(
+                    ContractResponse::GetResponse {
+                        contract, state, ..
+                    },
+                ))) => {
+                    assert!(
+                        !want_code || reply_has_code,
+                        "{label}: success without code"
+                    );
+                    assert_eq!(contract.is_some(), want_code, "{label}");
+                    assert_eq!(state.as_ref(), [1, 2, 3], "{label}");
+                }
+                DriverOutcome::Publish(Err(err)) => {
+                    assert!(want_code && !reply_has_code, "{label}: {err}");
+                    assert!(err.to_string().contains("contract code"), "{label}: {err}");
+                }
+                other @ (DriverOutcome::Publish(_) | DriverOutcome::InfrastructureError(_)) => {
+                    panic!("{label}: {other:?}")
+                }
+            }
+        }
+    }
+
+    /// When only the code is missing, the reply's code goes with the state the
+    /// store holds, which may be newer than the reply's.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn code_from_the_reply_is_answered_with_the_stored_state() {
+        let (op_manager, _rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store("get-code-newer-state", 1).await;
+        let key = key_for(coded_id());
+        *store.lock() = Some((key, WrappedState::new(vec![9, 9])));
+        let fetched = FetchedCopy {
+            key,
+            state: WrappedState::new(vec![1, 2, 3]),
+            contract: crate::operations::test_utils::make_test_contract(&[9u8; 8]),
+        };
+        let answer = build_host_response(&op_manager, key.id(), true, None, Some(fetched)).await;
+        let Ok(HostResponse::ContractResponse(ContractResponse::GetResponse {
+            contract: Some(contract),
+            state,
+            ..
+        })) = answer
+        else {
+            panic!("expected the stored state with the fetched code, got {answer:?}");
+        };
+        assert_eq!(contract.key().code_hash(), key.code_hash());
+        assert_eq!(state.as_ref(), [9, 9]);
+    }
+
+    /// The sub-op side of [`client_get_never_succeeds_without_the_requested_code`].
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn sub_op_get_never_succeeds_without_the_requested_code() {
+        for (label, want_code) in [("get-subop-code", true), ("get-subop-no-code", false)] {
+            let (op_manager, peer, _subscribes, _guards) =
+                node_missing_the_code(label, false).await;
+            let outcome = drive_sub_op_get(
+                &op_manager,
+                Transaction::new::<GetMsg>(),
+                coded_id(),
+                want_code,
+                Some(peer),
+                false,
+                crate::ring::DemandOrigin::RepairSubOp,
+                crate::contract::PutOrigin::GetCacheWrite,
+            )
+            .await;
+            match outcome {
+                SubOpGetOutcome::Found(_) => assert!(!want_code, "{label}: Found without code"),
+                SubOpGetOutcome::NotFound(cause) => {
+                    assert!(want_code, "{label}: {cause}");
+                    assert!(cause.contains("contract code"), "{label}: {cause}");
+                }
+                other => panic!("{label}: {other:?}"),
             }
         }
     }

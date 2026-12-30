@@ -2051,8 +2051,8 @@ contains that, a staging failure on the runner shows up in Gate B as a node
 that never exited (the canary's deadline stops it) rather than as an exit 42
 after a failed download. Gate B classifies both the same way: if the staging
 failure line says GitHub rate-limited the runner, the result is UNVERIFIED
-(exit 75, environmental, re-run the job); any other staging failure is a
-failure.
+(exit 75, environmental, re-run the job), or exit 1 if a stale read came earlier
+in the same run; any other staging failure is a failure.
 
 **Gate A checks the COMPARISON in one direction only.** Since #5236 it checks
 the version the node says it observed (`latest=`) against the tag
@@ -2220,8 +2220,8 @@ line says which cause it was:
 - every attempt hit a port collision on the runner;
 - the runner lost its connection to GitHub while waiting for this release to be
   served as latest;
-- GitHub rate-limited the runner while the previous release was downloading this
-  one.
+- GitHub rate-limited the runner while the previous release was downloading or
+  installing this one.
 
 Re-run the job. If it happens on consecutive releases, something is persistently
 stopping the gate from running, and nothing has been verified since the last
@@ -2338,7 +2338,9 @@ rather than on the shape of the alarm.
 |---|---|---|---|---|
 | `UNVERIFIED (ENVIRONMENTAL): … could not reach GitHub … and this runner cannot reach it either` | 75 | ⚠️ quiet | The network was down for both the node and the runner. Nothing learned. | Re-run the job. |
 | `UNVERIFIED (ENVIRONMENTAL): every attempt hit a port collision on this host` | 75 | ⚠️ quiet | Something else on the runner held the ports; the node never started. | Re-run the job. |
-| `UNVERIFIED: vP could not download vX … because GitHub rate-limited this runner's IP` | 75 | ⚠️ quiet | The previous release detected this one, but GitHub refused the runner's download of it. The install was not tested. | Re-run the job. |
+| `UNVERIFIED (ENVIRONMENTAL): vP could not download vX … because GitHub rate-limited this runner's IP` | 75 | ⚠️ quiet | The previous release detected this one, but GitHub refused the runner's download of it. The install was not tested. | Re-run the job. |
+| `UNVERIFIED (ENVIRONMENTAL): GitHub rate-limited this runner's IP, so freenet update … installed nothing` | 75 | ⚠️ quiet | The previous release detected this one, but GitHub refused `freenet update` when it checked for the latest tag or looked up the release's files. The file lookup uses `api.github.com`, limited to 60 requests an hour for each IP address, which hosted runners share. The message says which of the two installs was not tested. Seen on v1.0.1. | Re-run the job. |
+| `UNVERIFIED: … GitHub rate-limited this runner's IP … also read its own version as the latest release N time(s) earlier in this run` | 1 | 🚨 loud | Either rate limit above, after a stale read in the same run. The rate limit is the runner's, but the stale read is unexplained, so the run is not reported as noise. | Re-run. If it recurs, read the `STALE READ` lines. |
 | `UNVERIFIED: … reported it could not reach GitHub … but THIS RUNNER reached the same endpoint immediately afterwards` | 1 | 🚨 loud | The published binary consistently could not do what the runner just did. Most likely its persisted poll-budget cooldown (#5102), possibly a published fetch-side regression. **Not a stranded fleet.** | Read the node output. Re-run; if it recurs across releases it is not the runner. |
 | `UNVERIFIED: at least one attempt started the update check and never logged an outcome` | 1 | 🚨 loud | A hung updater, or the check was cut short. Genuinely unknown. | Re-run. Persisting, treat as a real fault. |
 | `GitHub never reported vX as latest within Ns: … last named '<older tag>'` | 1 | 🚨 loud | Before booting the node, Gate B waits (up to `CANARY_LATEST_WAIT_SECS`, 300s) for `releases/latest` to name this release (#5715). It never did. The node was **not started**, so this says nothing about the updater, but until GitHub serves this release as latest no node can see it. | Check the release is published, not a prerelease, and marked latest. `freenet update` by hand will not help: it reads the same endpoint. |
@@ -2371,7 +2373,8 @@ download is still the one installed). The retries share one window,
 never reset; when it is used up the gate fails with "never converged". Any other
 wrong version (a constant, a truncated tag) still fails at once, as does any
 other installer exit, or exit 2 with the version changed or with the #6664
-"auto-update is disabled" text. The node-boot retry needs the observed-latest
+"auto-update is disabled" text. Exit 2 with GitHub's rate-limit text is not a
+stale read either: the gate ends at once as UNVERIFIED. The node-boot retry needs the observed-latest
 log line, so it applies only when the previous release is 0.2.125 or newer;
 before that, a stale node read shows as `did NOT decide to update` and is not
 retried. The `freenet update` retries apply to any previous release. Once a
@@ -2404,7 +2407,7 @@ cutting a fix release for a poll-budget cooldown.
 **1. Environmental (exit 75, quiet ⚠️).** Four causes, all in the table above.
 The rest of this paragraph is about two of them, the network being down and the
 port collision. (When the runner fails to connect during the latest-release wait,
-the node never starts; a rate-limited download comes after detection.) The previous
+the node never starts; a rate-limited download or install comes after detection.) The previous
 release's binary retries its startup fetch zero times, so a single bad moment on
 the network is enough to produce the first. Gate B retries (`CANARY_ATTEMPTS`, 2
 by default) and only reports this if every attempt lands the same way AND this

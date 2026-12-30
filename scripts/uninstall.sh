@@ -231,6 +231,22 @@ stop_user_service() {
 
 # --- Linux helpers ---------------------------------------------------------
 
+# Print a line for each process that has the file $1 open, as far as this user
+# may see.
+linux_name_users() {
+    ln_named=""
+    for ln_fd in /proc/[0-9]*/fd/*; do
+        ln_pid=${ln_fd#/proc/}
+        ln_pid=${ln_pid%%/*}
+        [ "$ln_pid" != "$ln_named" ] || continue
+        # shellcheck disable=SC3013 # dash, BusyBox and bash all have -ef
+        [ "$ln_fd" -ef "$1" ] || continue
+        ln_named=$ln_pid
+        ln_command=$(tr '\0' ' ' 2>/dev/null <"/proc/${ln_pid}/cmdline") || ln_command=""
+        printf '  pid %s: %s\n' "$ln_pid" "${ln_command% }"
+    done
+}
+
 # Fail if a node still has its database open after a few seconds: it holds a lock
 # on the file while it runs. Without `flock` (util-linux, BusyBox) this cannot tell.
 linux_ensure_stopped() {
@@ -249,9 +265,15 @@ If one is, stop it. Then run this again with --purge, as a user who may read tha
             # exits 1 on a file system without locks.
             [ "$le_status" -eq 1 ] || break
             case "$le_error" in *"flock: "*) break ;; esac
-            [ "$le_wait" -gt 0 ] ||
-                error "The data was not removed. A running Freenet node is using ${HOME}/.local/share/freenet.
+            if [ "$le_wait" -le 0 ]; then
+                le_users=$(linux_name_users "$le_db")
+                if [ -n "$le_users" ]; then
+                    le_users=":
+${le_users}"
+                fi
+                error "The data was not removed. A running Freenet node is using ${HOME}/.local/share/freenet${le_users:-.}
 Stop it, then run this again with --purge."
+            fi
             sleep 1
             le_wait=$((le_wait - 1))
         done

@@ -162,7 +162,8 @@ Environment Variables:
   GITHUB_REPO       GitHub repository (default: freenet/freenet-core)
   DOWNLOAD_DIR      Temporary download directory (default: a fresh mktemp -d)
   LOG_FILE          Log file path (default: /var/log/freenet-auto-update.log)
-  GITHUB_TOKEN      GitHub token for API requests (optional, increases rate limit)
+  GITHUB_TOKEN      GitHub token for API requests (optional, raises the
+                    rate limit; only used if the release page redirect fails)
 
 Examples:
   # Check and update if newer version available
@@ -187,7 +188,8 @@ Systemd Integration:
 
 Security:
   - Pull-based: Gateway initiates connections, no public attack surface
-  - Uses authenticated GitHub API (5,000 requests/hour with token)
+  - Reads the latest version from the GitHub release page, not the rate-limited
+    API, which is only a fallback
   - Downloads from official GitHub releases only
   - Verifies the release's SHA256SUMS.txt signature against the release
     signing key built into this script, then the archive's hash against it,
@@ -269,11 +271,6 @@ check_dependencies() {
         fi
     done
 
-    # Check for gh CLI (preferred) or curl
-    if ! command -v gh &> /dev/null; then
-        log DEBUG "gh CLI not found, will use curl for GitHub API"
-    fi
-
     if [[ ${#missing[@]} -gt 0 ]]; then
         log ERROR "Missing required commands: ${missing[*]}"
         log ERROR "Install with: sudo apt install ${missing[*]}"
@@ -320,16 +317,45 @@ get_current_version() {
     echo "${version:-0.0.0}"
 }
 
+# Whether $1 is a version this script can install: X.Y.Z, optionally with a
+# prerelease or build suffix (the same shape as --target-version).
+is_release_version() {
+    local LC_ALL=C  # A-Z and 0-9 mean ASCII only
+    [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?(\+[0-9A-Za-z.-]+)?$ ]]
+}
+
+# Print the version of a release page URL of $GITHUB_REPO, such as
+# https://github.com/freenet/freenet-core/releases/tag/v1.0.2 -> 1.0.2.
+# Returns 1 for anything else (a login page, another repository, an odd tag).
+version_from_release_url() {
+    local prefix="https://github.com/$GITHUB_REPO/releases/tag/v"
+    [[ "$1" == "$prefix"* ]] || return 1
+    local version="${1#"$prefix"}"
+    is_release_version "$version" || return 1
+    echo "$version"
+}
+
 # Get latest release version from GitHub
 get_latest_version() {
-    local version=""
+    local version="" redirect
 
-    # Try gh CLI first (handles auth automatically)
-    if command -v gh &> /dev/null; then
+    # Read where the releases/latest page redirects, without following it. This
+    # is not an API call: api.github.com allows 60 anonymous calls an hour per
+    # IP address, shared with everything else on this host, and an update must
+    # not wait for that. scripts/install.sh uses the same page.
+    redirect=$(curl -sS --proto =https --max-time 30 -o /dev/null -w '%{redirect_url}' \
+        "https://github.com/$GITHUB_REPO/releases/latest" || true)
+    if ! version=$(version_from_release_url "$redirect"); then
+        # %q and the cut: this is whatever the server sent, and log runs echo -e.
+        log WARN "No version in the releases/latest redirect ($(printf '%q' "${redirect:0:200}")); trying the GitHub API"
+    fi
+
+    # Fall back to the gh CLI (handles auth automatically)
+    if [[ -z "$version" ]] && command -v gh &> /dev/null; then
         version=$(gh release view --repo "$GITHUB_REPO" --json tagName --jq '.tagName' 2>/dev/null || echo "")
     fi
 
-    # Fall back to curl
+    # Then to the API through curl
     if [[ -z "$version" ]]; then
         local api_url="https://api.github.com/repos/$GITHUB_REPO/releases/latest"
         # An array, so the header reaches curl as ONE argument. The old
@@ -340,13 +366,16 @@ get_latest_version() {
             auth_header=(-H "Authorization: token $GITHUB_TOKEN")
         fi
 
-        version=$(curl -s ${auth_header[@]+"${auth_header[@]}"} "$api_url" | jq -r '.tag_name // empty' 2>/dev/null || echo "")
+        version=$(curl -s --proto =https --max-time 30 ${auth_header[@]+"${auth_header[@]}"} "$api_url" | jq -r '.tag_name // empty' 2>/dev/null || echo "")
     fi
 
     # Strip 'v' prefix if present
     version="${version#v}"
 
-    if [[ -z "$version" ]]; then
+    # Also when a fallback answers with something else, such as a tag named
+    # 'nightly': it compares as older than any release, so it would pass for
+    # "no update needed".
+    if ! is_release_version "$version"; then
         log ERROR "Failed to fetch latest version from GitHub"
         return 1
     fi

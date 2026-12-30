@@ -1308,6 +1308,9 @@ stale_case() {
     #   FAKE_UPDATE_EXIT      the exit code of those runs
     #   FAKE_UPDATE_BUMP=1    those runs change the version anyway
     #   FAKE_UPDATE_DISABLED=1 those runs print the #6664 disabled text
+    #   FAKE_UPDATE_LIMITED   those staged runs log this prefix ("Update deferred"
+    #                         or "Update check deferred") and the rate-limit text
+    #   FAKE_FB_LIMITED       the same for the fallback install
     local desc="$1" want_rc="$2" want_boots="$3" reachable="$4" want_msg="$5"
     shift 5
     CANARY_STUB_SCRIPT=("$@")
@@ -1380,13 +1383,14 @@ case "\${1:-}" in
     update)
         echo "\$0" >> "$update_log"
         case "\$0" in
-            */fallback/*) stale_n="${FAKE_FB_STALE:-0}" ;;
-            *)            stale_n="${FAKE_UPDATE_STALE:-0}" ;;
+            */fallback/*) stale_n="${FAKE_FB_STALE:-0}" limited="${FAKE_FB_LIMITED:-}" ;;
+            *)            stale_n="${FAKE_UPDATE_STALE:-0}" limited="${FAKE_UPDATE_LIMITED:-}" ;;
         esac
         runs="\$(grep -cxF -- "\$0" "$update_log")"
         if [ "\$runs" -le "\$stale_n" ]; then
             rm -rf "\$staged"
             [ "${FAKE_UPDATE_DISABLED:-0}" = 1 ] && echo "Freenet 0.2.175: auto-update is disabled for this binary (it was started with --disable-auto-update or is a modified build), so the update run after the node stopped installs nothing." >&2
+            [ -n "\$limited" ] && echo "2026-12-29T18:20:00.000000Z  WARN freenet::commands::update: \$limited: GitHub is rate-limiting release checks from this network address, so Freenet could not confirm the latest version." >&2
             [ "${FAKE_UPDATE_BUMP:-0}" = 1 ] && echo 0.2.176 > "\$ver_file"
             exit ${FAKE_UPDATE_EXIT:-2}
         fi
@@ -1582,6 +1586,57 @@ FAKE_UPDATE_STALE=1 FAKE_UPDATE_BUMP=1 STALE_CASE_UPDATES=1 stale_case \
 FAKE_FB_STALE=1 FAKE_UPDATE_EXIT=3 STALE_CASE_UPDATES=2 stale_case \
     "fallback exits 3 -> immediate FAIL, not retried" 1 1 yes \
     "\`freenet update\` without a staged download failed" "42:B176_STAGED"
+
+# --- GitHub rate-limits `freenet update` (v1.0.1, 2026-12-29) ----------------
+# `freenet update` exits 2 for a rate limit too, with the version unchanged. On
+# v1.0.1 every run was refused by api.github.com, whose hourly quota the runner
+# shares with its IP; Gate B retried each one as a stale read and reported a
+# healthy release as "never converged". It must end on the first refusal, quiet
+# (75), for either install and for both wordings ("Update deferred" from the
+# asset lookup, "Update check deferred" from the tag check).
+LIMITED_ABSENT="STALE READ|never converged"
+STALE_CASE_ABSENT="$LIMITED_ABSENT" STALE_CASE_UPDATES=1 \
+FAKE_UPDATE_STALE=99 FAKE_UPDATE_LIMITED="Update deferred" stale_case \
+    "staged install rate-limited at the asset lookup -> 75, not retried" 75 1 yes \
+    "UNVERIFIED (ENVIRONMENTAL): GitHub rate-limited this runner" "42:B176_STAGED"
+STALE_CASE_ABSENT="$LIMITED_ABSENT" STALE_CASE_UPDATES=1 \
+FAKE_UPDATE_STALE=99 FAKE_UPDATE_LIMITED="Update check deferred" stale_case \
+    "staged install rate-limited at the tag check -> 75, not retried" 75 1 yes \
+    "UNVERIFIED (ENVIRONMENTAL): GitHub rate-limited this runner" "42:B176_STAGED"
+STALE_CASE_ABSENT="$LIMITED_ABSENT" STALE_CASE_UPDATES=2 \
+FAKE_FB_STALE=99 FAKE_FB_LIMITED="Update deferred" stale_case \
+    "fallback install rate-limited -> 75, not retried" 75 1 yes \
+    "UNVERIFIED (ENVIRONMENTAL): GitHub rate-limited this runner" "42:B176_STAGED"
+# After a real stale read nothing is quiet, a rate limit included, whichever
+# step read stale. The message still names the rate limit.
+STALE_CASE_ABSENT="UNVERIFIED (ENVIRONMENTAL)|never converged" STALE_CASE_UPDATES=1 \
+FAKE_UPDATE_STALE=99 FAKE_UPDATE_LIMITED="Update deferred" stale_case \
+    "stale boot, then the staged install rate-limited -> loud 1, never 75" 1 2 yes \
+    "UNVERIFIED: GitHub rate-limited this runner" "0:B176_STALE" "42:B176_STAGED"
+STALE_CASE_ABSENT="UNVERIFIED (ENVIRONMENTAL)|never converged" STALE_CASE_UPDATES=3 \
+FAKE_UPDATE_STALE=1 FAKE_FB_STALE=99 FAKE_FB_LIMITED="Update deferred" stale_case \
+    "staged install stale once, then the fallback rate-limited -> loud 1, never 75" 1 1 yes \
+    "UNVERIFIED: GitHub rate-limited this runner" "42:B176_STAGED"
+# The same rule where the node's own download is refused, on both exit paths
+# (#5799: stays up, stopped by the deadline; before it: exits 42).
+# shellcheck disable=SC2034
+B176_DOWNLOAD_LIMITED="$B176_UPDATES
+2026-12-10T16:39:41.600000Z  INFO freenet::commands::update::staged: Preparing the update before exiting (#5790)
+2026-12-10T16:39:41.700000Z  WARN freenet::commands::update::staged: Could not download the update in advance; GitHub rate-limited the download (#5799) error=GitHub rate-limited this IP"
+for limited_exit in 124 42; do
+    stale_case "node's download rate-limited (exit $limited_exit) -> 75" 75 1 yes \
+        "because GitHub rate-limited this runner's IP" "$limited_exit:B176_DOWNLOAD_LIMITED"
+    stale_case "stale boot, then the node's download rate-limited (exit $limited_exit) -> loud 1, never 75" 1 2 yes \
+        "because GitHub rate-limited this runner's IP" "0:B176_STALE" "$limited_exit:B176_DOWNLOAD_LIMITED"
+done
+# The text alone excuses nothing: another exit code, or a changed version, is
+# still an installer failure.
+FAKE_UPDATE_STALE=1 FAKE_UPDATE_EXIT=1 FAKE_UPDATE_LIMITED="Update deferred" STALE_CASE_UPDATES=1 stale_case \
+    "rate-limit text but exit 1 -> immediate FAIL" 1 1 yes \
+    "the node asked for an update and the installer could not apply it" "42:B176_STAGED"
+FAKE_UPDATE_STALE=1 FAKE_UPDATE_BUMP=1 FAKE_UPDATE_LIMITED="Update deferred" STALE_CASE_UPDATES=1 stale_case \
+    "rate-limit text but the version changed -> immediate FAIL" 1 1 yes \
+    "the node asked for an update and the installer could not apply it" "42:B176_STAGED"
 
 # --- Gate A END TO END, driven per attempt ----------------------------------
 # The Gate A counterpart of the block above, sharing its stub. Two properties
@@ -2998,6 +3053,25 @@ if [[ "$update_flat" == *"stderr_line!(\"Freenet{current_version}:${MARKER_UPDAT
 else
     echo "FAIL - source pin: update.rs no longer writes '$MARKER_UPDATE_DISABLED' via stderr_line!." >&2
     echo "       Gate B uses it to keep a disabled installer's exit 2 a hard failure." >&2
+    FAILURES=$((FAILURES + 1))
+fi
+# The rate-limit text shares that exit code as well. Two pins: the wording in
+# user_message(), and the WARN lines that carry it. Gate B runs `freenet update
+# --quiet`, which prints nothing else, so without a WARN it would see no reason.
+# "Update check deferred" is logged by two arms, the stored cooldown and a live
+# refusal, so it is counted: one match would let the other arm go silent.
+check_deferred_warns="$(grep -oF 'tracing::warn!("Updatecheckdeferred:{}",rate_limited.user_message())' <<<"$update_flat" | wc -l)"
+limited_pin="${MARKER_UPDATE_RATE_LIMITED:-<MARKER_UPDATE_RATE_LIMITED unset>}"
+if [[ "$au_flat" == *"format!(\"${limited_pin//[[:space:]]/}"* \
+    && "$update_flat" == *'tracing::warn!("Updatedeferred:{}",rate_limited.user_message())'* \
+    && "$check_deferred_warns" -eq 2 ]]; then
+    echo "ok   - source pin: rate-limit text logged by freenet update"
+else
+    echo "FAIL - source pin: freenet update no longer logs '$limited_pin' at WARN for a rate limit" >&2
+    echo "       (user_message() in auto_update.rs; in update.rs one 'Update deferred' line and two 'Update" >&2
+    echo "       check deferred' lines, of which $check_deferred_warns found). Without them Gate B" >&2
+    echo "       reports a rate-limited runner as a broken installer. Change MARKER_UPDATE_RATE_LIMITED in" >&2
+    echo "       auto-update-canary.sh with it, keeping the old string accepted for one release." >&2
     FAILURES=$((FAILURES + 1))
 fi
 

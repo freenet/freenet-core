@@ -20,7 +20,7 @@ import { join } from "node:path";
 // `memory.buffer` would detach ALL of WASM memory and crash the app), it copies
 // the view out once in-process via `.slice()` and transfers that copy's buffer.
 //
-// These tests load the real shim JS in a headless Chromium, stub
+// These tests load the real shim JS in each headless browser, stub
 // `window.parent.postMessage` (top-level page, so `window.parent === window`)
 // to capture the exact transfer list the shim passes, and assert the transfer
 // semantics per payload type. The stub deliberately does NOT forward to the

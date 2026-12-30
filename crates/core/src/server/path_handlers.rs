@@ -2376,6 +2376,9 @@ async fn handle_get_response(
                     contract: None, ..
                 })),
             ..
+            // Defensive: this fetch asks for the code, and the node answers a
+            // GET that could not get it with an `OperationError`, not with a
+            // success that lacks it.
         })) => Err(WebSocketApiError::MissingContract { instance_id }),
         // TRANSIENT: the GET's retry loop exhausted without locating the
         // contract. This is a SUCCESS at the client-API level, not an `Err` —

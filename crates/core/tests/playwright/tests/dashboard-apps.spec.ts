@@ -57,6 +57,8 @@ test("each app's name is its link and stands out from links in the descriptions"
   await expect(
     page.getByRole("heading", { name: "Apps", exact: true }),
   ).toBeVisible();
+  // A refresh replaces the list, and a replaced element has no computed style.
+  await page.route(`${origin}/`, (route) => route.abort());
 
   const items = page.locator(".app-list > li");
   expect(await items.count()).toBeGreaterThan(0);

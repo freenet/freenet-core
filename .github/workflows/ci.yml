@@ -498,6 +498,11 @@ jobs:
       - name: Self-test apt_update.sh
         run: bash scripts/ci_apt_update_test.sh
 
+      # Removes the runner image's own toolchains, so that the Rust cache key
+      # does not depend on the image.
+      - name: Self-test keep_pinned_toolchain.sh
+        run: bash scripts/keep_pinned_toolchain_test.sh
+
       # The benchmark workflows do not run when only the parser changes, and
       # they stay green when it misreads Criterion's output.
       - name: Self-test parse_bench_output.py
@@ -515,7 +520,7 @@ jobs:
       # clean when they landed but were not actually in this list, so nothing
       # held them to it. `-x` because the two test scripts `source` the canary.
       - name: Lint install/uninstall scripts (shellcheck)
-        run: shellcheck -x scripts/check-website-installers.sh scripts/check-website-installers_test.sh scripts/check-x86-64-baseline.sh scripts/check-x86-64-baseline_test.sh scripts/check-no-testing-feature.sh scripts/check-no-testing-feature_test.sh scripts/rustsec-watch_test.sh scripts/install.sh scripts/install-e2e-linux.sh scripts/service-commands-systemd-e2e.sh scripts/service-disable-systemd-e2e.sh scripts/update-past-rate-limit.sh scripts/update-past-rate-limit_test.sh scripts/release-sshsig-sign.sh scripts/uninstall.sh scripts/test-install-sh.sh scripts/test-uninstall-sh.sh scripts/macos-url-scheme-e2e.sh scripts/auto-update-canary.sh scripts/auto-update-canary_test.sh scripts/auto-update-canary_lifecycle_test.sh scripts/release_wait_for_binaries_test.sh scripts/release_canary_wiring_test.sh scripts/rule_lint_shell_assertion_counter_test.sh scripts/release.sh scripts/pr-backlog-sweep.sh scripts/pr-backlog-sweep_test.sh scripts/release-rollback.sh scripts/release_rollback_test.sh scripts/resolve_release_mode.sh scripts/release_dry_run_test.sh nix/freenet-node.sh scripts/nix-node-wrapper_test.sh scripts/cache_warm_parity_test.sh .github/scripts/apt_update.sh scripts/ci_apt_update_test.sh scripts/simulation_schedule_test.sh scripts/river_dev_notify_test.sh scripts/check_quic_data_ramp_t0.sh scripts/check_quic_data_ramp_t0_test.sh scripts/check_release_preflight.sh scripts/check_release_preflight_test.sh scripts/apply_version_bump.sh scripts/release_lib.sh scripts/resolve_release_ship.sh scripts/resolve_release_ship_test.sh scripts/wait_for_release_ci.sh scripts/wait_for_release_ci_test.sh scripts/queue_unit_check.sh scripts/queue_unit_check_test.sh scripts/release_sync.sh scripts/release_sync_test.sh scripts/verify_release_checkout.sh scripts/release_mergequeue_test.sh scripts/release_publish_steps_test.sh scripts/check_crate_size.sh scripts/check_crate_size_test.sh scripts/gateway_joins_below_floor.sh scripts/gateway_joins_below_floor_test.sh scripts/gateway-auto-update.sh scripts/release-agent/gateway-auto-update_test.sh scripts/release-agent/verify-version-decision.sh scripts/release-agent/verify-version-decision_test.sh docker/freenet-gateway/freenet-gateway-startup.sh docker/freenet-gateway/generate-keypair.sh docker/freenet-gateway/generate-keypair_test.sh docker/freenet-gateway/gateway-docker_test.sh
+        run: shellcheck -x scripts/check-website-installers.sh scripts/check-website-installers_test.sh scripts/check-x86-64-baseline.sh scripts/check-x86-64-baseline_test.sh scripts/check-no-testing-feature.sh scripts/check-no-testing-feature_test.sh scripts/rustsec-watch_test.sh scripts/install.sh scripts/install-e2e-linux.sh scripts/install-e2e-linux_test.sh scripts/service-commands-systemd-e2e.sh scripts/service-disable-systemd-e2e.sh scripts/update-past-rate-limit.sh scripts/update-past-rate-limit_test.sh scripts/release-sshsig-sign.sh scripts/uninstall.sh scripts/test-install-sh.sh scripts/test-uninstall-sh.sh scripts/macos-url-scheme-e2e.sh scripts/auto-update-canary.sh scripts/auto-update-canary_test.sh scripts/auto-update-canary_lifecycle_test.sh scripts/release_wait_for_binaries_test.sh scripts/release_canary_wiring_test.sh scripts/rule_lint_shell_assertion_counter_test.sh scripts/release.sh scripts/pr-backlog-sweep.sh scripts/pr-backlog-sweep_test.sh scripts/release-rollback.sh scripts/release_rollback_test.sh scripts/resolve_release_mode.sh scripts/release_dry_run_test.sh nix/freenet-node.sh scripts/nix-node-wrapper_test.sh scripts/cache_warm_parity_test.sh .github/scripts/apt_update.sh scripts/ci_apt_update_test.sh .github/scripts/keep_pinned_toolchain.sh scripts/keep_pinned_toolchain_test.sh scripts/simulation_schedule_test.sh scripts/river_dev_notify_test.sh scripts/check_quic_data_ramp_t0.sh scripts/check_quic_data_ramp_t0_test.sh scripts/check_release_preflight.sh scripts/check_release_preflight_test.sh scripts/apply_version_bump.sh scripts/release_lib.sh scripts/resolve_release_ship.sh scripts/resolve_release_ship_test.sh scripts/wait_for_release_ci.sh scripts/wait_for_release_ci_test.sh scripts/queue_unit_check.sh scripts/queue_unit_check_test.sh scripts/release_sync.sh scripts/release_sync_test.sh scripts/verify_release_checkout.sh scripts/release_mergequeue_test.sh scripts/release_publish_steps_test.sh scripts/check_crate_size.sh scripts/check_crate_size_test.sh scripts/gateway_joins_below_floor.sh scripts/gateway_joins_below_floor_test.sh scripts/gateway-auto-update.sh scripts/release-agent/gateway-auto-update_test.sh scripts/release-agent/verify-version-decision.sh scripts/release-agent/verify-version-decision_test.sh docker/freenet-gateway/freenet-gateway-startup.sh docker/freenet-gateway/generate-keypair.sh docker/freenet-gateway/generate-keypair_test.sh docker/freenet-gateway/gateway-docker_test.sh
       # The PR-backlog sweep reports stalled PRs (see
       # .github/workflows/pr-backlog-sweep.yml). Its self-test drives the ABORT
       # paths -- failed query, empty listing the REST probe contradicts,
@@ -541,6 +546,8 @@ jobs:
         run: sh scripts/test-uninstall-sh.sh
       - name: Self-test waiting out GitHub's rate limit in the service E2E
         run: bash scripts/update-past-rate-limit_test.sh
+      - name: Self-test telling a rate limit from a broken updater in the installer E2E
+        run: bash scripts/install-e2e-linux_test.sh
       - name: Self-test gateway Docker scripts and Dockerfile invariants
         run: |
           bash docker/freenet-gateway/generate-keypair_test.sh
@@ -676,7 +683,7 @@ jobs:
         run: python3 .github/scripts/check_cache_warm_parity.py --self-test
 
       - name: Check ci-cache-warm.yml mirrors the heavy jobs it warms
-        run: python3 .github/scripts/check_cache_warm_parity.py .github/workflows/ci.yml .github/workflows/ci-cache-warm.yml .github/workflows/playwright-shell.yml
+        run: python3 .github/scripts/check_cache_warm_parity.py .github/workflows/ci.yml .github/workflows/ci-cache-warm.yml .github/workflows/playwright-shell.yml .github/workflows/mixed-version.yml
 
       - name: Check for banned patterns in new code
         env:
@@ -975,6 +982,10 @@ jobs:
           components: clippy
           targets: wasm32-unknown-unknown
 
+      - name: Keep only the pinned Rust toolchain
+        shell: bash
+        run: bash .github/scripts/keep_pinned_toolchain.sh
+
       # Save on main only: a 0.7-1 GB entry per PR would churn GitHub's 10 GB
       # cache and evict the main entry every PR restores from.
       - uses: Swatinem/rust-cache@v2
@@ -1183,6 +1194,11 @@ jobs:
         with:
           toolchain: 1.100.1
           targets: wasm32-unknown-unknown
+
+      - name: Keep only the pinned Rust toolchain
+        if: needs.queue_unit_check.outputs.skip != 'true'
+        shell: bash
+        run: bash .github/scripts/keep_pinned_toolchain.sh
 
       - uses: Swatinem/rust-cache@v2
         if: needs.queue_unit_check.outputs.skip != 'true'
@@ -1498,6 +1514,10 @@ jobs:
           toolchain: 1.100.1
           targets: wasm32-unknown-unknown
 
+      - name: Keep only the pinned Rust toolchain
+        shell: bash
+        run: bash .github/scripts/keep_pinned_toolchain.sh
+
       - uses: Swatinem/rust-cache@v2
         # No `if:` here on purpose. This used to read
         # `success() || steps.test.conclusion == 'failure'`, intending to save the
@@ -1600,6 +1620,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.100.1
+
+      - name: Keep only the pinned Rust toolchain
+        shell: bash
+        run: bash .github/scripts/keep_pinned_toolchain.sh
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -1743,6 +1767,11 @@ jobs:
         if: steps.skip_check.outputs.skip != 'true'
         with:
           toolchain: 1.100.1
+
+      - name: Keep only the pinned Rust toolchain
+        if: steps.skip_check.outputs.skip != 'true'
+        shell: bash
+        run: bash .github/scripts/keep_pinned_toolchain.sh
 
       # Restore-only on PRs. This used to save on every PR run, which wrote a
       # ~2.2 GB entry scoped to that PR's branch: readable by later pushes to

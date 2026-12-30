@@ -281,8 +281,8 @@ pub(crate) async fn run_renewal_subscribe(
     //     (extends an expiry in a local map — no wire traffic) and keeps the
     //     root-satisfied path cheap at scale. Without it, an in-use root whose
     //     lease lapsed would be re-selected by `contracts_needing_renewal()` on
-    //     EVERY 30s cycle (the client-subscription / local-access paths fire
-    //     whenever there is no live lease), consuming a
+    //     EVERY 30s cycle (the client-subscription, local-access and
+    //     downstream paths fire whenever there is no live lease), consuming a
     //     `MAX_RECOVERY_ATTEMPTS_PER_INTERVAL` batch slot every cycle and
     //     starving real (non-root) wire renewals. Refreshing moves the in-use
     //     root onto the normal ~6-minute lease-expiry cadence, and because the
@@ -299,8 +299,8 @@ pub(crate) async fn run_renewal_subscribe(
     //     `contract_in_use` rustdoc and the AGENTS.md time-bounded-exemption
     //     rule forbid. Letting the lease lapse is correct: a no-interest root
     //     then drops out of the renewal set entirely (no live active sub for
-    //     path 1; no client sub/recent access for paths 2/3), bounded and
-    //     quiet.
+    //     path 1; no client sub, recent access or downstream for paths 2 to
+    //     4), bounded and quiet.
     //
     // This is NOT `complete_local_subscription`, whose semantics differ (it
     // emits `LocalSubscribeComplete` and registers client interest); the
@@ -636,11 +636,10 @@ async fn drive_client_subscribe_inner(
     // so they measure one attempt, not the whole subscribe.
     let _tx_start_pin = op_manager.ring.pin_tx_start(client_tx);
     // Decide: local-completion, give up, or send to the network.
-    // `prepare_initial_request` uses `client_tx` for its visited-peers
-    // bloom filter seed and telemetry; this is fine because the bloom
-    // filter is per-attempt-first-peer only and telemetry correlates on
-    // the client-visible tx (matching legacy behaviour for the first
-    // attempt).
+    // `prepare_initial_request` uses `client_tx` for its telemetry (which
+    // correlates on the client-visible tx) and to key the `visited` filter it
+    // returns. That filter only steers this driver's own peer choice and never
+    // goes on the wire: each attempt sends one keyed on its `attempt_tx`.
     // Retain the directed holder (if any) so the post-Subscribed body fetch can
     // be routed THROUGH it rather than greedily. A greedy sub-op GET toward the
     // key could dead-end at the same close non-hosting cluster the migration is
@@ -853,11 +852,22 @@ async fn drive_client_subscribe_inner(
         }
         is_first_attempt = false;
 
+        // The receiver re-keys the filter with the message id, so marks made
+        // under `client_tx` would be unreadable there. As in GET's
+        // `new_attempt_tx`, peers tried by earlier attempts are left out: a
+        // mark excludes a peer at every hop, so a sole host that merely timed
+        // out would be unreachable to the retry. GET's empty-ring exception is
+        // not needed, because this driver picks the wire target itself.
+        let mut attempt_visited = VisitedPeers::new(&attempt_tx);
+        if let Ok(own_addr) = op_manager.ring.connection_manager.peer_addr() {
+            attempt_visited.mark_visited(own_addr);
+        }
+
         let request = SubscribeMsg::Request {
             id: attempt_tx,
             instance_id,
             htl,
-            visited: visited.clone(),
+            visited: attempt_visited,
             is_renewal,
         };
 
@@ -5068,6 +5078,74 @@ mod route_attempt_driver_tests {
         )
     }
 
+    /// Receivers re-key `Request.visited` with the message id, so every
+    /// attempt's filter must be keyed on that attempt's own transaction. Keyed
+    /// on `client_tx`, the marks were unreadable noise at every remote hop.
+    ///
+    /// Peers tried by earlier attempts stay out of the wire filter: a mark
+    /// there excludes the peer at every hop, so a sole host that merely timed
+    /// out would become unreachable to the retry.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn originator_subscribe_wire_visited_matches_attempt_tx_keys() {
+        let (op_manager, rx, peers, _guards) = op_manager_with_peers("sub-wire-visited", 3).await;
+        let own_addr = op_manager
+            .ring
+            .connection_manager
+            .peer_addr()
+            .expect("test node has an address");
+        let instance_id = ContractInstanceId::new([85u8; 32]);
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Subscribe,
+            move |_, msg, target| {
+                if let NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request {
+                    id,
+                    visited,
+                    ..
+                })) = msg
+                {
+                    seen.lock().push((
+                        // As the receiving relay does.
+                        visited.clone().with_transaction(id),
+                        target.expect("subscribe attempts carry a target"),
+                    ));
+                }
+                Step {
+                    hop: None,
+                    answer: Answer::Reply(not_found(msg, instance_id)),
+                }
+            },
+        );
+
+        let outcome = run_subscribe(&op_manager, instance_id, false, peers[0].clone())
+            .await
+            .expect("driver returns an outcome");
+        assert!(matches!(outcome, DriverOutcome::Publish(Err(_))));
+
+        let requests = requests.lock();
+        assert!(requests.len() >= 2, "a retry must have been made");
+        let unrelated: std::net::SocketAddr = "203.0.113.7:4242".parse().unwrap();
+        for (attempt, (visited, _)) in requests.iter().enumerate() {
+            assert!(
+                visited.probably_visited(own_addr),
+                "attempt {attempt}: the receiver must see the originator as visited"
+            );
+            assert!(
+                !visited.probably_visited(unrelated),
+                "attempt {attempt}: an unrelated peer must not look visited"
+            );
+            for (_, tried) in &requests[..attempt] {
+                assert!(
+                    !visited.probably_visited(*tried),
+                    "attempt {attempt}: {tried} was tried before but must stay routable"
+                );
+            }
+        }
+    }
+
     /// A full-length timeout is labelled immediately against its target; the
     /// NotFounds that follow are ambiguous (nothing in the op proved the
     /// contract exists) and are not trained. No extra exhaustion event.
@@ -6219,10 +6297,11 @@ mod bootstrap_subscription_tests {
     }
 
     /// Codex's scenario: an unrepaired provisional lease kept alive by other
-    /// `ring.subscribe` calls (host-formation does this on every downstream
-    /// renewal) keeps its mark well past a lease duration, so the renewal loop
-    /// keeps attempting the upstream re-subscribe through the ring at the
-    /// retry cadence. The first ring peer that answers `Subscribed` repairs it.
+    /// `ring.subscribe` calls (a forwarded host-formation does this on every
+    /// downstream renewal) keeps its mark well past a lease duration, so the
+    /// renewal loop keeps attempting the upstream re-subscribe through the ring
+    /// at the retry cadence. The first ring peer that answers `Subscribed`
+    /// repairs it.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn kept_alive_provisional_lease_keeps_retrying_until_repaired() {
         let gateway_addr: std::net::SocketAddr = "127.0.0.1:31000".parse().unwrap();
@@ -6276,8 +6355,9 @@ mod bootstrap_subscription_tests {
         assert!(op_manager.ring.is_subscription_provisional(&key));
         assert_eq!(add_ring_peer(&op_manager, 31001), ring_peer);
 
-        // Twelve minutes, well past one 8-minute lease, with host-formation
-        // refreshing the lease every minute and every ring attempt failing.
+        // Twelve minutes, well past one 8-minute lease, with a forwarded
+        // host-formation refreshing the lease every minute and every ring
+        // attempt failing.
         let started = tokio::time::Instant::now();
         let mut evaluations = Vec::new();
         for _ in 0..12 {

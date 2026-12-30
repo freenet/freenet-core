@@ -1904,11 +1904,23 @@ struct HopOutput {
     other: Vec<OutboundDelegateMsg>,
 }
 
+/// Report a `ContextUpdated` that reached the contract loop, which drops it.
+/// `Runtime::process_outbound` consumes every one, so this is a bug in the
+/// runtime. The message holds the delegate's private context, so it must not
+/// go on to a client, and only its presence is logged.
+fn warn_unconsumed_context_update(delegate_key: &DelegateKey) {
+    tracing::warn!(
+        delegate_key = %delegate_key,
+        "Dropped a ContextUpdated that the delegate runtime should have consumed"
+    );
+}
+
 /// Split what a hop's target emitted: the first unprocessed
 /// `SendDelegateMessage` it addressed back to `caller` is the reply; every
 /// other `SendDelegateMessage` (including one marked processed, which is
 /// not a send) is dropped (counted only); the rest is returned untouched for
-/// the caller's run to route.
+/// the caller's run to route, except a `ContextUpdated`, which is dropped: it
+/// is the target's own context, and the runtime consumes it before this.
 ///
 /// The reply is normalized here rather than trusted as the target built it:
 /// - `sender` is set to `target`, the delegate the node just ran. The caller
@@ -1936,9 +1948,9 @@ fn split_hop_output(
                 out.reply = Some(msg);
             }
             OutboundDelegateMsg::SendDelegateMessage(_) => out.dropped_sends += 1,
+            OutboundDelegateMsg::ContextUpdated(_) => warn_unconsumed_context_update(target),
             other @ (OutboundDelegateMsg::ApplicationMessage(_)
             | OutboundDelegateMsg::RequestUserInput(_)
-            | OutboundDelegateMsg::ContextUpdated(_)
             | OutboundDelegateMsg::GetContractRequest(_)
             | OutboundDelegateMsg::PutContractRequest(_)
             | OutboundDelegateMsg::UpdateContractRequest(_)
@@ -2237,9 +2249,10 @@ where
                         "UnsubscribeContractRequest is not implemented by this node yet (#5600)"
                     )));
                 }
-                other @ OutboundDelegateMsg::ApplicationMessage(_)
-                | other @ OutboundDelegateMsg::ContextUpdated(_) => {
-                    // Accumulate non-request messages
+                OutboundDelegateMsg::ContextUpdated(_) => {
+                    warn_unconsumed_context_update(delegate_key);
+                }
+                other @ OutboundDelegateMsg::ApplicationMessage(_) => {
                     accumulated_messages.push(other);
                 }
             }
@@ -3601,8 +3614,8 @@ where
         // was silently dropped when the first parked.
         //
         // Nothing about the delegate requires us to stay here. It is already
-        // suspended at the runtime level — `RequestUserInput` breaks out of
-        // `process_outbound` and the WASM `process()` call has returned — and
+        // suspended at the runtime level — `process_outbound` passed
+        // `RequestUserInput` on and the WASM `process()` call has returned — and
         // the deferrable upsert has already rolled back its partial work. All
         // that is needed is to re-enter the delegate when the results arrive.
         if !user_input_requests.is_empty()
@@ -15390,6 +15403,14 @@ mod hol_4391_tests {
             handler,
             crate::contract::user_input::AutoApprovePrompter,
         ));
+        // One loop round-trip first, so that the lane is installed (see
+        // `a_forwarded_request_gives_its_delegate_back_to_the_lane`).
+        put_local(
+            &send,
+            make_contract(b"lane_wrong_variant_warmup"),
+            WrappedState::new(b"w".to_vec()),
+        )
+        .await;
         let response = tokio::time::timeout(
             Duration::from_secs(5),
             send.send_to_handler(delegate_event(&test_delegate_key())),
@@ -15402,6 +15423,65 @@ mod hol_4391_tests {
             "an unexpected executor variant must reach the client as Err, got {response}"
         );
         handle.abort();
+    }
+
+    /// A delegate's context never reaches the client, on the loop or through
+    /// the lane. The runtime consumes every `ContextUpdated`; this covers the
+    /// contract loop's own refusal to pass one on, with a scripted executor
+    /// that emits it raw.
+    ///
+    /// FALSIFY: accumulate `ContextUpdated` in
+    /// `handle_delegate_with_contract_requests` (fails without the lane), or
+    /// accept it in `delegate_lane::completes_without_loop` (fails with it).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_context_update_is_not_returned_to_the_client() {
+        let _guard = TEST_GUARD.lock().await;
+        for lane in [false, true] {
+            let (mut handler, send) = build_handler(vec![]).await;
+            if lane {
+                handler.runtime_mut().enable_delegate_lane();
+            }
+            let script = handler.runtime_mut().delegate_script.clone();
+            script.lock().unwrap().push_back(
+                vec![
+                    app_out(b"reply"),
+                    OutboundDelegateMsg::ContextUpdated(DelegateContext::new(b"private".to_vec())),
+                ]
+                .into(),
+            );
+            let handle = GlobalExecutor::spawn(contract_handling(
+                handler,
+                crate::contract::user_input::AutoApprovePrompter,
+            ));
+            // One loop round-trip first, so that the lane is installed: a
+            // request sent before that goes to the loop, and `lane = true`
+            // would test the loop again (see
+            // `a_forwarded_request_gives_its_delegate_back_to_the_lane`).
+            put_local(
+                &send,
+                make_contract(b"context_update_warmup"),
+                WrappedState::new(b"w".to_vec()),
+            )
+            .await;
+            let response = tokio::time::timeout(
+                Duration::from_secs(5),
+                send.send_to_handler(delegate_event(&test_delegate_key())),
+            )
+            .await
+            .expect("answered")
+            .expect("answered");
+            let ContractHandlerEvent::DelegateResponse(Ok(values)) = response else {
+                panic!("expected a successful delegate response, got {response}");
+            };
+            assert!(
+                matches!(
+                    values.as_slice(),
+                    [OutboundDelegateMsg::ApplicationMessage(m)] if m.payload == b"reply"
+                ),
+                "lane={lane}: only the reply may reach the client, got {values:?}"
+            );
+            handle.abort();
+        }
     }
 
     /// A hosted user's request run on the lane runs under that user: the

@@ -5822,10 +5822,8 @@ impl Ring {
 
     /// Get contracts that need subscription renewal.
     ///
-    /// Returns contracts where:
-    /// - We have an active subscription that will expire soon, OR
-    /// - We have client subscriptions but no active network subscription, OR
-    /// - We have hosted contracts without active subscriptions (THE FIX)
+    /// See [`hosting::HostingManager::contracts_needing_renewal`] for which
+    /// contracts are due.
     pub fn contracts_needing_renewal(&self) -> Vec<ContractKey> {
         self.hosting_manager.contracts_needing_renewal()
     }
@@ -6505,8 +6503,8 @@ impl Ring {
     pub fn sweep_expired_hosting(&self) -> crate::ring::hosting::HostingSweepResult {
         // Neighbour-summary bounds (#5781), BEFORE the hosting sweep re-reads
         // the interest bytes it charges: each hosted contract's distinct
-        // summaries are capped relative to our own summary (independent of
-        // who sent them), and no single neighbour may make this node hold more
+        // summaries are capped relative to our own summary and the number of
+        // neighbours, and no single neighbour may make this node hold more
         // than 1/PEER_SUMMARY_SHARE_DIVISOR of the hosting budget in summaries
         // only it sent. Neighbours therefore cannot inflate the resident axis
         // past those bounds to get other contracts evicted. Running it here,
@@ -10324,6 +10322,59 @@ mod renewal_capacity_tests {
             0,
             "refused leases are not renewals left for later"
         );
+    }
+
+    /// A host whose only demand is a downstream subscriber and whose lease was
+    /// removed is resubscribed by the loop when that downstream is strictly
+    /// farther from the key, and left alone when it is closer (#3763).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn loop_resubscribes_an_unleased_host_only_for_a_farther_downstream() {
+        let (op_manager, rx, peers, _guards, store) =
+            op_manager_with_peers_and_store("renewal-downstream-only", 2).await;
+        let ring = &op_manager.ring;
+        let requested = answer_every_request(&op_manager, rx, store);
+        let farther_peers = |k: &ContractKey| -> Vec<&PeerKeyLocation> {
+            peers
+                .iter()
+                .filter(|peer| {
+                    let (mine, theirs) = locations(&op_manager, peer);
+                    let at = Location::from(k);
+                    theirs.distance(at) > mine.distance(at)
+                })
+                .collect()
+        };
+        // We lie between the two peers, so we are not the root and the farther
+        // one is our downstream; or both peers are closer to the key than us.
+        let pick = |farther: usize| {
+            (0..)
+                .map(key)
+                .find(|k| farther_peers(k).len() == farther)
+                .expect("a contract with the wanted geometry")
+        };
+        let (wanted, refused) = (pick(1), pick(0));
+        let wanted_downstream = farther_peers(&wanted)[0];
+        for (k, downstream) in [(wanted, wanted_downstream), (refused, &peers[0])] {
+            ring.host_contract(k, 1, AccessType::Put, HostingCause::Other);
+            ring.subscribe(k);
+            ring.add_downstream_subscriber(
+                &k,
+                interest::PeerKey::from(downstream.pub_key().clone()),
+            );
+            ring.force_subscription_renewal(&k);
+            assert!(!ring.is_subscribed(&k));
+        }
+
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        assert_eq!(
+            requested.lock().keys().copied().collect::<Vec<_>>(),
+            vec![*wanted.id()],
+            "only the host with a farther downstream subscribes upstream"
+        );
+        assert!(
+            ring.is_subscribed(&wanted),
+            "the renewal restored the lease"
+        );
+        assert!(!ring.is_subscribed(&refused));
     }
 
     /// The renewal gate reads each of its demand signals from the live maps,

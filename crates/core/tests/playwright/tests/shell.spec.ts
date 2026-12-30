@@ -9,8 +9,8 @@ import {
 // Smoke tests for the Freenet gateway shell + sandboxed iframe postMessage
 // contract (freenet/freenet-core#3856).
 //
-// These exercise, against a real headless Chromium, the JavaScript the node
-// injects into the shell page and the sandboxed iframe
+// These exercise, in real headless Chromium, Firefox and WebKit, the JavaScript
+// the node injects into the shell page and the sandboxed iframe
 // (crates/core/src/server/path_handlers.rs: SHELL_BRIDGE_JS,
 // WEBSOCKET_SHIM_JS, NAVIGATION_INTERCEPTOR_JS) and the CSP headers it serves
 // (crates/core/src/server/client_api.rs: SHELL_PAGE_CSP, sandbox_csp_for_origin).

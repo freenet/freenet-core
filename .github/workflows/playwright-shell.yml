@@ -10,7 +10,7 @@ name: Shell Playwright E2E
 # (#3842, #3849, #3852, #3854) shipped to production through that gap. This job
 # boots a node (via the #[freenet_test] harness in
 # crates/core/tests/playwright_shell.rs), publishes a fixture webapp, and drives
-# the injected JS against headless Chromium with Playwright.
+# the injected JS in headless Chromium, Firefox and WebKit with Playwright.
 #
 # NOT a required check (yet): it is path-filtered to the server JS + the test
 # harness, so it does not run on every PR. A path-filtered workflow does not
@@ -53,8 +53,9 @@ jobs:
   shell-e2e:
     name: Shell Playwright E2E
     runs-on: ubicloud-standard-8
-    # A normal run takes about 16 min and the slowest have taken 25. The margin is
-    # for a slow restore of the ~1.7 GiB Rust cache, seen at 7 to 13 min (#6346).
+    # Runs took 18 to 25 min before the main pass ran three spec files at once
+    # (2026-12-29). The margin is for a slow restore of the ~1.7 GiB Rust cache,
+    # seen at 7 to 13 min (#6346), on top of the harness's own 20 min limit.
     timeout-minutes: 45
 
     env:
@@ -81,6 +82,10 @@ jobs:
         with:
           toolchain: 1.100.1
           targets: wasm32-unknown-unknown
+
+      - name: Keep only the pinned Rust toolchain
+        shell: bash
+        run: bash .github/scripts/keep_pinned_toolchain.sh
 
       - uses: Swatinem/rust-cache@v2
         # Reads the entry ci-cache-warm.yml's `test_unit` job writes on main

@@ -727,54 +727,6 @@ fn deserialize_delegate_result_bounded(
     Result::<Vec<OutboundDelegateMsg>, freenet_stdlib::prelude::DelegateError>::deserialize(&mut de)
 }
 
-/// Drain every message remaining after a terminal arm of `process_outbound`,
-/// re-attesting the sender of each unprocessed `SendDelegateMessage` to the
-/// real `delegate_key` before pushing it into `results`.
-///
-/// This exists because a delegate can emit an unprocessed `SendDelegateMessage`
-/// queued *behind* a terminal message of any variant (e.g. an
-/// `ApplicationMessage`). Every terminal arm ends by draining the remainder of
-/// the queue, and each such drain MUST overwrite the attacker-controlled
-/// `sender` field — otherwise the target delegate observes a forged
-/// `DelegateMessage.sender` (issue #4668; the fix for the `SendDelegateMessage`
-/// arm alone was #3282). Centralizing the drain here keeps all terminal arms
-/// consistent so a future arm cannot silently reintroduce the blind-drain.
-///
-/// The contract loop sets `sender` again on every message it delivers (the
-/// hop and the reply path in `contract.rs`), from the key of the delegate it
-/// ran. That delivery-time assignment is what receivers rely on; this one is
-/// kept as a second layer.
-///
-/// The match lists every `OutboundDelegateMsg` variant exhaustively (rather
-/// than a generic passthrough) so that adding a variant to the enum forces a
-/// compile-time decision here instead of silently dropping or forwarding it.
-fn drain_remaining_with_attestation(
-    delegate_key: &DelegateKey,
-    outbound_msgs: &mut VecDeque<OutboundDelegateMsg>,
-    results: &mut Vec<OutboundDelegateMsg>,
-) {
-    for remaining in outbound_msgs.drain(..) {
-        match remaining {
-            OutboundDelegateMsg::ApplicationMessage(mut m) => {
-                m.context = freenet_stdlib::prelude::DelegateContext::default();
-                results.push(OutboundDelegateMsg::ApplicationMessage(m));
-            }
-            OutboundDelegateMsg::SendDelegateMessage(mut m) if !m.processed => {
-                m.sender = delegate_key.clone();
-                results.push(OutboundDelegateMsg::SendDelegateMessage(m));
-            }
-            msg @ (OutboundDelegateMsg::RequestUserInput(_)
-            | OutboundDelegateMsg::ContextUpdated(_)
-            | OutboundDelegateMsg::GetContractRequest(_)
-            | OutboundDelegateMsg::PutContractRequest(_)
-            | OutboundDelegateMsg::UpdateContractRequest(_)
-            | OutboundDelegateMsg::SubscribeContractRequest(_)
-            | OutboundDelegateMsg::UnsubscribeContractRequest(_)
-            | OutboundDelegateMsg::SendDelegateMessage(_)) => results.push(msg),
-        }
-    }
-}
-
 impl Runtime {
     /// Execute the delegate's `process` function with the DelegateCallEnv set up
     /// so that host functions for context and secret access are available.
@@ -1140,7 +1092,18 @@ impl Runtime {
         );
     }
 
-    /// Process outbound messages from a delegate.
+    /// Process outbound messages from a delegate, in order: each one is either
+    /// passed on to the caller in `results` or consumed here.
+    ///
+    /// Consumed: `ContextUpdated`, and every request or `SendDelegateMessage`
+    /// marked `processed`. Each replaces `context`, so the last one wins. The
+    /// exception is `UnsubscribeContractRequest`, which fails the run (#5600).
+    ///
+    /// Every message goes through the one `match`, wherever it stands in the
+    /// queue. Do not stop early and forward the rest: that loses the context
+    /// updates behind the stopping point, hands the delegate's context to the
+    /// client, runs processed requests again, and lets a forged `sender`
+    /// through (#4668).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn process_outbound(
         &mut self,
@@ -1169,8 +1132,6 @@ impl Runtime {
                     );
                     msg.context = freenet_stdlib::prelude::DelegateContext::default();
                     results.push(OutboundDelegateMsg::ApplicationMessage(msg));
-                    drain_remaining_with_attestation(delegate_key, outbound_msgs, results);
-                    break;
                 }
 
                 OutboundDelegateMsg::RequestUserInput(req) => {
@@ -1179,8 +1140,6 @@ impl Runtime {
                         "Passing RequestUserInput to executor for user prompting"
                     );
                     results.push(OutboundDelegateMsg::RequestUserInput(req));
-                    drain_remaining_with_attestation(delegate_key, outbound_msgs, results);
-                    break;
                 }
 
                 OutboundDelegateMsg::ContextUpdated(new_context) => {
@@ -1192,8 +1151,6 @@ impl Runtime {
                         "Passing GetContractRequest to executor for async handling"
                     );
                     results.push(OutboundDelegateMsg::GetContractRequest(req));
-                    drain_remaining_with_attestation(delegate_key, outbound_msgs, results);
-                    break;
                 }
                 OutboundDelegateMsg::GetContractRequest(GetContractRequest {
                     context: ctx,
@@ -1208,8 +1165,6 @@ impl Runtime {
                         "Passing PutContractRequest to executor for async handling"
                     );
                     results.push(OutboundDelegateMsg::PutContractRequest(req));
-                    drain_remaining_with_attestation(delegate_key, outbound_msgs, results);
-                    break;
                 }
                 OutboundDelegateMsg::PutContractRequest(PutContractRequest {
                     context: ctx,
@@ -1224,8 +1179,6 @@ impl Runtime {
                         "Passing UpdateContractRequest to executor for async handling"
                     );
                     results.push(OutboundDelegateMsg::UpdateContractRequest(req));
-                    drain_remaining_with_attestation(delegate_key, outbound_msgs, results);
-                    break;
                 }
                 OutboundDelegateMsg::UpdateContractRequest(UpdateContractRequest {
                     context: ctx,
@@ -1240,8 +1193,6 @@ impl Runtime {
                         "Passing SubscribeContractRequest to executor for async handling"
                     );
                     results.push(OutboundDelegateMsg::SubscribeContractRequest(req));
-                    drain_remaining_with_attestation(delegate_key, outbound_msgs, results);
-                    break;
                 }
                 OutboundDelegateMsg::SubscribeContractRequest(SubscribeContractRequest {
                     context: ctx,
@@ -1275,16 +1226,14 @@ impl Runtime {
                         target_delegate = %msg.target,
                         "Passing SendDelegateMessage to executor for delivery"
                     );
-                    // Sender attestation: overwrite sender with the actual delegate
-                    // key. The contract loop sets it again on delivery, and that is
-                    // the layer receivers rely on (see
-                    // `drain_remaining_with_attestation`).
+                    // Sender attestation: the delegate wrote `sender` itself, so
+                    // overwrite it with the key of the delegate that ran, or the
+                    // target would see a forged one (#3282, #4668). The contract
+                    // loop sets it again on every message it delivers (the hop and
+                    // the reply path in `contract.rs`); that is the layer receivers
+                    // rely on, and this one is kept as a second layer.
                     msg.sender = delegate_key.clone();
                     results.push(OutboundDelegateMsg::SendDelegateMessage(msg));
-                    // Attest any remaining SendDelegateMessage variants to prevent
-                    // spoofing via drain bypass (see PR #3282 review, issue #4668).
-                    drain_remaining_with_attestation(delegate_key, outbound_msgs, results);
-                    break;
                 }
                 OutboundDelegateMsg::SendDelegateMessage(DelegateMessage {
                     context: ctx, ..
@@ -1561,24 +1510,6 @@ mod bound_tests {
             .expect("serialize RequestUserInput");
         let decoded_ui = decode_delegate_result(&encoded_ui).expect("RequestUserInput must decode");
         assert_eq!(outbound_context_len(&decoded_ui[0]), 0);
-    }
-
-    #[test]
-    fn drain_remaining_strips_application_message_context() {
-        let key = DelegateKey::new(
-            [2u8; 32],
-            freenet_stdlib::prelude::CodeHash::from_code(b"test-delegate"),
-        );
-        let msg = freenet_stdlib::prelude::ApplicationMessage::new(b"hi".to_vec())
-            .with_context(DelegateContext::new(b"secret-ctx".to_vec()));
-        let mut queue = VecDeque::from(vec![OutboundDelegateMsg::ApplicationMessage(msg)]);
-        let mut results = Vec::new();
-        drain_remaining_with_attestation(&key, &mut queue, &mut results);
-        assert_eq!(results.len(), 1);
-        let OutboundDelegateMsg::ApplicationMessage(drained) = &results[0] else {
-            panic!("expected ApplicationMessage, got {:?}", results[0]);
-        };
-        assert!(drained.context.as_ref().is_empty());
     }
 
     #[test]

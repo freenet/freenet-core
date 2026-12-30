@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Regression tests for gateway-auto-update.sh: the independent service-health
-# gate (#4492), the companion restart (#6336), and the signed-checksum
-# verification that must pass before a downloaded release is installed.
+# gate (#4492), the companion restart (#6336), the latest-version lookup, and the
+# signed-checksum verification that must pass before a downloaded release is
+# installed.
 #
 # THE incident this pins: on 2026-06-18 (v0.2.78) nova ran a stale
 # deploy-local-gateway.sh that swallowed its own verify failure and exited 0
@@ -381,6 +382,162 @@ if [[ "$der_hex" == "$PROD_PUBKEY_HEX" ]]; then
     pass "release key: matches docker/freenet-node/release-signing-key.der"
 else
     fail "release key: docker release-signing-key.der carries '$der_hex', script has '$PROD_PUBKEY_HEX'"
+fi
+
+# ── get_latest_version: no GitHub API call needed ────────────────────
+#
+# api.github.com allows 60 anonymous calls an hour per IP address. nova shares
+# one address with everything else it runs, so whenever that allowance was used
+# up the gateways could not see a new release. The version now comes from the
+# redirect of the github.com releases/latest page, which has no such limit; gh
+# and the API are only fallbacks.
+#
+# The stubs read LV_REDIRECT, where the releases/latest page redirects (empty:
+# curl times out), and LV_GH and LV_API, the tags that gh and the API report
+# (empty: rate limited).
+
+LV="$TMP/latest"
+mkdir -p "$LV/bin" || { echo "FAIL: could not create $LV/bin" >&2; exit 1; }
+cat > "$LV/bin/curl" <<EOF
+#!/bin/bash
+printf 'curl %s\n' "\$*" >> "$LV/calls"
+case "\${@: -1}" in
+  https://github.com/*/releases/latest)
+    [[ -n "\${LV_REDIRECT:-}" ]] || { echo "curl: (28) timed out" >&2; exit 28; }
+    # Like real curl: prints the redirect only if -w asks for it, and nothing
+    # once -L (alone, or bundled as in -sSL) has followed it.
+    [[ " \$* " == *" -w %{redirect_url} "* ]] || exit 0
+    [[ " \$* " =~ \ (-[A-Za-z]*L[A-Za-z]*|--location)\  ]] || printf '%s' "\$LV_REDIRECT" ;;
+  https://api.github.com/*)
+    if [[ -n "\${LV_API:-}" ]]; then
+      printf '{"tag_name": "%s"}\n' "\$LV_API"
+    else
+      echo '{"message": "API rate limit exceeded for 192.0.2.1."}'
+    fi ;;
+  *) exit 22 ;;
+esac
+EOF
+cat > "$LV/bin/gh" <<EOF
+#!/bin/bash
+printf 'gh %s\n' "\$*" >> "$LV/calls"
+[[ -n "\${LV_GH:-}" ]] || { echo "HTTP 403: API rate limit exceeded" >&2; exit 1; }
+echo "\$LV_GH"
+EOF
+chmod +x "$LV/bin/curl" "$LV/bin/gh" || { echo "FAIL: could not create the $LV stubs" >&2; exit 1; }
+LV_PAGE="https://github.com/freenet/freenet-core/releases"
+
+# lv_run <redirect> <gh tag> <api tag>: sets LV_OUT and LV_RC.
+lv_run() {
+    : > "$LV/calls"
+    LV_RC=0
+    # shellcheck disable=SC2031  # no subshell changed this PATH
+    LV_OUT=$(PATH="$LV/bin:$PATH" LV_REDIRECT="$1" LV_GH="$2" LV_API="$3" \
+        GITHUB_REPO=freenet/freenet-core get_latest_version 2> "$LV/log") || LV_RC=$?
+}
+
+# (1) THE regression: the API allowance is used up, the page still works.
+lv_run "$LV_PAGE/tag/v0.2.999" "" ""
+if [[ "$LV_RC" == 0 && "$LV_OUT" == 0.2.999 ]]; then
+    pass "get_latest_version: works while the GitHub API allowance is used up"
+else
+    fail "get_latest_version: a used-up API allowance must not fail the check (rc=$LV_RC, got '$LV_OUT')"
+fi
+if ! grep -qE '^gh |api\.github\.com' "$LV/calls"; then
+    pass "get_latest_version: makes no API call when the redirect works"
+else
+    fail "get_latest_version: must not call the API when the redirect works"
+    sed 's/^/    | /' "$LV/calls" >&2
+fi
+if grep -qE -- '--proto =https .*--max-time [0-9]+ .*/releases/latest$' "$LV/calls"; then
+    pass "get_latest_version: the redirect request is HTTPS-only and bounded in time"
+else
+    fail "get_latest_version: the redirect request must be HTTPS-only and bounded in time"
+fi
+lv_run "$LV_PAGE/tag/v0.2.999-rc1" "" ""
+if [[ "$LV_RC" == 0 && "$LV_OUT" == 0.2.999-rc1 ]]; then
+    pass "get_latest_version: a prerelease tag keeps its suffix"
+else
+    fail "get_latest_version: prerelease tag (rc=$LV_RC, got '$LV_OUT')"
+fi
+
+# (2) The page fails: gh, then the API, still answer.
+lv_run "" v0.2.998 ""
+if [[ "$LV_RC" == 0 && "$LV_OUT" == 0.2.998 ]]; then
+    pass "get_latest_version: falls back to gh"
+else
+    fail "get_latest_version: gh fallback (rc=$LV_RC, got '$LV_OUT')"
+fi
+lv_run "" "" v0.2.997
+if [[ "$LV_RC" == 0 && "$LV_OUT" == 0.2.997 ]]; then
+    pass "get_latest_version: falls back to the API"
+else
+    fail "get_latest_version: API fallback (rc=$LV_RC, got '$LV_OUT')"
+fi
+
+# (3) A redirect to anything but this repository's version tag is not a
+# version. With the fallbacks down too, that is a failure, not a guess.
+while read -r url; do
+    lv_run "$url" "" ""
+    if [[ "$LV_RC" != 0 && -z "$LV_OUT" ]] && grep -q "Failed to fetch latest version from GitHub" "$LV/log"; then
+        pass "get_latest_version: rejects redirect $url"
+    else
+        fail "get_latest_version: must reject redirect $url (rc=$LV_RC, got '$LV_OUT')"
+    fi
+done <<EOF
+https://github.com/login?return_to=/freenet/freenet-core/releases/tag/v0.2.999
+https://github.com/someone/else/releases/tag/v0.2.999
+https://example.com/freenet/freenet-core/releases/tag/v0.2.999
+http://github.com/freenet/freenet-core/releases/tag/v0.2.999
+$LV_PAGE
+$LV_PAGE/tag/
+$LV_PAGE/tag/nightly
+$LV_PAGE/tag/v0.2
+$LV_PAGE/tag/v0.2.999/../v0.2.1
+$LV_PAGE/tag/v0.2.999;id
+EOF
+
+# The same for a fallback's answer: 'nightly' would compare as older than any
+# release and so pass for "no update needed".
+lv_run "" nightly ""
+if [[ "$LV_RC" != 0 && -z "$LV_OUT" ]]; then
+    pass "get_latest_version: rejects a fallback tag that is not a version"
+else
+    fail "get_latest_version: must reject the fallback tag 'nightly' (rc=$LV_RC, got '$LV_OUT')"
+fi
+
+# A rejected redirect is logged as one bounded line, with no escapes expanded.
+lv_run "https://example.com/"'\n[INFO] Latest version: 9.9.9'"$(printf 'x%.0s' {1..500})" "" v0.2.997
+if [[ "$LV_OUT" == 0.2.997 ]] && ! grep -q '^\[INFO\]' "$LV/log" \
+    && [[ "$(grep -c 'No version in the releases/latest redirect' "$LV/log")" == 1 ]] \
+    && ! grep -qE 'x{300}' "$LV/log"; then
+    pass "get_latest_version: a hostile redirect cannot forge a log line"
+else
+    fail "get_latest_version: a hostile redirect must be logged as one bounded line"
+    sed 's/^/    | /' "$LV/log" >&2
+fi
+
+# (4) A real failure still fails the run itself, so the unit is marked failed;
+# with only the API down, the same run succeeds.
+lv_main() {
+    LV_RC=0
+    # shellcheck disable=SC2031  # no subshell changed this PATH
+    env PATH="$LV/bin:$PATH" LV_REDIRECT="$1" GITHUB_REPO=freenet/freenet-core \
+        INSTALL_PATH="$LV/not-installed" LOG_FILE="$LOG_FILE" \
+        bash "$AUTO_UPDATE_SH" --check > "$LV/log" 2>&1 || LV_RC=$?
+}
+lv_main ""
+if [[ "$LV_RC" == 1 ]] && grep -q "Failed to determine latest version" "$LV/log"; then
+    pass "--check: exits 1 when every way to get the version fails"
+else
+    fail "--check: must exit 1 when every way to get the version fails (rc=$LV_RC)"
+    sed 's/^/    | /' "$LV/log" >&2
+fi
+lv_main "$LV_PAGE/tag/v0.2.999"
+if [[ "$LV_RC" == 0 ]] && grep -q "Update available: 0.0.0 -> 0.2.999" "$LV/log"; then
+    pass "--check: finds the update while the API allowance is used up"
+else
+    fail "--check: must find the update while the API allowance is used up (rc=$LV_RC)"
+    sed 's/^/    | /' "$LV/log" >&2
 fi
 
 # ── signed-checksum verification, end to end through main ────────────

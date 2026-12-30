@@ -2498,6 +2498,13 @@ async fn drive_relay_broadcast_to(
     // amplification or clear the sender's cached summary. Complete exactly like
     // the dedup-skip path above. Cleared the instant a merge succeeds (below).
     //
+    // A cooldown says nothing about THIS payload, which was not merged, so its
+    // dedup entry from step 2 is forgotten: a copy from a host that is not in
+    // cooldown, or one arriving after a contract-wide cooldown ends, must be
+    // merged, not dropped as a duplicate. This gate still skips the repeats
+    // that arrive during the cooldown. A known-failed payload fails for every
+    // host, so its entry stays.
+    //
     // The payload hash is computed EAGERLY even on the common Allow path (#4864
     // review declined lazy-hash suggestion): a single ahash of the payload bytes
     // is negligible next to the WASM merge it gates, and the hash is reused
@@ -2513,6 +2520,11 @@ async fn drive_relay_broadcast_to(
         decision @ (crate::ring::merge_backoff::MergeDecision::InBackoff
         | crate::ring::merge_backoff::MergeDecision::KnownFailedPayload) => {
             receiver_terminal.mark_backoff();
+            if decision == crate::ring::merge_backoff::MergeDecision::InBackoff {
+                op_manager
+                    .broadcast_dedup_cache
+                    .forget(&key, &payload_bytes, is_delta);
+            }
             count_receiver_skip(
                 op_manager,
                 &key,
@@ -2705,17 +2717,27 @@ async fn drive_relay_broadcast_to(
             }
 
             // Issue #4251: on queue-full the merge never ran, so neither
-            // amplification branch below is correct: ResyncRequest asks the
-            // sender to resend full state onto the same saturated queue, and
-            // auto-fetch enqueues a GET right back onto it. Skip both; still
-            // surface the error to the caller for telemetry.
+            // amplification branch below is correct: an unthrottled
+            // ResyncRequest asks the sender to resend full state onto the same
+            // saturated queue, and auto-fetch enqueues a GET right back onto it.
+            // Skip both; the `queue_full` branch sends a rate-limited
+            // ResyncRequest instead (#4857).
             //
             // #4864 round-6: a scheduler timeout (guest never ran, blocking-pool
             // saturation) is the SAME transient/load class (the delta was never
             // applied and we still hold the contract), so it takes the identical
-            // heal path (no resync, no auto-fetch). Keep the name `queue_full`
-            // so the downstream branch logic is untouched.
+            // heal path. Keep the name `queue_full` so the downstream branch
+            // logic is untouched.
             let queue_full = err.is_contract_queue_full() || err.is_scheduler_timeout();
+            if queue_full {
+                // Never applied, so another host's copy is not a duplicate. A
+                // payload the contract itself failed stays suppressed.
+                op_manager.broadcast_dedup_cache.forget(
+                    &key,
+                    state_for_telemetry.as_ref(),
+                    is_delta,
+                );
+            }
 
             if err.is_missing_contract_parameters() && !queue_full {
                 // Missing contract parameters (e.g. parameters never stored or
@@ -3509,7 +3531,7 @@ const MAX_BROADCAST_STREAM_BYTES: u64 =
 /// 8. On success: telemetry + proactive summary notification.
 /// 9. On failure: classify via `log_broadcast_to_streaming_failure`;
 ///    `try_auto_fetch_contract` on real failure,
-///    `send_summary_back_on_rejection` on benign stale-version.
+///    `send_summary_back_on_rejection_and_check_match` on benign stale-version.
 #[allow(clippy::too_many_arguments)]
 async fn drive_relay_broadcast_to_streaming(
     op_manager: &OpManager,
@@ -3851,9 +3873,11 @@ async fn apply_streaming_broadcast(
         op_manager.ring.time_source.now(),
     );
 
-    // Step 5b: merge-failure backoff gate (#4861). Streaming broadcasts are
-    // always full state (`is_delta = false`) and never emit a ResyncRequest, so
-    // only the merge-skip applies. Cleared the instant a merge succeeds (below).
+    // Step 5b: merge-failure backoff gate (#4861). Same rule as the
+    // non-streaming driver's step 3b, including when the dedup entry is
+    // forgotten; streaming is always full state (`is_delta = false`). A skip
+    // here sends no ResyncRequest. The only one this driver sends is for a
+    // merge that never ran (queue full or scheduler timeout, below).
     let stream_payload_hash = crate::ring::merge_backoff::merge_payload_hash(false, &state_bytes);
     match op_manager
         .ring
@@ -3864,6 +3888,11 @@ async fn apply_streaming_broadcast(
         decision @ (crate::ring::merge_backoff::MergeDecision::InBackoff
         | crate::ring::merge_backoff::MergeDecision::KnownFailedPayload) => {
             receiver_terminal.mark_backoff();
+            if decision == crate::ring::merge_backoff::MergeDecision::InBackoff {
+                op_manager
+                    .broadcast_dedup_cache
+                    .forget(&key, &state_bytes, false);
+            }
             count_receiver_skip(
                 op_manager,
                 &key,
@@ -3957,12 +3986,27 @@ async fn apply_streaming_broadcast(
             ) {
                 return Ok(());
             }
+            // Same check as the non-streaming driver: a stale-version rejection
+            // from a sender whose summary equals ours is benign, so send our
+            // summary back and do not count it toward the merge backoff.
+            let summary_already_matches = err.is_invalid_update_rejection()
+                && super::send_summary_back_on_rejection_and_check_match(
+                    op_manager,
+                    &key,
+                    sender_addr,
+                    &sender_summary_bytes,
+                )
+                .await;
+
             // Record poison-contract merge failures for the backoff (#4861),
             // same classification as the non-streaming driver: only genuine
             // contract-exec rejections, timeout → longer cooldown. #4864 round-6:
             // exclude a scheduler timeout (guest never ran) just like the
             // non-streaming driver — it must not quarantine the contract.
-            if err.is_contract_exec_rejection() && !err.is_scheduler_timeout() {
+            if err.is_contract_exec_rejection()
+                && !err.is_scheduler_timeout()
+                && !summary_already_matches
+            {
                 let class = if err.is_wasm_timeout() {
                     crate::ring::merge_backoff::MergeFailureClass::Timeout
                 } else {
@@ -3983,11 +4027,16 @@ async fn apply_streaming_broadcast(
             // (it is an exec rejection), so the auto-fetch branch stays
             // suppressed; keep the name `queue_full` so the heal arm is untouched.
             let queue_full = err.is_contract_queue_full() || err.is_scheduler_timeout();
+            if queue_full {
+                // Same rule as the non-streaming driver: never applied, so
+                // another host's copy is not a duplicate.
+                op_manager
+                    .broadcast_dedup_cache
+                    .forget(&key, state_for_telemetry.as_ref(), false);
+            }
 
-            // Classify failure: real failure → self-heal via
-            // try_auto_fetch_contract; benign stale-version rejection →
-            // send_summary_back_on_rejection. Mirrors legacy at
-            // update.rs:1336-1361.
+            // Real failure: self-heal via try_auto_fetch_contract. A benign
+            // stale-version rejection was already answered above.
             if super::log_broadcast_to_streaming_failure(&incoming_tx, &key, &err) {
                 // Inbound broadcast relay path → gated on `contract_in_use` (#4473).
                 op_manager.try_auto_fetch_contract(
@@ -3995,19 +4044,6 @@ async fn apply_streaming_broadcast(
                     sender_addr,
                     AutoFetchReason::InboundRelay,
                 );
-            } else if err.is_invalid_update_rejection() {
-                let op_mgr = op_manager.clone();
-                let contract_key = key;
-                let sender_summary_bytes = sender_summary_bytes.clone();
-                GlobalExecutor::spawn(async move {
-                    super::send_summary_back_on_rejection(
-                        &op_mgr,
-                        &contract_key,
-                        sender_addr,
-                        sender_summary_bytes,
-                    )
-                    .await;
-                });
             } else if queue_full {
                 // Issue #4857 on the STREAMING full-state path: identical
                 // poisoning to the non-streaming driver. A delivered streaming
@@ -4454,8 +4490,8 @@ mod tests {
     }
 
     /// Pin: on `is_invalid_update_rejection()` (benign stale-version
-    /// rejection, NOT OOG/traps/validation failures), the driver MUST spawn
-    /// `send_summary_back_on_rejection` so the sender's cached peer
+    /// rejection, NOT OOG/traps/validation failures), the driver MUST call
+    /// `send_summary_back_on_rejection_and_check_match` so the sender's cached peer
     /// summary of us converges. Without this, the sender keeps
     /// full-state-ing identical content to us every interest cycle; see
     /// PR description for the production evidence and the
@@ -4483,8 +4519,8 @@ mod tests {
              attacker-inducible and must not amplify into summary-back"
         );
         assert!(
-            driver_src.contains("send_summary_back_on_rejection"),
-            "drive_relay_broadcast_to must spawn send_summary_back_on_rejection \
+            driver_src.contains("send_summary_back_on_rejection_and_check_match("),
+            "drive_relay_broadcast_to must call send_summary_back_on_rejection_and_check_match \
              when the WASM merge rejects — otherwise the sender's cached view \
              of us stays wrong and it keeps full-state-broadcasting identical \
              content"
@@ -5243,6 +5279,22 @@ mod tests {
         crate::node::EventLoopNotificationsReceiver,
         Box<dyn std::any::Any>,
     ) {
+        build_test_node_with_summary(id, override_clock, respond, held_state, Vec::new()).await
+    }
+
+    /// As [`build_test_node_with_update_response`], but every
+    /// `GetSummaryQuery` is answered with `local_summary`.
+    async fn build_test_node_with_summary(
+        id: &str,
+        override_clock: Option<crate::util::time_source::DynTimeSource>,
+        respond: UpdateResponder,
+        held_state: Option<WrappedState>,
+        local_summary: Vec<u8>,
+    ) -> (
+        Arc<OpManager>,
+        crate::node::EventLoopNotificationsReceiver,
+        Box<dyn std::any::Any>,
+    ) {
         // Distinct `id` per caller: `ConfigArgs::build` derives a Local-mode data
         // directory from it, so two concurrently-running tests sharing an id race
         // on that directory (flaky "No such file or directory").
@@ -5288,7 +5340,7 @@ mod tests {
             while let Ok((id, ev, _priority)) = ch_channel.recv_from_sender().await {
                 #[allow(
                     clippy::wildcard_enum_match_arm,
-                    reason = "a stand-in handler that serves exactly the two events this test drives; any other event is an unexpected-input panic, and enumerating all 20+ ContractHandlerEvent variants to reach the same panic would only rot"
+                    reason = "a stand-in handler that serves exactly the three events these tests drive; any other event is an unexpected-input panic, and enumerating all 20+ ContractHandlerEvent variants to reach the same panic would only rot"
                 )]
                 let response = match ev {
                     ContractHandlerEvent::GetQuery { .. } => ContractHandlerEvent::GetResponse {
@@ -5301,6 +5353,12 @@ mod tests {
                     ContractHandlerEvent::UpdateQuery { key, .. } => {
                         let Some(node) = node.upgrade() else { break };
                         respond(&node, key)
+                    }
+                    ContractHandlerEvent::GetSummaryQuery { key } => {
+                        ContractHandlerEvent::GetSummaryResponse {
+                            key,
+                            summary: Ok(StateSummary::from(local_summary.clone())),
+                        }
                     }
                     other => panic!("unexpected handler event in stand-in: {other:?}"),
                 };
@@ -5474,6 +5532,118 @@ mod tests {
         );
     }
 
+    /// The streaming twin of
+    /// `broadcast_to_skips_resync_when_invalid_update_summary_matches_and_emits_when_differs`:
+    /// a benign stale-version rejection
+    /// from a sender whose summary equals ours must not count toward the
+    /// contract's merge backoff, while a differing summary or any other exec
+    /// failure still must.
+    #[tokio::test]
+    async fn streaming_broadcast_strikes_backoff_unless_invalid_update_summary_matches() {
+        use freenet_stdlib::client_api::{ContractError as StdContractError, RequestError};
+
+        use crate::ring::merge_backoff::{MergeDecision, merge_payload_hash};
+
+        let make_key = |id: u8| {
+            ContractKey::from_id_and_code(
+                ContractInstanceId::new([id; 32]),
+                CodeHash::new([id + 1; 32]),
+            )
+        };
+        let oog_key = make_key(205);
+        let local_summary = vec![0xAAu8, 0xBB, 0xCC, 0xDD];
+        let (op_manager, mut notification_rx, _guard) = build_test_node_with_summary(
+            "streaming-reject-summary-match",
+            None,
+            Box::new(move |_, key| {
+                let cause = if key == oog_key {
+                    "out of gas"
+                } else {
+                    "invalid contract update"
+                };
+                let req: RequestError = StdContractError::update_exec_error(key, cause).into();
+                ContractHandlerEvent::UpdateResponse {
+                    new_value: Err(req.into()),
+                    state_changed: false,
+                }
+            }),
+            None,
+            local_summary.clone(),
+        )
+        .await;
+        let sender_addr: SocketAddr = "127.0.0.1:13520".parse().unwrap();
+        let state_bytes = vec![10u8, 20, 30];
+        let payload_hash = merge_payload_hash(false, &state_bytes);
+
+        // (case, key, sender summary, decision afterwards, summary sent back).
+        // A key per case keeps the per-contract summary throttle clear.
+        let cases = [
+            (
+                "stale version, same summary",
+                make_key(201),
+                local_summary.clone(),
+                MergeDecision::Allow,
+                true,
+            ),
+            (
+                "stale version, different summary",
+                make_key(203),
+                vec![0x11, 0x22],
+                MergeDecision::KnownFailedPayload,
+                false,
+            ),
+            (
+                "out of gas, same summary",
+                oog_key,
+                local_summary,
+                MergeDecision::KnownFailedPayload,
+                false,
+            ),
+        ];
+        for (case, key, sender_summary, expected, summary_sent) in cases {
+            host_for_test(&op_manager, key);
+            let result = apply_streaming_broadcast(
+                &op_manager,
+                Transaction::new::<UpdateMsg>(),
+                key,
+                state_bytes.clone(),
+                sender_summary,
+                sender_addr,
+                crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            )
+            .await;
+            assert!(result.is_err(), "{case}: the merge must be rejected");
+            assert_eq!(
+                op_manager
+                    .ring
+                    .merge_backoff
+                    .check(key.id(), sender_addr, payload_hash),
+                expected,
+                "{case}: wrong merge backoff decision"
+            );
+
+            let mut summary_targets = Vec::new();
+            while let Ok(event) = notification_rx.notifications_receiver.try_recv() {
+                if let Either::Right(NodeEvent::SendInterestMessage {
+                    target,
+                    message: InterestMessage::Summaries { .. },
+                }) = event
+                {
+                    summary_targets.push(target);
+                }
+            }
+            let expected_targets = if summary_sent {
+                vec![sender_addr]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(
+                summary_targets, expected_targets,
+                "{case}: wrong summary sent back"
+            );
+        }
+    }
+
     /// #6143: a receiver skipping a broadcast before the merge logs at debug,
     /// so release builds cannot see it. Driving both real receive paths with
     /// the same payload twice must count the second as a dedup skip against
@@ -5482,8 +5652,18 @@ mod tests {
     async fn receiver_dedup_skip_is_counted_on_both_broadcast_paths() {
         use crate::operations::update::propagation_stats::PropagationEvent as Ev;
 
-        let (op_manager, _notification_rx, _guard) =
-            build_queue_full_test_node("rx-dedup-count-6143").await;
+        // The merge runs and the contract rejects it, so the payload stays in
+        // the dedup cache (a queue-full one would be forgotten).
+        let (op_manager, _notification_rx, _guard) = build_test_node_with_update_response(
+            "rx-dedup-count-6143",
+            None,
+            Box::new(|_, key| ContractHandlerEvent::UpdateResponse {
+                new_value: Err(exec_reject_err(key)),
+                state_changed: false,
+            }),
+            None,
+        )
+        .await;
         let sender_addr: SocketAddr = "127.0.0.1:12300".parse().unwrap();
         let inline_key = ContractKey::from_id_and_code(
             ContractInstanceId::new([11u8; 32]),
@@ -5515,7 +5695,7 @@ mod tests {
                 false,
             )
             .await;
-            // The stand-in handler answers queue-full; only the pre-merge
+            // The stand-in handler rejects the merge; only the pre-merge
             // dedup outcome matters here.
             let _result: Result<(), OpError> = drive_relay_broadcast_to(
                 &op_manager,
@@ -5528,7 +5708,7 @@ mod tests {
                 false,
             )
             .await;
-            // The stand-in handler answers queue-full; only the pre-merge
+            // The stand-in handler rejects the merge; only the pre-merge
             // dedup outcome matters here.
             let _result: Result<(), OpError> = apply_streaming_broadcast(
                 &op_manager,
@@ -5575,6 +5755,424 @@ mod tests {
             "a skipped broadcast for an unhosted contract must be counted"
         );
         assert_eq!(events.get(Ev::RxNotHosted), 0, "{events:?}");
+    }
+
+    /// The three ways a relayed broadcast payload reaches `update_contract`.
+    #[derive(Clone, Copy, Debug)]
+    enum BroadcastRoute {
+        InlineDelta,
+        InlineFullState,
+        StreamedFullState,
+    }
+
+    impl BroadcastRoute {
+        const ALL: [Self; 3] = [
+            Self::InlineDelta,
+            Self::InlineFullState,
+            Self::StreamedFullState,
+        ];
+
+        async fn deliver(
+            self,
+            op_manager: &OpManager,
+            key: ContractKey,
+            bytes: &[u8],
+            sender_addr: SocketAddr,
+        ) -> Result<(), OpError> {
+            let tx = Transaction::new::<UpdateMsg>();
+            let covered = crate::ring::broadcast_coverage::CoveredPeers::empty();
+            let payload = match self {
+                Self::InlineDelta => DeltaOrFullState::Delta(bytes.to_vec()),
+                Self::InlineFullState => DeltaOrFullState::FullState(bytes.to_vec()),
+                Self::StreamedFullState => {
+                    return apply_streaming_broadcast(
+                        op_manager,
+                        tx,
+                        key,
+                        bytes.to_vec(),
+                        Vec::new(),
+                        sender_addr,
+                        covered,
+                    )
+                    .await;
+                }
+            };
+            drive_relay_broadcast_to(
+                op_manager,
+                tx,
+                key,
+                payload,
+                Vec::new(),
+                sender_addr,
+                covered,
+                false,
+            )
+            .await
+        }
+    }
+
+    /// A node whose FIRST `UpdateQuery` fails with `first_failure` and whose
+    /// later ones succeed without changing state, plus the `UpdateQuery` count.
+    async fn build_first_merge_fails_node(
+        id: &str,
+        first_failure: fn(ContractKey) -> crate::contract::ExecutorError,
+    ) -> (
+        Arc<OpManager>,
+        crate::node::EventLoopNotificationsReceiver,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Box<dyn std::any::Any>,
+    ) {
+        let merges = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = merges.clone();
+        let (op_manager, notification_rx, guard) = build_test_node_with_update_response(
+            id,
+            None,
+            Box::new(move |_, key| {
+                let first = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0;
+                ContractHandlerEvent::UpdateResponse {
+                    new_value: if first {
+                        Err(first_failure(key))
+                    } else {
+                        Ok(WrappedState::from(vec![1u8, 2, 3]))
+                    },
+                    state_changed: false,
+                }
+            }),
+            None,
+        )
+        .await;
+        (op_manager, notification_rx, merges, guard)
+    }
+
+    /// A payload whose merge never ran (contract queue full, or the merge timed
+    /// out waiting for a worker) was not applied, so a copy from another host
+    /// must be merged, not dropped as a duplicate for `DEDUP_TTL` and counted
+    /// toward pruning that host. Once a copy does merge, later copies are
+    /// duplicates again.
+    #[tokio::test]
+    async fn broadcast_dedup_forgets_unapplied_payload_on_queue_full_and_scheduler_timeout() {
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+        use std::sync::atomic::Ordering;
+
+        type Failure = fn(ContractKey) -> crate::contract::ExecutorError;
+        let failures: [(&str, Failure); 2] = [
+            ("queue-full", |_| queue_full_err()),
+            (
+                "scheduler-timeout",
+                crate::contract::ExecutorError::test_host_scheduler_timeout,
+            ),
+        ];
+        let host = |n: u16| SocketAddr::from(([127, 0, 0, 1], 12700 + n));
+        for (name, failure) in failures {
+            for route in BroadcastRoute::ALL {
+                let case = format!("{name}-{route:?}");
+                let (op_manager, _notification_rx, merges, _guard) =
+                    build_first_merge_fails_node(&format!("dedup-forget-{case}"), failure).await;
+                let key = ContractKey::from_id_and_code(
+                    ContractInstanceId::new([61u8; 32]),
+                    CodeHash::new([62u8; 32]),
+                );
+                host_for_test(&op_manager, key);
+                let dedup_hits = || {
+                    op_manager
+                        .payload_mix
+                        .propagation_event_for_test(Ev::RxDedup)
+                };
+                let bytes = [7u8, 8, 9];
+
+                let first = route.deliver(&op_manager, key, &bytes, host(0)).await;
+                assert!(
+                    first
+                        .as_ref()
+                        .err()
+                        .is_some_and(|e| e.is_contract_queue_full() || e.is_scheduler_timeout()),
+                    "{case}: premise: the first merge never ran, got {first:?}"
+                );
+
+                let second = route.deliver(&op_manager, key, &bytes, host(1)).await;
+                assert!(second.is_ok(), "{case}: {second:?}");
+                assert_eq!(
+                    (merges.load(Ordering::Relaxed), dedup_hits()),
+                    (2, 0),
+                    "{case}: the second host's copy must be merged, not dropped as a duplicate"
+                );
+
+                let third = route.deliver(&op_manager, key, &bytes, host(2)).await;
+                assert!(third.is_ok(), "{case}: {third:?}");
+                assert_eq!(
+                    (merges.load(Ordering::Relaxed), dedup_hits()),
+                    (2, 1),
+                    "{case}: after a copy merged, the next one is a duplicate"
+                );
+            }
+        }
+    }
+
+    /// Control for the test above: when the contract itself failed the payload
+    /// (rejected it, or ran past its time limit), copies stay suppressed.
+    #[tokio::test]
+    async fn broadcast_dedup_keeps_payload_the_contract_failed() {
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+        use std::sync::atomic::Ordering;
+
+        type Failure = fn(ContractKey) -> crate::contract::ExecutorError;
+        let failures: [(&str, Failure); 3] = [
+            ("invalid-update", |key| {
+                let req: freenet_stdlib::client_api::RequestError =
+                    freenet_stdlib::client_api::ContractError::update_exec_error(
+                        key,
+                        "invalid contract update",
+                    )
+                    .into();
+                req.into()
+            }),
+            ("exec-reject", exec_reject_err),
+            (
+                "compute-timeout",
+                crate::contract::ExecutorError::test_host_compute_timeout,
+            ),
+        ];
+        for (name, failure) in failures {
+            for route in BroadcastRoute::ALL {
+                let case = format!("{name}-{route:?}");
+                let (op_manager, _notification_rx, merges, _guard) =
+                    build_first_merge_fails_node(&format!("dedup-keep-{case}"), failure).await;
+                let key = ContractKey::from_id_and_code(
+                    ContractInstanceId::new([63u8; 32]),
+                    CodeHash::new([64u8; 32]),
+                );
+                host_for_test(&op_manager, key);
+                let bytes = [7u8, 8, 9];
+
+                let first = route
+                    .deliver(&op_manager, key, &bytes, "127.0.0.1:12710".parse().unwrap())
+                    .await;
+                assert!(
+                    first.as_ref().err().is_some_and(
+                        |e| e.is_contract_exec_rejection() && !e.is_scheduler_timeout()
+                    ),
+                    "{case}: premise: the contract failed the payload, got {first:?}"
+                );
+                let second = route
+                    .deliver(&op_manager, key, &bytes, "127.0.0.1:12711".parse().unwrap())
+                    .await;
+                assert!(second.is_ok(), "{case}: {second:?}");
+                assert_eq!(
+                    (
+                        merges.load(Ordering::Relaxed),
+                        op_manager
+                            .payload_mix
+                            .propagation_event_for_test(Ev::RxDedup)
+                    ),
+                    (1, 1),
+                    "{case}: the second copy must be a dedup hit"
+                );
+            }
+        }
+    }
+
+    /// A hosted contract on a node whose merges all succeed without changing
+    /// state, for the tests of deliveries the merge backoff skips.
+    struct BackoffSkipNode {
+        op_manager: Arc<OpManager>,
+        key: ContractKey,
+        merges: Arc<std::sync::atomic::AtomicUsize>,
+        _notification_rx: crate::node::EventLoopNotificationsReceiver,
+        _guard: Box<dyn std::any::Any>,
+    }
+
+    impl BackoffSkipNode {
+        const PAYLOAD: [u8; 3] = [7, 8, 9];
+
+        async fn new(id: &str) -> Self {
+            let merges = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counter = merges.clone();
+            let (op_manager, notification_rx, guard) = build_test_node_with_update_response(
+                id,
+                None,
+                Box::new(move |_, _| {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    ContractHandlerEvent::UpdateResponse {
+                        new_value: Ok(WrappedState::from(vec![1u8, 2, 3])),
+                        state_changed: false,
+                    }
+                }),
+                None,
+            )
+            .await;
+            let key = ContractKey::from_id_and_code(
+                ContractInstanceId::new([67u8; 32]),
+                CodeHash::new([68u8; 32]),
+            );
+            host_for_test(&op_manager, key);
+            Self {
+                op_manager,
+                key,
+                merges,
+                _notification_rx: notification_rx,
+                _guard: guard,
+            }
+        }
+
+        fn host(n: u16) -> SocketAddr {
+            SocketAddr::from(([127, 0, 0, 1], 12740 + n))
+        }
+
+        /// Host `n` delivers [`Self::PAYLOAD`]; returns the totals so far of
+        /// `(merges run, backoff skips, dedup hits)`.
+        async fn deliver(&self, route: BroadcastRoute, n: u16) -> (usize, u64, u64) {
+            use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+            let result = route
+                .deliver(&self.op_manager, self.key, &Self::PAYLOAD, Self::host(n))
+                .await;
+            assert!(result.is_ok(), "{route:?}, host {n}: {result:?}");
+            let mix = &self.op_manager.payload_mix;
+            (
+                self.merges.load(std::sync::atomic::Ordering::Relaxed),
+                mix.propagation_event_for_test(Ev::RxBackoff),
+                mix.propagation_event_for_test(Ev::RxDedup),
+            )
+        }
+
+        fn fail_merges(
+            &self,
+            n: u16,
+            class: crate::ring::merge_backoff::MergeFailureClass,
+            payload_hashes: [u64; 3],
+        ) {
+            for hash in payload_hashes {
+                self.op_manager.ring.merge_backoff.record_failure(
+                    self.key.id(),
+                    Self::host(n),
+                    class,
+                    hash,
+                );
+            }
+        }
+    }
+
+    /// A sender in its own merge cooldown has its copy skipped, not merged, so
+    /// a healthy host's copy of the same payload must be merged, not dropped as
+    /// a duplicate. The skip, not the dedup cache, keeps the first sender's
+    /// repeats away from the contract.
+    #[tokio::test]
+    async fn payload_skipped_by_sender_backoff_is_merged_from_another_host() {
+        use crate::ring::merge_backoff::MergeFailureClass;
+
+        for route in BroadcastRoute::ALL {
+            let node = BackoffSkipNode::new(&format!("backoff-skip-sender-{route:?}")).await;
+            node.fail_merges(0, MergeFailureClass::Invalid, [0x31, 0x32, 0x33]);
+
+            assert_eq!(node.deliver(route, 0).await, (0, 1, 0), "{route:?}");
+            assert_eq!(
+                node.deliver(route, 0).await,
+                (0, 2, 0),
+                "{route:?}: a repeat from the sender in cooldown must not be merged"
+            );
+            assert_eq!(
+                node.deliver(route, 1).await,
+                (1, 2, 0),
+                "{route:?}: the healthy host's copy must be merged"
+            );
+            assert_eq!(
+                node.deliver(route, 2).await,
+                (1, 2, 1),
+                "{route:?}: after a copy merged, the next one is a duplicate"
+            );
+        }
+    }
+
+    /// The contract-wide timeout cooldown skips every host. Those copies were
+    /// not merged either, so they are no duplicates of each other, and the
+    /// first copy to arrive after the cooldown ends must be merged.
+    #[tokio::test]
+    async fn payload_skipped_by_contract_backoff_is_merged_once_it_ends() {
+        use crate::ring::merge_backoff::MergeFailureClass;
+
+        for route in BroadcastRoute::ALL {
+            let node = BackoffSkipNode::new(&format!("backoff-skip-contract-{route:?}")).await;
+            node.fail_merges(0, MergeFailureClass::Timeout, [0x31, 0x32, 0x33]);
+
+            assert_eq!(node.deliver(route, 1).await, (0, 1, 0), "{route:?}");
+            assert_eq!(
+                node.deliver(route, 2).await,
+                (0, 2, 0),
+                "{route:?}: every host is skipped, and none counts as a duplicate"
+            );
+            // A local client's update that changes the state ends the cooldown.
+            node.op_manager
+                .ring
+                .merge_backoff
+                .record_success_local(node.key.id(), true);
+            assert_eq!(
+                node.deliver(route, 1).await,
+                (1, 2, 0),
+                "{route:?}: the cooldown is over, so the payload must be merged"
+            );
+        }
+    }
+
+    /// Control for the two tests above: a payload that already failed fails for
+    /// every host, so its copies stay duplicates, also when the host that
+    /// delivers it is in cooldown itself.
+    #[tokio::test]
+    async fn known_failed_payload_skipped_by_backoff_stays_deduped() {
+        use crate::ring::merge_backoff::{MergeFailureClass, merge_payload_hash};
+
+        for route in BroadcastRoute::ALL {
+            let node = BackoffSkipNode::new(&format!("backoff-skip-known-{route:?}")).await;
+            let is_delta = matches!(route, BroadcastRoute::InlineDelta);
+            let hash = merge_payload_hash(is_delta, &BackoffSkipNode::PAYLOAD);
+            node.fail_merges(0, MergeFailureClass::Invalid, [hash; 3]);
+
+            assert_eq!(node.deliver(route, 0).await, (0, 1, 0), "{route:?}");
+            assert_eq!(
+                node.deliver(route, 1).await,
+                (0, 1, 1),
+                "{route:?}: the known-failed payload must stay suppressed"
+            );
+        }
+    }
+
+    /// While the queue stays full, every host's copy of ONE payload now retries
+    /// the merge. The resync limiters, not the dedup cache, must bound the
+    /// `ResyncRequest`s that causes: at most one per host, and `EMIT_BURST` in
+    /// all for the contract.
+    #[tokio::test]
+    async fn same_payload_retries_while_queue_full_keep_resyncs_bounded() {
+        for route in BroadcastRoute::ALL {
+            let (op_manager, mut notification_rx, _guard) =
+                build_queue_full_test_node(&format!("dedup-forget-resync-{route:?}")).await;
+            let key = ContractKey::from_id_and_code(
+                ContractInstanceId::new([65u8; 32]),
+                CodeHash::new([66u8; 32]),
+            );
+            host_for_test(&op_manager, key);
+            // Two copies from each of six hosts.
+            for n in 0..12u16 {
+                let host = SocketAddr::from(([127, 0, 0, 1], 12720 + n / 2));
+                let result = route.deliver(&op_manager, key, &[7, 8, 9], host).await;
+                assert!(
+                    result
+                        .as_ref()
+                        .err()
+                        .is_some_and(|e| e.is_contract_queue_full()),
+                    "{route:?}: premise: copy {n} must reach the full queue, got {result:?}"
+                );
+            }
+            let targets = drain_resync_targets(&mut notification_rx, key);
+            assert_eq!(
+                targets.len(),
+                crate::ring::resync_rate_limit::EMIT_BURST as usize,
+                "{route:?}: {targets:?}"
+            );
+            let distinct: std::collections::HashSet<_> = targets.iter().collect();
+            assert_eq!(
+                distinct.len(),
+                targets.len(),
+                "{route:?}: at most one ResyncRequest per host: {targets:?}"
+            );
+        }
     }
 
     /// The streaming receive path declines a broadcast for a contract this
@@ -6086,7 +6684,7 @@ mod tests {
 
     /// A generic contract-exec rejection: `is_contract_exec_rejection() == true`
     /// (recorded by the merge backoff as the Invalid class) but NOT
-    /// `is_invalid_update_rejection` (so the driver does not spawn summary-back)
+    /// `is_invalid_update_rejection` (so the driver does not send a summary back)
     /// and NOT a wasm timeout. Used by the behavioral backoff-gate tests.
     #[cfg(test)]
     fn exec_reject_err(key: ContractKey) -> crate::contract::ExecutorError {
@@ -9570,8 +10168,8 @@ mod tests {
     }
 
     /// Pin: `BroadcastToStreaming` driver must classify failures via
-    /// `log_broadcast_to_streaming_failure` and spawn auto-fetch or
-    /// summary-back based on the result (mirror of slice A invariant).
+    /// `log_broadcast_to_streaming_failure` and start auto-fetch or
+    /// send a summary back based on the result (mirror of slice A invariant).
     #[test]
     fn broadcast_to_streaming_classifies_failures() {
         let src = include_str!("op_ctx_task.rs");
@@ -9596,9 +10194,9 @@ mod tests {
              on real (non-benign) failures for self-heal"
         );
         assert!(
-            driver_src.contains("send_summary_back_on_rejection"),
-            "apply_streaming_broadcast must spawn \
-             send_summary_back_on_rejection on is_invalid_update_rejection"
+            driver_src.contains("send_summary_back_on_rejection_and_check_match("),
+            "apply_streaming_broadcast must call \
+             send_summary_back_on_rejection_and_check_match on is_invalid_update_rejection"
         );
     }
 
