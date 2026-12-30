@@ -319,8 +319,11 @@ fn peer_hash(tx: &Transaction, pub_key: &TransportPublicKey) -> PeerHash {
 /// `active` is 0 that group is empty and `owed` counts exactly the fan-outs
 /// still to come.
 ///
-/// The price is suppression, never delivery: while applies of one contract keep
-/// overlapping, the entry keeps the intersection of all of them.
+/// A fan-out event dropped on a full channel is taken by the sender
+/// (`OpManager::try_notify_node_event`), so it does not stay owed.
+///
+/// For these applies the price is suppression, never delivery: while applies of
+/// one contract keep overlapping, the entry keeps the intersection of them all.
 ///
 /// Three things keep the intersection from being merely decorative rather than
 /// the common case:
@@ -338,26 +341,32 @@ fn peer_hash(tx: &Transaction, pub_key: &TransportPublicKey) -> PeerHash {
 ///
 /// # Residual, stated rather than hidden
 ///
-/// Every path that emits `BroadcastStateChange` WITHOUT registering can take an
+/// Only `update_contract` registers. Every other path that commits a state write
+/// emits `BroadcastStateChange` WITHOUT registering, so its fan-out can take an
 /// entry belonging to a concurrent relay apply of the same contract. That IS
 /// over-suppression. Such a take is also counted against `owed`, so the entry
-/// can go one fan-out too early. The complete list, which must be kept complete — a partial
-/// one is worse than none, because it reads as an audit:
+/// can go one fan-out too early. The complete list, which must be kept complete
+/// — a partial one is worse than none, because it reads as an audit:
 ///
-/// * `contract_ops.rs`'s two PUT commit sites and the executor-internal replay
-///   at `executor_impl.rs`, none of which route through `update_contract`.
-/// * `executor_impl.rs`'s standalone `broadcast_state_change`.
+/// * Every PUT: `ContractHandlerEvent::PutQuery` (network PUTs and states cached
+///   by a GET) and the client PUT commit sites in `contract_ops.rs`.
+/// * Delegate PUT and UPDATE requests, which `contract.rs` upserts directly.
+/// * The full-state `ResyncResponse` apply in `node.rs`, which sends its own
+///   `UpdateQuery`.
+/// * The executor-internal replay in `executor_impl.rs`.
 /// * An `update_contract` call that ends (its wait for the handler timed out, or
 ///   its task was dropped) while its `UpdateQuery` is still queued: the guard
 ///   releases the entry, and the query can commit and emit afterwards.
+/// * A registered apply whose event waits in the event loop for longer than
+///   [`COVERAGE_TTL`]: its expired entry can be replaced by a later apply's.
 ///
 /// The no-target retry and the #4359 stash flush also emit without registering,
 /// but the event loop gives them [`BroadcastOrigin::local`] without a take
 /// (unless the contract is banned, when nothing is sent).
 ///
-/// Each needs a same-contract emission concurrent with a relayed update inside
-/// one contract-handler round trip. All are bounded by [`COVERAGE_TTL`] and
-/// healed by the interest heartbeat. Closing them means either threading
+/// Each needs a same-contract emission while a relayed update's entry is held:
+/// from its registration until it and every apply that overlaps it are done.
+/// The interest heartbeat heals the result. Closing them means either threading
 /// provenance through the WASM/contract-handler layer — the tradeoff #5147
 /// chose against — or having each of these paths register
 /// [`BroadcastOrigin::local`], which is cheap and is the better fix for the
@@ -372,24 +381,19 @@ pub(crate) struct BroadcastCoverageStore {
 /// `expires_at` governs an entry's VALIDITY on read, but nothing governed its
 /// RESIDENCY: an entry is otherwise removed only once its last apply has
 /// finished and its last fan-out has taken it, so one that is registered,
-/// `keep()`-ed, and then never consumed stays forever. Two paths produce exactly that, and both fire
-/// hardest under load:
-///
-/// * `handle_broadcast_state_change` returns early for a BANNED contract
-///   BEFORE it takes the coverage, so every applying broadcast on such a
-///   contract leaks an entry, precisely during the storm conditions that set
-///   the ban (#4861 / #4903 shape; a broken-invariant flag had the same
-///   early return until #6190);
-/// * the `BroadcastStateChange` notification is best-effort by design (#4145),
-///   so a dropped event leaves a kept entry with no consumer.
+/// `keep()`-ed, and then never consumed stays forever. No known path does that
+/// today: the event loop takes the coverage for a banned contract too, and a
+/// `BroadcastStateChange` dropped on a full channel (#4145) is taken by its
+/// sender. Both used to leak an entry, hardest under load, so the sweep stays
+/// as the backstop.
 ///
 /// (Phrased without naming the emitting helper as a call: the shared
 /// `EMISSION_SITES` allowlist walker in `op_state_manager.rs` scrapes for that
 /// token textually and does not skip comments, so writing it here would demand
 /// an allowlist entry for a file that emits nothing.)
 ///
-/// Each leaked entry holds up to [`MAX_COVERED_PEERS`] public keys, so the
-/// growth is monotonic in distinct contract ids touched. Sweeping only when
+/// A leaked entry holds up to [`MAX_COVERED_PEERS`] public keys, so the
+/// growth would be monotonic in distinct contract ids touched. Sweeping only when
 /// the map is already large keeps the hot path (a live contract re-registering
 /// under its own key) free of the O(n) scan — that path hits the Occupied arm
 /// and never reaches this check.
@@ -851,8 +855,9 @@ mod tests {
     ///
     /// `expires_at` governs validity on READ, but until the sweeper existed
     /// nothing governed RESIDENCY: finishing, being taken and same-key
-    /// replacement were the only removals, so a contract that registered coverage and then
-    /// never fanned out (banned contract, dropped best-effort event) left an entry holding up to MAX_COVERED_PEERS keys
+    /// replacement were the only removals, so a contract that registered
+    /// coverage and then never fanned out (then: banned contract, dropped
+    /// best-effort event) left an entry holding up to MAX_COVERED_PEERS keys
     /// forever — worst exactly under the storm conditions that cause it.
     ///
     /// Mutation that must make this red: make `sweep_expired` a no-op.
@@ -1087,7 +1092,7 @@ mod tests {
     }
 
     #[test]
-    fn a_no_change_apply_discards_its_registration() {
+    fn a_no_change_apply_releases_its_registration() {
         let store = BroadcastCoverageStore::new();
         let key = instance_id();
         let peer = PeerKey::from(pub_key());
@@ -1306,6 +1311,37 @@ mod tests {
 
         assert_eq!(store.resident_entries(), 0);
         assert_eq!(store.take(&key), BroadcastOrigin::local());
+    }
+
+    /// Replacing a stale entry must also forget the fan-out that never came, or
+    /// the entry outlives the new apply and narrows every later one.
+    #[test]
+    fn replacing_a_stale_entry_forgets_its_missing_fan_out() {
+        let store = BroadcastCoverageStore::new();
+        let key = instance_id();
+
+        CoverageRegistration::new(&store, key, BroadcastOrigin::local()).keep();
+        store.expire_all_for_test();
+        let origin = relayed(HashSet::from([PeerKey::from(pub_key())]));
+        CoverageRegistration::new(&store, key, origin.clone()).keep();
+
+        assert_eq!(store.take(&key), origin);
+        assert_eq!(store.resident_entries(), 0);
+    }
+
+    /// A fan-out from a path that never registered, such as a PUT, counts one
+    /// take too many. That must not leave the entry behind.
+    #[test]
+    fn an_unregistered_take_leaves_no_entry() {
+        let store = BroadcastCoverageStore::new();
+        let key = instance_id();
+        let claim = relayed(HashSet::from([PeerKey::from(pub_key())]));
+
+        let no_change = CoverageRegistration::new(&store, key, claim);
+        store.take(&key);
+        drop(no_change);
+
+        assert_eq!(store.resident_entries(), 0);
     }
 
     /// An apply can wait in the contract handler for longer than the TTL. Its
