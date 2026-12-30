@@ -281,8 +281,8 @@ pub(crate) async fn run_renewal_subscribe(
     //     (extends an expiry in a local map — no wire traffic) and keeps the
     //     root-satisfied path cheap at scale. Without it, an in-use root whose
     //     lease lapsed would be re-selected by `contracts_needing_renewal()` on
-    //     EVERY 30s cycle (the client-subscription / local-access paths fire
-    //     whenever there is no live lease), consuming a
+    //     EVERY 30s cycle (the client-subscription, local-access and
+    //     downstream paths fire whenever there is no live lease), consuming a
     //     `MAX_RECOVERY_ATTEMPTS_PER_INTERVAL` batch slot every cycle and
     //     starving real (non-root) wire renewals. Refreshing moves the in-use
     //     root onto the normal ~6-minute lease-expiry cadence, and because the
@@ -299,8 +299,8 @@ pub(crate) async fn run_renewal_subscribe(
     //     `contract_in_use` rustdoc and the AGENTS.md time-bounded-exemption
     //     rule forbid. Letting the lease lapse is correct: a no-interest root
     //     then drops out of the renewal set entirely (no live active sub for
-    //     path 1; no client sub/recent access for paths 2/3), bounded and
-    //     quiet.
+    //     path 1; no client sub, recent access or downstream for paths 2 to
+    //     4), bounded and quiet.
     //
     // This is NOT `complete_local_subscription`, whose semantics differ (it
     // emits `LocalSubscribeComplete` and registers client interest); the
@@ -6297,10 +6297,11 @@ mod bootstrap_subscription_tests {
     }
 
     /// Codex's scenario: an unrepaired provisional lease kept alive by other
-    /// `ring.subscribe` calls (host-formation does this on every downstream
-    /// renewal) keeps its mark well past a lease duration, so the renewal loop
-    /// keeps attempting the upstream re-subscribe through the ring at the
-    /// retry cadence. The first ring peer that answers `Subscribed` repairs it.
+    /// `ring.subscribe` calls (a forwarded host-formation does this on every
+    /// downstream renewal) keeps its mark well past a lease duration, so the
+    /// renewal loop keeps attempting the upstream re-subscribe through the ring
+    /// at the retry cadence. The first ring peer that answers `Subscribed`
+    /// repairs it.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn kept_alive_provisional_lease_keeps_retrying_until_repaired() {
         let gateway_addr: std::net::SocketAddr = "127.0.0.1:31000".parse().unwrap();
@@ -6354,8 +6355,9 @@ mod bootstrap_subscription_tests {
         assert!(op_manager.ring.is_subscription_provisional(&key));
         assert_eq!(add_ring_peer(&op_manager, 31001), ring_peer);
 
-        // Twelve minutes, well past one 8-minute lease, with host-formation
-        // refreshing the lease every minute and every ring attempt failing.
+        // Twelve minutes, well past one 8-minute lease, with a forwarded
+        // host-formation refreshing the lease every minute and every ring
+        // attempt failing.
         let started = tokio::time::Instant::now();
         let mut evaluations = Vec::new();
         for _ in 0..12 {
