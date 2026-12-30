@@ -786,9 +786,9 @@ async fn drive_client_get_inner(
             // empty because those estimators are fed exclusively from
             // `RouteOutcome::Success`. The success flag tracks the
             // actual client-visible outcome (`host_result.is_ok()`), not
-            // the wire-level reply — if the store re-query returned
-            // nothing and there was no fetched copy to answer from, the
-            // client sees `OperationError` and telemetry must agree.
+            // the wire-level reply — if the stream never assembled, or the
+            // store and the fetched copy together lack what was asked for,
+            // the client sees `OperationError` and telemetry must agree.
             let contract_location = Location::from(&reply_key);
             let timed_outcome = if matches!(terminal, Terminal::LocalCompletion) {
                 None
@@ -3124,9 +3124,11 @@ pub mod assembly_fault_injection {
 ///
 /// `assembly_error` carries the last stream-assembly failure cause when
 /// the streaming path exhausted its retry budget without ever caching
-/// the state (#4345). The GET then failed, whatever the store holds: a copy
-/// found there is older than the fetch, and serving it would report a stale
-/// state as a fresh one.
+/// the state (#4345). The GET then failed, whatever the store holds: nothing
+/// here tells a copy that a concurrent write just stored from one that has not
+/// been updated for days, and serving the latter would report a stale state as
+/// a fresh one. (A copy the loopback relay vouches for, because it still
+/// receives updates, arrives as an inline reply and clears the error.)
 async fn build_host_response(
     op_manager: &OpManager,
     instance_id: &ContractInstanceId,
@@ -21295,6 +21297,7 @@ mod route_attempt_driver_tests {
 
     /// The network of a GET whose only stream fails to assemble: the first
     /// request is answered with a stream header, every later one with NotFound.
+    /// Other searches arm the contract's NotFound backoff meanwhile.
     fn serve_one_failing_stream(
         op_manager: &Arc<OpManager>,
         rx: tokio::sync::mpsc::Receiver<crate::node::OpExecutionPayload>,
@@ -21303,6 +21306,7 @@ mod route_attempt_driver_tests {
     ) {
         assembly_fault_injection::inject_failures(key_for(instance_id), 1);
         let stream_id = StreamId::next();
+        let view = op_manager.clone();
         serve_attempts(
             op_manager.clone(),
             rx,
@@ -21313,6 +21317,14 @@ mod route_attempt_driver_tests {
                         hop: None,
                         answer: Answer::DropWaiter,
                     };
+                }
+                if i == 0 {
+                    // Now, since an armed backoff stops a GET from starting.
+                    for _ in 0..crate::operations::not_found_backoff::ARMING_RECORDS {
+                        view.ring
+                            .not_found_backoff()
+                            .record_not_found(instance_id, tokio::time::Instant::now());
+                    }
                 }
                 Step {
                     hop: Some(peers[i % peers.len()].clone()),
@@ -21326,9 +21338,17 @@ mod route_attempt_driver_tests {
         );
     }
 
+    fn backoff_is_running(op_manager: &OpManager, instance_id: &ContractInstanceId) -> bool {
+        op_manager
+            .ring
+            .not_found_backoff()
+            .remaining(instance_id, tokio::time::Instant::now())
+            .is_some()
+    }
+
     /// A client GET whose stream never assembled is an error that names the
-    /// assembly failure, even though the node holds an older copy, and starts
-    /// no subscription.
+    /// assembly failure, even though the node holds an older copy. It starts no
+    /// subscription and does not end the contract's NotFound backoff.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn failed_stream_is_an_error_despite_an_older_local_copy() {
         for (label, seed, blocking) in [
@@ -21364,6 +21384,10 @@ mod route_attempt_driver_tests {
             assert!(
                 took < std::time::Duration::from_secs(5),
                 "{label}: the error must not wait for a subscribe, took {took:?}"
+            );
+            assert!(
+                backoff_is_running(&op_manager, &instance_id),
+                "{label}: a failed GET must not end the NotFound backoff"
             );
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             assert_eq!(
@@ -21436,16 +21460,24 @@ mod route_attempt_driver_tests {
             panic!("the older copy must not be served, got {outcome:?}");
         };
         assert!(cause.contains("stream assembly failed"), "{cause}");
+        assert!(backoff_is_running(&op_manager, &instance_id));
     }
 
     /// A node that holds a contract's state but not its code, and one peer
-    /// that answers with the same state, `with_code` or without.
+    /// that answers with the same state, `with_code` or without. Also returns
+    /// the count of SUBSCRIBE messages the node sends.
     async fn node_missing_the_code(
         label: &str,
         with_code: bool,
-    ) -> (Arc<OpManager>, PeerKeyLocation, Box<dyn std::any::Any>) {
+    ) -> (
+        Arc<OpManager>,
+        PeerKeyLocation,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Box<dyn std::any::Any>,
+    ) {
         let (op_manager, rx, peers, guards, store) =
             op_manager_with_peers_and_store(label, 1).await;
+        let (rx, subscribes) = count_subscribes(rx);
         let instance_id = coded_id();
         *store.lock() = Some((key_for(instance_id), WrappedState::new(vec![1, 2, 3])));
         let hop = peers[0].clone();
@@ -21464,11 +21496,12 @@ mod route_attempt_driver_tests {
                 },
             },
         );
-        (op_manager, peers[0].clone(), guards)
+        (op_manager, peers[0].clone(), subscribes, guards)
     }
 
     /// A client that asked for the code gets it or an error, never a success
-    /// without it. Code the reply carried is used when the store has none.
+    /// without it. Code the reply carried is used when the store has none. Only
+    /// a success starts the subscription.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn client_get_never_succeeds_without_the_requested_code() {
         for (label, want_code, reply_has_code) in [
@@ -21476,17 +21509,24 @@ mod route_attempt_driver_tests {
             ("get-code-from-reply", true, true),
             ("get-code-unwanted", false, false),
         ] {
-            let (op_manager, _peer, _guards) = node_missing_the_code(label, reply_has_code).await;
+            let (op_manager, _peer, subscribes, _guards) =
+                node_missing_the_code(label, reply_has_code).await;
             let outcome = drive_client_get_inner(
                 &op_manager,
                 Transaction::new::<GetMsg>(),
                 coded_id(),
                 want_code,
-                false,
+                true,
                 false,
             )
             .await
             .expect("driver returns an outcome");
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            assert_eq!(
+                subscribes.load(Ordering::SeqCst) > 0,
+                matches!(outcome, DriverOutcome::Publish(Ok(_))),
+                "{label}: subscribed exactly when the GET succeeded"
+            );
             match outcome {
                 DriverOutcome::Publish(Ok(HostResponse::ContractResponse(
                     ContractResponse::GetResponse {
@@ -21541,7 +21581,8 @@ mod route_attempt_driver_tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn sub_op_get_never_succeeds_without_the_requested_code() {
         for (label, want_code) in [("get-subop-code", true), ("get-subop-no-code", false)] {
-            let (op_manager, peer, _guards) = node_missing_the_code(label, false).await;
+            let (op_manager, peer, _subscribes, _guards) =
+                node_missing_the_code(label, false).await;
             let outcome = drive_sub_op_get(
                 &op_manager,
                 Transaction::new::<GetMsg>(),
