@@ -79,13 +79,10 @@ fn contains_subsequence(haystack: &[u8], needle: &[u8]) -> bool {
 /// Serialising also means a variant added to `OutboundDelegateMsg` in future is
 /// covered automatically, where a match with a `_ => {}` arm would quietly not be.
 ///
-/// `ContextUpdated` is ORDER-DEPENDENT, which is easy to get wrong when writing a
-/// mutation for it. Emitted BEFORE a terminal message it is consumed by
-/// `process_outbound` to update the delegate's own stored context
-/// (`wasm_runtime/delegate/execution.rs:393`) and never reaches the client.
-/// Emitted AFTER one it goes out through the drain path (`execution.rs:69-74`)
-/// and does reach the client. Only the second ordering is a leak, and a mutation
-/// written the first way passes while proving nothing.
+/// `ContextUpdated` should never appear here: `process_outbound`
+/// (`wasm_runtime/delegate/execution.rs`) consumes it to update the delegate's
+/// own stored context, wherever it stands in the delegate's output. A mutation
+/// that leaks through it must break that, not only make the receiver emit one.
 fn client_visible_bytes(values: &[OutboundDelegateMsg]) -> Vec<u8> {
     bincode::serialize(values).expect("OutboundDelegateMsg is serializable")
 }

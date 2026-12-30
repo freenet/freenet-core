@@ -4,8 +4,8 @@
 //! # The problem
 //!
 //! A delegate round-trip is already a two-invocation protocol at the runtime
-//! level: `RequestUserInput` breaks out of `process_outbound`, the WASM
-//! `process()` call returns, and the delegate's continuation is the context it
+//! level: `process_outbound` passes `RequestUserInput` on to the executor, the
+//! WASM `process()` call returns, and the delegate's continuation is the context it
 //! wrote to the
 //! [`DelegateContextCache`](crate::wasm_runtime::native_api::DelegateContextCache)
 //! until the executor re-enters with the matching `UserResponse`. While the

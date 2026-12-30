@@ -51,6 +51,8 @@ pub enum InboundAppMessage {
     /// Read `read_key`, then remove `remove_key`, in ONE `process()` call.
     /// If the read fails the host must refuse the removal (#5857).
     ReadThenRemove { read_key: Vec<u8>, remove_key: Vec<u8> },
+    /// Reply first, then emit `ContextUpdated` with these bytes behind the reply
+    ReplyThenUpdateContext(Vec<u8>),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -254,6 +256,16 @@ impl DelegateInterface for Delegate {
                         .map_err(|err| DelegateError::Other(format!("{err}")))?;
                         let response = ApplicationMessage::new(payload).processed(true);
                         Ok(vec![OutboundDelegateMsg::ApplicationMessage(response)])
+                    }
+
+                    InboundAppMessage::ReplyThenUpdateContext(data) => {
+                        let payload = bincode::serialize(&OutboundAppMessage::ContextWritten)
+                            .map_err(|err| DelegateError::Other(format!("{err}")))?;
+                        let response = ApplicationMessage::new(payload).processed(true);
+                        Ok(vec![
+                            OutboundDelegateMsg::ApplicationMessage(response),
+                            OutboundDelegateMsg::ContextUpdated(DelegateContext::new(data)),
+                        ])
                     }
 
                     InboundAppMessage::RemoveSecret(key) => {
