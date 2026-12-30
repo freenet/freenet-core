@@ -23,8 +23,10 @@ export default defineConfig({
   // the contract bundle, which can be slow on a cold/contended CI runner.
   timeout: 60_000,
   expect: { timeout: 20_000 },
-  // The shell is a single node; running specs in parallel against one node
-  // only adds contention without coverage. Keep it serial and deterministic.
+  // Tests within a file always run in order. How many files run at once is up to
+  // the harness, which passes --workers for each pass (`SpecSet::workers` in
+  // playwright_shell.rs); 1 is only the default for a standalone run. All files
+  // share one node, so a spec must not change what the node shows to others.
   fullyParallel: false,
   workers: 1,
   // Never silently pass on an accidentally-skipped suite in CI.

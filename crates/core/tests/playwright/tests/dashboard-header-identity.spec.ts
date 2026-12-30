@@ -22,9 +22,11 @@ const FIELDS = [
 
 /** Serve the node's own page with the header identity known or unknown. Only
  *  the two keys and their buttons are rewritten, so the markup under test stays
- *  the server's. */
-async function routeIdentity(page: Page, known: () => boolean): Promise<void> {
+ *  the server's. Returns the count of requests received and answered. */
+async function routeIdentity(page: Page, known: () => boolean) {
+  const requests = { received: 0, answered: 0 };
   await page.route(dashboardUrl!, async (route) => {
+    requests.received++;
     const response = await route.fetch();
     let body = await response.text();
     for (const { id, value } of FIELDS) {
@@ -43,14 +45,42 @@ async function routeIdentity(page: Page, known: () => boolean): Promise<void> {
       );
     }
     await route.fulfill({ response, body });
+    requests.answered++;
   });
+  return requests;
+}
+
+/** Run the page's clock until `n` more refreshes have been answered, instead of
+ *  waiting five real seconds for each. It is not run forward while a request is
+ *  open, so that a slow reply cannot reach the refresh's own time limit. */
+async function refresh(
+  page: Page,
+  requests: { received: number; answered: number },
+  n: number,
+): Promise<void> {
+  const target = requests.answered + n;
+  await expect
+    .poll(
+      async () => {
+        if (
+          requests.answered < target &&
+          requests.received === requests.answered
+        ) {
+          await page.clock.runFor(1000);
+        }
+        return requests.answered;
+      },
+      { intervals: [50] },
+    )
+    .toBeGreaterThanOrEqual(target);
 }
 
 test("the refresh fills in, and clears, the header identity", async ({
   page,
 }) => {
   let known = false;
-  await routeIdentity(page, () => known);
+  const requests = await routeIdentity(page, () => known);
+  await page.clock.install();
   await page.goto(dashboardUrl!, { waitUntil: "domcontentloaded" });
   for (const { id } of FIELDS) {
     await expect(page.locator(`#${id}`)).toHaveText("?");
@@ -58,6 +88,7 @@ test("the refresh fills in, and clears, the header identity", async ({
   }
 
   known = true;
+  await refresh(page, requests, 1);
   for (const { id, value } of FIELDS) {
     await expect(page.locator(`#${id}`)).toHaveText(value);
     await expect(page.locator(`#${id} + .copy-btn`)).toHaveCount(1);
@@ -86,12 +117,12 @@ test("the refresh fills in, and clears, the header identity", async ({
 
   // Later refreshes must not add a second button. The second response starts
   // only after the first one has been applied.
-  await page.waitForResponse(dashboardUrl!);
-  await page.waitForResponse(dashboardUrl!);
+  await refresh(page, requests, 2);
   await expect(page.locator("header .copy-btn")).toHaveCount(FIELDS.length);
 
   // The node restarted and does not know its identity yet.
   known = false;
+  await refresh(page, requests, 1);
   for (const { id } of FIELDS) {
     await expect(page.locator(`#${id}`)).toHaveText("?");
     await expect(page.locator(`#${id} + .copy-btn`)).toHaveCount(0);

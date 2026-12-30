@@ -113,6 +113,22 @@ async function probeFrom(
   return got();
 }
 
+/** Probe from each origin at once, in tabs that share `page`'s storage, since
+ *  each probe that must get nothing takes the full 3 s. */
+async function expectNoReply(
+  page: Page,
+  origins: string[],
+  source = SOURCE,
+): Promise<void> {
+  await Promise.all(
+    origins.map(async (origin) => {
+      const tab = await page.context().newPage();
+      expect(await probeFrom(tab, origin, false, source), origin).toEqual([]);
+      await tab.close();
+    }),
+  );
+}
+
 test("@identity-handoff a key on the source origin is adopted on web. and river.", async ({
   page,
 }) => {
@@ -270,10 +286,12 @@ test("@identity-handoff only an allowlisted parent gets the key", async ({
     { origin: SOURCE, data: { type: "freenet-identity-handoff", token: t } },
   ]);
 
-  // Same site (storage would be shared) but not allowlisted.
-  expect(await probeFrom(page, "https://evil.example.test")).toEqual([]);
-  // Another site.
-  expect(await probeFrom(page, "https://evil.other.test")).toEqual([]);
+  await expectNoReply(page, [
+    // Same site (storage would be shared) but not allowlisted.
+    "https://evil.example.test",
+    // Another site.
+    "https://evil.other.test",
+  ]);
 });
 
 test("@identity-handoff web. as a source gives its key only to river.", async ({
@@ -284,14 +302,16 @@ test("@identity-handoff web. as a source gives its key only to river.", async ({
   expect(await probeFrom(page, RIVER, true, WEB)).toEqual([
     { origin: WEB, data: { type: "freenet-identity-handoff", token: t } },
   ]);
-  for (const origin of [
-    "https://evil.example.test",
-    "https://evil.other.test",
-    SAME_SITE_CUSTOM,
-    SOURCE,
-  ]) {
-    expect(await probeFrom(page, origin, false, WEB), origin).toEqual([]);
-  }
+  await expectNoReply(
+    page,
+    [
+      "https://evil.example.test",
+      "https://evil.other.test",
+      SAME_SITE_CUSTOM,
+      SOURCE,
+    ],
+    WEB,
+  );
 });
 
 test("@identity-handoff custom domains not on the allowlist never receive the key", async ({
