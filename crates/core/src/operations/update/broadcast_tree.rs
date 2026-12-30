@@ -196,6 +196,9 @@ pub(crate) struct LazyScheduleOutcome {
     /// Targets whose delayed offer now announces this write.
     pub(crate) scheduled: usize,
     /// Targets skipped because a newer write was already handled for them.
+    /// Only the async-hash caller reads this, and `simulation_tests` builds
+    /// hash inline instead.
+    #[cfg_attr(feature = "simulation_tests", allow(dead_code))]
     pub(crate) superseded: usize,
     /// Targets that could not be scheduled; the caller must deliver eagerly.
     pub(crate) overflow: Vec<PeerKeyLocation>,
