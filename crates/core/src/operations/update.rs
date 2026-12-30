@@ -24,7 +24,7 @@ pub(crate) use self::messages::{
     BroadcastStreamingPayload, BroadcastStreamingPayloadRef, UpdateMsg, UpdateStreamingPayload,
 };
 use super::OpError;
-use crate::contract::{ContractHandlerEvent, ExecutorError, StoreResponse};
+use crate::contract::{ContractHandlerEvent, ExecutorError, StoreResponse, UpdateInput};
 use crate::message::{NodeEvent, Transaction};
 use crate::node::OpManager;
 use crate::ring::PeerKeyLocation;
@@ -1203,7 +1203,7 @@ async fn contract_summary_or_empty(
 pub(crate) async fn update_contract(
     op_manager: &OpManager,
     key: ContractKey,
-    update_data: UpdateData<'static>,
+    update_data: impl Into<UpdateInput>,
     related_contracts: RelatedContracts<'static>,
     priority: crate::contract::Priority,
     origin: crate::node::ApplyOrigin,
@@ -1219,35 +1219,18 @@ pub(crate) async fn update_contract(
         covered,
     );
 
-    let previous_state = match notify_contract_handler_for_priority(
-        op_manager,
-        ContractHandlerEvent::GetQuery {
-            instance_id: *key.id(),
-            return_contract_code: false,
-        },
-        priority,
-    )
-    .await
-    {
-        Ok(ContractHandlerEvent::GetResponse {
-            response: Ok(StoreResponse { state, .. }),
-            ..
-        }) => state,
-        Ok(other) => {
-            tracing::trace!(%other, %key, "Unexpected get response while preparing update summary");
-            None
-        }
-        Err(err) => {
-            tracing::debug!(%key, %err, "Failed to fetch existing contract state before update");
-            None
-        }
-    };
+    // Kept only for the `UpdateNoChange` fallback below, and shared with the
+    // query, so this adds no copy of the state. Nothing is read from the store
+    // up front either: a relay driver can wait in the handler's queue, and
+    // would hold that state for as long as it waits.
+    let update_data = update_data.into();
+    let incoming_state = update_data.full_state();
 
     match notify_contract_handler_for_priority(
         op_manager,
         ContractHandlerEvent::UpdateQuery {
             key,
-            data: update_data.clone(),
+            data: update_data,
             related_contracts,
         },
         priority,
@@ -1329,97 +1312,63 @@ pub(crate) async fn update_contract(
             // apply happened, so an early error there must not silently drop
             // this arm from the denominator.
             op_manager.payload_mix.record_apply(origin, false);
-            // Helper to extract state from UpdateData variants that contain state
-            fn extract_state_from_update_data(
-                update_data: &UpdateData<'static>,
-            ) -> Option<WrappedState> {
-                match update_data {
-                    UpdateData::State(s) => Some(WrappedState::from(s.clone().into_bytes())),
-                    UpdateData::StateAndDelta { state, .. }
-                    | UpdateData::RelatedState { state, .. }
-                    | UpdateData::RelatedStateAndDelta { state, .. } => {
-                        Some(WrappedState::from(state.clone().into_bytes()))
-                    }
-                    UpdateData::Delta(_) | UpdateData::RelatedDelta { .. } => None,
-                    // `UpdateData` is `#[non_exhaustive]` since stdlib
-                    // 0.6.0. We can't materialize state from an unknown
-                    // variant, so return None and let the caller treat
-                    // it as "no state to extract."
-                    _ => None,
-                }
-            }
+            // Try to fetch current state from store (same priority as
+            // the rest of this update — keep the ClientLocal lane for a
+            // client UPDATE that CRDT-merges to no change; #4534).
+            let fetched_state = notify_contract_handler_for_priority(
+                op_manager,
+                ContractHandlerEvent::GetQuery {
+                    instance_id: *key.id(),
+                    return_contract_code: false,
+                },
+                priority,
+            )
+            .await
+            .ok()
+            .and_then(|event| match event {
+                ContractHandlerEvent::GetResponse {
+                    response: Ok(StoreResponse { state, .. }),
+                    ..
+                } => state,
+                ContractHandlerEvent::DelegateRequest { .. }
+                | ContractHandlerEvent::DelegateResponse(_)
+                | ContractHandlerEvent::ExportUserSecrets { .. }
+                | ContractHandlerEvent::ExportUserSecretsResponse(_)
+                | ContractHandlerEvent::ImportSecrets { .. }
+                | ContractHandlerEvent::ImportSecretsResponse(_)
+                | ContractHandlerEvent::PutQuery { .. }
+                | ContractHandlerEvent::PutResponse { .. }
+                | ContractHandlerEvent::GetQuery { .. }
+                | ContractHandlerEvent::GetResponse { .. }
+                | ContractHandlerEvent::UpdateQuery { .. }
+                | ContractHandlerEvent::UpdateResponse { .. }
+                | ContractHandlerEvent::UpdateNoChange { .. }
+                | ContractHandlerEvent::RegisterSubscriberListener { .. }
+                | ContractHandlerEvent::RegisterSubscriberListenerResponse { .. }
+                | ContractHandlerEvent::UnregisterSubscriberListener { .. }
+                | ContractHandlerEvent::UnregisterSubscriberListenerResponse { .. }
+                | ContractHandlerEvent::QuerySubscriptions { .. }
+                | ContractHandlerEvent::QuerySubscriptionsResponse
+                | ContractHandlerEvent::GetSummaryQuery { .. }
+                | ContractHandlerEvent::GetSummaryResponse { .. }
+                | ContractHandlerEvent::GetDeltaQuery { .. }
+                | ContractHandlerEvent::GetDeltaResponse { .. }
+                | ContractHandlerEvent::GetStateAndSummaryQuery { .. }
+                | ContractHandlerEvent::GetStateAndSummaryResponse { .. }
+                | ContractHandlerEvent::ClientDisconnect { .. }
+                | ContractHandlerEvent::EvictContract { .. }
+                | ContractHandlerEvent::FetchCodeByHash { .. }
+                | ContractHandlerEvent::FetchCodeByHashResponse { .. } => None,
+            });
 
-            let resolved_state = match previous_state {
-                Some(prev_state) => prev_state,
+            let resolved_state = match fetched_state.or(incoming_state) {
+                Some(state) => state,
                 None => {
-                    // Try to fetch current state from store (same priority as
-                    // the rest of this update — keep the ClientLocal lane for a
-                    // client UPDATE that CRDT-merges to no change; #4534).
-                    let fetched_state = notify_contract_handler_for_priority(
-                        op_manager,
-                        ContractHandlerEvent::GetQuery {
-                            instance_id: *key.id(),
-                            return_contract_code: false,
-                        },
-                        priority,
-                    )
-                    .await
-                    .ok()
-                    .and_then(|event| match event {
-                        ContractHandlerEvent::GetResponse {
-                            response: Ok(StoreResponse { state, .. }),
-                            ..
-                        } => state,
-                        ContractHandlerEvent::DelegateRequest { .. }
-                        | ContractHandlerEvent::DelegateResponse(_)
-                        | ContractHandlerEvent::ExportUserSecrets { .. }
-                        | ContractHandlerEvent::ExportUserSecretsResponse(_)
-                        | ContractHandlerEvent::ImportSecrets { .. }
-                        | ContractHandlerEvent::ImportSecretsResponse(_)
-                        | ContractHandlerEvent::PutQuery { .. }
-                        | ContractHandlerEvent::PutResponse { .. }
-                        | ContractHandlerEvent::GetQuery { .. }
-                        | ContractHandlerEvent::GetResponse { .. }
-                        | ContractHandlerEvent::UpdateQuery { .. }
-                        | ContractHandlerEvent::UpdateResponse { .. }
-                        | ContractHandlerEvent::UpdateNoChange { .. }
-                        | ContractHandlerEvent::RegisterSubscriberListener { .. }
-                        | ContractHandlerEvent::RegisterSubscriberListenerResponse { .. }
-                        | ContractHandlerEvent::UnregisterSubscriberListener { .. }
-                        | ContractHandlerEvent::UnregisterSubscriberListenerResponse { .. }
-                        | ContractHandlerEvent::QuerySubscriptions { .. }
-                        | ContractHandlerEvent::QuerySubscriptionsResponse
-                        | ContractHandlerEvent::GetSummaryQuery { .. }
-                        | ContractHandlerEvent::GetSummaryResponse { .. }
-                        | ContractHandlerEvent::GetDeltaQuery { .. }
-                        | ContractHandlerEvent::GetDeltaResponse { .. }
-                        | ContractHandlerEvent::GetStateAndSummaryQuery { .. }
-                        | ContractHandlerEvent::GetStateAndSummaryResponse { .. }
-                        | ContractHandlerEvent::ClientDisconnect { .. }
-                        | ContractHandlerEvent::EvictContract { .. }
-                        | ContractHandlerEvent::FetchCodeByHash { .. }
-                        | ContractHandlerEvent::FetchCodeByHashResponse { .. } => None,
-                    });
-
-                    match fetched_state {
-                        Some(state) => state,
-                        None => {
-                            tracing::debug!(
-                                %key,
-                                "Fallback fetch for UpdateNoChange returned no state; trying to extract from update_data"
-                            );
-                            match extract_state_from_update_data(&update_data) {
-                                Some(state) => state,
-                                None => {
-                                    tracing::error!(
-                                        %key,
-                                        "Cannot extract state from delta-only UpdateData in NoChange fallback"
-                                    );
-                                    return Err(OpError::UnexpectedOpState);
-                                }
-                            }
-                        }
-                    }
+                    tracing::error!(
+                        %key,
+                        "UpdateNoChange: no stored state, and the update carried no full state"
+                    );
+                    return Err(OpError::UnexpectedOpState);
                 }
             };
 

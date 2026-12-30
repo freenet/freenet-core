@@ -3118,6 +3118,16 @@ impl<T: TimeSource + Sync> InterestManager<T> {
         }
     }
 
+    /// Longest summary of `contract` a neighbour can usefully report: a longer
+    /// one alone exceeds [`contract_summary_cap`], so it is never stored.
+    pub(crate) fn neighbour_summary_len_cap(&self, contract: &ContractKey) -> u64 {
+        contract_summary_cap(
+            self.interested_peers
+                .get(contract)
+                .and_then(|peers| peers.own_summary_len()),
+        )
+    }
+
     /// Install the node-wide neighbour-summary budget (#5781). `Ring` calls
     /// this with a quarter of the hosting resident budget when it attaches
     /// and on every hosting sweep.

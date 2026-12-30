@@ -1601,6 +1601,63 @@ pub(crate) enum PutOrigin {
     RelayedPutStore,
 }
 
+/// What a [`ContractHandlerEvent::UpdateQuery`] applies.
+///
+/// A full state travels as a [`WrappedState`], whose bytes are shared: the
+/// operation that sent it keeps a reference (telemetry, forwarding, fallback)
+/// without a second copy of a state that can be tens of MiB. Everything else
+/// stays an [`UpdateData`].
+pub(crate) enum UpdateInput {
+    State(WrappedState),
+    Other(UpdateData<'static>),
+}
+
+impl UpdateInput {
+    /// The full state being applied, if this carries one. Shares the bytes.
+    pub(crate) fn full_state(&self) -> Option<WrappedState> {
+        match self {
+            Self::State(state) => Some(state.clone()),
+            Self::Other(_) => None,
+        }
+    }
+}
+
+impl From<WrappedState> for UpdateInput {
+    fn from(state: WrappedState) -> Self {
+        Self::State(state)
+    }
+}
+
+impl From<UpdateData<'static>> for UpdateInput {
+    /// Moves the bytes, never copies them. `StateAndDelta` becomes its state:
+    /// the handler applies only that (see its `StateAndDelta` arm).
+    fn from(data: UpdateData<'static>) -> Self {
+        #[allow(
+            clippy::wildcard_enum_match_arm,
+            reason = "`UpdateData` is #[non_exhaustive], and every variant without a full state is passed on unchanged"
+        )]
+        match data {
+            UpdateData::State(state) | UpdateData::StateAndDelta { state, .. } => {
+                Self::State(WrappedState::from(state.into_bytes()))
+            }
+            other => Self::Other(other),
+        }
+    }
+}
+
+impl std::fmt::Debug for UpdateInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::util::bounded_debug::{BytesPreview, UpdateDataSummary};
+        match self {
+            Self::State(state) => f
+                .debug_tuple("State")
+                .field(&BytesPreview(state.as_ref()))
+                .finish(),
+            Self::Other(data) => UpdateDataSummary(data).fmt(f),
+        }
+    }
+}
+
 pub(crate) enum ContractHandlerEvent {
     DelegateRequest {
         req: DelegateRequest<'static>,
@@ -1704,7 +1761,7 @@ pub(crate) enum ContractHandlerEvent {
     /// Updates a supposedly existing contract in this node
     UpdateQuery {
         key: ContractKey,
-        data: UpdateData<'static>,
+        data: UpdateInput,
         related_contracts: RelatedContracts<'static>,
     },
     /// The response to an update query
@@ -1821,7 +1878,7 @@ impl std::fmt::Debug for ContractHandlerEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         use crate::util::bounded_debug::{
             BytesPreview, DelegateRequestSummary, OptBytesPreview, OptContractContainerSummary,
-            RelatedContractsSummary, SliceCount, UpdateDataSummary,
+            RelatedContractsSummary, SliceCount,
         };
         match self {
             Self::DelegateRequest {
@@ -1932,7 +1989,7 @@ impl std::fmt::Debug for ContractHandlerEvent {
             } => f
                 .debug_struct("UpdateQuery")
                 .field("key", key)
-                .field("data", &UpdateDataSummary(data))
+                .field("data", data)
                 .field(
                     "related_contracts",
                     &RelatedContractsSummary(related_contracts),

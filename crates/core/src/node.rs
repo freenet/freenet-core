@@ -6156,7 +6156,7 @@ async fn handle_interest_sync_message(
             match op_manager
                 .notify_contract_handler(ContractHandlerEvent::UpdateQuery {
                     key,
-                    data: update_data,
+                    data: update_data.into(),
                     related_contracts: Default::default(),
                 })
                 .await

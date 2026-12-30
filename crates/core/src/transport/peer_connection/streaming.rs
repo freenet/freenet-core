@@ -498,6 +498,11 @@ pub struct StreamHandle {
     quic: Option<Arc<QuicSource>>,
 }
 
+/// Keeps a consumed stream charged against its peer's inbound allowance
+/// until dropped. See [`StreamHandle::into_charge`].
+#[must_use = "dropping this releases the stream's charge"]
+pub(crate) struct StreamCharge(#[allow(dead_code)] Arc<LockFreeStreamBuffer>);
+
 impl StreamHandle {
     /// Creates a new stream handle.
     ///
@@ -812,6 +817,21 @@ impl StreamHandle {
     /// and then getting all data at once.
     pub fn try_assemble(&self) -> Option<Vec<u8>> {
         self.buffer.assemble()
+    }
+
+    /// Frees every fragment and returns the stream's charge.
+    ///
+    /// The connection's `InboundStreamBudget` releases a stream's charge when
+    /// its buffer is gone. A consumer that has assembled the stream still
+    /// holds that many bytes, so it keeps the emptied buffer, through the
+    /// returned [`StreamCharge`], until it is done with them.
+    ///
+    /// Fragments are shared with clones and forks, which can no longer read
+    /// the stream after this.
+    pub(crate) fn into_charge(self) -> StreamCharge {
+        self.buffer
+            .mark_consumed(self.buffer.total_fragments() as u32);
+        StreamCharge(self.buffer)
     }
 
     /// Waits for the stream to complete and returns the assembled data.
