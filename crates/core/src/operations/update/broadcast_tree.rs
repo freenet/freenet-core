@@ -189,13 +189,14 @@ pub(crate) struct DueLazyOffer {
     pub(crate) write_gen: u64,
 }
 
-/// What [`BroadcastTreeManager::schedule_lazy_offers`] did with its targets. A target
-/// in neither field was skipped because a newer write already covers it.
+/// What [`BroadcastTreeManager::schedule_lazy_offers`] did with its targets.
 #[derive(Debug)]
 #[must_use]
 pub(crate) struct LazyScheduleOutcome {
     /// Targets whose delayed offer now announces this write.
     pub(crate) scheduled: usize,
+    /// Targets skipped because a newer write was already handled for them.
+    pub(crate) superseded: usize,
     /// Targets that could not be scheduled; the caller must deliver eagerly.
     pub(crate) overflow: Vec<PeerKeyLocation>,
 }
@@ -710,10 +711,13 @@ impl BroadcastTreeManager {
     /// retaining `WrappedState`.
     ///
     /// Async hashes can finish out of order, so a target is skipped when a
-    /// strictly newer `write_gen` already covered that same peer, whether the
-    /// newer offer was scheduled, sent, or overflowed to eager delivery. Peers
-    /// the newer write did not cover are still scheduled. Targets that hit the
-    /// scheduler caps are returned so callers can fail open to eager delivery.
+    /// strictly newer `write_gen` was already handled here for that same peer,
+    /// whether its offer was scheduled, sent, or overflowed to eager delivery.
+    /// Other targets are still scheduled. That can include a peer that got the
+    /// newer write eagerly without passing through here: it costs one redundant
+    /// offer, since the reply to `WantState` sends current state. Targets that
+    /// hit the scheduler caps are returned so callers can fail open to eager
+    /// delivery.
     pub(crate) fn schedule_lazy_offers(
         &self,
         key: ContractKey,
@@ -727,17 +731,19 @@ impl BroadcastTreeManager {
         let due_at = now + LAZY_OFFER_DELAY;
         let mut overflow = Vec::new();
         let mut scheduled = 0;
+        let mut superseded = 0;
 
         {
             let mut state = self.state.lock();
             for target in lazy_targets {
                 let peer_pk = target.pub_key().clone();
                 let map_key = (cid, peer_pk.clone());
-                if state
-                    .latest_write_gen
-                    .peek(&map_key)
-                    .is_some_and(|&latest| write_gen < latest)
-                {
+                // The scheduled offer is checked too, in case its LRU entry was
+                // evicted while it waited.
+                let handled = state.latest_write_gen.peek(&map_key).copied();
+                let waiting = state.scheduled_lazy_offers.get(&map_key);
+                if handled.max(waiting.map(|offer| offer.write_gen)) > Some(write_gen) {
+                    superseded += 1;
                     continue;
                 }
                 state.latest_write_gen.put(map_key.clone(), write_gen);
@@ -788,6 +794,7 @@ impl BroadcastTreeManager {
         }
         LazyScheduleOutcome {
             scheduled,
+            superseded,
             overflow,
         }
     }
@@ -3055,8 +3062,8 @@ mod tests {
             "B must keep the newer offer"
         );
         assert_eq!(
-            (older.scheduled, older.overflow.len()),
-            (1, 0),
+            (older.scheduled, older.superseded, older.overflow.len()),
+            (1, 1, 0),
             "only A was scheduled; B was superseded, not scheduled or overflowed"
         );
 
@@ -3067,7 +3074,7 @@ mod tests {
         assert_eq!(tree.scheduled_offer_count(), 0);
         let t1 = node.op_manager.ring.time_source.now();
         let late = tree.schedule_lazy_offers(key, old, 100, old_gen, only_b, t1);
-        assert_eq!((late.scheduled, late.overflow.len()), (0, 0));
+        assert_eq!((late.superseded, late.overflow.len()), (1, 0));
         assert_eq!(tree.scheduled_offer_count(), 0);
 
         // A newer write that overflowed goes out eagerly, so it also covers B:
@@ -3083,7 +3090,17 @@ mod tests {
         let newer = tree.schedule_lazy_offers(key, new, 100, new_gen, only_b, t1);
         assert_eq!((newer.scheduled, newer.overflow.len()), (0, 1));
         let older = tree.schedule_lazy_offers(key, old, 100, old_gen, only_b, t1);
-        assert_eq!((older.scheduled, older.overflow.len()), (0, 0));
+        assert_eq!((older.superseded, older.overflow.len()), (1, 0));
+
+        // An offer still waiting is protected even if its LRU entry was evicted.
+        let (filler, filler_gen) = {
+            let mut state = tree.state.lock();
+            state.latest_write_gen.clear();
+            let offer = state.scheduled_lazy_offers.values().next().unwrap();
+            (offer.key, offer.write_gen)
+        };
+        let stale = tree.schedule_lazy_offers(filler, old, 100, filler_gen - 1, only_b, t1);
+        assert_eq!((stale.scheduled, stale.superseded), (0, 1));
     }
 
     #[tokio::test(start_paused = true)]

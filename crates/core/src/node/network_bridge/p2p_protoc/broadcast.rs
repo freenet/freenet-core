@@ -838,6 +838,16 @@ impl P2pConnManager {
                                             crate::operations::update::propagation_stats::PropagationEvent::SkipLazyOffered,
                                         );
                                     }
+                                    // Only an async hash can finish after a
+                                    // newer write, so only this caller counts
+                                    // superseded offers.
+                                    for _ in 0..outcome.superseded {
+                                        crate::operations::update::propagation_stats::record_propagation_event(
+                                            &op_mgr,
+                                            key.id(),
+                                            crate::operations::update::propagation_stats::PropagationEvent::SkipSuperseded,
+                                        );
+                                    }
                                     outcome.overflow
                                 }
                                 None => lazy_targets,

@@ -146,7 +146,8 @@ pub(crate) enum PropagationEvent {
     /// Ended unsent: a newer fan-out or heal replaced this leg's queued
     /// (contract, peer) entry before it ran. Its update rides on the newer
     /// leg, whose own outcome decides whether anything was sent; this leg
-    /// recorded nothing before #6143.
+    /// recorded nothing before #6143. Also a lazy offer whose async state hash
+    /// finished after a newer write was handled for the same peer.
     SkipSuperseded,
     /// Ended unsent: the broadcast queue was full and dropped this queued
     /// leg to make room (`evict_oldest`).

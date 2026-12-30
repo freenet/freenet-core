@@ -891,8 +891,9 @@ possibly in an earlier window (a queued message failing while the connection
 drains before shutdown).
 
 `skip_superseded` is a queued leg replaced by a newer fan-out or heal for the
-same (contract, peer) pair: its update rides on the newer leg. `skip_evicted`
-is a leg the full broadcast queue dropped to make room (`evict_oldest`),
+same (contract, peer) pair: its update rides on the newer leg. It also counts
+a lazy offer whose async state hash finished after a newer write was handled
+for that peer. `skip_evicted` is a leg the full broadcast queue dropped to make room (`evict_oldest`),
 counted against its own contract. `heal_target` counts a heal's leg apart
 from a fan-out's resolved targets.
 

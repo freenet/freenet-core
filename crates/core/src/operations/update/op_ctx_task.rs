@@ -6502,7 +6502,7 @@ mod tests {
 
     /// A generic contract-exec rejection: `is_contract_exec_rejection() == true`
     /// (recorded by the merge backoff as the Invalid class) but NOT
-    /// `is_invalid_update_rejection` (so the driver does not spawn summary-back)
+    /// `is_invalid_update_rejection` (so the driver does not send a summary back)
     /// and NOT a wasm timeout. Used by the behavioral backoff-gate tests.
     #[cfg(test)]
     fn exec_reject_err(key: ContractKey) -> crate::contract::ExecutorError {
@@ -9986,8 +9986,8 @@ mod tests {
     }
 
     /// Pin: `BroadcastToStreaming` driver must classify failures via
-    /// `log_broadcast_to_streaming_failure` and spawn auto-fetch or
-    /// summary-back based on the result (mirror of slice A invariant).
+    /// `log_broadcast_to_streaming_failure` and start auto-fetch or
+    /// send a summary back based on the result (mirror of slice A invariant).
     #[test]
     fn broadcast_to_streaming_classifies_failures() {
         let src = include_str!("op_ctx_task.rs");
