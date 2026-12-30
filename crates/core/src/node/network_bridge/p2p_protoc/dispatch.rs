@@ -144,7 +144,8 @@ impl P2pConnManager {
             tx_type = %msg.id().transaction_type()
         );
 
-        let pending_op_result = waiter_for_message(state, &msg, source_addr);
+        let connect_upstream = op_manager.relay_connect_upstream(msg.id());
+        let pending_op_result = waiter_for_message(state, &msg, source_addr, connect_upstream);
 
         GlobalExecutor::spawn(
             process_message_decoupled(
@@ -538,23 +539,39 @@ pub(super) fn sweep_client_waiters(state: &mut EventListenerState, now: Instant)
 /// The waiting driver `msg` from `source` is passed to, if any.
 ///
 /// A reply from a remote peer reaches the driver only if this node sent a
-/// request for the transaction to that peer ([`ReplySources`]). Anything else
-/// for the transaction is handled as if no driver were waiting. A message with
-/// no source was produced by this node; a transaction no request was recorded
-/// for is not checked; nor is a message that does not answer a request this
-/// node sent (see [`answers_a_sent_request`]).
+/// request for the transaction to that peer ([`ReplySources`]). One message also
+/// comes from the other side: a joiner reports an acceptor it could not reach
+/// (`ConnectMsg::ConnectFailed`) along the path its request came, so a relay's
+/// driver takes that from `connect_upstream`, the peer that sent this node the
+/// CONNECT request (`None`: this node is not relaying the transaction).
+/// Anything else for the transaction is handled as if no driver were waiting. A
+/// message with no source was produced by this node; a transaction no request
+/// was recorded for is not checked.
+///
+/// Every driver waits on a transaction of its own operation, so only messages of
+/// that operation are passed on.
 pub(super) fn waiter_for_message(
     state: &EventListenerState,
     msg: &NetMessage,
     source: Option<SocketAddr>,
+    connect_upstream: Option<SocketAddr>,
 ) -> Option<Sender<WaiterReply>> {
     let tx = msg.id();
     let sender = state.pending_op_results.get(tx)?;
-    if !answers_a_sent_request(msg) {
-        return Some(sender.clone());
+    if !operation_matches_transaction(msg) {
+        tracing::debug!(
+            %tx,
+            ?source,
+            tx_type = ?tx.transaction_type(),
+            %msg,
+            "Message for a waiting transaction of another operation; not passed \
+             to the waiting driver"
+        );
+        return None;
     }
     if let (Some(source), Some(sources)) = (source, state.reply_sources.get(tx)) {
-        if !sources.contains(&source) {
+        let from_upstream = is_connect_failed(msg) && connect_upstream == Some(source);
+        if !from_upstream && !sources.contains(&source) {
             tracing::debug!(
                 %tx,
                 %source,
@@ -567,12 +584,28 @@ pub(super) fn waiter_for_message(
     Some(sender.clone())
 }
 
-/// Whether `msg` comes back from a peer this node sent a request to. A
-/// `ConnectMsg::ConnectFailed` does not: a joiner sends it upstream, along the
-/// path its request came, to report an acceptor it could not reach, so it
-/// reaches a relay's waiter from the peer that sent the relay the request.
-fn answers_a_sent_request(msg: &NetMessage) -> bool {
-    !matches!(
+/// Whether `msg` belongs to the operation its transaction id was made for.
+fn operation_matches_transaction(msg: &NetMessage) -> bool {
+    let NetMessage::V1(v1) = msg;
+    let operation = match v1 {
+        NetMessageV1::Connect(_) => TransactionType::Connect,
+        NetMessageV1::Put(_) => TransactionType::Put,
+        NetMessageV1::Get(_) => TransactionType::Get,
+        NetMessageV1::Subscribe(_) => TransactionType::Subscribe,
+        NetMessageV1::Update(_) => TransactionType::Update,
+        // Carries nothing but the transaction.
+        NetMessageV1::Aborted(_) => return true,
+        // Belong to no transaction.
+        NetMessageV1::NeighborHosting { .. }
+        | NetMessageV1::InterestSync { .. }
+        | NetMessageV1::ReadyState { .. }
+        | NetMessageV1::SubscribeHint(_) => return false,
+    };
+    msg.id().transaction_type() == operation
+}
+
+fn is_connect_failed(msg: &NetMessage) -> bool {
+    matches!(
         msg,
         NetMessage::V1(NetMessageV1::Connect(
             crate::operations::connect::ConnectMsg::ConnectFailed { .. }

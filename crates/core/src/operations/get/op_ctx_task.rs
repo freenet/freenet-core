@@ -1059,7 +1059,6 @@ async fn drive_client_get_inner(
                 freenet_stdlib::client_api::ContractResponse::NotFound { instance_id },
             ))))
         }
-        RetryLoopOutcome::Unexpected => Err(OpError::UnexpectedOpState),
         RetryLoopOutcome::InfraError(err) => Err(err),
     }
 }
@@ -1719,6 +1718,11 @@ impl RetryDriver for GetRetryDriver<'_> {
     fn classify(&mut self, reply: NetMessage) -> AttemptOutcome<Terminal> {
         let (outcome, wrong_key) = classify_checked(&self.instance_id, reply);
         self.last_reply_wrong_key = wrong_key;
+        if matches!(outcome, AttemptOutcome::Unexpected) {
+            // A reply that is no answer to a GET says as little about whether
+            // the contract exists as one for another key.
+            self.last_reply_wrong_key = true;
+        }
         if matches!(outcome, AttemptOutcome::Terminal(_)) {
             // Only capture on Terminal so non-terminal Retry/Unexpected
             // outcomes leave the field as None until a terminal arrives.
@@ -1727,11 +1731,12 @@ impl RetryDriver for GetRetryDriver<'_> {
         // GET's sources of `AttemptOutcome::Retry` are a
         // `GetMsg::Response{NotFound}` and a reply for a different key (see
         // the free `classify` fn; a mismatched key is treated like a peer
-        // that could not serve the request). Record it so the
+        // that could not serve the request, and so is an `Unexpected` reply).
+        // Record it so the
         // terminal-telemetry event can report `not_found` vs
         // `timeout_exhausted` on exhaustion. If a future non-NotFound Retry
         // source is added to `classify`, this must be narrowed accordingly.
-        if matches!(outcome, AttemptOutcome::Retry) {
+        if matches!(outcome, AttemptOutcome::Retry | AttemptOutcome::Unexpected) {
             self.saw_not_found = true;
         }
         outcome
@@ -2872,9 +2877,7 @@ async fn drive_get_with_assembly_retry(
                 }
                 break RetryLoopOutcome::Exhausted(cause);
             }
-            other @ (RetryLoopOutcome::Unexpected | RetryLoopOutcome::InfraError(_)) => {
-                break other;
-            }
+            other @ RetryLoopOutcome::InfraError(_) => break other,
         };
         let result = RetryLoopOutcome::Done(Terminal::Streaming {
             key,
@@ -4187,8 +4190,8 @@ fn deliver_outcome(op_manager: &OpManager, client_tx: Transaction, outcome: Driv
                 "get: infrastructure error; publishing synthesized client error"
             );
             // Dashboard op_stats GET counter (issue #4828). An
-            // infrastructure error (the `Unexpected` / `InfraError`
-            // terminal outcomes, mapped to `InfrastructureError` in
+            // infrastructure error (the `InfraError`
+            // terminal outcome, mapped to `InfrastructureError` in
             // `drive_client_get`) publishes a synthesized client error
             // below, so it is a terminal client-visible FAILED GET and
             // must increment `op_stats.gets.1`. Before #4828 this path
@@ -4197,7 +4200,7 @@ fn deliver_outcome(op_manager: &OpManager, client_tx: Transaction, outcome: Driv
             // that does not surface through `Done`/`Exhausted`.
             //
             // This is the ONLY site that observes these outcomes: the
-            // `Unexpected`/`InfraError` arms return `Err` from
+            // `InfraError` arm returns `Err` from
             // `drive_client_get_inner`, which `drive_client_get` maps to
             // `InfrastructureError` and delivers to the client here. The
             // `Done` and `Exhausted` arms record in the driver and return
@@ -4849,7 +4852,6 @@ async fn drive_sub_op_get(
             .await;
             SubOpGetOutcome::NotFound(cause)
         }
-        RetryLoopOutcome::Unexpected => SubOpGetOutcome::Infra(OpError::UnexpectedOpState),
         RetryLoopOutcome::InfraError(err) => SubOpGetOutcome::Infra(err),
     }
 }
@@ -10390,9 +10392,7 @@ mod tests {
                 }
                 .into()))
             }
-            RetryLoopOutcome::Done(_)
-            | RetryLoopOutcome::Unexpected
-            | RetryLoopOutcome::InfraError(_) => unreachable!(),
+            RetryLoopOutcome::Done(_) | RetryLoopOutcome::InfraError(_) => unreachable!(),
         };
         assert!(
             matches!(outcome, DriverOutcome::Publish(Err(_))),
@@ -11018,13 +11018,13 @@ mod tests {
         const SOURCE: &str = include_str!("op_ctx_task.rs");
         let prod = production_source();
         // Isolate the Exhausted arm: from its match pattern to the start
-        // of the following `Unexpected` arm.
+        // of the following `InfraError` arm.
         let arm_start = prod
             .find("RetryLoopOutcome::Exhausted(cause) => {")
             .expect("Exhausted arm must exist");
         let arm_end = prod[arm_start..]
-            .find("RetryLoopOutcome::Unexpected")
-            .expect("Unexpected arm must follow Exhausted");
+            .find("RetryLoopOutcome::InfraError")
+            .expect("InfraError arm must follow Exhausted");
         let arm = &prod[arm_start..arm_start + arm_end];
 
         assert!(
@@ -11060,8 +11060,8 @@ mod tests {
         );
     }
 
-    /// Issue #4828: the `Unexpected` / `InfraError` terminal outcomes
-    /// return `Err` from `drive_client_get_inner`, are mapped to
+    /// Issue #4828: the `InfraError` terminal outcome
+    /// returns `Err` from `drive_client_get_inner`, is mapped to
     /// `DriverOutcome::InfrastructureError` in `drive_client_get`, and
     /// publish a synthesized client error in `deliver_outcome`'s
     /// `InfrastructureError` arm — a terminal client-visible FAILED GET.
@@ -11091,7 +11091,7 @@ mod tests {
             "deliver_outcome's InfrastructureError arm must call \
              record_op_result — it publishes a synthesized client error, so \
              this terminal GET failure must increment op_stats.gets. Without \
-             it the Unexpected/InfraError GET failure path silently rots the \
+             it the InfraError GET failure path silently rots the \
              counter. Issue #4828."
         );
         assert!(
@@ -15487,6 +15487,76 @@ mod route_attempt_driver_tests {
         )
         .await;
         assert_eq!(failed_addrs(&op_manager), vec![addr(&peers[1])]);
+    }
+
+    /// A first peer whose reply is no answer to a GET is labelled with a failure
+    /// and the next one is asked. The three replies are another operation's
+    /// message, a GET message of another exchange, and a `Found` without state.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_reply_that_is_no_answer_moves_the_get_on_to_the_next_peer() {
+        type Reply = fn(Transaction) -> NetMessage;
+        let replies: [(&str, Reply); 3] = [
+            ("get-other-op", |id| {
+                NetMessage::from(crate::operations::put::PutMsg::Error {
+                    id,
+                    cause: "no".to_string(),
+                })
+            }),
+            ("get-other-exchange", |id| {
+                NetMessage::from(GetMsg::CodeResponse {
+                    id,
+                    code_hash: CodeHash::new([1u8; 32]),
+                    code: None,
+                })
+            }),
+            ("get-stateless", |id| {
+                NetMessage::from(GetMsg::Response {
+                    id,
+                    instance_id: coded_id(),
+                    result: GetMsgResult::Found {
+                        key: key_for(coded_id()),
+                        value: StoreResponse {
+                            state: None,
+                            contract: None,
+                        },
+                    },
+                    hop_count: 1,
+                })
+            }),
+        ];
+        for (label, bad_reply) in replies {
+            let (op_manager, rx, peers, _guards) = op_manager_with_peers(label, 3).await;
+            let hops = peers.clone();
+            let served = serve_attempts(
+                op_manager.clone(),
+                rx,
+                crate::message::TransactionType::Get,
+                move |i, msg, _| Step {
+                    hop: Some(hops[i].clone()),
+                    answer: Answer::Reply(if i == 0 {
+                        bad_reply(*msg.id())
+                    } else {
+                        found_with_code(msg, coded_id())
+                    }),
+                },
+            );
+            let outcome = drive_client_get_inner(
+                &op_manager,
+                Transaction::new::<GetMsg>(),
+                coded_id(),
+                false,
+                false,
+                false,
+            )
+            .await;
+            assert!(outcome.is_ok(), "{label}: the GET succeeds");
+            assert_eq!(
+                served.load(std::sync::atomic::Ordering::SeqCst),
+                2,
+                "{label}: the second peer is asked and answers"
+            );
+            assert_eq!(failed_addrs(&op_manager), vec![addr(&peers[0])], "{label}");
+        }
     }
 
     /// Relay side of the same: the host that answered for another contract is
@@ -28122,6 +28192,8 @@ mod not_found_backoff_driver_tests {
         Found,
         /// Found, for another contract.
         WrongKey,
+        /// Found, without state: no answer to a GET.
+        Stateless,
         /// No reply: the attempt times out.
         Silent,
     }
@@ -28149,6 +28221,13 @@ mod not_found_backoff_driver_tests {
                 ),
                 value: StoreResponse {
                     state: Some(WrappedState::new(vec![1, 2, 3])),
+                    contract: None,
+                },
+            },
+            Net::Stateless => GetMsgResult::Found {
+                key: ContractKey::from_id_and_code(instance_id, CodeHash::new([9u8; 32])),
+                value: StoreResponse {
+                    state: None,
                     contract: None,
                 },
             },
@@ -28279,7 +28358,8 @@ mod not_found_backoff_driver_tests {
     }
 
     /// A GET whose attempts were not all NotFound records nothing: one
-    /// NotFound among timeouts, or replies for another key.
+    /// NotFound among timeouts, or replies for another key or without state.
+    /// The client is still told NotFound, as when every attempt times out.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn a_get_that_is_not_all_not_found_records_nothing() {
         for (label, script) in [
@@ -28290,13 +28370,15 @@ mod not_found_backoff_driver_tests {
                 }) as fn(usize) -> Net,
             ),
             ("nf-backoff-get-wrongkey", |_| Net::WrongKey),
+            ("nf-backoff-get-stateless", |_| Net::Stateless),
             ("nf-backoff-get-silent", |_| Net::Silent),
         ] {
             let (op_manager, rx, peers, _guards, _store) =
                 op_manager_with_peers_and_store(label, 4).await;
             let instance_id = ContractInstanceId::new([0x75u8; 32]);
             let served = serve(&op_manager, rx, peers, instance_id, script);
-            let _ = client_get(&op_manager, instance_id).await;
+            let outcome = client_get(&op_manager, instance_id).await;
+            assert!(is_not_found(&outcome), "{label}: told NotFound");
             let walked = served.load(Ordering::SeqCst);
             assert!(walked >= 2, "{label}: searched");
             assert_eq!(

@@ -276,6 +276,12 @@ pub(crate) enum WaiterReply {
     /// The peer this op was awaiting was pruned before it replied; the
     /// driver should advance to another route.
     PeerDisconnected { peer: SocketAddr },
+    /// Relay CONNECT only: the peer that sent this node the request reports
+    /// that the joiner could not reach `failed_acceptor`. The same message
+    /// from the hop the request was forwarded to arrives as a `Reply`: only
+    /// the joiner's side learns that an acceptor failed, so only this one
+    /// counts against the acceptor.
+    UpstreamConnectFailed { failed_acceptor: SocketAddr },
 }
 
 pub(crate) type OpExecutionPayload = (Sender<WaiterReply>, NetMessage, Option<SocketAddr>);

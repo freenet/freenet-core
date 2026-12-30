@@ -1729,6 +1729,9 @@ impl<'a> RelayEnv<'a> {
 /// itself. What this cannot stop is a joiner that lies about a punch to an
 /// acceptor that really answered, or a downstream peer that invents answers;
 /// the admission's own limits bound both.
+///
+/// Only a report from the joiner's side uses an answer up
+/// (`WaiterReply::UpstreamConnectFailed`), since that side made the punch.
 #[derive(Debug, Default)]
 pub(crate) struct RelayedAcceptors {
     addrs: Vec<SocketAddr>,

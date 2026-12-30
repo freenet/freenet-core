@@ -9500,7 +9500,7 @@ pub(crate) mod tests {
         record_request_target(&mut state, &rejected, upstream, now);
 
         for source in [upstream, other] {
-            let cb = waiter_for_message(&state, &rejected, Some(source));
+            let cb = waiter_for_message(&state, &rejected, Some(source), None);
             assert!(cb.is_none(), "{source}: no request went there");
             assert!(!crate::node::try_forward_driver_reply(
                 cb.as_ref(),
@@ -9510,11 +9510,11 @@ pub(crate) mod tests {
         }
         assert!(rx.try_recv().is_err(), "nothing reached the waiter");
         assert!(
-            waiter_for_message(&state, &rejected, None).is_some(),
+            waiter_for_message(&state, &rejected, None, None).is_some(),
             "local"
         );
 
-        let cb = waiter_for_message(&state, &rejected, Some(downstream));
+        let cb = waiter_for_message(&state, &rejected, Some(downstream), None);
         assert!(crate::node::try_forward_driver_reply(
             cb.as_ref(),
             rejected.clone(),
@@ -9525,15 +9525,105 @@ pub(crate) mod tests {
             "the reply from the peer the request went to reached the waiter"
         );
 
-        // A joiner reports a failed acceptor upstream, from the side the
-        // request came from, so it is passed on from a peer no request went to.
+        // A joiner reports a failed acceptor along the path the request came,
+        // so it is passed on from the peer that sent this node the request, and
+        // from a peer this node asked, but from no other.
         let failed = crate::message::NetMessage::V1(crate::message::NetMessageV1::Connect(
             crate::operations::connect::ConnectMsg::ConnectFailed {
                 id: tx,
                 failed_acceptor_addr: other,
             },
         ));
-        assert!(waiter_for_message(&state, &failed, Some(upstream)).is_some());
+        let passed = |source, connect_upstream| {
+            waiter_for_message(&state, &failed, Some(source), connect_upstream).is_some()
+        };
+        assert!(passed(upstream, Some(upstream)));
+        assert!(passed(downstream, Some(upstream)));
+        assert!(!passed(other, Some(upstream)), "not on the request's path");
+        assert!(!passed(other, None), "this node relays no such CONNECT");
+        assert!(
+            waiter_for_message(&state, &rejected, Some(upstream), Some(upstream)).is_none(),
+            "only a ConnectFailed comes from upstream"
+        );
+    }
+
+    /// A waiting driver is passed the messages of its transaction's operation.
+    #[tokio::test]
+    async fn a_waiter_takes_only_messages_of_its_own_operation() {
+        use super::dispatch::{
+            install_pending_op_callback, record_request_target, waiter_for_message,
+        };
+        use crate::dev_tool::Transaction;
+        use crate::message::{NetMessage, NetMessageV1, TransactionType};
+        use crate::operations::connect::ConnectMsg;
+        use crate::operations::get::{GetMsg, GetMsgResult};
+        use crate::operations::put::PutMsg;
+        use crate::operations::subscribe::{SubscribeMsg, SubscribeMsgResult};
+
+        let peer: std::net::SocketAddr = "203.0.113.53:5001".parse().unwrap();
+        let instance_id = freenet_stdlib::prelude::ContractInstanceId::new([7u8; 32]);
+        let replies = |id: Transaction| {
+            [
+                (
+                    TransactionType::Get,
+                    NetMessage::from(GetMsg::Response {
+                        id,
+                        instance_id,
+                        result: GetMsgResult::NotFound,
+                        hop_count: 1,
+                    }),
+                ),
+                (
+                    TransactionType::Put,
+                    NetMessage::from(PutMsg::Error {
+                        id,
+                        cause: "no".to_string(),
+                    }),
+                ),
+                (
+                    TransactionType::Subscribe,
+                    NetMessage::from(SubscribeMsg::Response {
+                        id,
+                        instance_id,
+                        result: SubscribeMsgResult::NotFound,
+                        hop_count: 1,
+                    }),
+                ),
+                (
+                    TransactionType::Connect,
+                    connect_request_and_rejection(id).1,
+                ),
+                (
+                    TransactionType::Connect,
+                    NetMessage::V1(NetMessageV1::Connect(ConnectMsg::ConnectFailed {
+                        id,
+                        failed_acceptor_addr: peer,
+                    })),
+                ),
+            ]
+        };
+        for tx in [
+            Transaction::new::<GetMsg>(),
+            Transaction::new::<PutMsg>(),
+            Transaction::new::<SubscribeMsg>(),
+            Transaction::new::<ConnectMsg>(),
+        ] {
+            let mut state = super::EventListenerState::new();
+            let (sender, _rx) = mpsc::channel::<crate::node::WaiterReply>(1);
+            install_pending_op_callback(&mut state, tx, sender);
+            let request = connect_request_and_rejection(tx).0;
+            record_request_target(&mut state, &request, peer, Instant::now());
+            for (operation, reply) in replies(tx) {
+                for source in [Some(peer), None] {
+                    assert_eq!(
+                        waiter_for_message(&state, &reply, source, Some(peer)).is_some(),
+                        operation == tx.transaction_type(),
+                        "{reply} for a {:?} transaction from {source:?}",
+                        tx.transaction_type()
+                    );
+                }
+            }
+        }
     }
 
     /// A retry that reuses the transaction for another peer, after the first
@@ -9565,9 +9655,9 @@ pub(crate) mod tests {
         let (sender, _rx2) = mpsc::channel::<crate::node::WaiterReply>(1);
         install_pending_op_callback(&mut state, tx, sender);
         record_request_target(&mut state, &request, second, now);
-        assert!(waiter_for_message(&state, &rejected, Some(first)).is_some());
-        assert!(waiter_for_message(&state, &rejected, Some(second)).is_some());
-        assert!(waiter_for_message(&state, &rejected, Some(other)).is_none());
+        assert!(waiter_for_message(&state, &rejected, Some(first), None).is_some());
+        assert!(waiter_for_message(&state, &rejected, Some(second), None).is_some());
+        assert!(waiter_for_message(&state, &rejected, Some(other), None).is_none());
     }
 
     /// Reply sources are kept while a driver waits on the transaction, and
@@ -9633,7 +9723,10 @@ pub(crate) mod tests {
             .expect("process_message renamed");
         let end = start + dispatch[start..].find("\n    }\n").expect("end");
         let body = &dispatch[start..end];
-        assert!(body.contains("waiter_for_message(state, &msg, source_addr)"));
+        assert!(body.contains("waiter_for_message(state, &msg, source_addr, connect_upstream)"));
+        assert!(
+            body.contains("let connect_upstream = op_manager.relay_connect_upstream(msg.id());")
+        );
         assert!(!body.contains("pending_op_results.get("));
 
         let start = event_loop

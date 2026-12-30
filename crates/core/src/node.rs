@@ -1666,6 +1666,26 @@ where
                     | connect::ConnectMsg::ObservedAddress { .. }
                     | connect::ConnectMsg::ConnectFailed { .. }
             ) {
+                if let connect::ConnectMsg::ConnectFailed {
+                    id,
+                    failed_acceptor_addr,
+                } = op
+                    && source_addr.is_some()
+                    && source_addr == op_manager.relay_connect_upstream(id)
+                    && let Some(driver) = pending_op_result.as_ref()
+                {
+                    let report = crate::node::WaiterReply::UpstreamConnectFailed {
+                        failed_acceptor: *failed_acceptor_addr,
+                    };
+                    if let Err(err) = driver.try_send(report) {
+                        tracing::debug!(
+                            %err,
+                            tx_id = %id,
+                            "CONNECT relay: failed-acceptor report dropped (driver gone or channel full)"
+                        );
+                    }
+                    return Ok(());
+                }
                 let forwarded_op = fill_connect_response_acceptor_addr(op.clone(), source_addr);
                 if try_forward_driver_reply(
                     pending_op_result.as_ref(),
@@ -11096,7 +11116,10 @@ mod tests {
                 .expect("helper should forward the reply to the callback");
             match received {
                 crate::node::WaiterReply::Reply(msg) => assert_eq!(*msg.id(), expected_id),
-                other => panic!("expected WaiterReply::Reply, got: {other:?}"),
+                other @ (crate::node::WaiterReply::PeerDisconnected { .. }
+                | crate::node::WaiterReply::UpstreamConnectFailed { .. }) => {
+                    panic!("expected WaiterReply::Reply, got: {other:?}")
+                }
             }
         }
 
@@ -11449,7 +11472,10 @@ mod tests {
 
             match rx.try_recv().expect("Response should be in channel") {
                 crate::node::WaiterReply::Reply(msg) => assert_eq!(*msg.id(), sub_tx),
-                other => panic!("expected WaiterReply::Reply, got: {other:?}"),
+                other @ (crate::node::WaiterReply::PeerDisconnected { .. }
+                | crate::node::WaiterReply::UpstreamConnectFailed { .. }) => {
+                    panic!("expected WaiterReply::Reply, got: {other:?}")
+                }
             }
         }
 
@@ -11631,7 +11657,10 @@ mod tests {
 
             match rx.try_recv().expect("Response should be in channel") {
                 crate::node::WaiterReply::Reply(msg) => assert_eq!(*msg.id(), put_tx),
-                other => panic!("expected WaiterReply::Reply, got: {other:?}"),
+                other @ (crate::node::WaiterReply::PeerDisconnected { .. }
+                | crate::node::WaiterReply::UpstreamConnectFailed { .. }) => {
+                    panic!("expected WaiterReply::Reply, got: {other:?}")
+                }
             }
         }
 
@@ -11655,7 +11684,10 @@ mod tests {
                 .expect("ResponseStreaming should be in channel")
             {
                 crate::node::WaiterReply::Reply(msg) => assert_eq!(*msg.id(), put_tx),
-                other => panic!("expected WaiterReply::Reply, got: {other:?}"),
+                other @ (crate::node::WaiterReply::PeerDisconnected { .. }
+                | crate::node::WaiterReply::UpstreamConnectFailed { .. }) => {
+                    panic!("expected WaiterReply::Reply, got: {other:?}")
+                }
             }
         }
 
@@ -12240,6 +12272,54 @@ mod tests {
                 "genuine loopback (source_addr = None) must bypass relay_driver_admission"
             );
             drop(held);
+        }
+
+        /// A relay's driver is told which side a `ConnectFailed` came from: the
+        /// peer that sent the request, or the hop it was forwarded to.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn a_connect_failed_reaches_the_relay_driver_with_its_side() {
+            use crate::message::NetMessageV1;
+            use crate::node::WaiterReply;
+            use crate::operations::connect::ConnectMsg;
+            use crate::operations::route_attempt::driver_test_support::op_manager_with_peers;
+            use crate::operations::test_utils::MockNetworkBridge;
+            use crate::tracing::NetEventRegister;
+
+            let (op_manager, _rx, peers, _guards) =
+                op_manager_with_peers("connect-failed-side", 2).await;
+            let addr = |i: usize| peers[i].socket_addr().expect("peer addr");
+            let (upstream, hop) = (addr(0), addr(1));
+            let failed: std::net::SocketAddr = "203.0.113.60:5001".parse().unwrap();
+            let tx = Transaction::new::<ConnectMsg>();
+            op_manager.active_relay_connect_txs.insert(tx, upstream);
+
+            for (source, from_upstream) in [(upstream, true), (hop, false)] {
+                let (sender, mut driver) = tokio::sync::mpsc::channel(1);
+                let mut listener: Box<dyn NetEventRegister> =
+                    Box::new(crate::tracing::DynamicRegister::new(vec![]));
+                super::super::handle_pure_network_message_v1(
+                    NetMessageV1::Connect(ConnectMsg::ConnectFailed {
+                        id: tx,
+                        failed_acceptor_addr: failed,
+                    }),
+                    Some(source),
+                    op_manager.clone(),
+                    MockNetworkBridge::new(),
+                    listener.as_mut(),
+                    Some(sender),
+                )
+                .await
+                .expect("dispatch succeeds");
+                let got = driver.try_recv().expect("the driver gets the report");
+                match got {
+                    WaiterReply::UpstreamConnectFailed { failed_acceptor } => {
+                        assert!(from_upstream, "{source}");
+                        assert_eq!(failed_acceptor, failed);
+                    }
+                    WaiterReply::Reply(_) => assert!(!from_upstream, "{source}"),
+                    WaiterReply::PeerDisconnected { .. } => panic!("no peer disconnected"),
+                }
+            }
         }
 
         /// Wire-compatibility guard (#6636): an inbound `NetMessageV1::SubscribeHint`

@@ -63,7 +63,8 @@ All five relay drivers share the per-node dedup gate pattern
 (`active_relay_{get,update,put,subscribe,connect}_txs`) and the
 `Relay*InflightGuard` RAII. CONNECT relay's admission RAII guard is
 scoped to the initial-actions block (NOT held across the recv loop)
-to avoid admission slot starvation under load. UPDATE is
+to avoid admission slot starvation under load; its per-source
+`relay_connect_admission` permit IS held until the driver exits. UPDATE is
 fire-and-forget end-to-end (except that a client UPDATE on a node missing
 the contract waits for the originator auto-fetch and re-applies, #5809);
 the others share `op_ctx.rs::drive_retry_loop`.

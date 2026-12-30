@@ -114,8 +114,13 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
     read it from the per-attempt `AttemptHopRegistry` slot (the loopback relay
     fills it). No recorded hop → no event, success or failure. The driver's
     `current_target` is a guess.
-  → A local callback drop (`NotificationError`), a disconnect of some other
-    peer, and an unexpected reply blame nobody — on originators AND relays.
+  → A local callback drop (`NotificationError`) and a disconnect of some other
+    peer blame nobody, on originators AND relays. An unexpected reply (no
+    answer to the request, e.g. a `Found` without state) counts as a failed
+    attempt: the originator labels the recorded hop `WrongReply` and tries
+    the next peer. It can blame the hop because `dispatch::waiter_for_message`
+    passes a driver only messages of its own operation from peers this node
+    asked. A relay and a `FetchCode` wait still blame nobody for one.
   → SUBSCRIBE renewals: the originator labels neither its timeouts (its
     clamped renewal budget, not the peer) nor NotFounds (structural: the
     renewer hosts the contract and sits in the visited bloom). A RELAY
@@ -349,6 +354,14 @@ relay and 64 background events, so a client event reaches the
 `ClientLocal` tier within one execution. The tag you choose therefore also
 picks the lane: a node-originated burst tagged `NetworkRelay` competes with
 peers' requests for relay-lane room.
+
+Relay CONNECT drivers take a permit from a second instance of the same bound,
+`OpManager::relay_connect_admission`, and hold it until the driver exits (a
+refusal is answered `Rejected`). It is separate because a CONNECT driver waits
+up to `OPERATION_TTL` on its downstream hop and never uses the relay lane, and
+its per-source cap is higher (`CONNECT_PER_SOURCE_CAP`) because a gateway
+relays all its joiners under one address. The driver ends when its transaction
+times out or when it has run for `OPERATION_TTL`, whichever is first.
 
 Relay drivers bound the relay lane per peer. `start_relay_get`,
 `start_relay_put`, `start_relay_put_streaming`, `start_relay_probe`,
@@ -812,7 +825,12 @@ Pins (source-scrape, fail the build on regression):
 
 A message for a waiting transaction reaches the waiter only if it comes from
 a peer this node sent a request awaiting a reply for that transaction to
-(`dispatch::waiter_for_message`, `EventListenerState::reply_sources`). The
+(`dispatch::waiter_for_message`, `EventListenerState::reply_sources`), and only
+if it is a message of the transaction's own operation. One exception: a relay's
+CONNECT driver also takes a `ConnectFailed` from the peer that sent it the
+request, as `WaiterReply::UpstreamConnectFailed`. Only that one may count
+against an acceptor; the same message from a downstream hop is that hop's own
+failure to re-route. The
 peers are recorded in the `OutboundMessageWithTarget` arm, which every
 outbound message passes, and kept per transaction rather than per waiter, so a
 retry that reuses the transaction for another peer still accepts a late reply

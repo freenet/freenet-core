@@ -26,6 +26,10 @@
 //! A refused UPDATE broadcast is repaired the
 //! way a rate-limited one is (`node.rs`). The node's own client operations,
 //! which reach the same drivers by originator loopback, are not counted.
+//!
+//! Relay CONNECT drivers are bounded by a second instance
+//! (`OpManager::relay_connect_admission`, at most [`CONNECT_PER_SOURCE_CAP`]
+//! per source); a refused one is answered with `ConnectMsg::Rejected`.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -46,6 +50,14 @@ pub(crate) const PER_SOURCE_CAP: usize = 256;
 
 /// Relay drivers this node holds across all sources.
 pub(crate) const NODE_WIDE_CAP: usize = 4096;
+
+/// Relay CONNECT drivers one source may have in flight at once. A driver that
+/// passed an answer on usually stays for its whole `OPERATION_TTL`, so this is
+/// also about how many joins a minute one neighbour can relay through this node
+/// (a gateway forwards all its joiners under one address). It is higher than
+/// [`PER_SOURCE_CAP`] because these drivers do not use the contract handler;
+/// at least four sources still share [`NODE_WIDE_CAP`].
+pub(crate) const CONNECT_PER_SOURCE_CAP: usize = NODE_WIDE_CAP / 4;
 
 // One source cannot fill the contract handler's relay lane on its own.
 const _: () =
@@ -240,6 +252,11 @@ impl Drop for RelayDriverPermit {
 impl RelayDriverAdmission {
     pub(crate) fn new() -> Self {
         Self::with_caps(PER_SOURCE_CAP, NODE_WIDE_CAP)
+    }
+
+    /// The bound on relay CONNECT drivers.
+    pub(crate) fn for_connect() -> Self {
+        Self::with_caps(CONNECT_PER_SOURCE_CAP, NODE_WIDE_CAP)
     }
 
     pub(crate) fn with_caps(per_source_cap: usize, node_wide_cap: usize) -> Self {
