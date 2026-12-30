@@ -1205,7 +1205,7 @@ pub(crate) async fn update_contract(
     // Registered BEFORE the UpdateQuery enters the contract handler, which is
     // what makes the ordering sound: the fan-out can only run after that query
     // commits, so the entry is always present when its own fan-out reads it.
-    // The guard discards it again unless the apply actually changed state.
+    // The guard releases it again unless the apply actually changed state.
     let coverage = crate::ring::broadcast_coverage::CoverageRegistration::new(
         &op_manager.broadcast_coverage,
         *key.id(),
