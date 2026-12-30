@@ -404,8 +404,10 @@ printf 'curl %s\n' "\$*" >> "$LV/calls"
 case "\${@: -1}" in
   https://github.com/*/releases/latest)
     [[ -n "\${LV_REDIRECT:-}" ]] || { echo "curl: (28) timed out" >&2; exit 28; }
-    # Like real curl: %{redirect_url} is empty once -L has followed it.
-    [[ " \$* " == *" -L "* ]] || printf '%s' "\$LV_REDIRECT" ;;
+    # Like real curl: prints the redirect only if -w asks for it, and nothing
+    # once -L (alone, or bundled as in -sSL) has followed it.
+    [[ " \$* " == *" -w %{redirect_url} "* ]] || exit 0
+    [[ " \$* " =~ \ (-[A-Za-z]*L[A-Za-z]*|--location)\  ]] || printf '%s' "\$LV_REDIRECT" ;;
   https://api.github.com/*)
     if [[ -n "\${LV_API:-}" ]]; then
       printf '{"tag_name": "%s"}\n' "\$LV_API"
@@ -493,6 +495,26 @@ $LV_PAGE/tag/v0.2
 $LV_PAGE/tag/v0.2.999/../v0.2.1
 $LV_PAGE/tag/v0.2.999;id
 EOF
+
+# The same for a fallback's answer: 'nightly' would compare as older than any
+# release and so pass for "no update needed".
+lv_run "" nightly ""
+if [[ "$LV_RC" != 0 && -z "$LV_OUT" ]]; then
+    pass "get_latest_version: rejects a fallback tag that is not a version"
+else
+    fail "get_latest_version: must reject the fallback tag 'nightly' (rc=$LV_RC, got '$LV_OUT')"
+fi
+
+# A rejected redirect is logged as one bounded line, with no escapes expanded.
+lv_run "https://example.com/"'\n[INFO] Latest version: 9.9.9'"$(printf 'x%.0s' {1..500})" "" v0.2.997
+if [[ "$LV_OUT" == 0.2.997 ]] && ! grep -q '^\[INFO\]' "$LV/log" \
+    && [[ "$(grep -c 'No version in the releases/latest redirect' "$LV/log")" == 1 ]] \
+    && ! grep -qE 'x{300}' "$LV/log"; then
+    pass "get_latest_version: a hostile redirect cannot forge a log line"
+else
+    fail "get_latest_version: a hostile redirect must be logged as one bounded line"
+    sed 's/^/    | /' "$LV/log" >&2
+fi
 
 # (4) A real failure still fails the run itself, so the unit is marked failed;
 # with only the API down, the same run succeeds.
