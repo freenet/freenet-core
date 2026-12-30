@@ -815,12 +815,9 @@ impl Drop for AbortLog {
 /// Whether a `process()` result can be answered without the loop: only
 /// messages that the round-trip returns to the client verbatim.
 fn completes_without_loop(values: &[OutboundDelegateMsg]) -> bool {
-    values.iter().all(|m| {
-        matches!(
-            m,
-            OutboundDelegateMsg::ApplicationMessage(_) | OutboundDelegateMsg::ContextUpdated(_)
-        )
-    })
+    values
+        .iter()
+        .all(|m| matches!(m, OutboundDelegateMsg::ApplicationMessage(_)))
 }
 
 /// The continuation request: same key and params, no inbound (already

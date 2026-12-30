@@ -61,6 +61,7 @@ mod delegate2_messages {
             read_key: Vec<u8>,
             remove_key: Vec<u8>,
         },
+        ReplyThenUpdateContext(Vec<u8>),
     }
 
     #[derive(Debug, Serialize, Deserialize)]
@@ -4590,7 +4591,7 @@ async fn test_delegate_to_delegate_roundtrip() -> Result<(), Box<dyn std::error:
 
 /// Verify that when a delegate emits multiple SendDelegateMessage outbound,
 /// all of them get sender attestation (not just the first one).
-/// Regression test for PR #3282 review: drain(..) bypass.
+/// Regression test for the PR #3282 review, where only the first was attested.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_multiple_send_delegate_messages_all_attested()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -4603,8 +4604,6 @@ async fn test_multiple_send_delegate_messages_all_attested()
     let target_c = DelegateKey::new([43u8; 32], CodeHash::new([98u8; 32]));
 
     // Send two messages via two separate inbound ApplicationMessages.
-    // The first triggers SendDelegateMessage → break + drain, so
-    // the second SendDelegateMessage goes through drain(..).
     let _app_id = ContractInstanceId::new([1u8; 32]);
     let payload1 = bincode::serialize(&messaging_messages::InboundAppMessage::SendToDelegate {
         target_key_bytes: target_b.bytes().to_vec(),
@@ -4644,12 +4643,7 @@ async fn test_multiple_send_delegate_messages_all_attested()
         })
         .collect();
 
-    // Should have at least 1 (the first triggers break+drain,
-    // second may come through drain)
-    assert!(
-        !send_msgs.is_empty(),
-        "Expected at least one SendDelegateMessage"
-    );
+    assert_eq!(send_msgs.len(), 2, "both sends must come out");
 
     // ALL SendDelegateMessage must have sender attested as key_a
     for (i, msg) in send_msgs.iter().enumerate() {
@@ -4666,10 +4660,10 @@ async fn test_multiple_send_delegate_messages_all_attested()
 
 /// Build a bare `Runtime` with empty stores and no loaded delegate.
 ///
-/// `process_outbound` never touches the WASM engine for the terminal-arm
-/// drain paths (its `_handle`/`_instance_id`/`_params` arguments are unused
-/// there), so these regression tests can drive it directly without compiling
-/// or instantiating a delegate module.
+/// `process_outbound` never touches the WASM engine (its
+/// `_handle`/`_instance_id`/`_params` arguments are unused), so these
+/// regression tests can drive it directly without compiling or instantiating
+/// a delegate module.
 async fn bare_runtime() -> (Runtime, tempfile::TempDir) {
     use crate::contract::storages::Storage;
     let temp_dir = get_temp_dir();
@@ -4685,14 +4679,14 @@ async fn bare_runtime() -> (Runtime, tempfile::TempDir) {
 }
 
 /// Regression test for #4668: a `SendDelegateMessage` queued behind a
-/// non-`SendDelegateMessage` terminal message (here `ApplicationMessage`)
-/// must still have its `sender` re-attested to the real delegate key.
+/// different passed-on message (here `ApplicationMessage`) must still have its
+/// `sender` re-attested to the real delegate key.
 ///
-/// Before the fix, the `ApplicationMessage` terminal arm blind-drained the
-/// remaining messages, so a forged `DelegateMessage.sender` reached the
-/// target delegate unchanged.
+/// Before the fix, the `ApplicationMessage` arm forwarded the remaining
+/// messages raw, so a forged `DelegateMessage.sender` reached the target
+/// delegate unchanged.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_drain_behind_application_message_reattests_sender()
+async fn test_send_behind_application_message_reattests_sender()
 -> Result<(), Box<dyn std::error::Error>> {
     use std::collections::VecDeque;
 
@@ -4739,22 +4733,21 @@ async fn test_drain_behind_application_message_reattests_sender()
             | OutboundDelegateMsg::SubscribeContractRequest(_)
             | OutboundDelegateMsg::UnsubscribeContractRequest(_) => None,
         })
-        .expect("SendDelegateMessage should be drained into results");
+        .expect("SendDelegateMessage should be passed on in results");
 
     assert_eq!(
         send.sender, delegate_key,
-        "SendDelegateMessage drained behind an ApplicationMessage must be \
+        "SendDelegateMessage behind an ApplicationMessage must be \
          re-attested to the real delegate key, not the forged {forged:?}"
     );
 
     Ok(())
 }
 
-/// Regression test for #4668: same bypass via the `GetContractRequest`
-/// (unprocessed) terminal arm — a second non-`SendDelegateMessage` terminal
-/// arm to guard against the blind-drain pattern being reintroduced piecemeal.
+/// Regression test for #4668: the same bypass behind an unprocessed
+/// `GetContractRequest`.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_drain_behind_get_contract_request_reattests_sender()
+async fn test_send_behind_get_contract_request_reattests_sender()
 -> Result<(), Box<dyn std::error::Error>> {
     use std::collections::VecDeque;
 
@@ -4765,7 +4758,7 @@ async fn test_drain_behind_get_contract_request_reattests_sender()
     let target = DelegateKey::new([3u8; 32], CodeHash::new([4u8; 32]));
 
     let mut outbound: VecDeque<OutboundDelegateMsg> = VecDeque::new();
-    // Unprocessed GetContractRequest is a terminal arm (passes to executor).
+    // An unprocessed GetContractRequest is passed on to the executor.
     outbound.push_back(OutboundDelegateMsg::GetContractRequest(
         GetContractRequest::new(ContractInstanceId::new([5u8; 32])),
     ));
@@ -4801,11 +4794,11 @@ async fn test_drain_behind_get_contract_request_reattests_sender()
             | OutboundDelegateMsg::SubscribeContractRequest(_)
             | OutboundDelegateMsg::UnsubscribeContractRequest(_) => None,
         })
-        .expect("SendDelegateMessage should be drained into results");
+        .expect("SendDelegateMessage should be passed on in results");
 
     assert_eq!(
         send.sender, delegate_key,
-        "SendDelegateMessage drained behind a GetContractRequest must be \
+        "SendDelegateMessage behind a GetContractRequest must be \
          re-attested to the real delegate key, not the forged {forged:?}"
     );
 
@@ -5779,5 +5772,243 @@ async fn test_process_outbound_bounds_context_across_all_six_mutating_arms()
         );
     }
 
+    Ok(())
+}
+
+/// Run `queue` through `process_outbound` with the prior context `b"prior"`,
+/// returning the outcome, the context left behind and the messages passed on.
+fn run_process_outbound(
+    runtime: &mut Runtime,
+    delegate_key: &DelegateKey,
+    queue: Vec<OutboundDelegateMsg>,
+) -> (RuntimeResult<()>, Vec<u8>, Vec<OutboundDelegateMsg>) {
+    let mut outbound = std::collections::VecDeque::from(queue);
+    let mut context = b"prior".to_vec();
+    let mut results = Vec::new();
+    let outcome = runtime.process_outbound(
+        delegate_key,
+        &InstanceHandle { id: 0 },
+        0,
+        &Vec::new().into(),
+        None,
+        &mut outbound,
+        &mut context,
+        &mut results,
+    );
+    (outcome, context, results)
+}
+
+/// The four contract requests and an inter-delegate send, each carrying
+/// `context` and the given `processed` flag. The send's `sender` is forged.
+fn requests_with(processed: bool, context: &[u8]) -> Vec<OutboundDelegateMsg> {
+    let contract_id = ContractInstanceId::new([7u8; 32]);
+    let context = || DelegateContext::new(context.to_vec());
+    let mut send = DelegateMessage::new(
+        DelegateKey::new([5u8; 32], CodeHash::new([6u8; 32])),
+        DelegateKey::new([0xEEu8; 32], CodeHash::new([0xEFu8; 32])),
+        b"m".to_vec(),
+    );
+    send.processed = processed;
+    send.context = context();
+    vec![
+        OutboundDelegateMsg::GetContractRequest(GetContractRequest {
+            contract_id,
+            context: context(),
+            processed,
+        }),
+        OutboundDelegateMsg::PutContractRequest(PutContractRequest {
+            contract: ContractContainer::from(ContractWasmAPIVersion::V1(WrappedContract::new(
+                Arc::new(ContractCode::from(b"wasm".to_vec())),
+                Parameters::from(Vec::new()),
+            ))),
+            state: WrappedState::new(b"s".to_vec()),
+            related_contracts: RelatedContracts::default(),
+            context: context(),
+            processed,
+        }),
+        OutboundDelegateMsg::UpdateContractRequest(UpdateContractRequest {
+            contract_id,
+            update: UpdateData::State(State::from(b"u".to_vec())),
+            context: context(),
+            processed,
+        }),
+        OutboundDelegateMsg::SubscribeContractRequest(SubscribeContractRequest {
+            contract_id,
+            context: context(),
+            processed,
+        }),
+        OutboundDelegateMsg::SendDelegateMessage(send),
+    ]
+}
+
+/// Every message kind `process_outbound` passes on to its caller.
+fn passed_on_messages() -> Vec<OutboundDelegateMsg> {
+    let mut messages = vec![
+        OutboundDelegateMsg::ApplicationMessage(ApplicationMessage::new(b"reply".to_vec())),
+        OutboundDelegateMsg::RequestUserInput(UserInputRequest {
+            request_id: 1,
+            message: NotificationMessage::try_from(&serde_json::json!({ "message": "allow?" }))
+                .expect("notification message"),
+            responses: vec![ClientResponse::new(b"ok".to_vec())],
+        }),
+    ];
+    messages.extend(requests_with(false, b""));
+    messages
+}
+
+/// Regression test: a message queued behind one that is passed on to the
+/// executor is handled exactly as it would be at the head of the queue.
+/// `process_outbound` used to stop at the first passed-on message and forward
+/// the rest nearly raw, so a `ContextUpdated` or an already processed request
+/// behind it did not update the context and was passed on itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_behind_a_passed_on_message_still_update_context_and_are_consumed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut runtime, _temp_dir) = bare_runtime().await;
+    let delegate_key = DelegateKey::new([3u8; 32], CodeHash::new([4u8; 32]));
+
+    for first in passed_on_messages() {
+        let name = format!("{first:?}");
+        let kind = std::mem::discriminant(&first);
+
+        // A context update alone.
+        let (outcome, context, results) = run_process_outbound(
+            &mut runtime,
+            &delegate_key,
+            vec![
+                first.clone(),
+                OutboundDelegateMsg::ContextUpdated(DelegateContext::new(b"updated".to_vec())),
+            ],
+        );
+        outcome?;
+        assert_eq!(context, b"updated", "context update lost behind {name}");
+        assert_eq!(results.len(), 1, "ContextUpdated passed on behind {name}");
+        assert_eq!(std::mem::discriminant(&results[0]), kind);
+
+        // Each processed request, with a send behind it that must still go out
+        // under the real sender.
+        for processed in requests_with(true, b"from-processed") {
+            let (outcome, context, results) = run_process_outbound(
+                &mut runtime,
+                &delegate_key,
+                vec![
+                    first.clone(),
+                    OutboundDelegateMsg::ContextUpdated(DelegateContext::new(b"early".to_vec())),
+                    processed.clone(),
+                    requests_with(false, b"").pop().expect("the send is last"),
+                ],
+            );
+            outcome?;
+            assert_eq!(
+                context, b"from-processed",
+                "{processed:?} behind {name} must update the context, last one winning"
+            );
+            assert_eq!(
+                results.len(),
+                2,
+                "only {name} and the send may be passed on, got {results:?}"
+            );
+            assert_eq!(std::mem::discriminant(&results[0]), kind);
+            let OutboundDelegateMsg::SendDelegateMessage(send) = &results[1] else {
+                panic!("expected the send last, got {:?}", results[1]);
+            };
+            assert!(!send.processed);
+            assert_eq!(send.sender, delegate_key, "sender must be re-attested");
+        }
+    }
+    Ok(())
+}
+
+/// Messages that are all passed on keep their order, and an
+/// `ApplicationMessage` has its context cleared wherever it stands.
+#[tokio::test(flavor = "multi_thread")]
+async fn passed_on_messages_keep_their_order_and_shed_application_context()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut runtime, _temp_dir) = bare_runtime().await;
+    let delegate_key = DelegateKey::new([3u8; 32], CodeHash::new([4u8; 32]));
+
+    let mut queue = passed_on_messages();
+    queue.push(OutboundDelegateMsg::ApplicationMessage(
+        ApplicationMessage::new(b"last".to_vec())
+            .with_context(DelegateContext::new(b"private".to_vec())),
+    ));
+    let kinds: Vec<_> = queue.iter().map(std::mem::discriminant).collect();
+    let (outcome, context, results) = run_process_outbound(&mut runtime, &delegate_key, queue);
+    outcome?;
+    assert_eq!(
+        results
+            .iter()
+            .map(std::mem::discriminant)
+            .collect::<Vec<_>>(),
+        kinds
+    );
+    assert_eq!(context, b"prior", "nothing here updates the context");
+    let Some(OutboundDelegateMsg::ApplicationMessage(last)) = results.last() else {
+        panic!("expected an ApplicationMessage last");
+    };
+    assert_eq!(last.payload, b"last");
+    assert!(last.context.as_ref().is_empty(), "context must be cleared");
+    Ok(())
+}
+
+/// An `UnsubscribeContractRequest` behind a passed-on message fails the run,
+/// as it does at the head of the queue (see
+/// `unsubscribe_contract_request_fails_the_run_rather_than_being_dropped`).
+#[tokio::test(flavor = "multi_thread")]
+async fn unsubscribe_behind_a_passed_on_message_fails_the_run() {
+    let (mut runtime, _temp_dir) = bare_runtime().await;
+    let delegate_key = DelegateKey::new([3u8; 32], CodeHash::new([4u8; 32]));
+    let (outcome, _, _) = run_process_outbound(
+        &mut runtime,
+        &delegate_key,
+        vec![
+            OutboundDelegateMsg::ApplicationMessage(ApplicationMessage::new(b"reply".to_vec())),
+            OutboundDelegateMsg::UnsubscribeContractRequest(UnsubscribeContractRequest::new(
+                ContractInstanceId::new([13u8; 32]),
+            )),
+        ],
+    );
+    let err = outcome.expect_err("an unsubscribe core cannot serve must fail the run");
+    assert!(err.to_string().contains("5600"), "got: {err}");
+}
+
+/// The same through real WASM: a delegate that replies and then emits
+/// `ContextUpdated` reads that context on its next call, and the caller sees
+/// only the reply.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_context_update_emitted_after_a_reply_is_there_on_the_next_call()
+-> Result<(), Box<dyn std::error::Error>> {
+    use delegate2_messages::{InboundAppMessage, OutboundAppMessage};
+
+    let (delegate, mut runtime, _temp_dir) = setup_runtime(TEST_DELEGATE_2).await?;
+    let mut call = |msg: InboundAppMessage| -> Result<Vec<_>, Box<dyn std::error::Error>> {
+        Ok(runtime.inbound_app_message(
+            delegate.key(),
+            &vec![].into(),
+            None,
+            None,
+            vec![InboundDelegateMsg::ApplicationMessage(
+                ApplicationMessage::new(bincode::serialize(&msg)?),
+            )],
+        )?)
+    };
+
+    let outbound = call(InboundAppMessage::ReplyThenUpdateContext(b"kept".to_vec()))?;
+    assert!(
+        matches!(
+            outbound.as_slice(),
+            [OutboundDelegateMsg::ApplicationMessage(_)]
+        ),
+        "only the reply may come back, got {outbound:?}"
+    );
+
+    let outbound = call(InboundAppMessage::ReadContext)?;
+    let [OutboundDelegateMsg::ApplicationMessage(reply)] = outbound.as_slice() else {
+        panic!("expected one ApplicationMessage, got {outbound:?}");
+    };
+    let OutboundAppMessage::ContextData(data) = bincode::deserialize(&reply.payload)? else {
+        panic!("expected ContextData");
+    };
+    assert_eq!(data, b"kept");
     Ok(())
 }

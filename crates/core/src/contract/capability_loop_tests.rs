@@ -3273,8 +3273,8 @@ async fn a_reply_produced_on_a_resumed_leg_reaches_the_caller() {
 /// `split_hop_output` directly: the reply is the FIRST UNPROCESSED message
 /// addressed to the caller, even after a send to a third delegate and a
 /// processed message to the caller; it comes back with `sender` set to the
-/// target and `context` reset; every other send is counted; the rest is
-/// returned in order.
+/// target and `context` reset; every other send is counted; a `ContextUpdated`
+/// (the target's own context) is dropped; the rest is returned in order.
 #[test]
 fn split_hop_output_takes_the_first_reply_and_resets_it() {
     let caller = DelegateKey::new([0xC1; 32], CodeHash::new([0xC1; 32]));
@@ -3290,6 +3290,7 @@ fn split_hop_output_takes_the_first_reply_and_resets_it() {
             OutboundDelegateMsg::SendDelegateMessage(processed),
             OutboundDelegateMsg::SendDelegateMessage(first),
             app_out(b"between"),
+            OutboundDelegateMsg::ContextUpdated(DelegateContext::new(b"target's own".to_vec())),
             OutboundDelegateMsg::SendDelegateMessage(DelegateMessage::new(
                 caller.clone(),
                 target.clone(),
