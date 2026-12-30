@@ -4352,6 +4352,17 @@ impl Ring {
         }
     }
 
+    /// The size of `key`'s parameters on disk, 0 when unknown.
+    pub(crate) fn params_size(&self, key: &ContractKey) -> u64 {
+        self.hosting_manager.params_size(key)
+    }
+
+    /// See [`HostingManager::note_remote_host_declined`].
+    pub fn note_remote_host_declined(&self, key: &ContractKey, size_bytes: u64) {
+        self.hosting_manager
+            .note_remote_host_declined(key, size_bytes);
+    }
+
     /// See [`HostingManager::has_room_for_remote_host`].
     pub fn has_room_for_remote_host(&self, id: &ContractInstanceId) -> bool {
         self.hosting_manager.has_room_for_remote_host(id)

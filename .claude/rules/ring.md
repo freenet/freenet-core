@@ -604,13 +604,16 @@ shared handle_peer_interests_hashes helper):
   → admit-before-register: the downstream subscriber is registered only for a
     contract that is in the hosting cache. finalize_host_subscribe fetches,
     admits (ensure_subscribed_contract_hosted, which returns the pending
-    formation or an UnadmittedCause: lane overload, cannot host, evicted),
+    formation or an UnadmittedCause: lane overload, cannot host, evicted, no room),
     then registers; the registration itself re-checks hosting under the
     hosting-cache lock that eviction takes (add_downstream_subscriber_if_hosted),
     so a contract evicted since admission gains no subscriber. A refused
     admission registers nothing. A requester not answered yet gets the
     fetch-failure answer; one behind a forwarded SUBSCRIBE already has
-    Subscribed. Either way its next renewal retries. A local-hit SUBSCRIBE
+    Subscribed. Either way its next renewal retries; after a no-room decline
+    that renewal gets NotFound before anything is forwarded, for as long as the
+    size is remembered (has_room_for_remote_host, a lease plus a renewal
+    interval), so it tries another peer. A local-hit SUBSCRIBE
     requires state AND code (has_contract_for_relay treats state without code
     as Missing and the request routes onward). The relay GET paths register a subscribe=true
     requester through the same hosted-only call, after the hosting step; that
@@ -653,7 +656,11 @@ shared handle_peer_interests_hashes helper):
     only for this node's own demand (its clients, delegates and repairs) or a
     contract already in use here. Work done for a peer uses
     Ring::remote_demand_policy, or Offer when it merely passes through; a sub-op
-    GET made for a peer passes DemandOrigin::RemoteSubOp. A declined relay must
+    GET made for a peer passes DemandOrigin::RemoteSubOp. A related-contract
+    fetch says whose demand it is with related_fetch::FetchDemand, apart from
+    the slot class: this node's own for its clients, delegates and repairs and
+    for a contract a local client is subscribed to, a peer's otherwise (a
+    downstream subscriber does not make it our own). A declined relay must
     say so (NotFound, or the PUT overload cause), never report success.
   → subscription_leases_lapsed_total and subscription_renewals_deferred_total
     (router snapshot and OTLP, #5564) count leases that expired while a client

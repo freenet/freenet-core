@@ -2592,6 +2592,38 @@ mod tests {
         assert!(evicted.contains(&downstream), "{evicted:?}");
     }
 
+    /// The same on the resident-memory axis, the other one that can evict a
+    /// subscribed contract.
+    #[test]
+    fn remote_demand_keeps_subscribed_contracts_at_the_resident_memory_limit() {
+        let (mut cache, _) = make_cache(100 * MIB);
+        cache.set_resident_overhead_budget_bytes(2 * HOSTED_ENTRY_BYTES);
+        let (subscribed, cold) = (make_key(1), make_key(2));
+        let one_subscribed = |k: &ContractKey| (usize::from(*k == make_key(1)), 0);
+        let both_subscribed = |_: &ContractKey| (1, 0);
+        for key in [subscribed, cold] {
+            cache.record_access(key, 10, AccessType::Get, 1, one_subscribed);
+        }
+        assert!(!cache.would_admit_remote_demand(10, &both_subscribed));
+        assert!(cache.would_admit_remote_demand(10, &one_subscribed));
+        let res = cache.record_access_with_policy(
+            make_key(3),
+            10,
+            AccessType::Get,
+            1,
+            HostingCause::SubOpGet,
+            DemandOrigin::RemoteSubOp,
+            AdmissionPolicy::RemoteDemand,
+            None,
+            one_subscribed,
+        );
+        assert!(res.admitted);
+        assert_eq!(
+            res.evicted.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+            vec![cold]
+        );
+    }
+
     #[test]
     fn unified_solver_evicts_cost_storm_and_post_eviction_history_blocks_reoffer() {
         let (mut cache, _) = make_cache(100 * MIB);

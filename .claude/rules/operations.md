@@ -375,7 +375,9 @@ lane) answers `NotFound` and does NOT forward
 `wait_for_contract_with_timeout_for_relay` returns `HandlerOverloaded`;
 relay SUBSCRIBE uses `wait_for_inflight_put_for_relay` so hops without an
 in-flight local PUT forward immediately without sleeping 2 s, #6513); the
-node's own GET and SUBSCRIBE query on the client lane instead. A relay PUT whose permit or local store is refused for
+node's own GET and SUBSCRIBE query on the client lane instead. A relay SUBSCRIBE
+also answers `NotFound` without forwarding when hosting the contract would take
+a subscribed one's place (`Ring::has_room_for_remote_host`). A relay PUT whose permit or local store is refused for
 overload is NOT forwarded: the relay answers `PUT_RELAY_OVERLOADED_CAUSE`. A
 first hop's answer reaches the originator's client driver directly (the
 loopback relay forwards without waiting), which classifies it `Overloaded` and

@@ -1016,9 +1016,13 @@ pub(crate) struct RefusedGrowthCounts {
 /// size of.
 const REMOTE_DEMAND_DECLINES_REMEMBERED: usize = 1024;
 
-/// How long such a size is believed. It comes from a peer's reply that was not
-/// validated, so it must not turn subscribers away for long.
-const REMOTE_DEMAND_DECLINE_MEMORY: Duration = Duration::from_secs(5 * 60);
+/// How long such a size is believed. A requester may have been told `Subscribed`
+/// before the decline and comes back when its lease nears its end, so the memory
+/// must outlast a lease. Not much longer: the size comes from a peer's reply
+/// that was not validated, and must not turn subscribers away for long.
+const REMOTE_DEMAND_DECLINE_MEMORY: Duration = Duration::from_secs(
+    SUBSCRIPTION_LEASE_DURATION.as_secs() + SUBSCRIPTION_RENEWAL_INTERVAL.as_secs(),
+);
 
 /// Manages contract hosting and subscription state.
 ///
@@ -4340,23 +4344,19 @@ impl HostingManager {
     }
 
     /// Pre-check whether `(key, size_bytes)` can be admitted under
-    /// [`AdmissionPolicy::RemoteDemand`], remembering a decline for
-    /// [`Self::has_room_for_remote_host`].
+    /// [`AdmissionPolicy::RemoteDemand`].
     pub fn would_admit_remote_demand(&self, key: &ContractKey, size_bytes: u64) -> bool {
-        let admitted = {
-            let cache = self.hosting_cache.read();
-            cache.contains(key)
-                || cache.would_admit_remote_demand(size_bytes, &|k: &ContractKey| {
-                    self.local_and_downstream_counts(k)
-                })
-        };
-        if !admitted {
-            self.note_remote_demand_declined(key, size_bytes);
-        }
-        admitted
+        let cache = self.hosting_cache.read();
+        cache.contains(key)
+            || cache.would_admit_remote_demand(size_bytes, &|k: &ContractKey| {
+                self.local_and_downstream_counts(k)
+            })
     }
 
-    fn note_remote_demand_declined(&self, key: &ContractKey, size_bytes: u64) {
+    /// Remember, for [`Self::has_room_for_remote_host`], that a fetch or a
+    /// subscribe for a peer was declined at this size. Not called for a PUT,
+    /// whose sender chooses the size.
+    pub fn note_remote_host_declined(&self, key: &ContractKey, size_bytes: u64) {
         self.remote_demand_declines
             .lock()
             .put(*key.id(), (size_bytes, self.time_source.now()));
@@ -4546,9 +4546,6 @@ impl HostingManager {
 
         if !result.admitted {
             self.observations.lock().record_offer_declined();
-            if matches!(policy, AdmissionPolicy::RemoteDemand) {
-                self.note_remote_demand_declined(&key, cache_size_bytes);
-            }
             return result;
         }
 

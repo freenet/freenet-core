@@ -5441,6 +5441,10 @@ impl RelayPutTerminusStore {
             &self.op_manager,
             id,
             self.class,
+            crate::contract::related_fetch::FetchDemand::for_parent(
+                &self.op_manager.ring,
+                &self.key,
+            ),
             self.deadline,
         )
         .await
@@ -14866,6 +14870,12 @@ mod streaming_relay_failure_tests {
                         if cause == crate::operations::relay_admission::PUT_RELAY_OVERLOADED_CAUSE),
                     "{replies:?}"
                 );
+                assert!(
+                    op_manager
+                        .ring
+                        .has_room_for_remote_host(announced.key().id()),
+                    "a PUT's size is not held against later subscribers"
+                );
             }
             assert_eq!(op_manager.ring.is_hosting_contract(&sub_key), !has_room);
             assert_eq!(
@@ -16745,6 +16755,45 @@ mod relay_sender_bound_tests {
         assert!(store.lock().is_some(), "the retried store committed");
         assert!(upstream_got_response(&sent, tx), "success is reported");
         assert!(upstream_errors(&sent, tx).is_empty());
+    }
+
+    /// The store retried after a related fetch is a peer's demand like the
+    /// first: beside subscribed contracts only, or `HostingFull`.
+    ///
+    /// FALSIFY: pass `Unconditional` in `fetch_and_store`, or return `Ok` for a
+    /// store that was declined.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_store_retried_after_a_related_fetch_does_not_displace_a_subscribed_contract() {
+        let label = "relay-put-terminus-retry-full";
+        let (op_manager, _rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store(label, 0).await;
+        op_manager.ring.set_hosting_budget_for_test(64);
+        let incumbent = crate::operations::test_utils::make_test_contract(b"retry-incumbent").key();
+        let client_id = crate::client_events::ClientId::next();
+        op_manager
+            .ring
+            .add_client_subscription(incumbent.id(), client_id);
+        let _ = op_manager.ring.host_contract(
+            incumbent,
+            64,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+        );
+        terminus_fetch_hook(label, true, true);
+        let terminus = terminus_for(&op_manager, label, Duration::from_secs(5));
+        let related = ContractInstanceId::new([44u8; 32]);
+        assert!(matches!(
+            terminus.fetch_and_store(related).await,
+            Err(Some(OpError::HostingFull { key })) if key == terminus.key
+        ));
+        assert!(op_manager.ring.is_hosting_contract(&incumbent));
+        assert!(!op_manager.ring.is_hosting_contract(&terminus.key));
+
+        op_manager
+            .ring
+            .remove_client_from_all_subscriptions(client_id);
+        assert!(terminus.fetch_and_store(related).await.is_ok());
+        assert!(op_manager.ring.is_hosting_contract(&terminus.key));
     }
 
     /// F2 (terminus): when the fetch fails the skip error goes upstream, so

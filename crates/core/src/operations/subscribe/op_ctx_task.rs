@@ -2030,8 +2030,9 @@ async fn drive_relay_subscribe(
             // one contract-handler query, the local cache write, and the
             // handler read when the subscriber is new). A node that cannot
             // admit the contract treats the request as a local miss and routes
-            // it onward below, except on lane overload, which answers
-            // `NotFound` without forwarding like the overload arm below. The
+            // it onward below, except on lane overload or when it has no room
+            // to host for a peer, which answer `NotFound` without forwarding
+            // like the checks below. The
             // relay driver path does not know the requester's
             // `TransportPublicKey`; the addr-based fallback in
             // `register_downstream_subscriber_if_hosted` is adequate for relay
