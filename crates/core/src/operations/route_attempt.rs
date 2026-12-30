@@ -838,6 +838,7 @@ pub(crate) mod driver_test_support {
     /// Configure the contract code returned by the stub handler of node `id`
     /// when a `GetQuery` requests `return_contract_code: true` and the stored
     /// key matches.
+    /// An accepted `PutQuery` sets it too, as a real store keeps the code.
     pub(crate) fn set_stored_contract(
         id: &str,
         contract: Option<freenet_stdlib::prelude::ContractContainer>,
@@ -1297,7 +1298,7 @@ pub(crate) mod driver_test_support {
                     ContractHandlerEvent::PutQuery {
                         key,
                         state,
-                        contract: Some(_),
+                        contract: Some(code),
                         origin,
                         ..
                     } => {
@@ -1322,6 +1323,7 @@ pub(crate) mod driver_test_support {
                         } else {
                             if !store_losses().contains(&node_id) {
                                 *handler_store.lock() = Some((key, state.clone()));
+                                stored_contracts().insert(node_id.clone(), code);
                             }
                             Ok(state)
                         };
