@@ -62,7 +62,7 @@ use std::sync::Arc;
 
 use futures::Future;
 
-use super::peer_connection::streaming::StreamHandle;
+use super::peer_connection::streaming::{StreamCharge, StreamHandle};
 use super::peer_connection::streaming_buffer::LockFreeStreamBuffer;
 use super::{TransportError, TransportPublicKey};
 
@@ -587,6 +587,14 @@ impl IncomingStream {
     /// Whether a QUIC path fills this stream, not the UDP transport.
     pub(crate) fn is_quic_fed(&self) -> bool {
         self.0.is_quic_fed()
+    }
+
+    /// Free the stream's received bytes but keep its charge against the
+    /// peer's inbound allowance until the returned value is dropped. For a
+    /// consumer that has assembled the stream and still holds the result.
+    /// Other readers of the stream ([`Self::fork`]) lose the bytes too.
+    pub(crate) fn into_charge(self) -> StreamCharge {
+        self.0.into_charge()
     }
 
     /// Abandon the stream: anyone waiting on it gets `StreamError::Cancelled`.

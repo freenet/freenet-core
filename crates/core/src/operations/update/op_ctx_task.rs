@@ -24,7 +24,7 @@ use freenet_stdlib::prelude::*;
 
 use crate::client_events::HostResult;
 use crate::config::{GlobalExecutor, GlobalRng};
-use crate::contract::{ContractHandlerEvent, StoreResponse};
+use crate::contract::{ContractHandlerEvent, StoreResponse, UpdateInput};
 use crate::message::{DeltaOrFullState, InterestMessage, NetMessage, NodeEvent, Transaction};
 use crate::node::OpManager;
 use crate::operations::OpError;
@@ -1466,7 +1466,7 @@ async fn drive_relay_request_update(
             } = match super::update_contract(
                 op_manager,
                 key,
-                UpdateData::State(State::from(value.clone())),
+                value.clone(),
                 // A related-contract map received from a peer is forwarded onward
                 // unchanged but not applied here.
                 RelatedContracts::default(),
@@ -1653,6 +1653,9 @@ pub(crate) enum DroppedBroadcastReason {
     /// Refused by the relay driver admission (`relay_admission`,
     /// ANT-2026-K0YQ8CG4) before any driver ran.
     RelayAdmission,
+    /// The transport refused the broadcast's stream, for example because the
+    /// sender's streams already waiting here fill its inbound allowance.
+    StreamRefused,
 }
 
 impl DroppedBroadcastReason {
@@ -1664,6 +1667,7 @@ impl DroppedBroadcastReason {
             DroppedBroadcastReason::RateLimited => "rate_limited",
             DroppedBroadcastReason::MergeBudget => "merge_budget",
             DroppedBroadcastReason::RelayAdmission => "relay_admission",
+            DroppedBroadcastReason::StreamRefused => "stream_refused",
         }
     }
 }
@@ -1672,7 +1676,7 @@ impl DroppedBroadcastReason {
 /// sender so it clears its poisoned summary cache of us and re-sends the change
 /// it believes we already have (#4857, #5510).
 ///
-/// Three distinct drops land here, and the reason they need the SAME repair is
+/// Several distinct drops land here, and the reason they need the SAME repair is
 /// the reason they are handled by one helper:
 ///
 /// - `ContractQueueFull` at the executor (#4857) — the delta / full state
@@ -1681,6 +1685,9 @@ impl DroppedBroadcastReason {
 ///   never even reached a driver.
 /// - Refusal by the per-contract merge budget in `node.rs` (#6190), likewise
 ///   before any driver ran.
+/// - Refusal of the broadcast's stream by the transport. The stream stays
+///   charged to the sender until its merge ends, so a slow handler shows up
+///   here as well as in its own queue.
 ///
 /// `reason` distinguishes them in telemetry; see `DroppedBroadcastReason`.
 ///
@@ -2258,6 +2265,46 @@ fn seed_sender_summary_from_broadcast(
     )
 }
 
+/// `sender_summary_bytes` as the rest of a streamed broadcast may use it:
+/// emptied when it is longer than any summary of `key` the interest table
+/// would store for a neighbour (`contract_summary_cap`).
+///
+/// Empty already means "no usable summary" (see
+/// [`seed_sender_summary_from_broadcast`]), so the update itself still
+/// applies; only its oversized summary is not held through the merge. The
+/// interest table still sees the summary first, because refusing it there also
+/// clears the sender's previous one, which no longer describes what it holds.
+fn usable_sender_summary(
+    op_manager: &OpManager,
+    key: &ContractKey,
+    sender_summary_bytes: Vec<u8>,
+    sender_addr: SocketAddr,
+) -> Vec<u8> {
+    let cap = op_manager.interest_manager.neighbour_summary_len_cap(key);
+    if sender_summary_bytes.len() as u64 <= cap {
+        return sender_summary_bytes;
+    }
+    tracing::debug!(
+        contract = %key,
+        summary_bytes = sender_summary_bytes.len(),
+        cap,
+        "Streamed broadcast carried an oversized sender summary; ignoring the summary"
+    );
+    if let Some(sender) = op_manager
+        .ring
+        .connection_manager
+        .get_peer_by_addr(sender_addr)
+    {
+        op_manager.interest_manager.upsert_peer_summary_from(
+            key,
+            &crate::ring::PeerKey::from(sender.pub_key().clone()),
+            StateSummary::from(sender_summary_bytes),
+            crate::ring::interest::SummaryPopulationSource::InboundBroadcast,
+        );
+    }
+    Vec::new()
+}
+
 /// Count a receiver-side skip of an inbound broadcast (dedup, already
 /// applied, merge backoff) in the per-contract propagation summary (#6143),
 /// which tracks the contract only if this node hosts it.
@@ -2542,7 +2589,7 @@ async fn drive_relay_broadcast_to(
     }
 
     // ── Step 3c: telemetry (broadcast received, only after skip gates) ────
-    let state_for_telemetry = WrappedState::from(payload_bytes.clone());
+    let state_for_telemetry = WrappedState::from(payload_bytes);
     if let Some(requester_pkl) = op_manager
         .ring
         .connection_manager
@@ -2559,10 +2606,13 @@ async fn drive_relay_broadcast_to(
         }
     }
 
+    // A full state is shared with the merge, not copied.
     let update_data = if is_delta {
-        UpdateData::Delta(StateDelta::from(payload_bytes))
+        UpdateInput::from(UpdateData::Delta(StateDelta::from(
+            state_for_telemetry.to_vec(),
+        )))
     } else {
-        UpdateData::State(State::from(payload_bytes))
+        UpdateInput::from(state_for_telemetry.clone())
     };
 
     // ── Step 4: apply broadcast via WASM merge ────────────────────────────
@@ -2711,7 +2761,7 @@ async fn drive_relay_broadcast_to(
                         op_manager
                             .ring
                             .delta_incompat
-                            .note_delta_apply_failed(*key.id());
+                            .note_delta_apply_failed(*key.id(), sender_addr);
                     }
                 }
             }
@@ -3338,9 +3388,12 @@ async fn drive_relay_request_update_streaming(
         return Err(OpError::invalid_transition(incoming_tx));
     }
 
-    // Step 2: assemble stream, then drop `stream_handle` immediately so the
-    // transport buffer and connection `InboundStreamBudget` charge are freed
-    // before deserialization and WASM merge.
+    // Step 2: assemble stream, then trade the handle for its charge: the
+    // transport buffer is freed before deserialization and WASM merge, while
+    // the connection's `InboundStreamBudget` stays charged until this driver
+    // ends, since the payload stays in memory at least that long. (After a
+    // handler timeout the queued merge outlives the driver, and the handler's
+    // queue limits are what bound it.)
     let stream_data = match stream_handle.assemble().await {
         Ok(data) => {
             tracing::debug!(
@@ -3363,7 +3416,7 @@ async fn drive_relay_request_update_streaming(
             return Err(OpError::StreamCancelled);
         }
     };
-    drop(stream_handle);
+    let _inbound_charge = stream_handle.into_charge();
 
     if stream_data.len() as u64 != total_size {
         tracing::warn!(
@@ -3445,7 +3498,7 @@ async fn drive_relay_request_update_streaming(
     } = match super::update_contract(
         op_manager,
         key,
-        UpdateData::State(State::from(value.clone())),
+        value.clone(),
         // See the non-streaming relay apply: a peer's map is not applied here.
         RelatedContracts::default(),
         crate::contract::Priority::NetworkRelay,
@@ -3623,6 +3676,20 @@ async fn drive_relay_broadcast_to_streaming(
                 error = %e,
                 "UPDATE relay (driver streaming): failed to claim stream from orphan registry (broadcast)"
             );
+            // The sender may count the broadcast as delivered all the same, so
+            // repair it like the other drops.
+            if matches!(e, OrphanStreamError::Refused)
+                && op_manager.ring.may_merge_relayed_update(&key)
+            {
+                send_dropped_broadcast_resync_request(
+                    op_manager,
+                    key,
+                    sender_addr,
+                    incoming_tx,
+                    DroppedBroadcastReason::StreamRefused,
+                )
+                .await;
+            }
             return Err(OpError::OrphanStreamClaimFailed);
         }
     };
@@ -3646,9 +3713,12 @@ async fn drive_relay_broadcast_to_streaming(
         return Err(OpError::invalid_transition(incoming_tx));
     }
 
-    // Step 2: assemble stream, then drop `stream_handle` immediately so the
-    // transport buffer and connection `InboundStreamBudget` charge are freed
-    // before deserialization and WASM merge.
+    // Step 2: assemble stream, then trade the handle for its charge: the
+    // transport buffer is freed before deserialization and WASM merge, while
+    // the connection's `InboundStreamBudget` stays charged until this driver
+    // ends, since the payload stays in memory at least that long. (After a
+    // handler timeout the queued merge outlives the driver, and the handler's
+    // queue limits are what bound it.)
     let stream_data = match stream_handle.assemble().await {
         Ok(data) => {
             tracing::debug!(
@@ -3673,7 +3743,7 @@ async fn drive_relay_broadcast_to_streaming(
             return Err(OpError::StreamCancelled);
         }
     };
-    drop(stream_handle);
+    let _inbound_charge = stream_handle.into_charge();
 
     if stream_data.len() as u64 != total_size {
         tracing::warn!(
@@ -3734,6 +3804,8 @@ async fn drive_relay_broadcast_to_streaming(
         );
         return Err(OpError::invalid_transition(incoming_tx));
     }
+    let sender_summary_bytes =
+        usable_sender_summary(op_manager, &key, sender_summary_bytes, sender_addr);
 
     if is_delta {
         drive_relay_broadcast_to(
@@ -3909,7 +3981,9 @@ async fn apply_streaming_broadcast(
         }
     }
 
-    let state_for_telemetry = WrappedState::from(state_bytes.clone());
+    // One copy of the state, shared by telemetry, the merge and the failure
+    // handling below.
+    let state_for_telemetry = WrappedState::from(state_bytes);
 
     // Step 6: telemetry — broadcast received.
     if let Some(requester_pkl) = op_manager
@@ -3932,7 +4006,7 @@ async fn apply_streaming_broadcast(
     let update_result = super::update_contract(
         op_manager,
         key,
-        UpdateData::State(State::from(state_bytes.clone())),
+        state_for_telemetry.clone(),
         RelatedContracts::default(),
         crate::contract::Priority::NetworkRelay,
         crate::node::ApplyOrigin::NetworkRelay,
@@ -5532,6 +5606,52 @@ mod tests {
         );
     }
 
+    /// A broadcast whose stream the transport refused is repaired like one the
+    /// handler's queue refused: the sender may believe it was delivered. The
+    /// repair shares their throttle, and a contract not hosted here gets none.
+    #[tokio::test]
+    async fn refused_broadcast_stream_emits_throttled_resync_request() {
+        let (op_manager, mut notification_rx, _guard) =
+            build_queue_full_test_node("refused-stream-resync").await;
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([87u8; 32]),
+            CodeHash::new([88u8; 32]),
+        );
+        let sender: SocketAddr = "127.0.0.1:12201".parse().unwrap();
+        for (hosted, is_delta, want) in [
+            (false, false, vec![]),
+            (true, false, vec![sender]),
+            (true, true, vec![]), // throttled
+        ] {
+            if hosted {
+                host_for_test(&op_manager, key);
+            }
+            let sid = StreamId::next();
+            op_manager.orphan_stream_registry().fail_stream(
+                sender,
+                sid,
+                crate::operations::orphan_streams::OrphanStreamError::Refused,
+            );
+            let result = drive_relay_broadcast_to_streaming(
+                &op_manager,
+                Transaction::new::<UpdateMsg>(),
+                key,
+                sid,
+                128 * 1024,
+                sender,
+                crate::ring::broadcast_coverage::CoveredPeers::empty(),
+                is_delta,
+            )
+            .await;
+            assert_eq!(result.is_err(), hosted, "{result:?}");
+            assert_eq!(
+                drain_resync_targets(&mut notification_rx, key),
+                want,
+                "hosted={hosted} is_delta={is_delta}"
+            );
+        }
+    }
+
     /// The streaming twin of
     /// `broadcast_to_skips_resync_when_invalid_update_summary_matches_and_emits_when_differs`:
     /// a benign stale-version rejection
@@ -6740,6 +6860,21 @@ mod tests {
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
         Box<dyn std::any::Any>,
     ) {
+        build_observed_broadcast_test_node(id, delta_outcome, |_| {}).await
+    }
+
+    /// [`build_broadcast_test_node`], with `observe` called on every event
+    /// that reaches the contract handler, before it is answered.
+    async fn build_observed_broadcast_test_node(
+        id: &str,
+        delta_outcome: DeltaOutcome,
+        observe: impl Fn(&ContractHandlerEvent) + Send + 'static,
+    ) -> (
+        Arc<OpManager>,
+        crate::node::EventLoopNotificationsReceiver,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        Box<dyn std::any::Any>,
+    ) {
         use std::sync::atomic::Ordering;
         let config_args = crate::config::ConfigArgs {
             id: Some(id.to_string()),
@@ -6779,6 +6914,7 @@ mod tests {
         let counter = update_query_count.clone();
         let handler = tokio::spawn(async move {
             while let Ok((id, ev, _priority)) = ch_channel.recv_from_sender().await {
+                observe(&ev);
                 #[allow(
                     clippy::wildcard_enum_match_arm,
                     reason = "a stand-in handler that serves exactly the two events this test drives; any other event is an unexpected-input panic, and enumerating all 20+ ContractHandlerEvent variants to reach the same panic would only rot"
@@ -6801,7 +6937,9 @@ mod tests {
                         counter.fetch_add(1, Ordering::Relaxed);
                         let is_delta = matches!(
                             &data,
-                            UpdateData::Delta(_) | UpdateData::RelatedDelta { .. }
+                            UpdateInput::Other(
+                                UpdateData::Delta(_) | UpdateData::RelatedDelta { .. }
+                            )
                         );
                         if is_delta {
                             match delta_outcome {
@@ -6968,7 +7106,7 @@ mod tests {
             op_rej
                 .ring
                 .delta_incompat
-                .note_delta_apply_failed(*key.id());
+                .note_delta_apply_failed(*key.id(), sender_rej);
         }
         assert!(
             !op_rej.ring.delta_incompat.deltas_suppressed_peek(key.id()),
@@ -6997,6 +7135,39 @@ mod tests {
             "rejected streamed delta must record local delta_incompat strike"
         );
 
+        // The driver names the delta's real sender: two strikes from that
+        // sender plus this one are one host, so the arm did not escalate. The
+        // same with the first two from another host does.
+        assert_eq!(op_rej.ring.delta_incompat.local_arm_count(key.id()), 0);
+        let key_two = ContractKey::from_id_and_code(
+            ContractInstanceId::new([77u8; 32]),
+            CodeHash::new([78u8; 32]),
+        );
+        host_for_test(&op_rej, key_two);
+        let other_host: SocketAddr = "10.0.0.1:12373".parse().unwrap();
+        for _ in 0..(crate::ring::delta_incompat::INCOMPAT_TRIP_THRESHOLD - 1) {
+            op_rej
+                .ring
+                .delta_incompat
+                .note_delta_apply_failed(*key_two.id(), other_host);
+        }
+        let (sid_two, total_two) =
+            register_payload(&op_rej, sender_rej, vec![0xD4u8; 80 * 1024], vec![0xBB; 16]);
+        drive_relay_broadcast_to_streaming(
+            &op_rej,
+            Transaction::new::<UpdateMsg>(),
+            key_two,
+            sid_two,
+            total_two,
+            sender_rej,
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            true,
+        )
+        .await
+        .expect_err("the handler rejects deltas");
+        assert_eq!(op_rej.ring.delta_incompat.local_arm_count(key_two.id()), 1);
+        let queries_before_full = queries_rej.load(Ordering::Relaxed);
+
         // Counterfactual: `is_delta = false` on the same ExecReject node succeeds.
         let (sid_full, total_full) =
             register_payload(&op_rej, sender_rej, vec![0xF4u8; 80 * 1024], vec![0xCC; 16]);
@@ -7012,7 +7183,214 @@ mod tests {
         )
         .await
         .expect("counterfactual is_delta = false must apply as full state and succeed");
-        assert_eq!(queries_rej.load(Ordering::Relaxed), 2);
+        assert_eq!(queries_rej.load(Ordering::Relaxed), queries_before_full + 1);
+    }
+
+    /// What the contract handler saw when a merge reached it.
+    #[derive(Default)]
+    struct SeenAtMerge {
+        /// Address of the full state's bytes.
+        state_ptr: Option<usize>,
+        /// The stream's buffer: still held (so still charged), and emptied.
+        charged: bool,
+        fragments_freed: bool,
+        store_reads: usize,
+    }
+
+    type BufferSlot =
+        std::sync::Weak<crate::transport::peer_connection::streaming_buffer::LockFreeStreamBuffer>;
+
+    /// A node that records [`SeenAtMerge`], watching the stream buffer put in
+    /// the returned slot.
+    async fn build_merge_observing_node(
+        id: &str,
+    ) -> (
+        Arc<OpManager>,
+        Arc<parking_lot::Mutex<SeenAtMerge>>,
+        Arc<parking_lot::Mutex<BufferSlot>>,
+        Box<dyn std::any::Any>,
+    ) {
+        let seen = Arc::new(parking_lot::Mutex::new(SeenAtMerge::default()));
+        let buffer = Arc::new(parking_lot::Mutex::new(BufferSlot::new()));
+        let (seen_tx, buffer_rx) = (seen.clone(), buffer.clone());
+        let (op_manager, rx, _count, guard) =
+            build_observed_broadcast_test_node(id, DeltaOutcome::Success, move |ev| {
+                let mut seen = seen_tx.lock();
+                if matches!(ev, ContractHandlerEvent::GetQuery { .. }) {
+                    seen.store_reads += 1;
+                }
+                if let ContractHandlerEvent::UpdateQuery { data, .. } = ev {
+                    if let UpdateInput::State(state) = data {
+                        seen.state_ptr = Some(state.as_ref().as_ptr() as usize);
+                    }
+                    if let Some(buffer) = buffer_rx.lock().upgrade() {
+                        seen.charged = true;
+                        seen.fragments_freed = buffer.iter().all(|f| f.is_none());
+                    }
+                }
+            })
+            .await;
+        (op_manager, seen, buffer, Box::new((rx, guard)))
+    }
+
+    /// Register `wire` as a complete stream from `sender`, as the transport
+    /// would, keeping only a weak reference to its buffer.
+    fn register_complete_stream(
+        op_manager: &OpManager,
+        sender: SocketAddr,
+        wire: &[u8],
+    ) -> (StreamId, BufferSlot) {
+        let sid = StreamId::next();
+        let handle =
+            crate::transport::peer_connection::streaming::StreamHandle::new(sid, wire.len() as u64);
+        let chunk = crate::transport::peer_connection::streaming_buffer::FRAGMENT_PAYLOAD_SIZE;
+        for (i, piece) in wire.chunks(chunk).enumerate() {
+            handle
+                .push_fragment((i + 1) as u32, bytes::Bytes::copy_from_slice(piece))
+                .expect("push stream fragment");
+        }
+        let weak = handle.buffer_weak();
+        op_manager
+            .orphan_stream_registry()
+            .register_test_orphan(sender, sid, handle);
+        (sid, weak)
+    }
+
+    /// The merge of a full-state broadcast gets the very allocation the
+    /// driver was given: no copy for telemetry, the query or its fallback,
+    /// and no stored state is read just to wait alongside it.
+    #[tokio::test]
+    async fn full_state_broadcasts_reach_the_merge_without_a_copy() {
+        let (op_manager, seen, _buffer, _guard) =
+            build_merge_observing_node("update-no-copy").await;
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([81u8; 32]),
+            CodeHash::new([82u8; 32]),
+        );
+        host_for_test(&op_manager, key);
+        let (sender, _) = connect_test_peer(&op_manager, 12381, 0.3);
+
+        for streaming in [true, false] {
+            *seen.lock() = SeenAtMerge::default();
+            let state = vec![0xA0 + streaming as u8; 1024 * 1024];
+            let ptr = state.as_ptr() as usize;
+            let tx = Transaction::new::<UpdateMsg>();
+            let covered = crate::ring::broadcast_coverage::CoveredPeers::empty();
+            if streaming {
+                apply_streaming_broadcast(&op_manager, tx, key, state, vec![1], sender, covered)
+                    .await
+            } else {
+                drive_relay_broadcast_to(
+                    &op_manager,
+                    tx,
+                    key,
+                    DeltaOrFullState::FullState(state),
+                    vec![1],
+                    sender,
+                    covered,
+                    false,
+                )
+                .await
+            }
+            .expect("full state applies");
+            let seen = seen.lock();
+            assert_eq!(seen.state_ptr, Some(ptr), "streaming={streaming}: copied");
+            assert_eq!(seen.store_reads, 0, "streaming={streaming}");
+        }
+    }
+
+    /// Every streaming UPDATE driver keeps its stream charged against the
+    /// sender's inbound allowance until the merge is over, holding none of
+    /// the stream's fragments meanwhile, and lets go when it ends.
+    #[tokio::test]
+    async fn streaming_drivers_hold_the_stream_charge_through_the_merge() {
+        let (op_manager, seen, buffer, _guard) =
+            build_merge_observing_node("update-stream-charge").await;
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([83u8; 32]),
+            CodeHash::new([84u8; 32]),
+        );
+        host_for_test(&op_manager, key);
+        let (sender, _) = connect_test_peer(&op_manager, 12382, 0.3);
+
+        for case in ["full state", "delta", "request"] {
+            *seen.lock() = SeenAtMerge::default();
+            let body = vec![case.len() as u8; 80 * 1024];
+            let wire = if case == "request" {
+                bincode::serialize(&UpdateStreamingPayload {
+                    related_contracts: RelatedContracts::default(),
+                    value: WrappedState::from(body),
+                })
+            } else {
+                bincode::serialize(&BroadcastStreamingPayload {
+                    state_bytes: body,
+                    sender_summary_bytes: vec![7; 16],
+                })
+            }
+            .expect("serialize");
+            let (sid, weak) = register_complete_stream(&op_manager, sender, &wire);
+            *buffer.lock() = weak.clone();
+            let tx = Transaction::new::<UpdateMsg>();
+            let total = wire.len() as u64;
+            if case == "request" {
+                drive_relay_request_update_streaming(&op_manager, tx, key, sid, total, sender).await
+            } else {
+                drive_relay_broadcast_to_streaming(
+                    &op_manager,
+                    tx,
+                    key,
+                    sid,
+                    total,
+                    sender,
+                    crate::ring::broadcast_coverage::CoveredPeers::empty(),
+                    case == "delta",
+                )
+                .await
+            }
+            .unwrap_or_else(|e| panic!("{case}: {e}"));
+            let seen = seen.lock();
+            assert!(seen.charged, "{case}: charge released before the merge");
+            assert!(seen.fragments_freed, "{case}: fragments still held");
+            assert_eq!(weak.strong_count(), 0, "{case}: charge outlived the driver");
+        }
+    }
+
+    /// A streamed broadcast's sender summary is used up to the longest one the
+    /// interest table would store, and dropped above it.
+    #[tokio::test]
+    async fn oversized_sender_summary_is_dropped_before_the_merge() {
+        let (op_manager, _rx, _count, _guard) =
+            build_broadcast_test_node("update-summary-cap", DeltaOutcome::Success).await;
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([85u8; 32]),
+            CodeHash::new([86u8; 32]),
+        );
+        let cap = crate::ring::interest::FALLBACK_CONTRACT_SUMMARY_CAP as usize;
+        let (sender, sender_key) = connect_test_peer(&op_manager, 12383, 0.3);
+        let usable = |len| usable_sender_summary(&op_manager, &key, vec![1; len], sender).len();
+        assert_eq!(usable(cap), cap);
+        assert_eq!(usable(cap + 1), 0);
+
+        // The bound follows our own summary's length once that is known.
+        let cached = || {
+            op_manager
+                .interest_manager
+                .get_peer_summary(&key, &sender_key)
+        };
+        assert!(seed_sender_summary_from_broadcast(
+            &op_manager,
+            &key,
+            &[2; 16],
+            sender
+        ));
+        let ours = StateSummary::from(vec![3u8; 100 * 1024]);
+        op_manager.interest_manager.note_own_summary(&key, &ours);
+        assert_eq!(usable(cap + 1), cap + 1);
+        assert!(cached().is_some());
+
+        // Dropping an oversized summary also drops the sender's previous one.
+        assert_eq!(usable(1024 * 1024), 0);
+        assert_eq!(cached(), None, "a stale summary was kept");
     }
 
     /// Receiver-side DoS bounds for `drive_relay_broadcast_to_streaming`:
@@ -11558,6 +11936,18 @@ mod relay_request_loop_tests {
         }
     }
 
+    /// Both applies of a streamed broadcast get the bounded sender summary.
+    #[test]
+    fn streamed_sender_summary_is_bounded_before_either_apply() {
+        let body = pinned_fn_body(
+            include_str!("op_ctx_task.rs"),
+            "drive_relay_broadcast_to_streaming",
+        );
+        let bound = call_at(&body, "usable_sender_summary(", "summary bound");
+        assert!(bound < call_at(&body, "apply_streaming_broadcast(", "full-state apply"));
+        assert!(bound < call_at(&body, "drive_relay_broadcast_to(", "delta apply"));
+    }
+
     /// A streamed `RequestUpdate` this node declines to merge is forwarded
     /// toward the hosts, like the non-streaming request.
     #[test]
@@ -11871,7 +12261,7 @@ mod relay_request_loop_tests {
             op_manager
                 .ring
                 .delta_incompat
-                .note_delta_apply_failed(*key.id());
+                .note_delta_apply_failed(*key.id(), sender_addr);
         }
         assert!(
             !op_manager
@@ -11947,7 +12337,7 @@ mod relay_request_loop_tests {
             op_manager
                 .ring
                 .delta_incompat
-                .note_delta_apply_failed(*key_diff.id());
+                .note_delta_apply_failed(*key_diff.id(), sender_addr);
         }
         let diff_delta = vec![40, 50, 60];
         let queries_before_diff = summary_queries.load(Ordering::SeqCst);

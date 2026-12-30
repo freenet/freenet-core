@@ -1243,7 +1243,7 @@ mod tests {
 
         let upd_ev = ContractHandlerEvent::UpdateQuery {
             key,
-            data: UpdateData::State(State::from(big_bytes(0x72))),
+            data: UpdateData::State(State::from(big_bytes(0x72))).into(),
             related_contracts: big_related(),
         };
         assert_bounded(

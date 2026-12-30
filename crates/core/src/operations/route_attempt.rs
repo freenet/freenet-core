@@ -1371,7 +1371,7 @@ pub(crate) mod driver_test_support {
                     }
                     ContractHandlerEvent::UpdateQuery {
                         key,
-                        data: UpdateData::Delta(delta),
+                        data: crate::contract::UpdateInput::Other(UpdateData::Delta(delta)),
                         ..
                     } if update_mergers().contains(&node_id) => {
                         let merged = {

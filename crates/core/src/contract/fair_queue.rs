@@ -1829,7 +1829,8 @@ mod tests {
                 "UpdateQuery",
                 ContractHandlerEvent::UpdateQuery {
                     key,
-                    data: UpdateData::Delta(freenet_stdlib::prelude::StateDelta::from(vec![2])),
+                    data: UpdateData::Delta(freenet_stdlib::prelude::StateDelta::from(vec![2]))
+                        .into(),
                     related_contracts: RelatedContracts::default(),
                 },
             ),

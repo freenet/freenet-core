@@ -3280,7 +3280,7 @@ mod tests {
             .find("record_apply(origin,false)")
             .expect("no-change record not found");
         let fallback_err_pos = collapsed
-            .find("Cannotextractstatefromdelta-onlyUpdateData")
+            .find("UpdateNoChange:nostoredstate")
             .expect("state-recovery fallback not found");
         assert!(
             no_change_pos < fallback_err_pos,

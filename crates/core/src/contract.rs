@@ -49,7 +49,7 @@ pub(crate) use handler::{
     BundleKeyKind, ClientResponsesReceiver, ClientResponsesSender, ContractHandler,
     ContractHandlerChannel, ContractHandlerEvent, ImportBundle, ImportTargetScope,
     NetworkContractHandler, PutOrigin, RedactedToken, SenderHalve, SessionMessage,
-    StashedResponder, StoreResponse, WaitingResolution, WaitingTransaction,
+    StashedResponder, StoreResponse, UpdateInput, WaitingResolution, WaitingTransaction,
     client_responses_channel, contract_handler_channel,
     in_memory::{
         MemoryContractHandler, MockWasmContractHandler, MockWasmHandlerBuilder,
@@ -8063,11 +8063,17 @@ where
             mut related_contracts,
         } => {
             let update_value: Either<WrappedState, StateDelta<'static>> = match data {
-                freenet_stdlib::prelude::UpdateData::State(state) => {
+                UpdateInput::State(state) => Either::Left(state),
+                UpdateInput::Other(freenet_stdlib::prelude::UpdateData::State(state)) => {
                     Either::Left(WrappedState::from(state.into_bytes()))
                 }
-                freenet_stdlib::prelude::UpdateData::Delta(delta) => Either::Right(delta),
-                freenet_stdlib::prelude::UpdateData::StateAndDelta { state, .. } => {
+                UpdateInput::Other(freenet_stdlib::prelude::UpdateData::Delta(delta)) => {
+                    Either::Right(delta)
+                }
+                UpdateInput::Other(freenet_stdlib::prelude::UpdateData::StateAndDelta {
+                    state,
+                    ..
+                }) => {
                     // Prefer the full state — it's authoritative and avoids
                     // an extra delta-merge round trip in the executor. The
                     // delta is dropped because `upsert_contract_state` only
@@ -8080,11 +8086,11 @@ where
                     // `Delta` directly.
                     Either::Left(WrappedState::from(state.into_bytes()))
                 }
-                freenet_stdlib::prelude::UpdateData::RelatedStateAndDelta {
+                UpdateInput::Other(freenet_stdlib::prelude::UpdateData::RelatedStateAndDelta {
                     related_to,
                     state,
                     delta,
-                } => {
+                }) => {
                     // Bundle the related contract's state into
                     // `related_contracts` so the executor's
                     // related-state-injection bridge surfaces it to the
@@ -8098,8 +8104,10 @@ where
                     inject_related_state(&mut related_contracts, related_to, state);
                     Either::Right(delta)
                 }
-                freenet_stdlib::prelude::UpdateData::RelatedState { .. }
-                | freenet_stdlib::prelude::UpdateData::RelatedDelta { .. } => {
+                UpdateInput::Other(
+                    freenet_stdlib::prelude::UpdateData::RelatedState { .. }
+                    | freenet_stdlib::prelude::UpdateData::RelatedDelta { .. },
+                ) => {
                     // These variants carry a payload only for a related
                     // contract, with no main-contract state or delta. The
                     // runtime's `RequestRelated → GET → re-update` flow
@@ -8132,7 +8140,7 @@ where
                 // Reject unknown future variants explicitly instead of
                 // panicking the executor task; the producer at the edge
                 // should validate variants before routing them here.
-                _ => {
+                UpdateInput::Other(_) => {
                     let err = ExecutorError::other(anyhow::anyhow!(
                         "Unknown UpdateData variant reached \
                          ContractHandlerEvent::UpdateQuery; add explicit \
@@ -11146,7 +11154,7 @@ mod tests {
             &mut rcv_halve,
             ContractHandlerEvent::UpdateQuery {
                 key,
-                data: UpdateData::Delta(StateDelta::from(vec![1])),
+                data: UpdateData::Delta(StateDelta::from(vec![1])).into(),
                 related_contracts: RelatedContracts::default(),
             },
         )
@@ -11255,7 +11263,7 @@ mod tests {
             &mut rcv_halve,
             ContractHandlerEvent::UpdateQuery {
                 key,
-                data: UpdateData::Delta(StateDelta::from(vec![1])),
+                data: UpdateData::Delta(StateDelta::from(vec![1])).into(),
                 related_contracts: RelatedContracts::default(),
             },
         )
@@ -11366,7 +11374,7 @@ mod tests {
     ) -> ContractHandlerEvent {
         let event = ContractHandlerEvent::UpdateQuery {
             key,
-            data,
+            data: data.into(),
             related_contracts,
         };
         // Run the sender concurrently with the handler-side dispatch via
@@ -13517,7 +13525,7 @@ mod hol_4391_tests {
             Duration::from_secs(5),
             send.send_to_handler(ContractHandlerEvent::UpdateQuery {
                 key: key_k,
-                data: freenet_stdlib::prelude::UpdateData::Delta(StateDelta::from(vec![1])),
+                data: freenet_stdlib::prelude::UpdateData::Delta(StateDelta::from(vec![1])).into(),
                 related_contracts: RelatedContracts::default(),
             }),
         )
@@ -13631,7 +13639,8 @@ mod hol_4391_tests {
                     put_local(send.as_ref(), parent, WrappedState::new(vec![0])).await;
                     ContractHandlerEvent::UpdateQuery {
                         key,
-                        data: freenet_stdlib::prelude::UpdateData::Delta(StateDelta::from(vec![1])),
+                        data: freenet_stdlib::prelude::UpdateData::Delta(StateDelta::from(vec![1]))
+                            .into(),
                         related_contracts: RelatedContracts::default(),
                     }
                 }
@@ -13715,7 +13724,7 @@ mod hol_4391_tests {
             Duration::from_secs(5),
             send.send_to_handler(ContractHandlerEvent::UpdateQuery {
                 key: key_k,
-                data: freenet_stdlib::prelude::UpdateData::Delta(StateDelta::from(vec![1])),
+                data: freenet_stdlib::prelude::UpdateData::Delta(StateDelta::from(vec![1])).into(),
                 related_contracts: RelatedContracts::default(),
             }),
         )
