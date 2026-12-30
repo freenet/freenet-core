@@ -638,6 +638,16 @@ shared handle_peer_interests_hashes helper):
     subscribe_unadmitted_{lane_overload,cannot_host,evicted}_total count
     requests that ended unregistered. The gauge should read 0; a persistent
     non-zero value means a registration path bypassed admission.
+  → a local-hit SUBSCRIBE reaches no upstream, so it must not extend a live
+    lease that the renewal gate (reconcile_wants_renewal) wants renewed toward
+    the key (register_host, #5892): each downstream renewal would keep it from
+    ever coming due, and our registration upstream would lapse. A host the gate
+    refuses is extended, since the loop will not renew it.
+    contracts_needing_renewal also returns a hosted contract with a live
+    downstream lease and no live lease of our own. Known limit: a local hit on
+    a host with no lease installs a full one, so if the re-root is skipped too
+    the upstream link can stay missing until that lease nears expiry (~6 min).
+    That lease is ordinary even if the one that expired was provisional (#2524).
   → subscription_leases_lapsed_total and subscription_renewals_deferred_total
     (router snapshot and OTLP, #5564) count leases that expired while a client
     or a strictly farther downstream still needed them, and eligible renewals a

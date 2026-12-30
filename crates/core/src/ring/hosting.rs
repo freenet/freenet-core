@@ -25,7 +25,8 @@
 //! ## Data Flow
 //!
 //! - GET/PUT/SUBSCRIBE operations add contracts to the hosting cache
-//! - Only locally-accessed or client-subscribed contracts get subscription renewal via `contracts_needing_renewal()`
+//! - Only contracts with a client subscription, a downstream subscriber or recent local access get
+//!   subscription renewal via `contracts_needing_renewal()`
 //! - Active subscriptions prevent eviction from the hosting cache
 //! - TTL protects recently accessed contracts from premature eviction
 
@@ -806,10 +807,12 @@ pub(crate) struct SubscriptionLease {
     /// The mark persists until a genuine repair: a `Subscribed` from an
     /// upstream reached over the ring, or a root-satisfied renewal (a root has
     /// no upstream). It is deliberately NOT aged out: other paths keep the
-    /// lease alive (`ring.subscribe` from host-formation, on every downstream
-    /// renewal), so an aged-out mark would leave a lease that never gets an
-    /// UPDATE and never re-subscribes upstream. Its cost is bounded by cadence
-    /// instead: see `provisional_attempted_at`.
+    /// lease alive (`ring.subscribe` from a forwarded host-formation, on every
+    /// downstream renewal), so an aged-out mark would leave a lease that never
+    /// gets an UPDATE and never re-subscribes upstream. Its cost is bounded by
+    /// cadence instead: see `provisional_attempted_at`. The mark does go with
+    /// the lease if every retry fails until it expires (local hits no longer
+    /// extend it); the contract is then due as an unleased one.
     pub provisional: bool,
     /// When the renewal loop last considered this provisional lease. A
     /// provisional lease is due early at most once per
@@ -5272,7 +5275,11 @@ impl HostingManager {
     /// - We have an active subscription that will expire soon, or is
     ///   provisional and due for its early retry (see
     ///   [`SubscriptionLease::provisional`]), OR
-    /// - We have client subscriptions but no active network subscription
+    /// - We have client subscriptions but no active network subscription, OR
+    /// - We host it, a local client read or wrote it recently, and we have no
+    ///   active network subscription, OR
+    /// - We host it, a downstream peer holds a live subscription lease with us,
+    ///   and we have no active network subscription
     ///
     /// Hosted contracts without active interest (no client subscriptions,
     /// no downstream subscribers) are intentionally NOT renewed, to avoid
@@ -5384,6 +5391,34 @@ impl HostingManager {
                     needs_renewal_set.insert(key);
                 }
             }
+        }
+
+        // 4. Hosted contracts with a live downstream subscriber but no active
+        // subscription: the lease lapsed, or `force_subscription_renewal`
+        // removed it to re-route. Branch 1 sees only live leases, so without
+        // this a host whose only demand is downstream is not renewed until a
+        // downstream happens to subscribe again.
+        // Bounded like branch 1 (#3763): a downstream registration is itself a
+        // lease, checked here so an expired one not yet swept does not count.
+        // Collect first: eviction reads `downstream_subscribers` while holding
+        // `hosting_cache`, so never take the cache lock under a shard guard.
+        let downstream_held: Vec<ContractKey> = self
+            .downstream_subscribers
+            .iter()
+            .filter(|entry| {
+                entry.value().values().any(|last_renewed| {
+                    now.duration_since(*last_renewed) < SUBSCRIPTION_LEASE_DURATION
+                })
+            })
+            .map(|entry| *entry.key())
+            .collect();
+        let unleased: Vec<ContractKey> = downstream_held
+            .into_iter()
+            .filter(|key| !self.is_subscribed(key))
+            .collect();
+        if !unleased.is_empty() {
+            let cache = self.hosting_cache.read();
+            needs_renewal_set.extend(unleased.into_iter().filter(|key| cache.contains(key)));
         }
 
         // Convert set to vec and sort for deterministic return order
@@ -7137,9 +7172,9 @@ mod tests {
     /// #2524: an unrepaired provisional lease is due early at most once per
     /// PROVISIONAL_RETRY_INTERVAL after the renewal loop considers it, and the
     /// mark never ages out: a lease kept alive by other `subscribe()` calls
-    /// (host-formation refreshes it on every downstream renewal) keeps being
-    /// retried at the cadence for as long as it stays unrepaired. Re-marking
-    /// does not reset the cadence; a repair (clear) does.
+    /// (a forwarded host-formation refreshes it on every downstream renewal)
+    /// keeps being retried at the cadence for as long as it stays unrepaired.
+    /// Re-marking does not reset the cadence; a repair (clear) does.
     #[test]
     fn provisional_lease_retries_at_the_cadence_until_repaired() {
         let clock = crate::util::time_source::SharedMockTimeSource::new();
@@ -7184,6 +7219,69 @@ mod tests {
             manager.contracts_needing_renewal(),
             vec![key],
             "a repair resets the cadence; a later bootstrap answer is due at once"
+        );
+    }
+
+    /// A host whose only demand is a downstream subscriber must be due for
+    /// renewal once its own lease is gone, whether it was removed to re-route
+    /// (`force_subscription_renewal`) or lapsed. Nothing else renews it: it has
+    /// no live lease, no client and no local access. Without a live downstream
+    /// lease, or without hosting the contract, it stays excluded (#3763).
+    #[test]
+    fn downstream_only_host_without_live_lease_is_due_for_renewal() {
+        let clock = crate::util::time_source::SharedMockTimeSource::new();
+        let manager = HostingManager::with_time_source(
+            DEFAULT_HOSTING_BUDGET_BYTES,
+            std::sync::Arc::new(clock.clone()),
+        );
+        let host = |key: ContractKey| {
+            manager.record_contract_access(key, 1000, AccessType::Get, HostingCause::Other);
+        };
+        let forced = make_contract_key(1);
+        let lapsed = make_contract_key(2);
+        let unhosted = make_contract_key(3);
+        let no_downstream = make_contract_key(4);
+        for key in [forced, lapsed, no_downstream] {
+            host(key);
+        }
+        for key in [forced, lapsed, unhosted, no_downstream] {
+            manager.subscribe(key);
+        }
+        for key in [forced, lapsed, unhosted] {
+            manager.add_downstream_subscriber(&key, make_peer_key(9));
+        }
+        assert!(
+            manager.contracts_needing_renewal().is_empty(),
+            "fresh leases are not due"
+        );
+
+        for key in [forced, unhosted, no_downstream] {
+            manager.force_subscription_renewal(&key);
+        }
+        assert_eq!(
+            manager.contracts_needing_renewal(),
+            vec![forced],
+            "only the hosted contract with a downstream and no lease is due"
+        );
+
+        // The downstream renews at +5 min; our own lease lapses at +8 min.
+        clock.advance_time(Duration::from_secs(5 * 60));
+        manager.add_downstream_subscriber(&lapsed, make_peer_key(9));
+        clock.advance_time(Duration::from_secs(3 * 60 + 1));
+        // Not yet swept: an expired lease is not a live one.
+        assert_eq!(
+            manager.contracts_needing_renewal(),
+            vec![lapsed],
+            "due as soon as the lease has expired; `forced` lost its downstream lease"
+        );
+        assert_eq!(manager.expire_stale_subscriptions(), vec![lapsed]);
+        assert_eq!(manager.contracts_needing_renewal(), vec![lapsed]);
+
+        // The downstream registration is itself a lease, so the demand ends.
+        clock.advance_time(Duration::from_secs(5 * 60));
+        assert!(
+            manager.contracts_needing_renewal().is_empty(),
+            "an expired downstream lease is not demand, even before the sweep"
         );
     }
 
@@ -7241,7 +7339,9 @@ mod tests {
         // load-bearing property: if the relay were in `active_subscriptions`,
         // `contracts_needing_renewal()` path #1 (expiring active leases)
         // would pick it up and spawn a new subscribe, recruiting more
-        // relays. Pure downstream registration must NOT trigger renewal.
+        // relays. A downstream registration alone must NOT trigger renewal for
+        // a contract this node does not host. (A host with a live downstream
+        // is renewed: downstream_only_host_without_live_lease_is_due_for_renewal.)
         let needs_renewal = manager.contracts_needing_renewal();
         assert!(
             !needs_renewal.contains(&contract),
