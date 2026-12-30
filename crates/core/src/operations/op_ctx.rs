@@ -387,6 +387,8 @@ impl OpCtx {
                 Ok(reply)
             }
             Some(WaiterReply::PeerDisconnected { peer }) => Err(OpError::PeerDisconnected { peer }),
+            // Sent to relay CONNECT drivers only, which read their own channel.
+            Some(WaiterReply::UpstreamConnectFailed { .. }) => Err(OpError::UnexpectedOpState),
             // Genuine teardown with no terminal signal (executor torn
             // down, callback dropped): pre-#4313 fallback.
             None => Err(OpError::NotificationError),
@@ -448,8 +450,10 @@ pub(crate) enum AttemptOutcome<T> {
     Terminal(T),
     /// The peer couldn't help but we should retry (e.g., NotFound).
     Retry,
-    /// A reply variant that should never reach the driver (e.g.,
-    /// ForwardingAck slipping past the bypass filter).
+    /// A reply that is no answer to the request (e.g. a `Found` without state,
+    /// or a variant meant for another exchange). The attempt failed: the hop
+    /// it was forwarded to, if any, is labelled `WrongReply` and the next peer
+    /// is tried.
     Unexpected,
 }
 
@@ -468,8 +472,6 @@ pub(crate) enum RetryLoopOutcome<T> {
     Done(T),
     /// All peers exhausted after retries. Carries a human-readable cause.
     Exhausted(String),
-    /// An unexpected reply variant was received.
-    Unexpected,
     /// Infrastructure error (executor channel closed, etc.).
     InfraError(OpError),
 }
@@ -582,7 +584,8 @@ pub(crate) trait RetryDriver {
     fn on_terminal_hop(&mut self, _hop: Option<crate::ring::PeerKeyLocation>) {}
 
     /// Called when an attempt was answered [`AttemptOutcome::Retry`] (a
-    /// `NotFound`), with the peer that attempt was actually forwarded to
+    /// `NotFound`) or [`AttemptOutcome::Unexpected`], with the peer that
+    /// attempt was actually forwarded to
     /// (`None` when none was recorded), before `advance()`. A driver may avoid
     /// that peer as a later attempt's FIRST hop (see
     /// [`Self::first_hop_exclusions`]), and nowhere else: a relay also answers
@@ -596,7 +599,9 @@ pub(crate) trait RetryDriver {
     /// `classify` saw a reply for a different contract than the one requested
     /// returns `WrongReply`, a definite failure for the peer that sent it, and
     /// PUT returns `Timeout` for a hop its loopback relay reports as silent.
-    /// Called once per `Retry`, after [`Self::on_not_found_hop`].
+    /// Called once per `Retry`, after [`Self::on_not_found_hop`]. Also called,
+    /// and ignored, for an [`AttemptOutcome::Unexpected`], which is always
+    /// `WrongReply`.
     fn retry_failure_label(&mut self) -> crate::operations::route_attempt::AttemptFailure {
         crate::operations::route_attempt::AttemptFailure::NotFound
     }
@@ -1114,14 +1119,26 @@ pub(crate) async fn drive_retry_loop<D: RetryDriver>(
                 driver.on_terminal_hop(attempt_hop);
                 return RetryLoopOutcome::Done(value);
             }
-            AttemptOutcome::Retry => {
-                tracing::debug!(
-                    tx = %client_tx,
-                    attempt_tx = %attempt_tx,
-                    attempt = attempt_count,
-                    outcome = "retry",
-                    "{op_label}: peer indicated retry; advancing"
-                );
+            outcome @ (AttemptOutcome::Retry | AttemptOutcome::Unexpected) => {
+                let unexpected = matches!(outcome, AttemptOutcome::Unexpected);
+                if unexpected {
+                    tracing::warn!(
+                        tx = %client_tx,
+                        attempt_tx = %attempt_tx,
+                        attempt = attempt_count,
+                        hop = ?attempt_hop.as_ref().and_then(|h| h.socket_addr()),
+                        outcome = "unexpected_reply",
+                        "{op_label}: reply is no answer to the request; advancing"
+                    );
+                } else {
+                    tracing::debug!(
+                        tx = %client_tx,
+                        attempt_tx = %attempt_tx,
+                        attempt = attempt_count,
+                        outcome = "retry",
+                        "{op_label}: peer indicated retry; advancing"
+                    );
+                }
                 // `Retry` means the attempt got an answer that did not serve
                 // the request: GET's `NotFound`, PUT's `ReplyClass::Overloaded`
                 // (a hop that could not take the PUT for overload,
@@ -1130,7 +1147,13 @@ pub(crate) async fn drive_retry_loop<D: RetryDriver>(
                 // The driver's `retry_failure_label` says how the hop is
                 // labelled.
                 driver.on_not_found_hop(attempt_hop.as_ref());
-                let retry_label = driver.retry_failure_label();
+                // An unexpected reply is labelled for the recorded hop, if any:
+                // `dispatch::waiter_for_message` passes on replies from peers
+                // this node asked.
+                let mut retry_label = driver.retry_failure_label();
+                if unexpected {
+                    retry_label = crate::operations::route_attempt::AttemptFailure::WrongReply;
+                }
                 record_attempt_failure(driver, attempt_hop, retry_label);
                 match driver.advance() {
                     AdvanceOutcome::Next => continue,
@@ -1151,15 +1174,6 @@ pub(crate) async fn drive_retry_loop<D: RetryDriver>(
                         ));
                     }
                 }
-            }
-            AttemptOutcome::Unexpected => {
-                tracing::warn!(
-                    tx = %client_tx,
-                    attempt_tx = %attempt_tx,
-                    attempt = attempt_count,
-                    "{op_label}: unexpected terminal reply"
-                );
-                return RetryLoopOutcome::Unexpected;
             }
         }
     }
@@ -1328,11 +1342,14 @@ mod tests {
     }
 
     /// Unwrap a `WaiterReply::Reply` in collect-replies tests; panic on the
-    /// terminal `PeerDisconnected` variant (not expected on the happy path).
+    /// other variants (not expected on the happy path).
     fn expect_reply(item: WaiterReply) -> NetMessage {
         match item {
             WaiterReply::Reply(msg) => msg,
-            other => panic!("expected WaiterReply::Reply, got: {other:?}"),
+            other @ (WaiterReply::PeerDisconnected { .. }
+            | WaiterReply::UpstreamConnectFailed { .. }) => {
+                panic!("expected WaiterReply::Reply, got: {other:?}")
+            }
         }
     }
 

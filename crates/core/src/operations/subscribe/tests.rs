@@ -391,7 +391,7 @@ fn drive_client_subscribe_inner_calls_finalize_helper_on_subscribed() {
         .expect("ReplyClass::Subscribed branch not found in drive_client_subscribe_inner")
         + fn_start;
     let branch_end = SOURCE[branch_start..]
-        .find("ReplyClass::NotFound | ReplyClass::WrongKey =>")
+        .find("ReplyClass::NotFound | ReplyClass::WrongKey | ReplyClass::Unexpected =>")
         .expect("end of Subscribed branch not found")
         + branch_start;
     let raw_branch = &SOURCE[branch_start..branch_end];

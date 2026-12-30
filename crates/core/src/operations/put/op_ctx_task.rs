@@ -849,7 +849,11 @@ async fn drive_client_put_inner(
                     self.last_reply_wrong_key = true;
                     AttemptOutcome::Retry
                 }
-                ReplyClass::Unexpected => AttemptOutcome::Unexpected,
+                // Skip the hop on the next attempt, as for a wrong key.
+                ReplyClass::Unexpected => {
+                    self.last_reply_wrong_key = true;
+                    AttemptOutcome::Unexpected
+                }
             }
         }
 
@@ -1263,7 +1267,6 @@ async fn drive_client_put_inner(
             }
             .into())))
         }
-        RetryLoopOutcome::Unexpected => Err(OpError::UnexpectedOpState),
         RetryLoopOutcome::InfraError(err) => Err(err),
     }
 }
@@ -10270,7 +10273,7 @@ mod tests {
             ),
             ReplyClass::Unexpected => panic!(
                 "Error envelope must NOT classify as Unexpected — that \
-                 returns RetryLoopOutcome::Unexpected, dropping the cause"
+                 treats it as an Unexpected attempt, dropping the cause"
             ),
             ReplyClass::HopTimedOut => {
                 panic!("an ordinary error cause must NOT classify as HopTimedOut")
@@ -10507,7 +10510,7 @@ mod tests {
                 panic!(
                     "PutMsg::Error must classify as TerminalError — \
                      `Unexpected` would route through \
-                     RetryLoopOutcome::Unexpected and lose the cause"
+                     an Unexpected attempt and lose the cause"
                 )
             }
         }
@@ -10535,7 +10538,7 @@ mod tests {
             impl_body.contains("ReplyClass::TerminalError"),
             "PutRetryDriver::classify must handle ReplyClass::TerminalError \
              explicitly — otherwise it falls through to the Unexpected arm \
-             and the driver returns RetryLoopOutcome::Unexpected, losing the \
+             and the driver counts an Unexpected attempt, losing the \
              contract-side cause."
         );
         assert!(
@@ -10746,9 +10749,7 @@ mod tests {
                     }
                     .into()))
                 }
-                RetryLoopOutcome::Done(_)
-                | RetryLoopOutcome::Unexpected
-                | RetryLoopOutcome::InfraError(_) => unreachable!(),
+                RetryLoopOutcome::Done(_) | RetryLoopOutcome::InfraError(_) => unreachable!(),
             };
         assert!(
             matches!(outcome, DriverOutcome::Publish(Err(_))),
@@ -10888,7 +10889,7 @@ mod tests {
         let exhausted = inner
             .split("RetryLoopOutcome::Exhausted(cause) =>")
             .nth(1)
-            .and_then(|r| r.split("RetryLoopOutcome::Unexpected").next())
+            .and_then(|r| r.split("RetryLoopOutcome::InfraError").next())
             .expect("the Exhausted arm");
         let squashed: String = exhausted.split_whitespace().collect();
         assert!(
@@ -18004,6 +18005,8 @@ mod overloaded_first_hop_failover_tests {
         StoredAtOriginator,
         /// A stored-reply naming another contract.
         OtherKey,
+        /// A PUT message that is no answer to a request for a full PUT.
+        Unrelated,
         /// The loopback relay's report that the first hop left its code-hash
         /// request unanswered.
         HopTimedOut,
@@ -18103,6 +18106,10 @@ mod overloaded_first_hop_failover_tests {
                                 .key(),
                                 hop_count: 1,
                             }),
+                            Answer::Unrelated => NetMessage::from(PutMsg::NeedCode {
+                                id: *id,
+                                code_hash: *contract.key().code_hash(),
+                            }),
                             Answer::HopTimedOut => NetMessage::from(PutMsg::Error {
                                 id: *id,
                                 cause: PUT_HOP_TIMED_OUT_CAUSE.to_string(),
@@ -18185,16 +18192,33 @@ mod overloaded_first_hop_failover_tests {
     /// peer: this test fails when it does).
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn a_wrong_key_first_hop_is_skipped_on_the_next_attempt() {
-        let label = "put-wrong-key-failover";
-        let (op_manager, rx, _peers, _guards, _store) =
-            op_manager_with_peers_and_store(label, 4).await;
-        let first_hops = serve_through_loopback(op_manager.clone(), rx, |attempt| {
+        a_wrong_reply_hop_is_skipped("put-wrong-key-failover", |attempt| {
             if attempt == 0 {
                 Answer::OtherKey
             } else {
                 Answer::Stored
             }
-        });
+        })
+        .await;
+    }
+
+    /// The same for a first hop whose reply is no answer to a PUT.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_first_hop_that_gives_no_answer_is_skipped_on_the_next_attempt() {
+        a_wrong_reply_hop_is_skipped("put-no-answer-failover", |attempt| {
+            if attempt == 0 {
+                Answer::Unrelated
+            } else {
+                Answer::Stored
+            }
+        })
+        .await;
+    }
+
+    async fn a_wrong_reply_hop_is_skipped(label: &'static str, script: Script) {
+        let (op_manager, rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store(label, 4).await;
+        let first_hops = serve_through_loopback(op_manager.clone(), rx, script);
         let outcome = client_put(&op_manager, label).await;
         let hops: Vec<SocketAddr> = first_hops.lock().iter().map(|(hop, _)| *hop).collect();
         assert!(
@@ -18213,7 +18237,7 @@ mod overloaded_first_hop_failover_tests {
                 .ring
                 .wrong_reply_route_failure_count(crate::node::network_status::OpType::Put),
             1,
-            "the reply for another key is labelled WrongReply, once"
+            "the reply is labelled WrongReply, once"
         );
     }
 

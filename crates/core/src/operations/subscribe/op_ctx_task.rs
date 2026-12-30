@@ -1181,10 +1181,11 @@ async fn drive_client_subscribe_inner(
                     },
                 ))));
             }
-            ReplyClass::NotFound | ReplyClass::WrongKey => {
+            ReplyClass::NotFound | ReplyClass::WrongKey | ReplyClass::Unexpected => {
                 // Wire-level NotFound from a legitimate peer response, or a
-                // reply for another contract (labelled as the peer's
-                // misbehaviour below, otherwise handled the same).
+                // reply for another contract or that is no answer to a
+                // SUBSCRIBE (both labelled `WrongReply` below, otherwise
+                // handled the same).
                 // Distinct from `wire_error` (executor/send failure)
                 // and `timeout` (no terminal reply at all), so log
                 // analytics can count "contract not found at this
@@ -1205,20 +1206,20 @@ async fn drive_client_subscribe_inner(
                 // is itself the best (or only) host near the key a NotFound is
                 // the structural result of the requester being excluded, not a
                 // routing failure of this peer.
-                // A wrong-key reply is the peer's own misbehaviour whether or
-                // not we are renewing, so it stays attributable.
-                let wrong_key = matches!(reply_class, ReplyClass::WrongKey);
-                if !wrong_key {
+                // A wrong reply is attributed to the peer whether or not we
+                // are renewing.
+                let wrong_reply = !matches!(reply_class, ReplyClass::NotFound);
+                if !wrong_reply {
                     absence.not_found_reply();
                 }
                 recorder.record_attempt(
                     Some(&current_target),
-                    if wrong_key {
+                    if wrong_reply {
                         crate::operations::route_attempt::AttemptFailure::WrongReply
                     } else {
                         crate::operations::route_attempt::AttemptFailure::NotFound
                     },
-                    wrong_key || !is_renewal,
+                    wrong_reply || !is_renewal,
                 );
                 match advance_to_next_peer(
                     op_manager,
@@ -1264,14 +1265,6 @@ async fn drive_client_subscribe_inner(
                         .into())));
                     }
                 }
-            }
-            ReplyClass::Unexpected => {
-                tracing::warn!(
-                    tx = %client_tx,
-                    attempt_tx = %attempt_tx,
-                    "subscribe: unexpected terminal reply"
-                );
-                return Err(OpError::UnexpectedOpState);
             }
         }
     }
@@ -1352,9 +1345,8 @@ enum ReplyClass {
     /// A `Subscribed` that names a contract other than the one requested.
     /// Handled like `NotFound` (try the next peer), labelled as a failure.
     WrongKey,
-    /// Any reply that shouldn't be a terminal for the originator
-    /// (e.g., a `Request`, `Unsubscribe`, or `ForwardingAck`). These
-    /// indicate a classification bug upstream and are surfaced as errors.
+    /// Any reply that is no answer to a SUBSCRIBE request (e.g., a `Request`,
+    /// `Unsubscribe`, or `ForwardingAck`). Handled like `WrongKey`.
     Unexpected,
 }
 
@@ -5481,12 +5473,27 @@ mod route_attempt_driver_tests {
         })
     }
 
-    /// A `Subscribed` naming another contract is the peer's own fault, so it is
+    fn no_answer(msg: &NetMessage, instance_id: ContractInstanceId) -> NetMessage {
+        NetMessage::from(SubscribeMsg::ForwardingAck {
+            id: *msg.id(),
+            instance_id,
+        })
+    }
+
+    /// A `Subscribed` naming another contract, or a reply that is no answer to a
+    /// SUBSCRIBE, is attributed to the peer: the next peer is asked and it is
     /// labelled `WrongReply` on the originator path even for a renewal, where
     /// a NotFound stays exempt.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn originator_wrong_key_reply_is_labelled_even_on_renewal() {
-        for (label, is_renewal) in [("sub-wk-renewal", true), ("sub-wk-plain", false)] {
+        type Reply = fn(&NetMessage, ContractInstanceId) -> NetMessage;
+        let cases: [(&str, bool, Reply); 4] = [
+            ("sub-wk-renewal", true, wrong_key),
+            ("sub-wk-plain", false, wrong_key),
+            ("sub-na-renewal", true, no_answer),
+            ("sub-na-plain", false, no_answer),
+        ];
+        for (label, is_renewal, bad_reply) in cases {
             let (op_manager, rx, peers, _guards) = op_manager_with_peers(label, 3).await;
             let instance_id = ContractInstanceId::new([52u8; 32]);
             serve_attempts(
@@ -5496,15 +5503,19 @@ mod route_attempt_driver_tests {
                 move |i, msg, _| Step {
                     hop: None,
                     answer: Answer::Reply(if i == 0 {
-                        wrong_key(msg, instance_id)
+                        bad_reply(msg, instance_id)
                     } else {
                         subscribed(msg, instance_id)
                     }),
                 },
             );
-            let _ = run_subscribe(&op_manager, instance_id, is_renewal, peers[0].clone())
+            let outcome = run_subscribe(&op_manager, instance_id, is_renewal, peers[0].clone())
                 .await
                 .expect("driver returns an outcome");
+            assert!(
+                matches!(outcome, DriverOutcome::Publish(Ok(_))),
+                "{label}: the second peer's answer completes the SUBSCRIBE"
+            );
             let failures = failed_addrs(&op_manager);
             assert_eq!(
                 failures.len(),
@@ -5785,7 +5796,7 @@ mod route_attempt_driver_tests {
         );
         let body = production_fn_body(src, "async fn drive_client_subscribe_inner(");
         assert!(
-            body.contains("wrong_key || !is_renewal,"),
+            body.contains("wrong_reply || !is_renewal,"),
             "originator WrongReply must stay attributable on renewals"
         );
     }
@@ -9759,6 +9770,8 @@ mod not_found_backoff_driver_tests {
         Subscribed,
         /// A `Subscribed` naming another contract.
         WrongKey,
+        /// A message that is no answer to a SUBSCRIBE.
+        Unrelated,
         /// No reply: the attempt times out.
         Silent,
     }
@@ -9778,6 +9791,12 @@ mod not_found_backoff_driver_tests {
                     freenet_stdlib::prelude::CodeHash::new([9u8; 32]),
                 ),
             },
+            Net::Unrelated => {
+                return Answer::Reply(NetMessage::from(SubscribeMsg::ForwardingAck {
+                    id: *msg.id(),
+                    instance_id,
+                }));
+            }
             Net::Silent => return Answer::Never,
         };
         Answer::Reply(NetMessage::from(SubscribeMsg::Response {
@@ -10205,6 +10224,7 @@ mod not_found_backoff_driver_tests {
         for (label, script) in [
             ("nf-backoff-silent", (|_| Net::Silent) as fn(usize) -> Net),
             ("nf-backoff-wrongkey", |_| Net::WrongKey),
+            ("nf-backoff-no-answer", |_| Net::Unrelated),
             ("nf-backoff-mixed", |i| {
                 if i == 0 { Net::NotFound } else { Net::Silent }
             }),

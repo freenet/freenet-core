@@ -429,6 +429,13 @@ pub(crate) struct OpManager {
     /// [`crate::operations::relay_admission`].
     pub(crate) relay_driver_admission:
         Arc<crate::operations::relay_admission::RelayDriverAdmission>,
+    /// The bound on relay CONNECT drivers (`CONNECT_PER_SOURCE_CAP` per
+    /// source), counted apart from [`Self::relay_driver_admission`]: one lives up
+    /// to `OPERATION_TTL` waiting on its downstream hop and submits nothing to
+    /// the contract handler, so joins and contract requests must not use up
+    /// each other's share.
+    pub(crate) relay_connect_admission:
+        Arc<crate::operations::relay_admission::RelayDriverAdmission>,
     /// Same role as `active_relay_get_txs` but for PUT relay. PUT
     /// relay has req/response semantics like GET (but forwards once
     /// — no per-hop retry), so amplification risk is comparable.
@@ -557,6 +564,7 @@ impl Clone for OpManager {
             recent_relay_update_requests: self.recent_relay_update_requests.clone(),
             relay_put_stream_admission: self.relay_put_stream_admission.clone(),
             relay_driver_admission: self.relay_driver_admission.clone(),
+            relay_connect_admission: self.relay_connect_admission.clone(),
             active_relay_put_txs: self.active_relay_put_txs.clone(),
             related_fetches: self.related_fetches.clone(),
             active_relay_subscribe_txs: self.active_relay_subscribe_txs.clone(),
@@ -569,6 +577,14 @@ impl Clone for OpManager {
             live_bandwidth: self.live_bandwidth.clone(),
             telemetry_control: self.telemetry_control.clone(),
         }
+    }
+}
+
+impl OpManager {
+    /// The peer that sent this node the CONNECT request `tx`, while a relay
+    /// driver runs for it.
+    pub(crate) fn relay_connect_upstream(&self, tx: &Transaction) -> Option<SocketAddr> {
+        self.active_relay_connect_txs.get(tx).map(|addr| *addr)
     }
 }
 
@@ -1153,6 +1169,9 @@ impl OpManager {
             ),
             relay_driver_admission: Arc::new(
                 crate::operations::relay_admission::RelayDriverAdmission::new(),
+            ),
+            relay_connect_admission: Arc::new(
+                crate::operations::relay_admission::RelayDriverAdmission::for_connect(),
             ),
             active_relay_put_txs,
             related_fetches: Arc::new(crate::contract::related_fetch::RelatedFetches::default()),

@@ -12591,7 +12591,7 @@ fn test_get_reliability_diagnostic() {
     // above pushes one `SimOperation::Get` per real node over
     // NUM_GATEWAYS..NUM_GATEWAYS+NUM_NODES), so `scheduled == NUM_NODES`. This
     // denominator matters because a scheduled GET that hard-fails via
-    // `RetryLoopOutcome::Unexpected` / `InfraError` (or never dispatches) emits
+    // `RetryLoopOutcome::InfraError` (or never dispatches) emits
     // NO `ClientTerminal` at all, so it is ABSENT from `client_total` and from
     // every rate taken over it. Dividing by `client_total` would let those
     // client-visible failures silently vanish from the denominator — up to 30
