@@ -6301,6 +6301,50 @@ impl Ring {
     }
 }
 
+/// One topology decision for the maintenance tick, over the ring connections in
+/// `peers`.
+///
+/// Peers with a live transaction are kept out of swaps, which are optional and
+/// can wait, unless every peer has one. They still count as neighbours when a
+/// connection must go: `has_live_connection` is true after any recent message,
+/// periodic gossip included, so it says nothing about how much a peer matters
+/// to the topology.
+fn evaluate_topology(
+    connection_manager: &ConnectionManager,
+    live_tx_tracker: &LiveTransactionTracker,
+    peers: &BTreeMap<Location, Vec<Connection>>,
+    current_connections: usize,
+    at_time: Instant,
+) -> TopologyAdjustment {
+    let is_idle = |conn: &Connection| {
+        conn.location
+            .socket_addr()
+            .is_none_or(|addr| !live_tx_tracker.has_live_connection(addr))
+    };
+    let mut idle_peers = peers.clone();
+    idle_peers.retain(|_, conns| {
+        conns.retain(is_idle);
+        !conns.is_empty()
+    });
+    if idle_peers.is_empty() && !peers.is_empty() {
+        tracing::debug!(
+            current_connections,
+            live_tx_peers = live_tx_tracker.len(),
+            "Every neighbor has a live transaction; considering all of them for swaps"
+        );
+        idle_peers = peers.clone();
+    }
+
+    let own_location = connection_manager.own_location().location();
+    connection_manager.topology_manager.write().adjust_topology(
+        peers,
+        &idle_peers,
+        &own_location,
+        at_time,
+        current_connections,
+    )
+}
+
 /// Bridge the transport layer's per-peer wire-byte counters into the
 /// topology meter so `TopologyManager::adjust_topology` can make load-aware
 /// connection decisions in production (#3453).
@@ -6335,12 +6379,15 @@ impl Ring {
 ///
 /// Three things are bounded as peers churn (#3453 review):
 ///   - `prev` is pruned of peers absent from `snapshot`, so it stays bounded
-///     by the transport metrics table size (`MAX_TRACKED_PEERS`).
+///     by the transport metrics table size (`MAX_TRACKED_PEERS`). That holds
+///     for connected peers too: a counter that comes back starts from zero.
 ///   - The topology meter's per-source bandwidth meters AND
-///     `source_creation_times` are pruned to the set of peers resolved this
-///     tick via `retain_peer_sources`, so neither grows without bound (and
-///     `adjust_topology`, which iterates `source_creation_times` every tick,
-///     stays O(live peers)).
+///     `source_creation_times` are pruned to the current ring connections
+///     (plus any other peer resolved this tick) via `retain_peer_sources`, so
+///     neither grows without bound (and `adjust_topology`, which iterates
+///     `source_creation_times` every tick, stays O(live peers)). `snapshot`
+///     alone does not say who is connected: its table is bounded and shared
+///     with addresses that are not ring peers, so it can lack a connected peer.
 ///
 /// This takes the topology manager's write lock once per reported delta plus
 /// once for the retain. It performs no channel sends and no `.await`, so it is
@@ -6405,6 +6452,15 @@ fn feed_peer_bandwidth_to_meter(
             );
         }
     }
+
+    // A ring connection is live whether or not the snapshot has it.
+    live_peers.extend(
+        connection_manager
+            .get_connections_by_location()
+            .into_values()
+            .flatten()
+            .map(|conn| conn.location),
+    );
 
     // Bound the meter / source_creation_times to the live peer set so they
     // don't accumulate departed peers forever (#3453 review). Non-Peer
@@ -7516,46 +7572,6 @@ impl Ring {
             let current_connections = self.connection_manager.connection_count();
             let pending_connection_targets = pending_conn_adds.len();
             let peers = self.connection_manager.get_connections_by_location();
-            let connections_considered: usize = peers.values().map(|c| c.len()).sum();
-
-            let mut neighbor_locations: BTreeMap<_, Vec<_>> = peers
-                .iter()
-                .map(|(loc, conns)| {
-                    let conns: Vec<_> = conns
-                        .iter()
-                        .filter(|conn| {
-                            conn.location
-                                .socket_addr()
-                                .map(|addr| !live_tx_tracker.has_live_connection(addr))
-                                .unwrap_or(true)
-                        })
-                        .cloned()
-                        .collect();
-                    (*loc, conns)
-                })
-                .filter(|(_, conns)| !conns.is_empty())
-                .collect();
-
-            if neighbor_locations.is_empty() && connections_considered > 0 {
-                tracing::debug!(
-                    current_connections,
-                    connections_considered,
-                    live_tx_peers = live_tx_tracker.len(),
-                    "Neighbor filtering removed all candidates; using all connections"
-                );
-
-                neighbor_locations = peers
-                    .iter()
-                    .map(|(loc, conns)| (*loc, conns.clone()))
-                    .filter(|(_, conns)| !conns.is_empty())
-                    .collect();
-            }
-
-            if current_connections > self.connection_manager.max_connections {
-                // When over capacity, consider all connections for removal regardless of live_tx filter.
-                neighbor_locations = peers.clone();
-            }
-
             tracing::debug!(
                 current_connections,
                 candidates = peers.len(),
@@ -7588,16 +7604,13 @@ impl Ring {
             );
             prev_bandwidth_tick = bandwidth_tick_now;
 
-            let adjustment = self
-                .connection_manager
-                .topology_manager
-                .write()
-                .adjust_topology(
-                    &neighbor_locations,
-                    &self.connection_manager.own_location().location(),
-                    self.time_source.now(),
-                    current_connections,
-                );
+            let adjustment = evaluate_topology(
+                &self.connection_manager,
+                &live_tx_tracker,
+                &peers,
+                current_connections,
+                self.time_source.now(),
+            );
 
             tracing::debug!(
                 adjustment = ?adjustment,
@@ -8750,10 +8763,13 @@ mod resource_meter_bridge_tests {
             neighbor_locations.insert(*loc, c.clone());
         }
 
-        let adjustment =
-            cm.topology_manager
-                .write()
-                .adjust_topology(&neighbor_locations, &None, now, 6);
+        let adjustment = cm.topology_manager.write().adjust_topology(
+            &neighbor_locations,
+            &neighbor_locations,
+            &None,
+            now,
+            6,
+        );
 
         assert!(
             matches!(adjustment, TopologyAdjustment::RemoveConnections(_)),
@@ -8777,6 +8793,7 @@ mod resource_meter_bridge_tests {
         }
 
         let adjustment = cm.topology_manager.write().adjust_topology(
+            &neighbor_locations,
             &neighbor_locations,
             &None,
             Instant::now(),
@@ -8857,10 +8874,13 @@ mod resource_meter_bridge_tests {
         for (loc, c) in &cm.get_connections_by_location() {
             neighbor_locations.insert(*loc, c.clone());
         }
-        let adjustment =
-            cm.topology_manager
-                .write()
-                .adjust_topology(&neighbor_locations, &None, now, 6);
+        let adjustment = cm.topology_manager.write().adjust_topology(
+            &neighbor_locations,
+            &neighbor_locations,
+            &None,
+            now,
+            6,
+        );
 
         // The unknown address contributed no meter sample, so usage stays ~0
         // and the node must NOT remove — proving the skip.
@@ -8933,6 +8953,249 @@ mod resource_meter_bridge_tests {
         );
         assert_eq!(prev.len(), 1, "departed peers must be pruned from prev");
         assert!(prev.contains_key(&addrs[0]));
+    }
+
+    // ---- Topology decisions with some neighbours busy ----
+
+    /// Turns the nearest-neighbour lattice on whatever the connection limit,
+    /// and restores the thread's defaults on drop.
+    struct LatticeOn;
+    impl LatticeOn {
+        fn new() -> Self {
+            crate::ring::set_nn_lattice_enabled(true);
+            Self
+        }
+    }
+    impl Drop for LatticeOn {
+        fn drop(&mut self) {
+            crate::ring::set_nn_lattice_enabled(true);
+            crate::ring::set_nn_lattice_force_active(false);
+        }
+    }
+
+    /// A node (min 4, max 10) with one ring connection at each signed offset
+    /// from its own location. Returns the addresses in the same order.
+    fn node_with_neighbours(offsets: &[f64]) -> (ConnectionManager, Vec<SocketAddr>) {
+        let cm = ConnectionManager::test_default();
+        cm.set_own_addr_local_for_test("203.0.113.7:31337".parse().unwrap());
+        let me = cm.own_location().location().expect("own address is set");
+        let addrs = offsets
+            .iter()
+            .enumerate()
+            .map(|(i, offset)| {
+                let addr: SocketAddr = format!("127.0.0.1:{}", 9100 + i).parse().unwrap();
+                let loc = Location::new_rounded(me.as_f64() + offset);
+                let key = TransportKeypair::new().public().clone();
+                assert!(cm.add_connection(loc, addr, key, false));
+                addr
+            })
+            .collect();
+        (cm, addrs)
+    }
+
+    /// Puts every neighbour past its ramp-up at `per_sec` received bytes per
+    /// second, up to one second before the returned time.
+    fn load_all(cm: &ConnectionManager, addrs: &[SocketAddr], per_sec: u64) -> Instant {
+        let ticks = SOURCE_RAMP_UP_DURATION.as_secs() + 29;
+        let first = Instant::now();
+        drive_bridge(cm, addrs, &vec![per_sec; addrs.len()], first, ticks);
+        first + Duration::from_secs(ticks)
+    }
+
+    /// Makes `addrs` useful for routing, so that they score above the others.
+    fn route_through(cm: &ConnectionManager, addrs: &[SocketAddr]) {
+        let mut topo = cm.topology_manager.write();
+        for addr in addrs {
+            let peer = cm.get_peer_by_addr(*addr).unwrap();
+            for _ in 0..100 {
+                topo.report_outbound_request(peer.clone(), Location::new(0.5));
+            }
+        }
+    }
+
+    /// Marks `addrs` busy the way gossip does: any message counts, including
+    /// the periodic ones that belong to no operation.
+    fn mark_busy(addrs: &[SocketAddr]) -> LiveTransactionTracker {
+        let tracker = LiveTransactionTracker::new();
+        for addr in addrs {
+            tracker.add_transaction(*addr, *Transaction::NULL);
+        }
+        tracker
+    }
+
+    fn decide(
+        cm: &ConnectionManager,
+        busy: &LiveTransactionTracker,
+        now: Instant,
+    ) -> TopologyAdjustment {
+        evaluate_topology(
+            cm,
+            busy,
+            &cm.get_connections_by_location(),
+            cm.connection_count(),
+            now,
+        )
+    }
+
+    fn removed(adjustment: TopologyAdjustment) -> SocketAddr {
+        match adjustment {
+            TopologyAdjustment::RemoveConnections(peers) => {
+                assert_eq!(peers.len(), 1, "one removal per tick: {peers:?}");
+                peers[0].socket_addr().unwrap()
+            }
+            other @ (TopologyAdjustment::AddConnections(_)
+            | TopologyAdjustment::SwapConnection { .. }
+            | TopologyAdjustment::NoChange) => panic!("expected a removal, got {other:?}"),
+        }
+    }
+
+    /// An overloaded node must not drop its nearest neighbour on either side
+    /// because messages were just exchanged with it, whichever of its other
+    /// neighbours are busy too.
+    #[test_log::test]
+    fn overload_never_drops_a_busy_nearest_neighbour() {
+        let _lattice = LatticeOn::new();
+        let (cm, addrs) =
+            node_with_neighbours(&[0.002, -0.002, 0.02, -0.02, 0.08, -0.08, 0.3, -0.3]);
+        let (nearest, others) = addrs.split_at(2);
+        let now = load_all(&cm, &addrs, 200_000);
+        // The nearest pair scores lowest, so only protection can save it.
+        route_through(&cm, others);
+
+        for busy in [
+            &addrs[..0],
+            &addrs[..1],
+            &addrs[1..2],
+            nearest,
+            others,
+            &addrs[..7],
+            &addrs[..],
+        ] {
+            let victim = removed(decide(&cm, &mark_busy(busy), now));
+            assert!(
+                others.contains(&victim),
+                "dropped nearest neighbour {victim} with busy peers {busy:?}"
+            );
+        }
+    }
+
+    /// The same for a neighbour whose loss would leave a hole in the
+    /// connection distances, with the lattice inactive.
+    #[test_log::test]
+    fn overload_never_drops_a_busy_topology_critical_neighbour() {
+        // Alone between a cluster near us and one far away on the same side.
+        let (cm, addrs) = node_with_neighbours(&[0.0005, 0.00051, 0.00052, 0.01, 0.4, 0.41, 0.42]);
+        let critical = addrs[3];
+        let mut others = addrs.clone();
+        others.remove(3);
+        let now = load_all(&cm, &addrs, 200_000);
+        route_through(&cm, &others);
+
+        for busy in [&addrs[..0], &addrs[3..4], &addrs[..4], &addrs[..]] {
+            let victim = removed(decide(&cm, &mark_busy(busy), now));
+            assert_ne!(victim, critical, "busy peers: {busy:?}");
+        }
+    }
+
+    /// Which neighbours are busy does not change the choice of victim.
+    #[test_log::test]
+    fn overload_victim_does_not_depend_on_who_is_busy() {
+        let (cm, addrs) = node_with_neighbours(&[0.002, -0.002, 0.02, 0.0201, -0.02, 0.1, -0.1]);
+        let now = load_all(&cm, &addrs, 200_000);
+        let idle_choice = removed(decide(&cm, &mark_busy(&[]), now));
+        for addr in &addrs {
+            assert_eq!(
+                removed(decide(&cm, &mark_busy(&[*addr]), now)),
+                idle_choice,
+                "with {addr} busy"
+            );
+        }
+    }
+
+    /// A node over its connection limit sheds by topology alone, with nothing
+    /// in the meter, and protects a busy nearest neighbour there too.
+    #[test_log::test]
+    fn over_max_never_drops_a_busy_nearest_neighbour() {
+        let _lattice = LatticeOn::new();
+        let (cm, addrs) = node_with_neighbours(&[
+            0.002, -0.002, 0.02, -0.02, 0.05, -0.05, 0.1, -0.1, 0.2, -0.2,
+        ]);
+        let over_max = cm.max_connections + 1;
+        for busy in [&addrs[..0], &addrs[..2], &addrs[2..], &addrs[..]] {
+            let victim = removed(evaluate_topology(
+                &cm,
+                &mark_busy(busy),
+                &cm.get_connections_by_location(),
+                over_max,
+                Instant::now(),
+            ));
+            assert!(addrs[2..].contains(&victim), "busy peers: {busy:?}");
+        }
+    }
+
+    /// A swap is optional, so it takes an idle neighbour while there is one,
+    /// even if a busy one scores lower.
+    #[test_log::test]
+    fn swap_takes_a_busy_neighbour_only_when_all_are_busy() {
+        let _seed = crate::config::GlobalRng::seed_guard(0x5A1D_C0DE);
+        let (cm, addrs) = node_with_neighbours(&[0.1, 0.101, 0.102, 0.103, 0.104, 0.105]);
+        let (first, last) = addrs.split_at(3);
+        for (busy, allowed) in [(first, last), (last, first), (&addrs[..], &addrs[..])] {
+            let tracker = mark_busy(busy);
+            let mut swaps = 0;
+            for _ in 0..400 {
+                if let TopologyAdjustment::SwapConnection { remove, .. } =
+                    decide(&cm, &tracker, Instant::now())
+                {
+                    swaps += 1;
+                    let victim = remove.socket_addr().unwrap();
+                    assert!(allowed.contains(&victim), "swapped busy neighbour {victim}");
+                }
+            }
+            assert!(swaps > 0, "no swap with busy peers {busy:?}");
+        }
+    }
+
+    // ---- Bandwidth history of connected peers missing from the snapshot ----
+
+    /// The transport table is bounded and shared with addresses that are not
+    /// ring peers, so a connected peer can be missing from a snapshot. That
+    /// alone must not cost it its ramp-up time and bandwidth samples.
+    #[test_log::test]
+    fn connected_peer_missing_from_snapshot_keeps_its_history() {
+        let (cm, addrs) = node_with_neighbours(&[0.1, -0.1]);
+        let source = AttributionSource::Peer(cm.get_peer_by_addr(addrs[0]).unwrap());
+        let t0 = Instant::now();
+        let mut prev = HashMap::new();
+        let full = [(addrs[0], 0, 60_000), (addrs[1], 0, 60_000)];
+        feed_peer_bandwidth_to_meter(&cm, &full, &mut prev, t0);
+
+        let created_and_rate = |at: Instant| {
+            let mut topo = cm.topology_manager.write();
+            (
+                topo.source_creation_time_for_test(&source),
+                topo.attributed_usage_rate(&source, &ResourceType::InboundBandwidthBytes, at)
+                    .map(|rate| rate.per_second()),
+            )
+        };
+        let at = t0 + Duration::from_secs(60);
+        assert_eq!(created_and_rate(at), (Some(t0), Some(1_000.0)));
+
+        // Missing, then with every other entry gone too.
+        feed_peer_bandwidth_to_meter(&cm, &[(addrs[1], 0, 60_000)], &mut prev, at);
+        assert_eq!(created_and_rate(at), (Some(t0), Some(1_000.0)));
+        feed_peer_bandwidth_to_meter(&cm, &[], &mut prev, at);
+        assert_eq!(created_and_rate(at), (Some(t0), Some(1_000.0)));
+
+        // Tracked again from zero: everything counted since then is new.
+        feed_peer_bandwidth_to_meter(&cm, &[(addrs[0], 0, 30_000)], &mut prev, at);
+        let at = t0 + Duration::from_secs(90);
+        assert_eq!(created_and_rate(at), (Some(t0), Some(1_000.0)));
+
+        // The history still ends with the connection.
+        cm.prune_alive_connection(addrs[0]);
+        feed_peer_bandwidth_to_meter(&cm, &[], &mut prev, at);
+        assert_eq!(created_and_rate(at).0, None);
     }
 
     /// #3453 review (P1): the per-interval byte delta must be timestamped at
@@ -12119,10 +12382,10 @@ mod lattice_probe_state_machine_tests {
 mod instant_now_pin_test {
     /// Number of bare `Instant::now()` call sites expected in this file, all
     /// in test code. Production code must use `self.time_source.now()`.
-    /// 6 in `gateway_version_probe_predicate_tests` + 8 in
+    /// 6 in `gateway_version_probe_predicate_tests` + 12 in
     /// `resource_meter_bridge_tests` (#3453) + 4 in `renewal_capacity_tests`
     /// (#5564).
-    const EXPECTED_BARE_INSTANT_NOW: usize = 18;
+    const EXPECTED_BARE_INSTANT_NOW: usize = 22;
 
     #[test]
     fn no_unexpected_bare_instant_now_call_sites() {

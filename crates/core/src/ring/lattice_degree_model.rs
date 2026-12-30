@@ -456,6 +456,7 @@ impl Model {
         let neighbor_locations = self.nodes[i].cm.get_connections_by_location();
         let adjustment = self.nodes[i].cm.topology_manager.write().adjust_topology(
             &neighbor_locations,
+            &neighbor_locations,
             &Some(self.nodes[i].loc),
             Instant::now(),
             current,
