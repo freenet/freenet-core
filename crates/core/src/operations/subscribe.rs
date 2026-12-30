@@ -401,8 +401,9 @@ pub(super) enum InitialRequest {
         /// Socket address of `target`; pre-resolved for convenience.
         target_addr: std::net::SocketAddr,
         /// Bloom filter of visited peers, already including `own_addr` and
-        /// `target_addr`. Callers should clone this into the outgoing
-        /// `SubscribeMsg::Request.visited`.
+        /// `target_addr`, keyed on the transaction passed in. For the caller's
+        /// own peer selection only: `SubscribeMsg::Request.visited` must be
+        /// keyed on the id of the message that carries it.
         visited: super::VisitedPeers,
         /// Remaining k_closest candidates not yet tried at this hop.
         alternatives: Vec<PeerKeyLocation>,
