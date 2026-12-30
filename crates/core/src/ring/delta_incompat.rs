@@ -52,8 +52,12 @@
 //!    rejection. We fan the same contract out to *our* downstreams, so what
 //!    we just learned applies to our own delta sends too. This is genuine
 //!    per-node evidence (the contract itself rejected the delta on OUR
-//!    executor), so it counts contract-wide with no corroboration
-//!    requirement.
+//!    executor), so it counts toward ARMING contract-wide with no
+//!    corroboration requirement: a delta-incapable contract with a single
+//!    upstream must still arm. It is evidence about the DELTA as much as about
+//!    the contract, though: one sender's deltas can all be bad (it is on a
+//!    fork, or stale) while everyone else's apply. So how LONG the memo stays
+//!    armed depends on how many senders the failures came from, see below.
 //!
 //! The memo arms when the EFFECTIVE strike count (local strikes plus resync
 //! strikes if corroborated by >=2 distinct peers, else 0) reaches
@@ -64,9 +68,12 @@
 //! every delta from every peer, so it trips within one or two broadcast rounds
 //! anyway. When armed, per-cycle strike and corroboration counters reset so
 //! each re-arm after expiry must re-prove [`INCOMPAT_TRIP_THRESHOLD`].
-//! Wire-ambiguous resync arms stay capped at [`DELTA_INCOMPAT_TTL`], while
-//! repeated locally-verified delta rejections escalate along
-//! [`DELTA_INCOMPAT_TTL_LADDER`] (`10m -> 30m -> 2h -> 12h`).
+//! Wire-ambiguous resync arms stay capped at [`DELTA_INCOMPAT_TTL`], and so do
+//! arms proved by the deltas of a single sender. Only repeated
+//! locally-verified rejections of deltas from **at least two distinct
+//! senders** in the same cycle escalate along [`DELTA_INCOMPAT_TTL_LADDER`]
+//! (`10m -> 30m -> 2h -> 12h`). Senders are told apart by host
+//! ([`Source`]: an IPv4 address or IPv6 /64), not by port.
 //!
 //! While armed, [`DeltaIncompat::suppress_deltas`] tells the broadcast path
 //! (`broadcast_queue::broadcast_to_single_peer`) to skip delta computation
@@ -78,8 +85,8 @@
 //!   counters, and escalation streak ([`DeltaIncompat::record_delta_success`]),
 //!   proving the contract takes deltas.
 //! - Otherwise the memo expires after its active TTL ([`DELTA_INCOMPAT_TTL`]
-//!   for wire-ambiguous resync arms, or the current step of
-//!   [`DELTA_INCOMPAT_TTL_LADDER`] for locally-verified arms); the next delta
+//!   for wire-ambiguous or single-sender arms, or the current step of
+//!   [`DELTA_INCOMPAT_TTL_LADDER`] for multi-sender arms); the next delta
 //!   either succeeds (clearing the entry) or re-proves the threshold to re-arm.
 //!
 //! ## Bounded growth
@@ -100,6 +107,7 @@ use dashmap::DashMap;
 use freenet_stdlib::prelude::ContractInstanceId;
 use tokio::time::Instant;
 
+use crate::operations::put::stream_admission::Source;
 use crate::util::time_source::TimeSource;
 
 /// Base duration a contract stays in full-state-only mode once the memo arms.
@@ -107,20 +115,23 @@ use crate::util::time_source::TimeSource;
 /// Long enough to kill the resync loop's steady state (~1 cycle/min per peer
 /// in the HQk7 incident); short enough that a spuriously-armed healthy
 /// contract pays at most 10 min of full-state fan-out before deltas are
-/// retried. Wire-ambiguous resync arms are always capped at this duration;
-/// only locally-verified delta rejections escalate along
+/// retried. Wire-ambiguous resync arms and arms proved by one sender's deltas
+/// are always capped at this duration; only locally-verified rejections of
+/// deltas from two or more senders escalate along
 /// [`DELTA_INCOMPAT_TTL_LADDER`]. Matches `merge_backoff::FAILED_PAYLOAD_TTL`.
 pub(crate) const DELTA_INCOMPAT_TTL: Duration = Duration::from_secs(10 * 60);
 
 /// Escalating TTL ladder applied when a contract re-arms via locally-verified
-/// delta rejections (`note_delta_apply_failed`) without an intervening
-/// successful delta apply (`10m -> 30m -> 2h -> 12h` cap).
+/// rejections of deltas from at least two distinct senders
+/// (`note_delta_apply_failed`) without an intervening successful delta apply
+/// (`10m -> 30m -> 2h -> 12h` cap).
 ///
 /// Contract WASM is immutable under its `ContractKey`, so a delta-incapable
 /// contract will keep rejecting deltas after the initial 10-minute window
 /// expires. Escalating the suppression window eliminates recurring resync loops
 /// while still resetting immediately on any successful delta apply. Wire-ambiguous
-/// `note_resync_request` arms never escalate past [`DELTA_INCOMPAT_TTL`].
+/// `note_resync_request` arms and single-sender arms never escalate past
+/// [`DELTA_INCOMPAT_TTL`].
 pub(crate) const DELTA_INCOMPAT_TTL_LADDER: [Duration; 4] = [
     DELTA_INCOMPAT_TTL,             // 10 min (1st arm)
     Duration::from_secs(30 * 60),   // 30 min (2nd arm)
@@ -162,8 +173,14 @@ const CONTRACT_CLEANUP_AGE: Duration = Duration::from_secs(20 * 60);
 struct ContractEntry {
     /// Strikes from OUR OWN failed delta applies (`Invalid`-class contract
     /// rejections) since the last successful delta apply. Genuine per-node
-    /// evidence: counts contract-wide with no corroboration requirement.
+    /// evidence: counts toward arming with no corroboration requirement.
     local_strikes: u32,
+    /// The sender of the first delta counted in `local_strikes`; used to
+    /// detect the second DISTINCT sender.
+    first_failed_sender: Option<Source>,
+    /// Set once local strikes have come from deltas of >=2 distinct senders.
+    /// Required for the arm to escalate past [`DELTA_INCOMPAT_TTL`].
+    multi_sender_failures: bool,
     /// Strikes from attributed `ResyncRequest`s since the last successful
     /// delta apply. Wire-ambiguous evidence (also fires on receiver
     /// queue-full/timeout, i.e. pure load): only counts toward arming once
@@ -180,9 +197,10 @@ struct ContractEntry {
     /// suppressed in favor of full state.
     armed_until: Option<Instant>,
     /// Number of consecutive times this contract has armed via locally-verified
-    /// delta rejections (`note_delta_apply_failed`) without an intervening
-    /// successful delta apply. Indexes [`DELTA_INCOMPAT_TTL_LADDER`].
-    /// Wire-ambiguous resync arms do not increment this counter and remain
+    /// rejections of deltas from >=2 distinct senders
+    /// (`note_delta_apply_failed`) without an intervening successful delta
+    /// apply. Indexes [`DELTA_INCOMPAT_TTL_LADDER`]. Wire-ambiguous resync
+    /// arms and single-sender arms do not increment this counter and remain
     /// capped at [`DELTA_INCOMPAT_TTL`].
     local_arm_count: u32,
     /// Last failure signal, for idle cleanup.
@@ -193,6 +211,8 @@ impl ContractEntry {
     fn new(now: Instant) -> Self {
         Self {
             local_strikes: 0,
+            first_failed_sender: None,
+            multi_sender_failures: false,
             resync_strikes: 0,
             first_resync_peer: None,
             multi_peer_resync: false,
@@ -233,6 +253,15 @@ impl DeltaSendAttribution {
         now.saturating_duration_since(self.sent_at) <= DELTA_ATTRIBUTION_WINDOW
             || self.pending_until.is_some_and(|until| now <= until)
     }
+}
+
+/// Whose evidence a strike is, and so which counter it goes to.
+#[derive(Clone, Copy)]
+enum Strike {
+    /// This peer sent a `ResyncRequest` after our delta.
+    Resync(SocketAddr),
+    /// Our own apply of a delta from this sender failed.
+    LocalApply(SocketAddr),
 }
 
 /// Sender-side "this contract can't take deltas" memo. See module docs.
@@ -362,31 +391,30 @@ impl DeltaIncompat {
             // Stale attribution: not evidence about the delta we sent.
             return false;
         }
-        self.note_failure(contract, now, Some(peer));
+        self.note_failure(contract, now, Strike::Resync(peer));
         true
     }
 
-    /// Our own WASM apply of a RECEIVED delta for `contract` failed with an
-    /// `Invalid`-class contract rejection (the receiver-side form of the same
-    /// signal; see module docs). Counts contract-wide — genuine per-node
-    /// evidence, no distinct-peer corroboration required.
-    pub fn note_delta_apply_failed(&self, contract: ContractInstanceId) {
+    /// Our own WASM apply of a delta RECEIVED from `sender` for `contract`
+    /// failed with an `Invalid`-class contract rejection (the receiver-side
+    /// form of the same signal; see module docs).
+    ///
+    /// Failures from one sender are enough to arm, for
+    /// [`DELTA_INCOMPAT_TTL`]: a delta-incapable contract may have only one
+    /// upstream. Escalating past that takes failures from two distinct
+    /// senders in the same cycle, because one sender's deltas failing does
+    /// not show that everyone's do.
+    pub fn note_delta_apply_failed(&self, contract: ContractInstanceId, sender: SocketAddr) {
         let now = self.time_source.now();
-        self.note_failure(contract, now, None);
+        self.note_failure(contract, now, Strike::LocalApply(sender));
     }
 
-    /// Apply one strike. `resync_peer` is `Some` for the wire-ambiguous
-    /// resync-after-delta signal (counted only once ≥2 distinct peers have
-    /// contributed; see module docs) and `None` for a local delta-apply
-    /// failure (always counted). The arm check runs uniformly on every
-    /// strike — including the one that creates the entry — so the threshold
-    /// constant means exactly "arm at N effective strikes".
-    fn note_failure(
-        &self,
-        contract: ContractInstanceId,
-        now: Instant,
-        resync_peer: Option<SocketAddr>,
-    ) {
+    /// Apply one strike. A [`Strike::Resync`] counts only once ≥2 distinct
+    /// peers have contributed (see module docs); a [`Strike::LocalApply`]
+    /// always counts. The arm check runs uniformly on every strike — including
+    /// the one that creates the entry — so the threshold constant means exactly
+    /// "arm at N effective strikes".
+    fn note_failure(&self, contract: ContractInstanceId, now: Instant, strike: Strike) {
         let mut armed_info: Option<(Duration, u32)> = None;
         {
             let mut entry = match self.contracts.entry(contract) {
@@ -408,8 +436,8 @@ impl DeltaIncompat {
                 // re-arming must re-prove INCOMPAT_TRIP_THRESHOLD.
                 return;
             }
-            match resync_peer {
-                Some(peer) => {
+            match strike {
+                Strike::Resync(peer) => {
                     entry.resync_strikes = entry.resync_strikes.saturating_add(1);
                     match entry.first_resync_peer {
                         None => entry.first_resync_peer = Some(peer),
@@ -417,17 +445,26 @@ impl DeltaIncompat {
                         Some(_) => {}
                     }
                 }
-                None => {
+                Strike::LocalApply(sender) => {
                     entry.local_strikes = entry.local_strikes.saturating_add(1);
+                    let sender = Source::of(sender);
+                    match entry.first_failed_sender {
+                        None => entry.first_failed_sender = Some(sender),
+                        Some(first) if first != sender => entry.multi_sender_failures = true,
+                        Some(_) => {}
+                    }
                 }
             }
             entry.last_event = now;
             if entry.effective_strikes() >= INCOMPAT_TRIP_THRESHOLD {
                 // Restrict TTL escalation past DELTA_INCOMPAT_TTL strictly to
-                // locally-verified delta rejections so wire-ambiguous
-                // ResyncRequests (queue-full/rate-limit load) can never lock a
-                // healthy contract into multi-hour full-state fan-out.
-                let ttl = if entry.local_strikes >= INCOMPAT_TRIP_THRESHOLD {
+                // locally-verified rejections of deltas from two or more
+                // senders, so neither wire-ambiguous ResyncRequests
+                // (queue-full/rate-limit load) nor one sender's bad deltas can
+                // lock a healthy contract into multi-hour full-state fan-out.
+                let ttl = if entry.local_strikes >= INCOMPAT_TRIP_THRESHOLD
+                    && entry.multi_sender_failures
+                {
                     entry.local_arm_count = entry.local_arm_count.saturating_add(1);
                     ContractEntry::ttl_for_arm_count(entry.local_arm_count)
                 } else {
@@ -436,8 +473,11 @@ impl DeltaIncompat {
                 entry.armed_until = Some(now + ttl);
                 // Reset per-cycle strike and corroboration counters so every
                 // re-arm after expiry must re-prove INCOMPAT_TRIP_THRESHOLD
-                // (and 2 distinct peers for wire-ambiguous resyncs).
+                // (and 2 distinct peers for wire-ambiguous resyncs, 2 distinct
+                // senders for escalation).
                 entry.local_strikes = 0;
+                entry.first_failed_sender = None;
+                entry.multi_sender_failures = false;
                 entry.resync_strikes = 0;
                 entry.first_resync_peer = None;
                 entry.multi_peer_resync = false;
@@ -554,6 +594,11 @@ mod tests {
 
     fn peer(port: u16) -> SocketAddr {
         format!("127.0.0.1:{port}").parse().unwrap()
+    }
+
+    /// A sender on its own host (local strikes tell senders apart by host).
+    fn host(n: u8) -> SocketAddr {
+        SocketAddr::from(([10, 0, 0, n], 31337))
     }
 
     fn setup() -> (SharedMockTimeSource, DeltaIncompat) {
@@ -684,7 +729,7 @@ mod tests {
         let c = contract(4);
         for _ in 0..INCOMPAT_TRIP_THRESHOLD {
             assert!(!memo.suppress_deltas(&c));
-            memo.note_delta_apply_failed(c);
+            memo.note_delta_apply_failed(c, host(1));
         }
         assert!(memo.suppress_deltas(&c));
     }
@@ -696,7 +741,7 @@ mod tests {
         let (_ts, memo) = setup();
         let c = contract(5);
         for _ in 0..INCOMPAT_TRIP_THRESHOLD {
-            memo.note_delta_apply_failed(c);
+            memo.note_delta_apply_failed(c, host(1));
         }
         assert!(memo.suppress_deltas(&c));
 
@@ -708,7 +753,7 @@ mod tests {
 
         // Counter reset too: threshold-1 further failures must not re-arm.
         for _ in 0..(INCOMPAT_TRIP_THRESHOLD - 1) {
-            memo.note_delta_apply_failed(c);
+            memo.note_delta_apply_failed(c, host(1));
         }
         assert!(
             !memo.suppress_deltas(&c),
@@ -722,7 +767,7 @@ mod tests {
         let (ts, memo) = setup();
         let c = contract(6);
         for _ in 0..INCOMPAT_TRIP_THRESHOLD {
-            memo.note_delta_apply_failed(c);
+            memo.note_delta_apply_failed(c, host(1));
         }
         assert!(memo.suppress_deltas(&c));
         ts.advance_time(DELTA_INCOMPAT_TTL + Duration::from_secs(1));
@@ -740,18 +785,18 @@ mod tests {
         let (ts, memo) = setup();
         let c = contract(7);
         for _ in 0..INCOMPAT_TRIP_THRESHOLD {
-            memo.note_delta_apply_failed(c);
+            memo.note_delta_apply_failed(c, host(1));
         }
         ts.advance_time(DELTA_INCOMPAT_TTL + Duration::from_secs(1));
         assert!(!memo.suppress_deltas(&c));
         for _ in 0..(INCOMPAT_TRIP_THRESHOLD - 1) {
-            memo.note_delta_apply_failed(c);
+            memo.note_delta_apply_failed(c, host(1));
             assert!(
                 !memo.suppress_deltas(&c),
                 "fewer than INCOMPAT_TRIP_THRESHOLD failures after expiry must not re-arm"
             );
         }
-        memo.note_delta_apply_failed(c);
+        memo.note_delta_apply_failed(c, host(1));
         assert!(
             memo.suppress_deltas(&c),
             "reaching INCOMPAT_TRIP_THRESHOLD fresh failures after expiry must re-arm"
@@ -773,7 +818,7 @@ mod tests {
         for i in 0..(MAX_TRACKED_CONTRACTS + 100) {
             let mut id = [0u8; 32];
             id[..8].copy_from_slice(&(i as u64).to_be_bytes());
-            memo.note_delta_apply_failed(ContractInstanceId::new(id));
+            memo.note_delta_apply_failed(ContractInstanceId::new(id), host(1));
         }
         assert!(memo.contracts.len() <= MAX_TRACKED_CONTRACTS);
     }
@@ -785,10 +830,10 @@ mod tests {
         let (ts, memo) = setup();
         let armed = contract(8);
         for _ in 0..INCOMPAT_TRIP_THRESHOLD {
-            memo.note_delta_apply_failed(armed);
+            memo.note_delta_apply_failed(armed, host(1));
         }
         let idle = contract(9);
-        memo.note_delta_apply_failed(idle);
+        memo.note_delta_apply_failed(idle, host(1));
         memo.record_delta_sent(contract(10), peer(6000));
 
         ts.advance_time(DELTA_ATTRIBUTION_WINDOW + Duration::from_secs(1));
@@ -904,8 +949,8 @@ mod tests {
         let c = contract(21);
 
         // 1st arm: 10 min.
-        for _ in 0..INCOMPAT_TRIP_THRESHOLD {
-            memo.note_delta_apply_failed(c);
+        for i in 0..INCOMPAT_TRIP_THRESHOLD {
+            memo.note_delta_apply_failed(c, host(i as u8 % 2));
         }
         assert!(memo.deltas_suppressed_peek(&c));
         assert_eq!(memo.armed_total(), 1);
@@ -914,8 +959,8 @@ mod tests {
         // neither escalate arm_count nor slide armed_until past the original 10m.
         let half = DELTA_INCOMPAT_TTL_LADDER[0] / 2;
         ts.advance_time(half);
-        for _ in 0..5 {
-            memo.note_delta_apply_failed(c);
+        for i in 0..5 {
+            memo.note_delta_apply_failed(c, host(i as u8 % 2));
         }
         assert_eq!(memo.armed_total(), 1);
         ts.advance_time(half - Duration::from_secs(1));
@@ -939,15 +984,15 @@ mod tests {
             DELTA_INCOMPAT_MAX_TTL,
         ];
         for (step, ttl) in expected_ttls.iter().enumerate() {
-            for _ in 0..(INCOMPAT_TRIP_THRESHOLD - 1) {
-                memo.note_delta_apply_failed(c);
+            for i in 0..(INCOMPAT_TRIP_THRESHOLD - 1) {
+                memo.note_delta_apply_failed(c, host(i as u8 % 2));
                 assert!(
                     !memo.deltas_suppressed_peek(&c),
                     "step {} must require full threshold before re-arming",
                     step + 2
                 );
             }
-            memo.note_delta_apply_failed(c);
+            memo.note_delta_apply_failed(c, host(1));
             assert!(
                 memo.deltas_suppressed_peek(&c),
                 "re-arm step {} must arm once threshold is met",
@@ -958,7 +1003,7 @@ mod tests {
             // Mid-window strikes must not slide the escalated window either.
             let mid = *ttl / 2;
             ts.advance_time(mid);
-            memo.note_delta_apply_failed(c);
+            memo.note_delta_apply_failed(c, host(1));
             ts.advance_time((*ttl - mid) - Duration::from_secs(1));
             assert!(
                 memo.deltas_suppressed_peek(&c),
@@ -1020,12 +1065,12 @@ mod tests {
         // Even after a contract has locally escalated (2 local arms -> 30m),
         // a subsequent wire-ambiguous resync arm must still stay capped at 10m.
         let c2 = contract(25);
-        for _ in 0..INCOMPAT_TRIP_THRESHOLD {
-            memo.note_delta_apply_failed(c2);
+        for i in 0..INCOMPAT_TRIP_THRESHOLD {
+            memo.note_delta_apply_failed(c2, host(i as u8 % 2));
         }
         ts.advance_time(DELTA_INCOMPAT_TTL_LADDER[0] + Duration::from_secs(1));
-        for _ in 0..INCOMPAT_TRIP_THRESHOLD {
-            memo.note_delta_apply_failed(c2);
+        for i in 0..INCOMPAT_TRIP_THRESHOLD {
+            memo.note_delta_apply_failed(c2, host(i as u8 % 2));
         }
         ts.advance_time(DELTA_INCOMPAT_TTL_LADDER[1] + Duration::from_secs(1));
         assert!(!memo.deltas_suppressed_peek(&c2));
@@ -1053,12 +1098,12 @@ mod tests {
         let c = contract(22);
 
         // Arm once (10m), expire, arm a second time (30m).
-        for _ in 0..INCOMPAT_TRIP_THRESHOLD {
-            memo.note_delta_apply_failed(c);
+        for i in 0..INCOMPAT_TRIP_THRESHOLD {
+            memo.note_delta_apply_failed(c, host(i as u8 % 2));
         }
         ts.advance_time(DELTA_INCOMPAT_TTL_LADDER[0] + Duration::from_secs(1));
-        for _ in 0..INCOMPAT_TRIP_THRESHOLD {
-            memo.note_delta_apply_failed(c);
+        for i in 0..INCOMPAT_TRIP_THRESHOLD {
+            memo.note_delta_apply_failed(c, host(i as u8 % 2));
         }
 
         // Advance past CONTRACT_CLEANUP_AGE while still inside the 30m window.
@@ -1079,8 +1124,8 @@ mod tests {
         );
 
         // Re-arming inside grace advances to step 3 (2h).
-        for _ in 0..INCOMPAT_TRIP_THRESHOLD {
-            memo.note_delta_apply_failed(c);
+        for i in 0..INCOMPAT_TRIP_THRESHOLD {
+            memo.note_delta_apply_failed(c, host(i as u8 % 2));
         }
         ts.advance_time(DELTA_INCOMPAT_TTL_LADDER[1] + Duration::from_secs(1));
         assert!(
@@ -1110,12 +1155,12 @@ mod tests {
         let c = contract(23);
 
         // Escalate to 2nd step (30m).
-        for _ in 0..INCOMPAT_TRIP_THRESHOLD {
-            memo.note_delta_apply_failed(c);
+        for i in 0..INCOMPAT_TRIP_THRESHOLD {
+            memo.note_delta_apply_failed(c, host(i as u8 % 2));
         }
         ts.advance_time(DELTA_INCOMPAT_TTL_LADDER[0] + Duration::from_secs(1));
-        for _ in 0..INCOMPAT_TRIP_THRESHOLD {
-            memo.note_delta_apply_failed(c);
+        for i in 0..INCOMPAT_TRIP_THRESHOLD {
+            memo.note_delta_apply_failed(c, host(i as u8 % 2));
         }
         assert!(memo.deltas_suppressed_peek(&c));
 
@@ -1125,8 +1170,8 @@ mod tests {
         assert_eq!(memo.contracts_size.load(Ordering::Relaxed), 0);
 
         // Must require full threshold again and arm at the initial 10m TTL.
-        for _ in 0..INCOMPAT_TRIP_THRESHOLD {
-            memo.note_delta_apply_failed(c);
+        for i in 0..INCOMPAT_TRIP_THRESHOLD {
+            memo.note_delta_apply_failed(c, host(i as u8 % 2));
         }
         assert!(memo.deltas_suppressed_peek(&c));
         ts.advance_time(DELTA_INCOMPAT_TTL + Duration::from_secs(1));
@@ -1134,5 +1179,73 @@ mod tests {
             !memo.deltas_suppressed_peek(&c),
             "after record_delta_success, re-arming must use the initial 10m TTL"
         );
+    }
+
+    /// Arm `c` with local failures whose senders come from `sender`, then
+    /// return how long it stays armed (it is expired on return).
+    fn arm_and_measure(
+        ts: &SharedMockTimeSource,
+        memo: &DeltaIncompat,
+        c: ContractInstanceId,
+        sender: impl Fn(u32) -> SocketAddr,
+    ) -> Duration {
+        assert!(!memo.deltas_suppressed_peek(&c));
+        for i in 0..INCOMPAT_TRIP_THRESHOLD {
+            memo.note_delta_apply_failed(c, sender(i));
+        }
+        assert!(memo.deltas_suppressed_peek(&c), "threshold must arm");
+        let step = Duration::from_secs(60);
+        let mut armed_for = Duration::ZERO;
+        while memo.deltas_suppressed_peek(&c) {
+            ts.advance_time(step);
+            armed_for += step;
+        }
+        armed_for
+    }
+
+    /// One sender's failed deltas arm the memo (a delta-incapable contract
+    /// may have a single upstream) but never past the base TTL, however many
+    /// cycles they go on for and whichever port they come from.
+    #[test]
+    fn single_sender_failures_arm_but_never_escalate() {
+        let (ts, memo) = setup();
+        let c = contract(30);
+        for cycle in 0..5u16 {
+            let armed_for = arm_and_measure(&ts, &memo, c, |i| {
+                SocketAddr::from(([10, 0, 0, 9], 4000 + cycle * 10 + i as u16))
+            });
+            assert_eq!(armed_for, DELTA_INCOMPAT_TTL, "cycle {cycle}");
+        }
+    }
+
+    /// Only cycles with two distinct senders climb the ladder; a
+    /// single-sender cycle in between neither climbs nor resets it.
+    #[test]
+    fn only_multi_sender_cycles_climb_the_ladder() {
+        let (ts, memo) = setup();
+        let c = contract(31);
+        let two = |i: u32| host(i as u8 % 2);
+        let one = |_: u32| host(7);
+        let ladder = DELTA_INCOMPAT_TTL_LADDER;
+        assert_eq!(arm_and_measure(&ts, &memo, c, two), ladder[0]);
+        assert_eq!(arm_and_measure(&ts, &memo, c, two), ladder[1]);
+        assert_eq!(arm_and_measure(&ts, &memo, c, one), ladder[0]);
+        assert_eq!(arm_and_measure(&ts, &memo, c, two), ladder[2]);
+    }
+
+    /// The second sender must show up in the SAME cycle: arming clears the
+    /// sender record, so different lone senders in successive cycles do not
+    /// add up to corroboration.
+    #[test]
+    fn lone_senders_in_successive_cycles_do_not_escalate() {
+        let (ts, memo) = setup();
+        let c = contract(32);
+        for n in 1..=4u8 {
+            assert_eq!(
+                arm_and_measure(&ts, &memo, c, |_| host(n)),
+                DELTA_INCOMPAT_TTL,
+                "lone sender {n}"
+            );
+        }
     }
 }

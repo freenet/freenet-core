@@ -2711,7 +2711,7 @@ async fn drive_relay_broadcast_to(
                         op_manager
                             .ring
                             .delta_incompat
-                            .note_delta_apply_failed(*key.id());
+                            .note_delta_apply_failed(*key.id(), sender_addr);
                     }
                 }
             }
@@ -6968,7 +6968,7 @@ mod tests {
             op_rej
                 .ring
                 .delta_incompat
-                .note_delta_apply_failed(*key.id());
+                .note_delta_apply_failed(*key.id(), sender_rej);
         }
         assert!(
             !op_rej.ring.delta_incompat.deltas_suppressed_peek(key.id()),
@@ -11871,7 +11871,7 @@ mod relay_request_loop_tests {
             op_manager
                 .ring
                 .delta_incompat
-                .note_delta_apply_failed(*key.id());
+                .note_delta_apply_failed(*key.id(), sender_addr);
         }
         assert!(
             !op_manager
@@ -11947,7 +11947,7 @@ mod relay_request_loop_tests {
             op_manager
                 .ring
                 .delta_incompat
-                .note_delta_apply_failed(*key_diff.id());
+                .note_delta_apply_failed(*key_diff.id(), sender_addr);
         }
         let diff_delta = vec![40, 50, 60];
         let queries_before_diff = summary_queries.load(Ordering::SeqCst);
