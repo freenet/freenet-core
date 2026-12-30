@@ -776,7 +776,7 @@ impl P2pConnManager {
             {
                 let state_hash =
                     crate::operations::update::stream_offer::state_blake3_hash(new_state.as_ref());
-                let overflow = op_manager.broadcast_tree.schedule_lazy_offers(
+                let outcome = op_manager.broadcast_tree.schedule_lazy_offers(
                     key,
                     state_hash,
                     total_size,
@@ -784,16 +784,15 @@ impl P2pConnManager {
                     &lazy_targets,
                     now,
                 );
-                let scheduled = lazy_targets.len().saturating_sub(overflow.len());
-                eager_targets.extend(overflow);
-                scheduled
+                eager_targets.extend(outcome.overflow);
+                outcome.scheduled
             } else {
                 #[cfg(feature = "simulation_tests")]
                 {
                     let state_hash = crate::operations::update::stream_offer::state_blake3_hash(
                         new_state.as_ref(),
                     );
-                    let overflow = op_manager.broadcast_tree.schedule_lazy_offers(
+                    let outcome = op_manager.broadcast_tree.schedule_lazy_offers(
                         key,
                         state_hash,
                         total_size,
@@ -801,9 +800,8 @@ impl P2pConnManager {
                         &lazy_targets,
                         now,
                     );
-                    let scheduled = lazy_targets.len().saturating_sub(overflow.len());
-                    eager_targets.extend(overflow);
-                    scheduled
+                    eager_targets.extend(outcome.overflow);
+                    outcome.scheduled
                 }
                 #[cfg(not(feature = "simulation_tests"))]
                 {
@@ -825,7 +823,7 @@ impl P2pConnManager {
                             let now = op_mgr.ring.time_source.now();
                             let fallback_targets = match hash_opt {
                                 Some(state_hash) => {
-                                    let overflow = op_mgr.broadcast_tree.schedule_lazy_offers(
+                                    let outcome = op_mgr.broadcast_tree.schedule_lazy_offers(
                                         key,
                                         state_hash,
                                         total_size,
@@ -833,16 +831,24 @@ impl P2pConnManager {
                                         &lazy_targets,
                                         now,
                                     );
-                                    let scheduled =
-                                        lazy_targets.len().saturating_sub(overflow.len());
-                                    for _ in 0..scheduled {
+                                    for _ in 0..outcome.scheduled {
                                         crate::operations::update::propagation_stats::record_propagation_event(
                                             &op_mgr,
                                             key.id(),
                                             crate::operations::update::propagation_stats::PropagationEvent::SkipLazyOffered,
                                         );
                                     }
-                                    overflow
+                                    // Only an async hash can finish after a
+                                    // newer write, so only this caller counts
+                                    // superseded offers.
+                                    for _ in 0..outcome.superseded {
+                                        crate::operations::update::propagation_stats::record_propagation_event(
+                                            &op_mgr,
+                                            key.id(),
+                                            crate::operations::update::propagation_stats::PropagationEvent::SkipSuperseded,
+                                        );
+                                    }
+                                    outcome.overflow
                                 }
                                 None => lazy_targets,
                             };
