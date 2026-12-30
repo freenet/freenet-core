@@ -6505,8 +6505,8 @@ impl Ring {
     pub fn sweep_expired_hosting(&self) -> crate::ring::hosting::HostingSweepResult {
         // Neighbour-summary bounds (#5781), BEFORE the hosting sweep re-reads
         // the interest bytes it charges: each hosted contract's distinct
-        // summaries are capped relative to our own summary (independent of
-        // who sent them), and no single neighbour may make this node hold more
+        // summaries are capped relative to our own summary and the number of
+        // neighbours, and no single neighbour may make this node hold more
         // than 1/PEER_SUMMARY_SHARE_DIVISOR of the hosting budget in summaries
         // only it sent. Neighbours therefore cannot inflate the resident axis
         // past those bounds to get other contracts evicted. Running it here,

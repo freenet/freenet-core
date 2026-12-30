@@ -33,7 +33,7 @@ use freenet_stdlib::prelude::StateSummary;
 use tokio::time::Instant;
 
 use super::{
-    INTEREST_TTL, NeverPopulatedOrigin, PeerKey, SummaryMissingReason, contract_summary_cap,
+    INTEREST_TTL, NeverPopulatedOrigin, PeerKey, SummaryMissingReason, summary_cap_for_len,
 };
 
 /// Tracking information for a peer's interest in a specific contract.
@@ -613,10 +613,11 @@ impl ContractPeers {
         self.own_len.is_none()
     }
 
-    /// Most distinct summary bytes this contract may hold
-    /// ([`contract_summary_cap`] of our own summary length).
-    pub(super) fn summary_cap(&self) -> u64 {
-        contract_summary_cap(self.own_len)
+    /// Most distinct summary bytes this contract may hold with `records`
+    /// neighbours, as it applies to a summary of `len` bytes
+    /// ([`summary_cap_for_len`]).
+    pub(super) fn summary_cap(&self, len: usize, records: usize, node_budget: u64) -> u64 {
+        summary_cap_for_len(self.own_len, len, records, node_budget)
     }
 
     /// Distinct summary bytes held if `peer`'s summary became `bytes`
@@ -644,14 +645,15 @@ impl ContractPeers {
     }
 
     /// Drop the largest distinct summaries, other than this node's own, until
-    /// the contract holds at most [`Self::summary_cap`] (#5781). Every record
-    /// holding a dropped summary keeps its record and loses the summary
-    /// ([`SummaryMissingReason::ClearedOverSizeBound`]). Returns the records
-    /// cleared and the distinct bytes freed.
-    pub(super) fn trim_to_cap(&mut self, now: Instant) -> (u64, u64) {
-        let cap = self.summary_cap();
+    /// the contract is within [`Self::summary_cap`] for each that is left
+    /// (#5781). Every record holding a dropped summary keeps its record and
+    /// loses the summary ([`SummaryMissingReason::ClearedOverSizeBound`]).
+    /// Returns the records cleared and the distinct bytes freed.
+    pub(super) fn trim_to_cap(&mut self, node_budget: u64, now: Instant) -> (u64, u64) {
+        let records = self.peers.len();
         let mut held = self.held_summary_bytes();
-        if held <= cap {
+        // The cap is lowest for the longest summary.
+        if held <= self.summary_cap(usize::MAX, records, node_budget) {
             return (0, 0);
         }
         let mut distinct: Vec<Arc<StateSummary<'static>>> = self
@@ -669,10 +671,11 @@ impl ContractPeers {
         let mut records_cleared = 0;
         let mut bytes_freed = 0u64;
         for victim in distinct {
-            if held <= cap {
-                break;
+            let len = victim.as_ref().as_ref().len();
+            if held <= self.summary_cap(len, records, node_budget) {
+                continue;
             }
-            let len = victim.as_ref().as_ref().len() as u64;
+            let len = len as u64;
             records_cleared += self.clear_allocation(&victim, now);
             held = held.saturating_sub(len);
             bytes_freed = bytes_freed.saturating_add(len);

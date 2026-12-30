@@ -1271,6 +1271,7 @@ fn clamped_wait(deficit_bytes: f64, rate_bps: f64) -> Duration {
 mod tests {
     use super::*;
     use crate::util::time_source::SharedMockTimeSource;
+    use freenet_stdlib::prelude::StateSummary;
 
     fn cid(seed: u8) -> ContractInstanceId {
         ContractInstanceId::new([seed; 32])
@@ -1348,6 +1349,129 @@ mod tests {
         assert_ne!(budget.idle_check(), IdleCheck::Open);
         clock.advance_time(UPLINK_WINDOW);
         assert_eq!(budget.idle_check(), IdleCheck::Open);
+    }
+
+    const ROOM_STATE: usize = 1_330_000;
+    const ROOM_SUMMARY: usize = 43_000;
+    const ROOM_DELTA: usize = 10_000;
+    const ROOM_PEERS: u32 = 40;
+
+    /// A room summary that only `peer` holds, at the room's `version`.
+    fn room_summary(version: u32, peer: u32) -> StateSummary<'static> {
+        let mut bytes = vec![0u8; ROOM_SUMMARY];
+        bytes[..4].copy_from_slice(&version.to_le_bytes());
+        bytes[4..8].copy_from_slice(&peer.to_le_bytes());
+        StateSummary::from(bytes)
+    }
+
+    /// Longest wait of any peer for a small update, and the full states and
+    /// bytes sent, in ten minutes of a busy room on a gateway whose budget for
+    /// it is spent but whose uplink carries nothing else, so that every send
+    /// uses the idle share. The room has a 1.33 MB state, 40 peers each on a
+    /// version of its own, and six small updates a minute. Drives the real
+    /// summary bookkeeping and the real send budget; the queue is reduced to
+    /// "longest waiting peer first".
+    fn busy_room() -> (Duration, u32, u64) {
+        use crate::ring::PeerKey;
+        use crate::ring::interest::{InterestManager, SummaryPopulationSource};
+        use crate::transport::TransportPublicKey;
+        use freenet_stdlib::prelude::{CodeHash, ContractKey};
+        const STEP: Duration = Duration::from_millis(50);
+        const STEPS_PER_SEC: u32 = 20;
+        let clock = SharedMockTimeSource::new();
+        let manager = InterestManager::new(clock.clone());
+        manager.set_neighbour_summary_budget(16 * 1024 * 1024);
+        let sent = Arc::new(AtomicU64::new(0));
+        let uplink = Arc::clone(&sent);
+        let budget = Arc::new(
+            BroadcastBudget::new(Arc::new(clock.clone()))
+                .with_idle_share(move || uplink.load(Ordering::Relaxed)),
+        );
+        let notify = Arc::new(Notify::new());
+        let room = ContractKey::from_id_and_code(cid(1), CodeHash::new([2; 32]));
+        let peer = |i: u32| {
+            let mut key = [0u8; 32];
+            key[..4].copy_from_slice(&i.to_le_bytes());
+            PeerKey::from(TransportPublicKey::from_bytes(key))
+        };
+        match budget.try_acquire(room.id(), ROOM_STATE, &notify, &notify) {
+            BudgetDecision::Ready(claim) => claim.commit_wire_bytes(200 * 1024 * 1024),
+            BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                panic!("a new contract has credit")
+            }
+        }
+
+        let mut version = 0;
+        let report = |version: u32, i: u32| {
+            manager.upsert_peer_summary_bounded(
+                &room,
+                &peer(i),
+                room_summary(version, i),
+                SummaryPopulationSource::InterestSummary,
+                Some(&room_summary(version, u32::MAX)),
+            );
+        };
+        (0..ROOM_PEERS).for_each(|i| report(version, i));
+
+        let mut waiting_since: Vec<Option<u32>> = vec![None; ROOM_PEERS as usize];
+        let (mut longest, mut full_sends) = (0, 0);
+        for step in 0..600 * STEPS_PER_SEC {
+            if step % (10 * STEPS_PER_SEC) == 0 {
+                version += 1;
+                for since in &mut waiting_since {
+                    since.get_or_insert(step);
+                }
+            }
+            if step % (60 * STEPS_PER_SEC) == 0 {
+                manager.enforce_summary_bounds(1024 * 1024, |_| true);
+            }
+            while let Some((since, i)) = (0..ROOM_PEERS)
+                .filter_map(|i| waiting_since[i as usize].map(|since| (since, i)))
+                .min()
+            {
+                longest = longest.max(step - since);
+                let BudgetDecision::Ready(mut claim) =
+                    budget.try_acquire_idle(room.id(), ROOM_STATE, &notify, &notify)
+                else {
+                    break;
+                };
+                let slot = claim.take_idle_slot();
+                let payload = if manager.has_peer_summary(&room, &peer(i)) {
+                    ROOM_DELTA + ROOM_SUMMARY
+                } else {
+                    full_sends += 1;
+                    ROOM_STATE + ROOM_SUMMARY
+                };
+                claim.commit_wire_bytes(payload);
+                sent.fetch_add(payload as u64, Ordering::Relaxed);
+                drop(slot);
+                manager.upsert_peer_summary_from(
+                    &room,
+                    &peer(i),
+                    room_summary(version, u32::MAX),
+                    SummaryPopulationSource::Delivery,
+                );
+                report(version, i);
+                waiting_since[i as usize] = None;
+            }
+            clock.advance_time(STEP);
+        }
+        (STEP * longest, full_sends, sent.load(Ordering::Relaxed))
+    }
+
+    /// The case seen on a live gateway: before the cap grew with the number of
+    /// neighbours, most sends of small updates were the full 1.33 MB state and
+    /// peers waited minutes.
+    #[test]
+    fn small_updates_to_a_busy_room_arrive_within_seconds() {
+        let (longest, full_sends, bytes) = busy_room();
+        assert_eq!(
+            full_sends, 0,
+            "every peer's summary is known, so deltas only"
+        );
+        let one_delta_each = u64::from(ROOM_PEERS) * (ROOM_DELTA + ROOM_SUMMARY) as u64;
+        assert!(bytes <= 60 * one_delta_each, "sent {bytes}");
+        assert!(longest <= Duration::from_secs(15), "waited {longest:?}");
     }
 
     /// Bytes `contracts` get through the idle share in `horizon`, each always
