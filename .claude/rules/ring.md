@@ -647,6 +647,7 @@ shared handle_peer_interests_hashes helper):
     downstream lease and no live lease of our own. Known limit: a local hit on
     a host with no lease installs a full one, so if the re-root is skipped too
     the upstream link can stay missing until that lease nears expiry (~6 min).
+    That lease is ordinary even if the one that expired was provisional (#2524).
   → subscription_leases_lapsed_total and subscription_renewals_deferred_total
     (router snapshot and OTLP, #5564) count leases that expired while a client
     or a strictly farther downstream still needed them, and eligible renewals a

@@ -1392,8 +1392,7 @@ async fn register_host(
     // live lease, a hit installs one as before. A host the gate would not
     // renew (its downstreams are no farther from the key) also extends as
     // before: the loop will not renew it, so its lease would otherwise lapse
-    // while it serves them. The gate is evaluated only when a live lease
-    // exists, so most hits skip its state-store read.
+    // while it serves them.
     let leave_live_lease = upstream_peer.is_none()
         && op_manager.ring.is_subscribed(&key)
         && op_manager.reconcile_wants_renewal(&key);
@@ -2223,6 +2222,78 @@ mod pr6636_subscribe_admission_tests {
         assert!(
             renewed > original,
             "the lease must not lapse under the downstream"
+        );
+    }
+
+    /// #5892 through the node's own renewal loop: a host between a closer and
+    /// a farther peer keeps subscribing upstream while the farther peer renews
+    /// here every 5 minutes. When each local hit extended the host's lease, it
+    /// never came due and no SUBSCRIBE left this node.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn steady_local_hits_do_not_stop_upstream_renewals() {
+        use crate::message::{MessageStats, NetMessage};
+        use crate::operations::route_attempt::driver_test_support::{
+            Answer, Step, serve_attempts, set_stored_contract,
+        };
+        let node_id = "sub-steady-local-hits";
+        let (op_manager, rx, peers, _guards, store) =
+            op_manager_with_peers_and_store(node_id, 2).await;
+        let mine = op_manager
+            .ring
+            .connection_manager
+            .own_location()
+            .location()
+            .expect("own location known");
+        let farther = |key: &ContractKey| -> Vec<std::net::SocketAddr> {
+            let at = crate::ring::Location::from(key);
+            peers
+                .iter()
+                .filter(|p| p.location().expect("peer location").distance(at) > mine.distance(at))
+                .map(|p| p.socket_addr().expect("peer addr"))
+                .collect()
+        };
+        let contract = (0u32..1000)
+            .map(|i| {
+                crate::operations::test_utils::make_test_contract(
+                    format!("{node_id}-{i}").as_bytes(),
+                )
+            })
+            .find(|contract| farther(&contract.key()).len() == 1)
+            .expect("a contract we are second closest to");
+        let key = contract.key();
+        let requester = farther(&key)[0];
+        *store.lock() = Some((key, WrappedState::new(vec![3u8; 64])));
+        set_stored_contract(node_id, Some(contract));
+        let sent = serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Subscribe,
+            move |_, msg, _| Step {
+                hop: None,
+                answer: Answer::Reply(NetMessage::from(SubscribeMsg::Response {
+                    id: *msg.id(),
+                    instance_id: *key.id(),
+                    result: SubscribeMsgResult::Subscribed { key },
+                    hop_count: 1,
+                })),
+            },
+        );
+
+        for _ in 0..6 {
+            answer_local_hit(&op_manager, key, requester).await;
+            for _ in 0..10 {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                assert!(
+                    op_manager.ring.is_subscribed(&key),
+                    "the lease must not lapse while the host serves a downstream"
+                );
+            }
+        }
+        // Half an hour holds at least three 8-minute leases.
+        let sent = sent.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            sent >= 3,
+            "the host must keep renewing upstream, but sent {sent} SUBSCRIBEs"
         );
     }
 

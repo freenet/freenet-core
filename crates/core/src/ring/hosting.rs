@@ -810,7 +810,9 @@ pub(crate) struct SubscriptionLease {
     /// lease alive (`ring.subscribe` from a forwarded host-formation, on every
     /// downstream renewal), so an aged-out mark would leave a lease that never
     /// gets an UPDATE and never re-subscribes upstream. Its cost is bounded by
-    /// cadence instead: see `provisional_attempted_at`.
+    /// cadence instead: see `provisional_attempted_at`. The mark does go with
+    /// the lease if every retry fails until it expires (local hits no longer
+    /// extend it); the contract is then due as an unleased one.
     pub provisional: bool,
     /// When the renewal loop last considered this provisional lease. A
     /// provisional lease is due early at most once per
