@@ -2,7 +2,8 @@
 Description=Build main into the CI build cache
 
 [Timer]
-OnCalendar=*-*-* 00/6:20:00
+# At night, because it needs as much memory as a job.
+OnCalendar=*-*-* 04:20:00
 Persistent=true
 
 [Install]

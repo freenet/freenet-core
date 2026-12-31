@@ -113,6 +113,7 @@ cmd_keep_cache() {
     systemctl is-active --quiet "ci-vm-$1" && die "$1 is still running"
     [[ -f $dir/cache.qcow2 ]] || die "$1 left no cache"
     grep -q 'vega-ci: clean shutdown' "$dir/console.log" || die "$1 did not shut down cleanly"
+    grep -q 'vega-ci: exited 0' "$dir/console.log" || die "the work in $1 failed: see $dir/console.log"
     new=$ROOT/cache/cache-$1.qcow2
     # Runs as the VM user: the image was written by a guest.
     as_vm_user qemu-img convert -f qcow2 -O qcow2 "$dir/cache.qcow2" "$dir/flat.qcow2"
