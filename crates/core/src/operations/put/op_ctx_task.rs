@@ -3784,6 +3784,7 @@ where
         &key,
         (value.size() as u64)
             .saturating_add(crate::operations::put::container_params_size(&contract)),
+        crate::operations::put::container_code_size(&contract),
     ) {
         crate::ring::AdmissionPolicy::Offer
     } else if probe_put_will_finalize_locally(
@@ -5753,6 +5754,7 @@ async fn relay_put_store_locally(
             &key,
             (value.size() as u64)
                 .saturating_add(crate::operations::put::container_params_size(contract)),
+            crate::operations::put::container_code_size(contract),
             admission_policy,
         )
     {

@@ -4326,21 +4326,28 @@ impl Ring {
     ///
     /// `size_bytes` is the offer's full on-disk size: its state plus its
     /// parameters (callers add `container_params_size` to the state size).
-    pub fn would_admit_offer(&self, key: &ContractKey, size_bytes: u64) -> bool {
+    /// `code_bytes` is the size of its code.
+    pub fn would_admit_offer(&self, key: &ContractKey, size_bytes: u64, code_bytes: u64) -> bool {
         let own_loc = self.connection_manager.own_location().location();
         self.hosting_manager
-            .would_admit_offer(key, size_bytes, own_loc)
+            .would_admit_offer(key, size_bytes, code_bytes, own_loc)
     }
 
     /// Pre-check whether `(key, size_bytes)` would be admitted under `policy`.
-    /// `size_bytes` as in [`Self::would_admit_offer`].
-    pub fn would_admit(&self, key: &ContractKey, size_bytes: u64, policy: AdmissionPolicy) -> bool {
+    /// Sizes as in [`Self::would_admit_offer`].
+    pub fn would_admit(
+        &self,
+        key: &ContractKey,
+        size_bytes: u64,
+        code_bytes: u64,
+        policy: AdmissionPolicy,
+    ) -> bool {
         match policy {
             AdmissionPolicy::Unconditional => true,
             AdmissionPolicy::RemoteDemand => self
                 .hosting_manager
-                .would_admit_remote_demand(key, size_bytes),
-            AdmissionPolicy::Offer => self.would_admit_offer(key, size_bytes),
+                .would_admit_remote_demand(key, size_bytes, code_bytes),
+            AdmissionPolicy::Offer => self.would_admit_offer(key, size_bytes, code_bytes),
         }
     }
 
@@ -4360,10 +4367,15 @@ impl Ring {
         self.hosting_manager.params_size(key)
     }
 
+    /// The size of `key`'s code on disk, 0 when it is not there.
+    pub(crate) fn code_size(&self, key: &ContractKey) -> u64 {
+        self.hosting_manager.code_size(key.code_hash())
+    }
+
     /// See [`HostingManager::note_remote_host_declined`].
-    pub fn note_remote_host_declined(&self, key: &ContractKey, size_bytes: u64) {
+    pub fn note_remote_host_declined(&self, key: &ContractKey, size_bytes: u64, code_bytes: u64) {
         self.hosting_manager
-            .note_remote_host_declined(key, size_bytes);
+            .note_remote_host_declined(key, size_bytes, code_bytes);
     }
 
     /// See [`HostingManager::note_remote_host_lacks_related`].
@@ -8869,6 +8881,63 @@ mod resource_meter_bridge_tests {
         );
     }
 
+    /// A peer that has been connected longer than the 15 min source TTL must
+    /// stay a candidate for load shedding when some new source (here a
+    /// contract) reports for the first time. That first report prunes the
+    /// creation times, and pruning by age alone wiped every long-connected
+    /// peer; the next tick re-created them as new, so for the 5 min ramp-up
+    /// an overloaded node found nobody to drop.
+    #[test_log::test]
+    fn long_lived_peers_stay_sheddable_after_a_new_contract_reports() {
+        use freenet_stdlib::prelude::ContractInstanceId;
+
+        // As in `bridge_feeds_meter_so_overloaded_node_removes`: 6 peers at
+        // 200_000 B/s are 1.2x the 1_000_000 B/s downstream limit.
+        const PER_SEC: u64 = 200_000;
+        const TICKS: u64 = 20 * 60;
+        let cm = ConnectionManager::test_default();
+        let addrs = add_connections(&cm, 6);
+        let base = Instant::now();
+        let mut prev = drive_bridge(&cm, &addrs, &[PER_SEC; 6], base, TICKS);
+
+        let now = base + Duration::from_secs(TICKS);
+        cm.topology_manager.write().report_resource_usage(
+            &AttributionSource::Contract(ContractInstanceId::new([1; 32])),
+            ResourceType::StateBytesWritten,
+            1.0,
+            now,
+        );
+        let snapshot: Vec<(SocketAddr, u64, u64)> = addrs
+            .iter()
+            .map(|&addr| (addr, 0, (TICKS + 1) * PER_SEC))
+            .collect();
+        feed_peer_bandwidth_to_meter(&cm, &snapshot, &mut prev, now);
+
+        let neighbors = cm.get_connections_by_location();
+        let adjustment = cm.topology_manager.write().adjust_topology(
+            &neighbors,
+            &neighbors,
+            &None,
+            now + Duration::from_secs(1),
+            6,
+        );
+        assert!(
+            matches!(adjustment, TopologyAdjustment::RemoveConnections(_)),
+            "an overloaded node must still be able to drop a long-connected peer, \
+             got {adjustment:?}"
+        );
+        for &addr in &addrs {
+            let source = AttributionSource::Peer(cm.get_peer_by_addr(addr).unwrap());
+            assert_eq!(
+                cm.topology_manager
+                    .read()
+                    .source_creation_time_for_test(&source),
+                Some(base),
+                "{addr} must keep the time it was first reported"
+            );
+        }
+    }
+
     /// Demonstrates the bug: with NO bridge call (the production state before
     /// this fix), the meter is empty and `adjust_topology` on a node above
     /// min_connections takes the low-usage "add" branch. This is the symptom
@@ -11527,7 +11596,7 @@ pub(crate) mod lattice_probe_timing {
 /// `#[cfg(test)]` modules:
 ///   * `gateway_version_probe_predicate_tests` (6 sites) — constructs inputs
 ///     for the pure `should_probe_gateway` predicate (no production time read).
-///   * `resource_meter_bridge_tests` (8 sites) — drives the #3453 bandwidth
+///   * `resource_meter_bridge_tests` (13 sites) — drives the #3453 bandwidth
 ///     bridge directly with synthetic timestamps; `feed_peer_bandwidth_to_meter`
 ///     itself takes the time as a parameter, and the production caller in
 ///     `connection_maintenance` supplies `self.time_source.now()`.
@@ -12474,10 +12543,10 @@ mod lattice_probe_state_machine_tests {
 mod instant_now_pin_test {
     /// Number of bare `Instant::now()` call sites expected in this file, all
     /// in test code. Production code must use `self.time_source.now()`.
-    /// 6 in `gateway_version_probe_predicate_tests` + 12 in
+    /// 6 in `gateway_version_probe_predicate_tests` + 13 in
     /// `resource_meter_bridge_tests` (#3453) + 4 in `renewal_capacity_tests`
     /// (#5564).
-    const EXPECTED_BARE_INSTANT_NOW: usize = 22;
+    const EXPECTED_BARE_INSTANT_NOW: usize = 23;
 
     #[test]
     fn no_unexpected_bare_instant_now_call_sites() {

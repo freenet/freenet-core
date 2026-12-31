@@ -1070,6 +1070,8 @@ pub(crate) mod driver_test_support {
     pub(crate) enum Answer {
         /// Deliver this terminal reply.
         Reply(NetMessage),
+        /// Deliver this terminal reply after the delay.
+        ReplyAfter(std::time::Duration, NetMessage),
         /// Wake the waiter with `PeerDisconnected` for the hop (the connection
         /// was pruned mid-flight, #4313).
         PeerDisconnected,
@@ -1503,6 +1505,14 @@ pub(crate) mod driver_test_support {
                         reply_tx
                             .try_send(WaiterReply::Reply(reply))
                             .expect("the attempt's waiter accepts its reply");
+                    }
+                    Answer::ReplyAfter(delay, reply) => {
+                        tokio::spawn(async move {
+                            tokio::time::sleep(delay).await;
+                            reply_tx
+                                .try_send(WaiterReply::Reply(reply))
+                                .expect("the attempt's waiter accepts its reply");
+                        });
                     }
                     Answer::PeerDisconnected => {
                         let peer = step

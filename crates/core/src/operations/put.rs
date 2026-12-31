@@ -147,6 +147,18 @@ pub(crate) fn container_params_size(contract: &ContractContainer) -> u64 {
     }
 }
 
+/// Size of a container's code (0 for a container version this node does not know).
+pub(crate) fn container_code_size(contract: &ContractContainer) -> u64 {
+    #[allow(clippy::wildcard_enum_match_arm)]
+    match contract {
+        ContractContainer::Wasm(ContractWasmAPIVersion::V1(wrapped)) => {
+            wrapped.code().data().len() as u64
+        }
+        // Only to satisfy `#[non_exhaustive]`.
+        _ => 0,
+    }
+}
+
 /// Upper bound on the `cause` carried by [`PutMsg::Error`] and
 /// [`PutTerminalError`]. Caps the DoS amplification surface when the
 /// envelope flows multi-hop (via [`relay_put_send_error`]).
@@ -1119,6 +1131,19 @@ mod tests {
     use super::*;
     use crate::message::{InnerMessage, Transaction};
     use crate::operations::test_utils::make_contract_key;
+
+    #[test]
+    fn container_sizes_are_those_of_code_and_parameters() {
+        use freenet_stdlib::prelude::{
+            ContractCode, ContractContainer, ContractWasmAPIVersion, Parameters, WrappedContract,
+        };
+        let contract = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+            std::sync::Arc::new(ContractCode::from(vec![1u8; 5])),
+            Parameters::from(vec![2u8; 3]),
+        )));
+        assert_eq!(super::container_code_size(&contract), 5);
+        assert_eq!(super::container_params_size(&contract), 3);
+    }
 
     #[test]
     fn put_msg_id_returns_transaction() {
