@@ -3645,6 +3645,11 @@ mod tests {
                  budget (#5647), not a budget of its own",
             ),
             (
+                "LEDGER_RECORD_BYTES",
+                "per-record charge counted INTO the hosting resident-overhead \
+                 budget, like PEER_INTEREST_ENTRY_BYTES",
+            ),
+            (
                 "MAX_STORED_PARAMS_BYTES",
                 "per-delegate cap on the parameters kept for lifecycle runs \
                  and read for node-started runs (#5616), a size limit on one \
