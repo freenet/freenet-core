@@ -6,7 +6,7 @@
 //!
 //! 1. **Single optimization decision**: maximizes expected retrievability
 //!    value `B_i = lambda_i * (1 - P_alt(d_i))` subject to 6 resource ceilings
-//!    (disk state bytes, resident memory overhead, update CPU rate, broadcast
+//!    (disk bytes of state and code, resident memory overhead, update CPU rate, broadcast
 //!    fan-out bandwidth rate, broadcast update message rate, and Tier-0
 //!    unsubscribed hosted-contract count).
 //! 2. **Subscription-first tiering**: unsubscribed contracts (Tier 0) are always
@@ -17,13 +17,12 @@
 //!    [`AdmissionPolicy::RemoteDemand`] any Tier 0 incumbent.
 //! 3. **Zero slack eviction**: when all 6 resource ceilings are satisfied, all
 //!    shadow prices are `0.0` and zero contracts are evicted.
-//! 4. **Disk-sized state budget**: contract state lives on disk, so the default
-//!    state budget tracks available disk capacity (less WASM + compile-cache
-//!    usage, closing `#5652`), while in-RAM hosting overhead is bounded
+//! 4. **Disk-sized budget**: contract state and code live on disk, so their
+//!    default budget tracks available disk capacity (less compile-cache usage,
+//!    closing `#5652`), each code being charged once, while in-RAM hosting overhead is bounded
 //!    separately by the resident-overhead memory axis (`#5647`).
 
-use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,7 +32,7 @@ use tokio::time::Instant;
 use super::decision::{
     DecisionItem, PostEvictionCostHistory, RESOURCE_AXIS_COUNT, ResourceAxis, ResourceVec,
     SUBSCRIPTION_TIER_COUNT, SubscriptionTier, evaluate_offer, item_net_score, plan_evictions,
-    sanitize_resource_vec, within_capacities,
+    sanitize_resource_vec, share_code, within_capacities,
 };
 use super::estimators::{AltRetrievabilityEstimator, ReadRatePriors, ReadRateState};
 use super::observation::{EvictionObservation, EvictionObservationReason};
@@ -142,12 +141,12 @@ pub(crate) const fn default_max_hosting_disk_bytes_for_profile(
     }
 }
 
-/// Minimum state-byte floor retained by `recompute_effective_budget` when
-/// non-state disk usage (`wasm_bytes + compile_cache_bytes`) alone approaches
-/// or exceeds `disk_budget`: 16 MiB (capped by `disk_budget` itself). Prevents
-/// a tight disk full of WASM/compile cache from collapsing the hard `DiskBytes`
-/// ceiling to `0` and wiping locally-subscribed Tier 2 contracts while still
-/// shedding bulk unsubscribed state aggressively.
+/// Least room `recompute_effective_budget` leaves hosted contracts when the
+/// compile cache and code that none of them uses approach or exceed the disk
+/// budget, and that the state of this node's own clients' contracts keeps when
+/// their code does: 16 MiB (capped by the disk budget itself). Prevents a tight
+/// disk from collapsing the hard `DiskBytes` ceiling to `0` and wiping
+/// locally-subscribed Tier 2 contracts.
 pub(crate) const MIN_STATE_DISK_FLOOR_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Default hosting state-storage ceiling before disk-tracker seeding (#6636).
@@ -155,8 +154,8 @@ pub(crate) const MIN_STATE_DISK_FLOOR_BYTES: u64 = 16 * 1024 * 1024;
 /// Contract state lives on disk, not in RAM (in-RAM overhead is governed by the
 /// resident-overhead memory axis). When no explicit `--max-hosting-storage` cap
 /// is set, `HostingManager::recompute_effective_budget` sizes the live state
-/// budget directly to `disk_budget - wasm_bytes - compile_cache_bytes` (fixing
-/// `#5652`), up to the node's `max-hosting-disk`. This value is only the
+/// budget directly to what contract code and the compile cache leave of the disk
+/// budget (`#5652`), up to the node's `max-hosting-disk`. This value is only the
 /// serde fallback for `max-hosting-storage` and the budget before
 /// `configure_disk_budget` runs; `ConfigArgs::build` resolves the real default
 /// per profile ([`default_max_hosting_disk_bytes_for_profile`]).
@@ -839,13 +838,47 @@ impl OfferScanAllowance {
     }
 }
 
+/// Code that hosted contracts use.
+#[derive(Default)]
+struct HostedCode {
+    /// Size on disk, 0 until it was measured.
+    bytes: u64,
+    contracts: usize,
+}
+
+/// Code on disk that no hosted contract uses, though it is about to be deleted
+/// (its last contract was evicted) or hosted.
+struct UnhostedCode {
+    bytes: u64,
+    /// Surveys that found it still on disk.
+    surveys: u32,
+}
+
+/// Surveys, one a minute, after which code that no hosted contract uses is taken
+/// to stay on disk for good, and other contracts have to make room for it. Not
+/// all code can be deleted: a blob stays while an index row of a contract that
+/// is not hosted may still refer to it. Deletion normally takes seconds, and
+/// evicting more contracts any earlier would not free disk any faster.
+pub(crate) const UNHOSTED_CODE_MAX_SURVEYS: u32 = 60;
+
 /// Unified resource-aware hosting cache.
 pub struct HostingCache<T: TimeSource> {
     /// Contracts a relayed SUBSCRIBE is still recording a subscriber for; see
     /// [`eviction_tier`].
     subscriber_holds: Arc<SubscriberHolds>,
-    /// Maximum on-disk contract state bytes (Axis 0: `DiskBytes`).
-    budget_bytes: u64,
+    /// Maximum bytes on disk of contract state and parameters, and of the code of
+    /// hosted contracts once `charges_code` is set (Axis 0: `DiskBytes`).
+    disk_ceiling_bytes: u64,
+    /// Maximum bytes of state and parameters alone (`--max-hosting-storage`).
+    state_cap_bytes: u64,
+    /// Set with the first ceiling that allows for code. Until then the ceiling is
+    /// for state alone, and charging code to it would evict restored contracts.
+    charges_code: bool,
+    /// The codes of `contracts`, and the sum of their sizes.
+    code: HashMap<CodeHash, HostedCode>,
+    code_bytes: u64,
+    /// Counted by the write gate, which goes by what is on disk, but not here.
+    unhosted_code: HashMap<CodeHash, UnhostedCode>,
     /// Current tracked contract state bytes.
     current_bytes: u64,
     /// Hosted contract entries indexed by key.
@@ -904,7 +937,12 @@ impl<T: TimeSource> HostingCache<T> {
     /// Create a new hosting cache with the given disk state budget.
     pub fn new(budget_bytes: u64, time_source: T) -> Self {
         Self {
-            budget_bytes,
+            disk_ceiling_bytes: budget_bytes,
+            state_cap_bytes: u64::MAX,
+            charges_code: false,
+            code: HashMap::new(),
+            code_bytes: 0,
+            unhosted_code: HashMap::new(),
             current_bytes: 0,
             contracts: Default::default(),
             access_seq: 0,
@@ -970,7 +1008,7 @@ impl<T: TimeSource> HostingCache<T> {
     #[inline]
     fn capacities_vec(&self) -> ResourceVec {
         [
-            self.budget_bytes as f64,
+            self.disk_ceiling_bytes as f64,
             self.resident_overhead_budget_bytes as f64,
             self.cost_capacities[0],
             self.cost_capacities[1],
@@ -1044,7 +1082,171 @@ impl<T: TimeSource> HostingCache<T> {
         }
     }
 
-    /// Build `DecisionItem` inputs for all currently hosted contracts.
+    /// Size of all hosted code, each counted once, as far as it was measured.
+    pub(crate) fn code_bytes(&self) -> u64 {
+        self.code_bytes
+    }
+
+    /// Size of the code on disk that is about to be deleted or hosted.
+    pub(crate) fn unhosted_code_bytes(&self) -> u64 {
+        self.unhosted_code.values().map(|code| code.bytes).sum()
+    }
+
+    /// The part of hosted code that counts against the disk ceiling.
+    fn charged_code_bytes(&self) -> u64 {
+        if self.charges_code {
+            self.code_bytes
+        } else {
+            0
+        }
+    }
+
+    /// What hosting a contract with `code` adds to the code charged: nothing if
+    /// the code is here already. `offered` is its size if it is not on disk yet.
+    fn new_code_bytes(&self, code: &CodeHash, offered: u64) -> u64 {
+        if !self.charges_code || self.code.contains_key(code) {
+            return 0;
+        }
+        self.unhosted_code.get(code).map_or(offered, |c| c.bytes)
+    }
+
+    /// Whether hosting `key` needs [`Self::note_code_size`] for its code first.
+    pub(crate) fn needs_code_size(&self, key: &ContractKey) -> bool {
+        !self.contracts.contains_key(key)
+            && !self.unhosted_code.contains_key(key.code_hash())
+            && self.code.get(key.code_hash()).is_none_or(|c| c.bytes == 0)
+    }
+
+    /// Codes whose size on disk the next survey has to read: hosted ones not
+    /// measured yet, and all that should be gone soon.
+    pub(crate) fn codes_to_survey(&self) -> Vec<CodeHash> {
+        let unmeasured = self.code.iter().filter(|(_, code)| code.bytes == 0);
+        unmeasured
+            .map(|(code, _)| *code)
+            .chain(self.unhosted_code.keys().copied())
+            .collect()
+    }
+
+    /// Record the size on disk (0 if absent) of codes from
+    /// [`Self::codes_to_survey`].
+    pub(crate) fn note_code_survey(&mut self, sizes: Vec<(CodeHash, u64)>) {
+        for (code, bytes) in sizes {
+            if let Some(unhosted) = self.unhosted_code.get_mut(&code) {
+                unhosted.surveys += 1;
+                if bytes == 0 || unhosted.surveys >= UNHOSTED_CODE_MAX_SURVEYS {
+                    self.unhosted_code.remove(&code);
+                }
+            } else if self.code.contains_key(&code) {
+                self.note_code_size(code, bytes);
+            }
+        }
+    }
+
+    /// Record the size of a code on disk, before a contract that uses it is
+    /// hosted. Code never changes, so its size does not either.
+    pub(crate) fn note_code_size(&mut self, code: CodeHash, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        match self.code.get_mut(&code) {
+            Some(hosted) if hosted.bytes == 0 => {
+                hosted.bytes = bytes;
+                self.code_bytes = self.code_bytes.saturating_add(bytes);
+            }
+            Some(_) => {}
+            None => {
+                self.unhosted_code
+                    .entry(code)
+                    .or_insert(UnhostedCode { bytes, surveys: 0 });
+            }
+        }
+    }
+
+    fn add_code_user(&mut self, code: CodeHash) {
+        self.code.entry(code).or_default().contracts += 1;
+        if let Some(known) = self.unhosted_code.remove(&code) {
+            self.note_code_size(code, known.bytes);
+        }
+    }
+
+    fn remove_code_user(&mut self, code: CodeHash) {
+        let Some(hosted) = self.code.get_mut(&code) else {
+            return;
+        };
+        hosted.contracts = hosted.contracts.saturating_sub(1);
+        if hosted.contracts == 0 {
+            let bytes = hosted.bytes;
+            self.code.remove(&code);
+            self.code_bytes = self.code_bytes.saturating_sub(bytes);
+            self.note_code_size(code, bytes);
+        }
+    }
+
+    /// The codes that `own` contracts use, their size, and the state and
+    /// parameters of those contracts.
+    fn code_and_state_of<'a>(
+        &self,
+        own: impl Iterator<Item = &'a ContractKey>,
+    ) -> (HashSet<CodeHash>, u64, u64) {
+        let mut codes = HashSet::new();
+        let (mut code_bytes, mut state_bytes) = (0u64, 0u64);
+        for key in own {
+            let code = *key.code_hash();
+            if codes.insert(code) {
+                code_bytes = code_bytes.saturating_add(self.code.get(&code).map_or(0, |c| c.bytes));
+            }
+            let state = self.contracts.get(key).map_or(0, |entry| entry.size_bytes);
+            state_bytes = state_bytes.saturating_add(state);
+        }
+        (codes, code_bytes, state_bytes)
+    }
+
+    /// What the disk ceiling must leave this node's own clients: the code they
+    /// use, which is never evicted for its size, and their state up to
+    /// [`MIN_STATE_DISK_FLOOR_BYTES`].
+    pub(crate) fn own_clients_floor<G>(&self, subscriber_counts: G) -> u64
+    where
+        G: Fn(&ContractKey) -> (usize, usize),
+    {
+        if self.code_bytes == 0 {
+            return 0;
+        }
+        let own = self
+            .contracts
+            .keys()
+            .filter(|key| subscriber_counts(key).0 > 0);
+        let (_, code, state) = self.code_and_state_of(own);
+        if code == 0 {
+            return 0;
+        }
+        code.saturating_add(state.min(MIN_STATE_DISK_FLOOR_BYTES))
+    }
+
+    /// Charge `items` for their code and return the disk capacity they compete
+    /// for. Code that this node's own clients use is charged to nobody: it takes
+    /// its room off the ceiling, but no contract is evicted for it.
+    fn charge_code_to(&self, items: &mut [DecisionItem]) -> f64 {
+        let own = items
+            .iter()
+            .filter(|item| item.tier == SubscriptionTier::LocalSubscribed)
+            .map(|item| &item.key);
+        let (own_codes, own_code, own_state) = self.code_and_state_of(own);
+        for item in items.iter_mut() {
+            let code = item.key.code_hash();
+            if !own_codes.contains(code) {
+                item.code_bytes = self.code.get(code).map_or(0.0, |c| c.bytes as f64);
+            }
+        }
+        share_code(items);
+        let mut left = self.disk_ceiling_bytes.saturating_sub(own_code);
+        if own_code > 0 {
+            left = left.max(own_state.min(MIN_STATE_DISK_FLOOR_BYTES));
+        }
+        left as f64
+    }
+
+    /// Build `DecisionItem` inputs for all currently hosted contracts, without
+    /// their code ([`Self::charge_code_to`]).
     fn build_decision_items<G>(
         &self,
         now: Instant,
@@ -1096,6 +1298,8 @@ impl<T: TimeSource> HostingCache<T> {
                 downstream_sub_count: downstream,
                 benefit,
                 costs,
+                code_bytes: 0.0,
+                code_share: 0.0,
                 protected: is_protected,
                 tiebreak_recency_seq: entry.recency_seq,
             });
@@ -1113,9 +1317,9 @@ impl<T: TimeSource> HostingCache<T> {
     /// `tier0_count_cap` total contracts fall through to the exact per-tier
     /// count in `plan_evictions`.
     #[inline]
-    fn aggregate_within_capacities(&self, capacities: &ResourceVec) -> bool {
+    fn aggregate_within_capacities(&self, disk_bytes: u64, capacities: &ResourceVec) -> bool {
         let usage = [
-            self.current_bytes as f64,
+            disk_bytes as f64,
             self.resident_overhead_bytes() as f64,
             self.tracked_cost_totals[0],
             self.tracked_cost_totals[1],
@@ -1126,6 +1330,11 @@ impl<T: TimeSource> HostingCache<T> {
     }
 
     /// Run the single unified 6-axis eviction solver and execute selected evictions.
+    ///
+    /// The disk axis has two ceilings: one for everything hosted, code included,
+    /// and `--max-hosting-storage` for state and parameters alone. The second gets
+    /// a decision of its own if the first leaves too much state, since evicting a
+    /// contract for its code does little for it.
     fn run_unified_eviction<G>(
         &mut self,
         subscriber_counts: &G,
@@ -1136,8 +1345,41 @@ impl<T: TimeSource> HostingCache<T> {
     where
         G: Fn(&ContractKey) -> (usize, usize),
     {
-        let capacities = self.capacities_vec();
-        if self.aggregate_within_capacities(&capacities) {
+        let mut evicted = Vec::new();
+        for for_state_cap in [false, true] {
+            if for_state_cap && self.current_bytes <= self.state_cap_bytes {
+                continue;
+            }
+            evicted.extend(self.evict_to_ceilings(
+                subscriber_counts,
+                own_location,
+                protected,
+                allow_evict_subscribed,
+                for_state_cap,
+            ));
+        }
+        evicted
+    }
+
+    fn evict_to_ceilings<G>(
+        &mut self,
+        subscriber_counts: &G,
+        own_location: Option<Location>,
+        protected: Option<&ContractKey>,
+        allow_evict_subscribed: bool,
+        for_state_cap: bool,
+    ) -> Vec<EvictedContract>
+    where
+        G: Fn(&ContractKey) -> (usize, usize),
+    {
+        let mut capacities = self.capacities_vec();
+        let mut disk_bytes = self.current_bytes;
+        if for_state_cap {
+            capacities[ResourceAxis::DiskBytes.index()] = self.state_cap_bytes as f64;
+        } else {
+            disk_bytes = disk_bytes.saturating_add(self.charged_code_bytes());
+        }
+        if self.aggregate_within_capacities(disk_bytes, &capacities) {
             self.last_shadow_prices = [0.0; RESOURCE_AXIS_COUNT];
             return Vec::new();
         }
@@ -1146,7 +1388,7 @@ impl<T: TimeSource> HostingCache<T> {
         // ample Tier-0 headroom), check exact Tier-0 count before paying for
         // `build_decision_items` allocations and `exp()` calls.
         let non_tier0_usage = [
-            self.current_bytes as f64,
+            disk_bytes as f64,
             self.resident_overhead_bytes() as f64,
             self.tracked_cost_totals[0],
             self.tracked_cost_totals[1],
@@ -1164,13 +1406,16 @@ impl<T: TimeSource> HostingCache<T> {
             }
         }
         let now = self.time_source.now();
-        let (items, sub_snapshot) = self.build_decision_items(
+        let (mut items, sub_snapshot) = self.build_decision_items(
             now,
             own_location,
             subscriber_counts,
             protected,
             !allow_evict_subscribed,
         );
+        if self.charges_code && !for_state_cap {
+            capacities[ResourceAxis::DiskBytes.index()] = self.charge_code_to(&mut items);
+        }
         let plan = plan_evictions(&items, &capacities);
         self.last_shadow_prices = plan.shadow_prices;
 
@@ -1182,7 +1427,9 @@ impl<T: TimeSource> HostingCache<T> {
             ($level:ident) => {
                 tracing::$level!(
                     current_bytes = self.current_bytes,
-                    budget_bytes = self.budget_bytes,
+                    code_bytes = self.charged_code_bytes(),
+                    disk_ceiling_bytes = self.disk_ceiling_bytes,
+                    state_cap_bytes = self.state_cap_bytes,
                     contract_count = self.contracts.len(),
                     tier0_count_cap = self.tier0_count_cap,
                     resident_overhead_bytes = self.resident_overhead_bytes(),
@@ -1211,14 +1458,15 @@ impl<T: TimeSource> HostingCache<T> {
         // Tripwire when op-scoped backstop keeps an oversized in-flight contract
         // while still over disk or memory budget.
         if let Some(protected_key) = protected {
-            if (self.current_bytes > self.budget_bytes
+            let disk_bytes = self.current_bytes.saturating_add(self.charged_code_bytes());
+            if (disk_bytes > self.disk_ceiling_bytes
                 || self.resident_overhead_bytes() > self.resident_overhead_budget_bytes)
                 && self.contracts.contains_key(protected_key)
             {
                 tracing::warn!(
                     contract = %protected_key,
-                    current_bytes = self.current_bytes,
-                    budget_bytes = self.budget_bytes,
+                    disk_bytes,
+                    disk_ceiling_bytes = self.disk_ceiling_bytes,
                     resident_overhead_bytes = self.resident_overhead_bytes(),
                     resident_overhead_budget_bytes = self.resident_overhead_budget_bytes,
                     "op-scoped backstop kept an in-flight contract while still over budget"
@@ -1245,6 +1493,7 @@ impl<T: TimeSource> HostingCache<T> {
             let Some(entry) = self.contracts.remove(&key) else {
                 continue;
             };
+            self.remove_code_user(*key.code_hash());
             let (local, downstream) = sub_snapshot.get(&key).copied().unwrap_or((0, 0));
             let victim_tier = SubscriptionTier::from_counts(local, downstream);
             let was_in_use = victim_tier != SubscriptionTier::Unsubscribed;
@@ -1327,117 +1576,31 @@ impl<T: TimeSource> HostingCache<T> {
         evicted
     }
 
-    /// Evict up to 1/`divisor` (at least one) of the unsubscribed contracts,
-    /// picking only code that no subscribed contract shares, so that the code
-    /// can be reclaimed once all its copies are gone (#5652). Codes with the
-    /// fewest copies go first, then the least recently used.
-    ///
-    /// Writes stay refused if too much of the code filling the disk belongs to,
-    /// or is shared with, subscribed contracts: those are not dropped for this.
-    /// The caller checks that first, with [`Self::evictable_state_by_code`].
-    pub(crate) fn evict_for_code<G>(
-        &mut self,
-        subscriber_counts: G,
-        own_location: Option<Location>,
-        divisor: u64,
-    ) -> Vec<EvictedContract>
-    where
-        G: Fn(&ContractKey) -> (usize, usize),
-    {
-        // Per code hash: its copies, or `None` once any of them is subscribed.
-        type Copies = Option<Vec<(Duration, u64, ContractKey)>>;
-        // Longest idle first, with key bytes so ties do not depend on the
-        // maps' iteration order.
-        fn order(
-            &(idle, seq, ref key): &(Duration, u64, ContractKey),
-        ) -> (Reverse<Duration>, u64, &[u8]) {
-            (Reverse(idle), seq, key.as_bytes())
-        }
-        let now = self.time_source.now();
-        let mut by_code: HashMap<CodeHash, Copies> = HashMap::new();
-        let mut sub_snapshot = HashMap::new();
-        let mut unsubscribed = 0u64;
-        for (key, entry) in &self.contracts {
-            let (local, downstream) = subscriber_counts(key);
-            let copies = by_code
-                .entry(*key.code_hash())
-                .or_insert_with(|| Some(Vec::new()));
-            if eviction_tier(&self.subscriber_holds, now, key, (local, downstream))
-                != SubscriptionTier::Unsubscribed
-            {
-                *copies = None;
-                continue;
-            }
-            unsubscribed += 1;
-            sub_snapshot.insert(*key, (local, downstream));
-            if let Some(copies) = copies {
-                let idle = now
-                    .saturating_duration_since(entry.last_accessed)
-                    .saturating_add(entry.persisted_idle_overflow);
-                copies.push((idle, entry.recency_seq, *key));
-            }
-        }
-        let mut codes: Vec<_> = by_code.into_values().flatten().collect();
-        for copies in &mut codes {
-            copies.sort_unstable_by(|a, b| order(a).cmp(&order(b)));
-        }
-        // A code is as recently used as its last copy in that order.
-        codes.sort_unstable_by(|a, b| {
-            (a.len(), a.last().map(order)).cmp(&(b.len(), b.last().map(order)))
-        });
-        let victims = codes
-            .into_iter()
-            .flatten()
-            .take((unsubscribed / divisor).max(1) as usize)
-            .map(|(_, _, key)| (key, ResourceAxis::DiskBytes))
-            .collect();
-        self.evict_victims(victims, &sub_snapshot, own_location, now)
-    }
-
-    /// Per hosted code, the state and parameter bytes of its copies, or `None`
-    /// if any copy is subscribed, which [`Self::evict_for_code`] never picks.
-    pub(crate) fn evictable_state_by_code<G>(
-        &self,
-        subscriber_counts: G,
-    ) -> HashMap<CodeHash, Option<u64>>
-    where
-        G: Fn(&ContractKey) -> (usize, usize),
-    {
-        let now = self.time_source.now();
-        let mut by_code = HashMap::new();
-        for (key, entry) in &self.contracts {
-            let tier = eviction_tier(&self.subscriber_holds, now, key, subscriber_counts(key));
-            let bytes = by_code.entry(*key.code_hash()).or_insert(Some(0u64));
-            *bytes = match (*bytes, tier) {
-                (Some(sum), SubscriptionTier::Unsubscribed) => {
-                    Some(sum.saturating_add(entry.size_bytes))
-                }
-                _ => None,
-            };
-        }
-        by_code
-    }
-
     /// Pre-check whether a passive transit [`AdmissionPolicy::Offer`] for
     /// `(key, size_bytes)` should be admitted under the unified 6-axis solver
     /// without displacing any subscribed incumbent or equal-or-higher-value
-    /// Tier 0 incumbent (#4735, #6636).
+    /// Tier 0 incumbent (#4735, #6636). `code_bytes` is the size of its code, which
+    /// counts only if no hosted contract uses the same.
     ///
     /// Uses an O(1) single-item ceiling guard and an O(1) aggregate slack fast
-    /// path so normal slack admissions never scan the hosted map or allocate.
-    /// Without slack, at most [`OFFER_SCAN_PER_SEC`] goes into evaluating offers,
+    /// path, so with slack on every axis nothing is scanned or allocated. That
+    /// path counts subscribed contracts towards the Tier-0 count bound: a node
+    /// hosting more than that many contracts evaluates every offer, even if few
+    /// of them are unsubscribed. Without slack, at most [`OFFER_SCAN_PER_SEC`] goes into evaluating offers,
     /// and those beyond it are declined: they are optional copies.
     pub fn would_admit_offer<G>(
         &self,
         key: &ContractKey,
         size_bytes: u64,
+        code_bytes: u64,
         own_location: Option<Location>,
         subscriber_counts: &G,
     ) -> bool
     where
         G: Fn(&ContractKey) -> (usize, usize),
     {
-        if let Some(verdict) = self.offer_verdict_without_ranking(key, size_bytes) {
+        let new_code = self.new_code_bytes(key.code_hash(), code_bytes);
+        if let Some(verdict) = self.offer_verdict_without_ranking(key, size_bytes, new_code) {
             return verdict;
         }
         let now = self.time_source.now();
@@ -1457,7 +1620,7 @@ impl<T: TimeSource> HostingCache<T> {
                 return false;
             }
         }
-        let admitted = self.rank_offer(key, size_bytes, own_location, subscriber_counts);
+        let admitted = self.rank_offer(key, size_bytes, new_code, own_location, subscriber_counts);
         self.offer_scans.lock().last = Some((question, now, admitted));
         admitted
     }
@@ -1474,8 +1637,11 @@ impl<T: TimeSource> HostingCache<T> {
     where
         G: Fn(&ContractKey) -> (usize, usize),
     {
-        self.offer_verdict_without_ranking(key, size_bytes)
-            .unwrap_or_else(|| self.rank_offer(key, size_bytes, own_location, subscriber_counts))
+        let new_code = self.new_code_bytes(key.code_hash(), 0);
+        self.offer_verdict_without_ranking(key, size_bytes, new_code)
+            .unwrap_or_else(|| {
+                self.rank_offer(key, size_bytes, new_code, own_location, subscriber_counts)
+            })
     }
 
     fn offer_costs(&self, key: &ContractKey, size_bytes: u64, now: Instant) -> ResourceVec {
@@ -1492,12 +1658,21 @@ impl<T: TimeSource> HostingCache<T> {
 
     /// The verdict on an offer if O(1) checks settle it: hosted already, too
     /// large, or within slack.
-    fn offer_verdict_without_ranking(&self, key: &ContractKey, size_bytes: u64) -> Option<bool> {
+    fn offer_verdict_without_ranking(
+        &self,
+        key: &ContractKey,
+        size_bytes: u64,
+        new_code: u64,
+    ) -> Option<bool> {
         if self.contracts.contains_key(key) {
             return Some(true);
         }
         let capacities = self.capacities_vec();
-        let cand_costs = self.offer_costs(key, size_bytes, self.time_source.now());
+        if size_bytes > self.state_cap_bytes {
+            return Some(false);
+        }
+        let mut cand_costs = self.offer_costs(key, size_bytes, self.time_source.now());
+        cand_costs[ResourceAxis::DiskBytes.index()] += new_code as f64;
 
         // O(1) §5.4 single-item feasibility guard.
         for (&cap, &cost) in capacities.iter().zip(&cand_costs) {
@@ -1512,7 +1687,9 @@ impl<T: TimeSource> HostingCache<T> {
         // admit immediately without allocating or scanning the hosted set.
         let disk_ok = !capacities[0].is_finite()
             || capacities[0] < 0.0
-            || (self.current_bytes as f64 + cand_costs[0]) <= capacities[0];
+            || (self.current_bytes as f64 + self.charged_code_bytes() as f64 + cand_costs[0])
+                <= capacities[0];
+        let state_ok = self.current_bytes.saturating_add(size_bytes) <= self.state_cap_bytes;
         let mem_ok = !capacities[1].is_finite()
             || capacities[1] < 0.0
             || (self.resident_overhead_bytes() as f64 + cand_costs[1]) <= capacities[1];
@@ -1525,7 +1702,7 @@ impl<T: TimeSource> HostingCache<T> {
             || capacities[ResourceAxis::Tier0ContractCount.index()] < 0.0
             || (self.contracts.len() as f64 + cand_costs[ResourceAxis::Tier0ContractCount.index()])
                 <= capacities[ResourceAxis::Tier0ContractCount.index()];
-        if disk_ok && mem_ok && soft_ok && tier0_count_ok {
+        if disk_ok && state_ok && mem_ok && soft_ok && tier0_count_ok {
             return Some(true);
         }
         None
@@ -1535,6 +1712,7 @@ impl<T: TimeSource> HostingCache<T> {
         &self,
         key: &ContractKey,
         size_bytes: u64,
+        new_code: u64,
         own_location: Option<Location>,
         subscriber_counts: &G,
     ) -> bool
@@ -1542,56 +1720,97 @@ impl<T: TimeSource> HostingCache<T> {
         G: Fn(&ContractKey) -> (usize, usize),
     {
         let now = self.time_source.now();
-        let capacities = self.capacities_vec();
+        let mut capacities = self.capacities_vec();
         let cand_costs = self.offer_costs(key, size_bytes, now);
-        let (incumbents, _) =
+        let (mut incumbents, _) =
             self.build_decision_items(now, own_location, subscriber_counts, None, false);
 
         let dist = Self::ring_distance(own_location, key);
         let cold_lambda = ReadRateState::cold_start_rate_per_sec(&self.read_rate_priors);
         let benefit = cold_lambda * self.alt_retrievability.loss_weight(dist);
-        let candidate = DecisionItem {
+        let mut candidate = DecisionItem {
             key: *key,
             tier: SubscriptionTier::Unsubscribed,
             local_sub_count: 0,
             downstream_sub_count: 0,
             benefit,
             costs: cand_costs,
+            code_bytes: 0.0,
+            code_share: 0.0,
             protected: false,
             tiebreak_recency_seq: self.access_seq.saturating_add(1),
         };
+        // `--max-hosting-storage` limits state alone, so judge without code first.
+        let disk = ResourceAxis::DiskBytes.index();
+        if self.current_bytes.saturating_add(size_bytes) > self.state_cap_bytes {
+            capacities[disk] = self.state_cap_bytes as f64;
+            if !evaluate_offer(&incumbents, &candidate, &capacities) {
+                return false;
+            }
+            capacities[disk] = self.disk_ceiling_bytes as f64;
+        }
+        if self.charges_code {
+            capacities[disk] = self.charge_code_to(&mut incumbents);
+            candidate.code_bytes = new_code as f64;
+            candidate.code_share = new_code as f64;
+        }
         evaluate_offer(&incumbents, &candidate, &capacities)
     }
 
     /// Whether a not-yet-hosted contract of `size_bytes` fits under
     /// [`AdmissionPolicy::RemoteDemand`]: beside every subscribed contract, on
     /// the axes that could otherwise evict one. The other axes only ever shed
-    /// unsubscribed contracts, so they never decline.
-    pub fn would_admit_remote_demand<G>(&self, size_bytes: u64, subscriber_counts: &G) -> bool
+    /// unsubscribed contracts, so they never decline. `code_bytes` is the size of
+    /// the contract's code, which needs room unless a contract that stays has it.
+    pub fn would_admit_remote_demand<G>(
+        &self,
+        key: &ContractKey,
+        size_bytes: u64,
+        code_bytes: u64,
+        subscriber_counts: &G,
+    ) -> bool
     where
         G: Fn(&ContractKey) -> (usize, usize),
     {
-        let fits = |bytes: u64, resident: u64| {
-            bytes.saturating_add(size_bytes) <= self.budget_bytes
+        let fits = |bytes: u64, code: u64, resident: u64| {
+            let bytes = bytes.saturating_add(size_bytes);
+            bytes <= self.state_cap_bytes
+                && bytes.saturating_add(code) <= self.disk_ceiling_bytes
                 && resident.saturating_add(HOSTED_ENTRY_BYTES)
                     <= self.resident_overhead_budget_bytes
         };
-        if fits(self.current_bytes, self.resident_overhead_bytes()) {
+        let code = key.code_hash();
+        let all_code = self
+            .charged_code_bytes()
+            .saturating_add(self.new_code_bytes(code, code_bytes));
+        if fits(self.current_bytes, all_code, self.resident_overhead_bytes()) {
             return true;
         }
         let now = self.time_source.now();
         let (mut bytes, mut resident) = (0u64, 0u64);
+        let mut kept_code: HashMap<CodeHash, u64> = HashMap::new();
+        if self.charges_code {
+            let size = match self.code.get(code) {
+                Some(hosted) => hosted.bytes,
+                None => self.new_code_bytes(code, code_bytes),
+            };
+            kept_code.insert(*code, size);
+        }
         for (key, entry) in &self.contracts {
             if eviction_tier(&self.subscriber_holds, now, key, subscriber_counts(key))
                 != SubscriptionTier::Unsubscribed
             {
                 bytes = bytes.saturating_add(entry.size_bytes);
+                if self.charges_code {
+                    let code = key.code_hash();
+                    kept_code.insert(*code, self.code.get(code).map_or(0, |c| c.bytes));
+                }
                 resident = resident
                     .saturating_add(HOSTED_ENTRY_BYTES)
                     .saturating_add(entry.interest_bytes);
             }
         }
-        fits(bytes, resident)
+        fits(bytes, kept_code.values().sum(), resident)
     }
 
     /// Test-only convenience wrapper with neutral cause and unconditional admission.
@@ -1725,7 +1944,7 @@ impl<T: TimeSource> HostingCache<T> {
             let admitted = match policy {
                 AdmissionPolicy::Unconditional => true,
                 AdmissionPolicy::RemoteDemand => {
-                    self.would_admit_remote_demand(size_bytes, &subscriber_counts)
+                    self.would_admit_remote_demand(&key, size_bytes, 0, &subscriber_counts)
                 }
                 AdmissionPolicy::Offer => {
                     self.still_admits_offer(&key, size_bytes, own_location, &subscriber_counts)
@@ -1783,6 +2002,7 @@ impl<T: TimeSource> HostingCache<T> {
                 last_persisted_access: Some(now),
             };
             self.contracts.insert(key, contract);
+            self.add_code_user(*key.code_hash());
             self.post_eviction_costs.remove(key.id());
             self.current_bytes = self.current_bytes.saturating_add(size_bytes);
             for (tot, &rate) in self.tracked_cost_totals.iter_mut().zip(&initial_cost_rates) {
@@ -2054,7 +2274,8 @@ impl<T: TimeSource> HostingCache<T> {
     /// contract's disk storage is reclaimed.
     #[cfg(test)]
     pub(crate) fn remove_entry_for_test(&mut self, key: &ContractKey) {
-        if let Some(entry) = self.contracts.remove(key) {
+        if let Some((key, entry)) = self.contracts.remove_entry(key) {
+            self.remove_code_user(*key.code_hash());
             self.current_bytes = self.current_bytes.saturating_sub(entry.size_bytes);
         }
     }
@@ -2087,21 +2308,30 @@ impl<T: TimeSource> HostingCache<T> {
         self.current_bytes
     }
 
-    /// Get the disk state budget in bytes.
-    #[allow(dead_code)]
+    /// The most state and parameters may take up beside the hosted code.
     pub fn budget_bytes(&self) -> u64 {
-        self.budget_bytes
+        self.disk_ceiling_bytes
+            .saturating_sub(self.charged_code_bytes())
+            .min(self.state_cap_bytes)
     }
 
     /// Test-only setter for the state budget without immediate eviction.
     #[cfg(test)]
     pub fn set_budget_for_test(&mut self, budget_bytes: u64) {
-        self.budget_bytes = budget_bytes;
+        self.disk_ceiling_bytes = budget_bytes;
     }
 
-    /// Overwrite the disk state budget (called by `recompute_effective_budget`).
+    /// Overwrite the budget while no disk measurement sizes it (the startup hold).
     pub(crate) fn set_budget_bytes(&mut self, budget_bytes: u64) {
-        self.budget_bytes = budget_bytes;
+        self.disk_ceiling_bytes = budget_bytes;
+    }
+
+    /// Install the ceilings for everything hosted, code included, and for state
+    /// alone (called by `recompute_effective_budget`).
+    pub(crate) fn set_disk_ceilings(&mut self, with_code: u64, state_cap: u64) {
+        self.disk_ceiling_bytes = with_code;
+        self.state_cap_bytes = state_cap;
+        self.charges_code = true;
     }
 
     /// Currently installed Tier-0 (unsubscribed) hosted-contract count ceiling.
@@ -2178,7 +2408,7 @@ impl<T: TimeSource> HostingCache<T> {
             hosting_begins: self.hosting_begins,
             read_count_hist,
             genuine_access_recency,
-            budget_bytes: self.budget_bytes,
+            budget_bytes: self.budget_bytes(),
             current_bytes: self.current_bytes,
             contract_count: self.contracts.len() as u64,
             budget_evictions_total: self.budget_evictions_total,
@@ -2249,6 +2479,20 @@ impl<T: TimeSource> HostingCache<T> {
         F: Fn(&ContractKey) -> bool,
     {
         let now = self.time_source.now();
+        // Contracts per code and tier: the strongest tier shares it, as in
+        // `decision::share_code`.
+        let mut code_users: HashMap<CodeHash, [u64; 2]> = HashMap::new();
+        for key in self.contracts.keys() {
+            code_users.entry(*key.code_hash()).or_default()[usize::from(is_subscribed(key))] += 1;
+        }
+        let code_share = |key: &ContractKey, subscribed: bool| {
+            let bytes = self.code.get(key.code_hash()).map_or(0, |c| c.bytes);
+            match code_users.get(key.code_hash()) {
+                Some(&[_, users]) if self.charges_code && subscribed && users > 0 => bytes / users,
+                Some(&[users, 0]) if self.charges_code && users > 0 => bytes / users,
+                _ => 0,
+            }
+        };
         let mut rows: Vec<HostingContractScore> = self
             .contracts
             .iter()
@@ -2260,9 +2504,10 @@ impl<T: TimeSource> HostingCache<T> {
                 let dist = Self::ring_distance(own_location, k);
                 let benefit = lambda * self.alt_retrievability.loss_weight(dist);
                 let resident_bytes = HOSTED_ENTRY_BYTES.saturating_add(v.interest_bytes);
-                let tier0_count_cost = if is_subscribed(k) { 0.0 } else { 1.0 };
+                let subscribed = is_subscribed(k);
+                let tier0_count_cost = if subscribed { 0.0 } else { 1.0 };
                 let costs = sanitize_resource_vec([
-                    v.size_bytes as f64,
+                    v.size_bytes.saturating_add(code_share(k, subscribed)) as f64,
                     resident_bytes as f64,
                     v.last_cost_rates[0],
                     v.last_cost_rates[1],
@@ -2351,6 +2596,7 @@ impl<T: TimeSource> HostingCache<T> {
         };
 
         self.contracts.insert(key, contract);
+        self.add_code_user(*key.code_hash());
         self.post_eviction_costs.remove(key.id());
         self.current_bytes = self.current_bytes.saturating_add(size_bytes);
         self.note_hosting_begin(HostingCause::StartupRestore);
@@ -2378,55 +2624,6 @@ mod tests {
         let cache = HostingCache::new(budget, time_source.clone());
         (cache, time_source)
     }
-
-    /// #5652: shedding for code never splits a code shared with a subscribed
-    /// contract, takes single-copy codes first and then the longest idle, and
-    /// orders ties by key so the choice is deterministic.
-    #[test]
-    fn evict_for_code_skips_shared_code_and_orders_by_copies_idle_and_key() {
-        let (mut cache, _time) = make_cache(1 << 30);
-        let contract = |id: u8, code: u8| {
-            ContractKey::from_id_and_code(
-                ContractInstanceId::new([id; 32]),
-                CodeHash::new([code; 32]),
-            )
-        };
-        let subscribed = contract(1, 1);
-        let shares_subscribed_code = contract(2, 1);
-        let (copy_old, copy_new) = (contract(3, 2), contract(4, 2));
-        let (single_new, single_old) = (contract(5, 3), contract(6, 4));
-        let (tie_low, tie_high) = (contract(7, 5), contract(8, 6));
-        for (key, idle_secs) in [
-            (subscribed, 900),
-            (shares_subscribed_code, 900),
-            (copy_old, 800),
-            (copy_new, 700),
-            (single_new, 10),
-            (single_old, 500),
-            (tie_high, 100),
-            (tie_low, 100),
-        ] {
-            cache.load_persisted_entry(
-                key,
-                10,
-                AccessType::Get,
-                Duration::from_secs(idle_secs),
-                false,
-            );
-        }
-        let victims: Vec<ContractKey> = cache
-            .evict_for_code(|key| (usize::from(*key == subscribed), 0), None, 1)
-            .into_iter()
-            .map(|evicted| evicted.key)
-            .collect();
-        assert_eq!(
-            victims,
-            [
-                single_old, tie_low, tie_high, single_new, copy_old, copy_new
-            ]
-        );
-    }
-
     /// Without slack every offer ranks all hosted contracts, so offers beyond
     /// the scan allowance are declined unranked, until time restores it.
     #[test]
@@ -2443,7 +2640,7 @@ mod tests {
         let admitted = |cache: &HostingCache<_>, tries: usize| {
             // Different contracts, so that no offer repeats the one before.
             (0..tries as u8)
-                .filter(|i| cache.would_admit_offer(&make_key(*i), 10, None, &|_| (0, 0)))
+                .filter(|i| cache.would_admit_offer(&make_key(*i), 10, 0, None, &|_| (0, 0)))
                 .count()
         };
         let burst = (OfferScanAllowance::CAPACITY / f64::from(HOSTED)) as usize;
@@ -2469,7 +2666,7 @@ mod tests {
         let visited = std::cell::Cell::new(0);
         let offer = |seed: u8| {
             visited.set(0);
-            cache.would_admit_offer(&make_key(seed), 10, None, &|_| {
+            cache.would_admit_offer(&make_key(seed), 10, 0, None, &|_| {
                 visited.set(visited.get() + 1);
                 (0, 0)
             });
@@ -2501,10 +2698,10 @@ mod tests {
             id[0] = i;
             let offer =
                 ContractKey::from_id_and_code(ContractInstanceId::new(id), CodeHash::new(id));
-            if !cache.would_admit_offer(&offer, 10, None, &|_| (0, 0)) {
+            if !cache.would_admit_offer(&offer, 10, 0, None, &|_| (0, 0)) {
                 continue;
             }
-            assert!(cache.would_admit_offer(&offer, 10, None, &|_| (0, 0)));
+            assert!(cache.would_admit_offer(&offer, 10, 0, None, &|_| (0, 0)));
             let recorded = cache.record_access_with_policy(
                 offer,
                 10,
@@ -2810,8 +3007,8 @@ mod tests {
         for key in [subscribed, cold] {
             cache.record_access(key, 10, AccessType::Get, 1, one_subscribed);
         }
-        assert!(!cache.would_admit_remote_demand(10, &both_subscribed));
-        assert!(cache.would_admit_remote_demand(10, &one_subscribed));
+        assert!(!cache.would_admit_remote_demand(&make_key(99), 10, 0, &both_subscribed));
+        assert!(cache.would_admit_remote_demand(&make_key(99), 10, 0, &one_subscribed));
         let res = cache.record_access_with_policy(
             make_key(3),
             10,
@@ -2876,7 +3073,7 @@ mod tests {
         // remembered 40 msgs/s cost (> 25 ceiling) and declines cleanly without
         // needing any binary quarantine!
         assert!(
-            !cache.would_admit_offer(&storm, 128, None, &|_| (0, 0)),
+            !cache.would_admit_offer(&storm, 128, 0, None, &|_| (0, 0)),
             "remembered post-eviction storm cost must decline immediate transit re-offer"
         );
         let reoffer = cache.record_access_with_policy(
@@ -2941,7 +3138,7 @@ mod tests {
             },
         );
 
-        assert!(!cache.would_admit_offer(&offer, 200, None, &|k| {
+        assert!(!cache.would_admit_offer(&offer, 200, 0, None, &|k| {
             if *k == sub { (1, 0) } else { (0, 0) }
         }));
 
@@ -3481,10 +3678,10 @@ mod tests {
         cache.record_access(sub, 100, AccessType::Get, 1, |k| ((*k == sub) as usize, 0));
 
         // Resident memory is full with subscribed `sub`: passive Offer declines.
-        assert!(!cache.would_admit_offer(&offer, 100, None, &|k| ((*k == sub) as usize, 0)));
+        assert!(!cache.would_admit_offer(&offer, 100, 0, None, &|k| ((*k == sub) as usize, 0)));
         // Oversized single offer (> disk budget) declines even with ample RAM.
         cache.set_resident_overhead_budget_bytes(100 * HOSTED_ENTRY_BYTES);
-        assert!(!cache.would_admit_offer(&offer, 200_000, None, &|_| (0, 0)));
+        assert!(!cache.would_admit_offer(&offer, 200_000, 0, None, &|_| (0, 0)));
         // Refreshing an already-hosted key via Offer is always admitted.
         let refresh = cache.record_access_with_policy(
             sub,
@@ -3584,11 +3781,11 @@ mod tests {
         snap.per_contract_update_msgs.insert(*storm.id(), 40.0);
         let _ = cache.sweep_unified(|_| (0, 0), &snap, None);
         assert!(!cache.contains(&storm));
-        assert!(!cache.would_admit_offer(&storm, 100, None, &|_| (0, 0)));
+        assert!(!cache.would_admit_offer(&storm, 100, 0, None, &|_| (0, 0)));
 
         // After 1 half-life (4 days), 40 -> 20 msgs/s <= 25 ceiling: re-offer admitted under slack.
         time.advance_time(Duration::from_secs(4 * 24 * 3600));
-        assert!(cache.would_admit_offer(&storm, 100, None, &|_| (0, 0)));
+        assert!(cache.would_admit_offer(&storm, 100, 0, None, &|_| (0, 0)));
     }
 
     #[test]
@@ -3619,11 +3816,11 @@ mod tests {
         // Two Tier-0 contracts fit cleanly under cap=2 (even though total len=6 > 2).
         let t0_hot = make_key(10);
         let t0_warm = make_key(11);
-        assert!(cache.would_admit_offer(&t0_hot, 100, None, &subs));
+        assert!(cache.would_admit_offer(&t0_hot, 100, 0, None, &subs));
         cache.record_access(t0_hot, 100, AccessType::Get, 1, subs);
         cache.touch(&t0_hot);
         cache.touch(&t0_hot);
-        assert!(cache.would_admit_offer(&t0_warm, 100, None, &subs));
+        assert!(cache.would_admit_offer(&t0_warm, 100, 0, None, &subs));
         cache.record_access(t0_warm, 100, AccessType::Get, 1, subs);
         cache.touch(&t0_warm);
 
@@ -3634,7 +3831,7 @@ mod tests {
         // At cap=2, a cold transit Offer (0 reads) cannot beat either read incumbent.
         let t0_cold_offer = make_key(12);
         assert!(
-            !cache.would_admit_offer(&t0_cold_offer, 100, None, &subs),
+            !cache.would_admit_offer(&t0_cold_offer, 100, 0, None, &subs),
             "cold transit offer must be declined when Tier-0 count is at cap with hotter incumbents"
         );
 
@@ -4076,5 +4273,56 @@ mod tests {
                 .abs()
                 < 1e-9
         );
+    }
+
+    /// `--max-hosting-storage` limits state, so what exceeds it is taken from
+    /// the contracts with much state, not from those with much code.
+    #[test]
+    fn the_state_cap_does_not_count_code() {
+        let (mut cache, _time) = make_cache(1 << 30);
+        let (coded, stateful) = (make_key(1), make_key(2));
+        cache.set_disk_ceilings(1 << 30, 100);
+        for (key, state, code) in [(coded, 10, 1_000), (stateful, 80, 10)] {
+            cache.note_code_size(*key.code_hash(), code);
+            cache.record_access(key, state, AccessType::Get, 0, |_| (0, 0));
+        }
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.budget_bytes(), 100);
+        assert!(!cache.would_admit_offer(&make_key(3), 101, 0, None, &|_| (0, 0)));
+        assert!(!cache.would_admit_remote_demand(&make_key(3), 20, 0, &|_| (1, 0)));
+        assert!(cache.would_admit_remote_demand(&make_key(3), 10, 5_000, &|_| (1, 0)));
+
+        cache.set_disk_ceilings(1 << 30, 80);
+        let evicted = cache.sweep_unified(|_| (0, 0), &ContractCostSnapshot::default(), None);
+        assert_eq!(
+            evicted.iter().map(|e| e.key).collect::<Vec<_>>(),
+            [stateful]
+        );
+        assert_eq!(
+            (cache.code_bytes(), cache.unhosted_code_bytes()),
+            (1_000, 10)
+        );
+    }
+
+    /// A peer's contract needs room for its code beside the subscribed ones,
+    /// unless one of those uses the same.
+    #[test]
+    fn remote_demand_needs_room_for_new_code() {
+        let (mut cache, _time) = make_cache(1 << 30);
+        let (subscribed, idle) = (make_key(1), make_key(2));
+        cache.set_disk_ceilings(1_000, u64::MAX);
+        for key in [subscribed, idle] {
+            cache.note_code_size(*key.code_hash(), 400);
+            cache.record_access(key, 10, AccessType::Get, 0, |_| (0, 0));
+        }
+        let subs = |key: &ContractKey| (0, usize::from(*key == subscribed));
+        let with_code_of = |key: &ContractKey| {
+            ContractKey::from_id_and_code(ContractInstanceId::new([77; 32]), *key.code_hash())
+        };
+        assert!(cache.would_admit_remote_demand(&make_key(3), 10, 580, &subs));
+        assert!(!cache.would_admit_remote_demand(&make_key(3), 10, 581, &subs));
+        assert!(cache.would_admit_remote_demand(&with_code_of(&subscribed), 590, 400, &subs));
+        assert!(cache.would_admit_remote_demand(&with_code_of(&idle), 190, 400, &subs));
+        assert!(!cache.would_admit_remote_demand(&with_code_of(&idle), 191, 400, &subs));
     }
 }

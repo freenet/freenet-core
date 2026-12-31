@@ -1604,6 +1604,7 @@ async fn ensure_subscribed_contract_hosted(
         op_manager.ring.note_remote_host_declined(
             &key,
             (state.size() as u64).saturating_add(op_manager.ring.params_size(&key)),
+            op_manager.ring.code_size(&key),
         );
         return Err(UnadmittedCause::NoRoom);
     }

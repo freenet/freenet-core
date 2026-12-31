@@ -147,6 +147,18 @@ pub(crate) fn container_params_size(contract: &ContractContainer) -> u64 {
     }
 }
 
+/// Size of a container's code (0 for a container version this node does not know).
+pub(crate) fn container_code_size(contract: &ContractContainer) -> u64 {
+    #[allow(clippy::wildcard_enum_match_arm)]
+    match contract {
+        ContractContainer::Wasm(ContractWasmAPIVersion::V1(wrapped)) => {
+            wrapped.code().data().len() as u64
+        }
+        // Only to satisfy `#[non_exhaustive]`.
+        _ => 0,
+    }
+}
+
 /// Upper bound on the `cause` carried by [`PutMsg::Error`] and
 /// [`PutTerminalError`]. Caps the DoS amplification surface when the
 /// envelope flows multi-hop (via [`relay_put_send_error`]).

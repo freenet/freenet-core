@@ -189,7 +189,7 @@ pub struct ConfigArgs {
     /// default 5 GiB on a desktop peer, 32 GiB on a gateway or hosted server).
     ///
     /// When omitted, state storage tracks available disk headroom directly
-    /// (`disk_budget - wasm_bytes - compile_cache_bytes`, up to `--max-hosting-disk`,
+    /// (the disk budget less contract code and compile cache, up to `--max-hosting-disk`,
     /// eliminating the `#5652` dead-band). Set this explicitly to cap contract
     /// state below the disk budget. A value above the profile's default disk
     /// cap leaves an unset `--max-hosting-disk` at 32 GiB, as on releases
