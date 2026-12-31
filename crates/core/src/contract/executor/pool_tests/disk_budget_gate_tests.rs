@@ -37,7 +37,7 @@ use std::sync::Arc;
 use crate::config::ConfigArgs;
 use crate::contract::executor::{ContractExecutor, Executor, OperationMode};
 use crate::node::OpManager;
-use crate::ring::MIN_DEFAULT_HOSTING_BUDGET_BYTES;
+use crate::ring::{MIN_DEFAULT_HOSTING_BUDGET_BYTES, new_code_charge};
 use crate::wasm_runtime::MockStateStorage;
 
 use super::super::mock_runtime::test::create_test_contract as test_contract;
@@ -159,12 +159,13 @@ async fn v1_put_over_budget_rejects_and_reverses_wasm_charge() {
 
     // Budget at the MIN floor (128 MiB — the recompute cannot install less).
     // Sized so the wasm charge fits but wasm + state does not:
-    //   seed = B - blob_len - 1  → after wasm charge aggregate = B - 1 (admits)
+    //   seed = B - charge(blob) - 1  → after wasm charge aggregate = B - 1 (admits)
     //   then + state_len  → over B (state gate rejects).
     let budget = MIN_DEFAULT_HOSTING_BUDGET_BYTES;
-    let state_seed = budget - blob_len - 1;
+    let code_charge = new_code_charge(blob_len);
+    let state_seed = budget - code_charge - 1;
     assert!(
-        state_seed + blob_len + state_len > budget,
+        state_seed + code_charge + state_len > budget,
         "test math: wasm+state must exceed budget"
     );
     install_tight_budget(&op_manager, seed_key, state_seed, budget);
@@ -349,9 +350,10 @@ async fn v1_put_second_instance_same_code_not_double_charged() {
     // exactly; a SECOND blob charge (the double-count bug) would overshoot
     // and reject the second PUT.
     let budget = MIN_DEFAULT_HOSTING_BUDGET_BYTES;
-    let state_seed = budget - blob_len - state1_len - state2_len - params_len;
+    let code_charge = new_code_charge(blob_len);
+    let state_seed = budget - code_charge - state1_len - state2_len - params_len;
     assert!(
-        state_seed + 2 * blob_len + state1_len + state2_len > budget,
+        state_seed + 2 * code_charge + state1_len + state2_len > budget,
         "test math: a second wasm charge must overshoot the budget"
     );
     install_tight_budget(&op_manager, seed_key, state_seed, budget);
@@ -1475,8 +1477,8 @@ async fn verify_and_store_contract_rolls_back_on_budget_and_preserves_hosted_and
     // 1. Tight budget: fits wasm blob, rejects 256 KiB state after validation.
     let budget = MIN_DEFAULT_HOSTING_BUDGET_BYTES;
     let state_over = 256 * 1024usize;
-    let headroom = blob_len + 64 * 1024;
-    let seed_size = budget - headroom as u64;
+    let headroom = new_code_charge(blob_len) + 64 * 1024;
+    let seed_size = budget - headroom;
     let seed_key = test_contract(b"vas_budget_seed").key();
     install_tight_budget(&op_manager, seed_key, seed_size, budget);
     let wasm_before = op_manager
@@ -1515,6 +1517,18 @@ async fn verify_and_store_contract_rolls_back_on_budget_and_preserves_hosted_and
         wasm_before,
         "new-contract budget rejection must reverse wasm charge"
     );
+
+    // The code compiled, so its module stays charged until a disk walk
+    // measures the compile cache. The next attempts to store it reuse the
+    // module, so they fit without charging it again.
+    let admits = |compiled| {
+        let verdict = op_manager
+            .ring
+            .admit_wasm_write(blob_len as usize, compiled);
+        verdict.is_ok()
+    };
+    assert!(!admits(false));
+    assert!(admits(true));
 
     // 2. Stale index without blob on disk (`is_new_contract && !code_already_stored
     //    && instance_already_indexed`): over-budget failure must still remove the
@@ -1868,7 +1882,8 @@ async fn v1_growing_update_over_budget_is_refused_and_counted() {
     let budget = MIN_DEFAULT_HOSTING_BUDGET_BYTES;
     // Room for the code blob and a small state, not for a 64 KiB one.
     let blob_len = blob_len_of(&contract);
-    install_tight_budget(&op_manager, seed_key, budget - blob_len - 4096, budget);
+    let seed_size = budget - new_code_charge(blob_len) - 4096;
+    install_tight_budget(&op_manager, seed_key, seed_size, budget);
 
     let mut executor =
         Executor::new_mock_wasm("t", MockStateStorage::new(), None, Some(op_manager.clone()))
@@ -1952,4 +1967,67 @@ async fn v1_growing_update_over_budget_is_refused_and_counted() {
             .total,
         2
     );
+}
+
+/// Code that does not compile must not stay charged for a compiled module.
+#[tokio::test]
+async fn code_that_does_not_compile_leaves_no_charge() {
+    let (op_manager, _guards) = build_op_manager("disk-budget-junk-code").await;
+    let junk = test_contract(b"this is not a WASM module");
+    let blob_len = blob_len_of(&junk);
+    let budget = MIN_DEFAULT_HOSTING_BUDGET_BYTES;
+    install_tight_budget(
+        &op_manager,
+        test_contract(b"disk_budget_junk_seed").key(),
+        budget - new_code_charge(blob_len),
+        budget,
+    );
+    let (mut executor, _contracts_dir, _temp) =
+        build_real_runtime_executor(op_manager.clone()).await;
+    assert!(
+        op_manager
+            .ring
+            .admit_wasm_write(blob_len as usize, false)
+            .is_ok()
+    );
+    executor
+        .verify_and_store_contract(
+            WrappedState::new(Vec::new()),
+            junk,
+            RelatedContracts::default(),
+        )
+        .await
+        .expect_err("junk code must be rejected");
+    assert!(
+        op_manager
+            .ring
+            .admit_wasm_write(blob_len as usize, false)
+            .is_ok()
+    );
+}
+
+/// A node knows its disk use and bounds writes by it as soon as its contract
+/// handler is built, which is before it takes requests.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_started_node_bounds_disk_writes_before_its_first_sweep() {
+    use crate::contract::handler::{ContractHandler, NetworkContractHandler};
+
+    let (op_manager, _guards) = build_op_manager("disk-budget-startup").await;
+    let config = ConfigArgs {
+        id: Some("disk-budget-startup-store".to_string()),
+        mode: Some(OperationMode::Local),
+        ..Default::default()
+    }
+    .build()
+    .await
+    .expect("build Config");
+    let (_send, handler_half, _wait) = crate::contract::contract_handler_channel();
+    let _handler =
+        NetworkContractHandler::build(handler_half, op_manager.clone(), Arc::new(config))
+            .await
+            .expect("build contract handler");
+
+    assert!(op_manager.ring.disk_usage_stats_for_test().is_some());
+    assert!(op_manager.ring.admit_wasm_write(1024, false).is_ok());
+    assert!(op_manager.ring.admit_wasm_write(1 << 50, false).is_err());
 }

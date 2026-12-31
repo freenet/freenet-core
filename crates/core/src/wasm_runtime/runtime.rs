@@ -1935,6 +1935,14 @@ impl super::contract::ContractStoreBridge for Runtime {
         self.contract_store.code_blob_stored(code_hash)
     }
 
+    fn code_compiled(&self, code_hash: &CodeHash) -> bool {
+        self.contract_modules
+            .lock()
+            .unwrap()
+            .get(code_hash)
+            .is_some()
+    }
+
     fn fetch_code_by_hash(
         &self,
         code_hash: &CodeHash,

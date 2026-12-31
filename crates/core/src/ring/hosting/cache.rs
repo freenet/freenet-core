@@ -786,6 +786,59 @@ fn eviction_tier(
     }
 }
 
+/// Hosted contracts that evaluating transit offers may scan per second. On a full
+/// node each evaluation ranks every hosted contract: about 7 ms for 8,192 of them
+/// in an optimized build, so this is about a tenth of a core. Busy gateways at
+/// that count evaluate less than one offer per second (December 2026); this
+/// allows 16.
+const OFFER_SCAN_PER_SEC: f64 = 131_072.0;
+
+/// Unused scan allowance a node can save up, in seconds.
+const OFFER_SCAN_BURST_SECS: f64 = 4.0;
+
+/// What a transit offer was judged against. A PUT relay asks twice in a row.
+#[derive(Clone, Copy, PartialEq)]
+struct OfferQuestion {
+    key: ContractKey,
+    size_bytes: u64,
+    contracts: usize,
+    access_seq: u64,
+    capacities: ResourceVec,
+}
+
+/// Token bucket for [`OFFER_SCAN_PER_SEC`], and the last evaluation it paid for.
+struct OfferScanAllowance {
+    available: f64,
+    updated: Instant,
+    last: Option<(OfferQuestion, Instant, bool)>,
+}
+
+impl OfferScanAllowance {
+    const CAPACITY: f64 = OFFER_SCAN_PER_SEC * OFFER_SCAN_BURST_SECS;
+
+    /// The answer to the same question, asked within the last second.
+    fn repeated(&self, question: &OfferQuestion, now: Instant) -> Option<bool> {
+        self.last
+            .filter(|(last, at, _)| {
+                last == question && now.saturating_duration_since(*at) < Duration::from_secs(1)
+            })
+            .map(|(_, _, admitted)| admitted)
+    }
+
+    fn try_take(&mut self, contracts: usize, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.updated).as_secs_f64();
+        self.updated = now;
+        self.available = (self.available + elapsed * OFFER_SCAN_PER_SEC).min(Self::CAPACITY);
+        // A node hosting more than the capacity can still evaluate offers.
+        let needed = (contracts as f64).min(Self::CAPACITY);
+        let allowed = needed <= self.available;
+        if allowed {
+            self.available -= needed;
+        }
+        allowed
+    }
+}
+
 /// Unified resource-aware hosting cache.
 pub struct HostingCache<T: TimeSource> {
     /// Contracts a relayed SUBSCRIBE is still recording a subscriber for; see
@@ -842,6 +895,7 @@ pub struct HostingCache<T: TimeSource> {
     eviction_victim_bytes: [[u64; STATE_SIZE_BUCKET_COUNT]; 3],
     /// Monotonic hosting-BEGIN counts attributed by [`HostingCause`].
     hosting_begins: [u64; HostingCause::COUNT],
+    offer_scans: parking_lot::Mutex<OfferScanAllowance>,
     /// Injectable time source for deterministic testing.
     time_source: T,
 }
@@ -880,6 +934,11 @@ impl<T: TimeSource> HostingCache<T> {
             eviction_victim_counts: [[0; STATE_SIZE_BUCKET_COUNT]; 3],
             eviction_victim_bytes: [[0; STATE_SIZE_BUCKET_COUNT]; 3],
             hosting_begins: [0; HostingCause::COUNT],
+            offer_scans: parking_lot::Mutex::new(OfferScanAllowance {
+                available: OfferScanAllowance::CAPACITY,
+                updated: time_source.now(),
+                last: None,
+            }),
             time_source,
         }
     }
@@ -1366,6 +1425,8 @@ impl<T: TimeSource> HostingCache<T> {
     ///
     /// Uses an O(1) single-item ceiling guard and an O(1) aggregate slack fast
     /// path so normal slack admissions never scan the hosted map or allocate.
+    /// Without slack, at most [`OFFER_SCAN_PER_SEC`] goes into evaluating offers,
+    /// and those beyond it are declined: they are optional copies.
     pub fn would_admit_offer<G>(
         &self,
         key: &ContractKey,
@@ -1376,25 +1437,72 @@ impl<T: TimeSource> HostingCache<T> {
     where
         G: Fn(&ContractKey) -> (usize, usize),
     {
-        if self.contracts.contains_key(key) {
-            return true;
+        if let Some(verdict) = self.offer_verdict_without_ranking(key, size_bytes) {
+            return verdict;
         }
         let now = self.time_source.now();
-        let capacities = self.capacities_vec();
+        let question = OfferQuestion {
+            key: *key,
+            size_bytes,
+            contracts: self.contracts.len(),
+            access_seq: self.access_seq,
+            capacities: self.capacities_vec(),
+        };
+        {
+            let mut scans = self.offer_scans.lock();
+            if let Some(admitted) = scans.repeated(&question, now) {
+                return admitted;
+            }
+            if !scans.try_take(self.contracts.len(), now) {
+                return false;
+            }
+        }
+        let admitted = self.rank_offer(key, size_bytes, own_location, subscriber_counts);
+        self.offer_scans.lock().last = Some((question, now, admitted));
+        admitted
+    }
+
+    /// [`Self::would_admit_offer`] for an offer whose state is stored already.
+    /// Its evaluation is not limited (again), which would waste that work.
+    fn still_admits_offer<G>(
+        &self,
+        key: &ContractKey,
+        size_bytes: u64,
+        own_location: Option<Location>,
+        subscriber_counts: &G,
+    ) -> bool
+    where
+        G: Fn(&ContractKey) -> (usize, usize),
+    {
+        self.offer_verdict_without_ranking(key, size_bytes)
+            .unwrap_or_else(|| self.rank_offer(key, size_bytes, own_location, subscriber_counts))
+    }
+
+    fn offer_costs(&self, key: &ContractKey, size_bytes: u64, now: Instant) -> ResourceVec {
         let (prev_cpu, prev_bw, prev_msgs) = self.post_eviction_costs.lookup_decayed(key.id(), now);
-        let cand_costs = sanitize_resource_vec([
+        sanitize_resource_vec([
             size_bytes as f64,
             HOSTED_ENTRY_BYTES as f64,
             prev_cpu,
             prev_bw,
             prev_msgs,
             1.0,
-        ]);
+        ])
+    }
+
+    /// The verdict on an offer if O(1) checks settle it: hosted already, too
+    /// large, or within slack.
+    fn offer_verdict_without_ranking(&self, key: &ContractKey, size_bytes: u64) -> Option<bool> {
+        if self.contracts.contains_key(key) {
+            return Some(true);
+        }
+        let capacities = self.capacities_vec();
+        let cand_costs = self.offer_costs(key, size_bytes, self.time_source.now());
 
         // O(1) §5.4 single-item feasibility guard.
         for (&cap, &cost) in capacities.iter().zip(&cand_costs) {
             if cap.is_finite() && cap >= 0.0 && cost > cap {
-                return false;
+                return Some(false);
             }
         }
 
@@ -1418,21 +1526,24 @@ impl<T: TimeSource> HostingCache<T> {
             || (self.contracts.len() as f64 + cand_costs[ResourceAxis::Tier0ContractCount.index()])
                 <= capacities[ResourceAxis::Tier0ContractCount.index()];
         if disk_ok && mem_ok && soft_ok && tier0_count_ok {
-            return true;
+            return Some(true);
         }
-        // If only the conservative `contracts.len()` Tier-0 proxy tripped on a
-        // subscribed-heavy node, check exact Tier-0 count before allocating
-        // `build_decision_items` and evaluating `exp()`.
-        if disk_ok && mem_ok && soft_ok {
-            let tier0_cap = capacities[ResourceAxis::Tier0ContractCount.index()];
-            if (self.count_tier0(subscriber_counts) as f64
-                + cand_costs[ResourceAxis::Tier0ContractCount.index()])
-                <= tier0_cap
-            {
-                return true;
-            }
-        }
+        None
+    }
 
+    fn rank_offer<G>(
+        &self,
+        key: &ContractKey,
+        size_bytes: u64,
+        own_location: Option<Location>,
+        subscriber_counts: &G,
+    ) -> bool
+    where
+        G: Fn(&ContractKey) -> (usize, usize),
+    {
+        let now = self.time_source.now();
+        let capacities = self.capacities_vec();
+        let cand_costs = self.offer_costs(key, size_bytes, now);
         let (incumbents, _) =
             self.build_decision_items(now, own_location, subscriber_counts, None, false);
 
@@ -1617,7 +1728,7 @@ impl<T: TimeSource> HostingCache<T> {
                     self.would_admit_remote_demand(size_bytes, &subscriber_counts)
                 }
                 AdmissionPolicy::Offer => {
-                    self.would_admit_offer(&key, size_bytes, own_location, &subscriber_counts)
+                    self.still_admits_offer(&key, size_bytes, own_location, &subscriber_counts)
                 }
             };
             if !admitted {
@@ -2314,6 +2425,101 @@ mod tests {
                 single_old, tie_low, tie_high, single_new, copy_old, copy_new
             ]
         );
+    }
+
+    /// Without slack every offer ranks all hosted contracts, so offers beyond
+    /// the scan allowance are declined unranked, until time restores it.
+    #[test]
+    fn offers_beyond_the_scan_allowance_are_declined_until_it_recovers() {
+        const HOSTED: u32 = 4096;
+        let (mut cache, time) = make_cache(u64::from(HOSTED) * 10);
+        for i in 0..HOSTED {
+            let mut id = [0xEE; 32];
+            id[..4].copy_from_slice(&i.to_be_bytes());
+            let key = ContractKey::from_id_and_code(ContractInstanceId::new(id), CodeHash::new(id));
+            let long_idle = Duration::from_secs(400 * 24 * 3600);
+            cache.load_persisted_entry(key, 10, AccessType::Get, long_idle, false);
+        }
+        let admitted = |cache: &HostingCache<_>, tries: usize| {
+            // Different contracts, so that no offer repeats the one before.
+            (0..tries as u8)
+                .filter(|i| cache.would_admit_offer(&make_key(*i), 10, None, &|_| (0, 0)))
+                .count()
+        };
+        let burst = (OfferScanAllowance::CAPACITY / f64::from(HOSTED)) as usize;
+        assert_eq!(admitted(&cache, burst + 5), burst);
+        time.advance_time(Duration::from_secs(1));
+        let per_second = (OFFER_SCAN_PER_SEC / f64::from(HOSTED)) as usize;
+        assert_eq!(admitted(&cache, per_second + 5), per_second);
+    }
+
+    /// A node that holds as many unsubscribed contracts as it may, with room to
+    /// spare otherwise, must not visit them all for offers beyond the allowance.
+    #[test]
+    fn offers_beyond_the_scan_allowance_scan_nothing_at_the_count_limit() {
+        const HOSTED: u32 = 4096;
+        let (mut cache, _time) = make_cache(1 << 30);
+        for i in 0..HOSTED {
+            let mut id = [0xEE; 32];
+            id[..4].copy_from_slice(&i.to_be_bytes());
+            let key = ContractKey::from_id_and_code(ContractInstanceId::new(id), CodeHash::new(id));
+            cache.load_persisted_entry(key, 10, AccessType::Get, Duration::ZERO, false);
+        }
+        cache.tier0_count_cap = u64::from(HOSTED);
+        let visited = std::cell::Cell::new(0);
+        let offer = |seed: u8| {
+            visited.set(0);
+            cache.would_admit_offer(&make_key(seed), 10, None, &|_| {
+                visited.set(visited.get() + 1);
+                (0, 0)
+            });
+            visited.get()
+        };
+        let burst = (OfferScanAllowance::CAPACITY / f64::from(HOSTED)) as u8;
+        assert!((0..burst).all(|seed| offer(seed) > 0), "control");
+        assert!((burst..burst + 5).all(|seed| offer(seed) == 0));
+    }
+
+    /// A stored offer is checked again when it is recorded. That must not need
+    /// allowance, or offers arriving faster than it recovers would be stored and
+    /// then dropped. Nor must asking twice about the same offer.
+    #[test]
+    fn an_offer_uses_the_scan_allowance_once() {
+        const HOSTED: u32 = 4096;
+        let (mut cache, _time) = make_cache(u64::from(HOSTED) * 10);
+        for i in 0..HOSTED {
+            let mut id = [0xEE; 32];
+            id[..4].copy_from_slice(&i.to_be_bytes());
+            let key = ContractKey::from_id_and_code(ContractInstanceId::new(id), CodeHash::new(id));
+            let long_idle = Duration::from_secs(400 * 24 * 3600);
+            cache.load_persisted_entry(key, 10, AccessType::Get, long_idle, false);
+        }
+        let burst = (OfferScanAllowance::CAPACITY / f64::from(HOSTED)) as usize;
+        let mut admitted = 0;
+        for i in 0..=burst as u8 {
+            let mut id = [0xAA; 32];
+            id[0] = i;
+            let offer =
+                ContractKey::from_id_and_code(ContractInstanceId::new(id), CodeHash::new(id));
+            if !cache.would_admit_offer(&offer, 10, None, &|_| (0, 0)) {
+                continue;
+            }
+            assert!(cache.would_admit_offer(&offer, 10, None, &|_| (0, 0)));
+            let recorded = cache.record_access_with_policy(
+                offer,
+                10,
+                AccessType::Get,
+                1,
+                HostingCause::TransitGet,
+                DemandOrigin::TransitGet,
+                AdmissionPolicy::Offer,
+                None,
+                |_| (0, 0),
+            );
+            assert!(recorded.admitted, "offer {i} was stored for nothing");
+            admitted += 1;
+        }
+        assert_eq!(admitted, burst);
     }
 
     fn begins(cache: &HostingCache<SharedMockTimeSource>, cause: HostingCause) -> u64 {

@@ -273,6 +273,13 @@ where
         key: &ContractKey,
         pending: PendingNewContractRollback,
     ) {
+        // Code that does not compile leaves nothing in the compile cache, so
+        // its assumed compiled size must not stay charged.
+        if let (Some(blob_len), Some(op_manager)) = (pending.charged_wasm, &self.op_manager)
+            && !self.runtime.code_compiled(key.code_hash())
+        {
+            op_manager.ring.release_uncompiled_code(blob_len);
+        }
         if pending.remove_contract {
             let removed_ok = match self.runtime.remove_contract(key) {
                 Ok(()) => true,
@@ -599,8 +606,9 @@ where
                         // Reject before the store so nothing lands; no rollback of the
                         // blob is needed since it was never written.
                         let blob_len = contract_code.data().len();
+                        let compiled = self.runtime.code_compiled(key.code_hash());
                         if let Some(op_manager) = &self.op_manager {
-                            if let Err(over) = op_manager.ring.admit_wasm_write(blob_len) {
+                            if let Err(over) = op_manager.ring.admit_wasm_write(blob_len, compiled) {
                                 tracing::warn!(
                                     contract = %key,
                                     %over,
@@ -627,7 +635,7 @@ where
                         // truth. Rolled back via `pending` if a new-contract PUT
                         // fails before initial state persistence.
                         let charged = if let Some(op_manager) = &self.op_manager {
-                            op_manager.ring.record_wasm_write(blob_len);
+                            op_manager.ring.record_wasm_write(blob_len, compiled);
                             Some(blob_len)
                         } else {
                             None
