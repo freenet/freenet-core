@@ -6,6 +6,11 @@
 //! contributes a bounded share: [`new_outcome_sample_limiter`] bounds its
 //! forwarded-GET outcome samples, and [`RecentTransitSources`] counts its reads
 //! of one contract once per [`TRANSIT_READ_WINDOW`].
+//!
+//! The requesting host is the peer that sent the request to this node, which may
+//! be relaying for others; a relay cannot see who asked first. So a contract's
+//! transit read rate measures how many neighbours ask for it, and how regularly,
+//! rather than how many GETs pass.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -19,8 +24,10 @@ use crate::util::time_source::DynTimeSource;
 /// Outcome samples one source may contribute at once.
 ///
 /// The estimator forgets by sample count, over about 1,000 samples, so this is
-/// about 3% of what it remembers.
-pub(crate) const OUTCOME_SAMPLE_BURST: f64 = 30.0;
+/// about 1% of what a busy node remembers. It is also below
+/// `MIN_ALT_RETRIEVABILITY_SAMPLES`, so on a node that has just started one host
+/// cannot replace the cold-start curve at once.
+pub(crate) const OUTCOME_SAMPLE_BURST: f64 = 10.0;
 
 /// Interval at which a source earns one more outcome sample.
 ///
@@ -31,7 +38,8 @@ pub(crate) const OUTCOME_SAMPLE_REFILL_INTERVAL: Duration = Duration::from_secs(
 
 /// Sources tracked by the outcome-sample limiter. A source is a connected peer's
 /// host, so this is far above what a node sees. Samples from a source that does
-/// not fit are skipped.
+/// not fit are skipped (and counted): evicting an entry instead would give its
+/// host a fresh burst.
 const MAX_TRACKED_SOURCES: usize = 4096;
 
 /// How long one source's further reads of a contract are not counted again in

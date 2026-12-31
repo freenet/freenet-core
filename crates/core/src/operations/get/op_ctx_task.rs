@@ -15095,7 +15095,7 @@ mod route_attempt_driver_tests {
         }
         let from_first = samples();
         assert!(
-            (30..45).contains(&from_first),
+            (10..20).contains(&from_first),
             "60 GETs from one peer gave {from_first} samples"
         );
         relay_gets(

@@ -325,6 +325,9 @@ pub struct OtelUnifiedHostingSnapshot {
     /// consistent pair so `hosted <= total`.
     pub refused_growth: crate::ring::RefusedGrowthCounts,
     pub alt_retrievability_samples: u64,
+    /// Observations `P_alt(d)` skipped because their requesting host had used
+    /// up its share.
+    pub alt_retrievability_skipped: u64,
     pub alt_retrievability_skill: Option<f64>,
 }
 

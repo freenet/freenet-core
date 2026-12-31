@@ -520,7 +520,7 @@ fn emit_admission_event(
         target: "freenet::hosting::admission",
         key_prefix = format_args!("{:02x}{:02x}{:02x}{:02x}", p[0], p[1], p[2], p[3]),
         cause = ?cause,
-        origin = ?origin,
+        origin = ?origin.without_source(),
         policy = ?policy,
         state_bytes = size_bytes,
         remembered_msgs_s,
@@ -607,6 +607,16 @@ impl DemandOrigin {
                 | HostingCause::StartupRestore
                 | HostingCause::Other,
             ) => Self::Other,
+        }
+    }
+
+    /// This origin without the host it came from, for logs: the admission log
+    /// names the path that admitted a contract, not who asked for it.
+    const fn without_source(self) -> Self {
+        if let Self::TransitGetFrom(_) = self {
+            Self::TransitGet
+        } else {
+            self
         }
     }
 
@@ -3245,6 +3255,33 @@ mod tests {
         ] {
             assert!(line.contains(field), "missing {field}: {line}");
         }
+    }
+
+    /// The admission line names the path, not the host that asked.
+    #[test]
+    fn a_transit_admission_logs_no_requesting_host() {
+        let (logs, guard) = crate::util::test_log_capture::install();
+        let (mut cache, _) = make_cache(GIB);
+        let source = RequestSource::of("203.0.113.7:1000".parse().unwrap());
+        cache.record_access_with_policy(
+            make_key(78),
+            100,
+            AccessType::Get,
+            1,
+            HostingCause::TransitGet,
+            DemandOrigin::TransitGetFrom(source),
+            AdmissionPolicy::Unconditional,
+            None,
+            |_| (0, 0),
+        );
+        drop(guard);
+
+        let captured = logs.lock().unwrap();
+        let line = captured
+            .iter()
+            .find(|l| l.contains("hosting_admission_event"))
+            .expect("an admission line");
+        assert!(line.contains("origin=TransitGet "), "{line}");
     }
 
     /// #5809: a declined offer stores nothing, so it logs no admission. The

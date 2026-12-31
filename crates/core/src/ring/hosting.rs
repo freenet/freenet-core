@@ -4458,12 +4458,12 @@ impl HostingManager {
     /// Forget requesting hosts that have been idle. Called by the Ring reaper.
     pub(crate) fn cleanup_outcome_sample_limiter(&self) {
         self.outcome_sample_limiter.cleanup();
-        tracing::debug!(
-            learned = self.outcome_sample_limiter.allowed_total(),
-            skipped = self.outcome_sample_limiter.suppressed_total(),
-            sources = self.outcome_sample_limiter.len(),
-            "Forwarded GET outcome samples since start"
-        );
+    }
+
+    /// Forwarded-GET outcomes not learned from because their requesting host
+    /// had used up its share, since start.
+    pub(crate) fn outcome_samples_skipped(&self) -> u64 {
+        self.outcome_sample_limiter.suppressed_total()
     }
 
     /// Snapshot bounded hosting eviction and forwarding observations (#6636).
@@ -12000,6 +12000,73 @@ mod tests {
         assert!(
             before - after > 0.3,
             "a change seen by many hosts must still be learned: {before} to {after}"
+        );
+    }
+
+    /// On a node that has learned nothing yet, one host's burst does not replace
+    /// the cold-start curve.
+    #[test]
+    fn one_busy_host_does_not_replace_the_cold_start_curve() {
+        let clock = crate::util::time_source::SharedMockTimeSource::new();
+        let manager = HostingManager::with_time_source(
+            DEFAULT_HOSTING_BUDGET_BYTES,
+            std::sync::Arc::new(clock.clone()),
+        );
+        let before = manager.alt_retrievability.read().loss_weight(0.0);
+        for _ in 0..3000 {
+            manager.record_forwarded_get_outcome(
+                test_source(1),
+                0.001,
+                false,
+                ForwardedGetOutcome::Found,
+            );
+        }
+        assert_eq!(manager.alt_retrievability.read().loss_weight(0.0), before);
+        assert_eq!(manager.unified_diagnostics().alt_retrievability_samples, 10);
+        assert_eq!(manager.outcome_samples_skipped(), 2990);
+    }
+
+    /// A host earns one more sample a minute, and outcomes for contracts hosted
+    /// here, which are never learned from, do not use up its share.
+    #[test]
+    fn outcome_samples_refill_and_hosted_outcomes_are_free() {
+        let clock = crate::util::time_source::SharedMockTimeSource::new();
+        let manager = HostingManager::with_time_source(
+            DEFAULT_HOSTING_BUDGET_BYTES,
+            std::sync::Arc::new(clock.clone()),
+        );
+        let samples_after = |count: usize, was_hosted: bool| {
+            for _ in 0..count {
+                manager.record_forwarded_get_outcome(
+                    test_source(1),
+                    0.2,
+                    was_hosted,
+                    ForwardedGetOutcome::Found,
+                );
+            }
+            manager.unified_diagnostics().alt_retrievability_samples
+        };
+        assert_eq!(samples_after(100, true), 0);
+        assert_eq!(samples_after(100, false), 10);
+        clock.advance_time(Duration::from_secs(59));
+        assert_eq!(samples_after(5, false), 10);
+        clock.advance_time(Duration::from_secs(2));
+        assert_eq!(samples_after(5, false), 11);
+    }
+
+    /// Source pin: the ring reaper loop calls the cleanup tested below.
+    #[test]
+    fn the_reaper_loop_cleans_up_the_outcome_sample_limiter() {
+        let src = include_str!("../ring.rs");
+        let start = src
+            .find("async fn periodic_ring_cleanup_loop(")
+            .expect("periodic cleanup loop exists");
+        let body = &src[start..];
+        let body = &body[..body.find("\n    }\n").expect("reaper loop end")];
+        assert!(
+            body.lines()
+                .any(|l| l.trim() == "ring.hosting_manager.cleanup_outcome_sample_limiter();"),
+            "the reaper loop must clean up the outcome sample limiter"
         );
     }
 

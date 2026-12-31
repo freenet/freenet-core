@@ -4610,6 +4610,7 @@ impl Ring {
             offer_declined_total: self.hosting_offer_declined_total(),
             refused_growth: self.hosting_manager.refused_growth_counts(),
             alt_retrievability_samples: diag.alt_retrievability_samples,
+            alt_retrievability_skipped: self.hosting_manager.outcome_samples_skipped(),
             alt_retrievability_skill: diag.alt_retrievability_skill,
         }
     }
