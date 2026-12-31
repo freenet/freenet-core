@@ -5138,6 +5138,7 @@ mod route_attempt_driver_tests {
     use crate::message::MessageStats;
     use crate::operations::route_attempt::driver_test_support::{
         Answer, Step, failed_addrs, op_manager_with_peers, recorded_sources, serve_attempts,
+        tx_without_bloom_false_positive,
     };
     use parking_lot::Mutex;
 
@@ -5159,7 +5160,7 @@ mod route_attempt_driver_tests {
         drive_client_subscribe_inner(
             op_manager,
             instance_id,
-            Transaction::new::<SubscribeMsg>(),
+            tx_without_bloom_false_positive::<SubscribeMsg>(op_manager, &[]),
             is_renewal,
             InterestOwner::Clients,
             Some(first_hop),
@@ -5421,7 +5422,7 @@ mod route_attempt_driver_tests {
         );
         let _relay_result = drive_relay_subscribe(
             &op_manager,
-            Transaction::new::<SubscribeMsg>(),
+            tx_without_bloom_false_positive::<SubscribeMsg>(&op_manager, &[]),
             instance_id,
             3,
             VisitedPeers::new(&Transaction::new::<SubscribeMsg>()),
@@ -5929,8 +5930,9 @@ mod bootstrap_subscription_tests {
     use super::*;
     use crate::message::MessageStats;
     use crate::operations::route_attempt::driver_test_support::{
-        Answer, LocalStore, Step, op_manager_with_gateway, op_manager_with_peers_and_store,
-        serve_attempts,
+        Answer, LocalStore, Step, bloom_confuses, first_without_bloom_false_positive,
+        op_manager_with_gateway, op_manager_with_peers_and_store, serve_attempts,
+        tx_without_bloom_false_positive,
     };
     use parking_lot::Mutex;
 
@@ -6001,6 +6003,12 @@ mod bootstrap_subscription_tests {
         seen
     }
 
+    /// Every address these tests script: the gateway and the ring peers that
+    /// `add_ring_peer` connects, often after the transaction is chosen.
+    fn scripted_addrs() -> [std::net::SocketAddr; 3] {
+        [31000, 31001, 31002].map(|port| std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+    }
+
     async fn subscribe(
         op_manager: &Arc<OpManager>,
         instance_id: ContractInstanceId,
@@ -6009,7 +6017,7 @@ mod bootstrap_subscription_tests {
         let outcome = drive_client_subscribe_inner(
             op_manager,
             instance_id,
-            Transaction::new::<SubscribeMsg>(),
+            tx_without_bloom_false_positive::<SubscribeMsg>(op_manager, &scripted_addrs()),
             is_renewal,
             InterestOwner::Clients,
             None,
@@ -6107,10 +6115,17 @@ mod bootstrap_subscription_tests {
         assert_eq!(seen.lock().request_targets, vec![gateway_addr]);
 
         let connected_at = tokio::time::Instant::now();
-        let ring_peer = add_ring_peer(&op_manager, 31001);
+        // The loop draws its own transaction id, so a visited-bloom false
+        // positive can hide one ring peer. Two make that harmless.
+        let ring_peers = [31001, 31002].map(|port| add_ring_peer(&op_manager, port));
         // The 8-minute subscription lease.
         let limit = std::time::Duration::from_secs(8 * 60);
-        while !seen.lock().request_targets.contains(&ring_peer) {
+        while !seen
+            .lock()
+            .request_targets
+            .iter()
+            .any(|target| ring_peers.contains(target))
+        {
             assert!(
                 connected_at.elapsed() < limit,
                 "the bootstrap subscription never reached a ring peer within the lease"
@@ -6271,6 +6286,42 @@ mod bootstrap_subscription_tests {
                 "{label}: a subscription answered by a ring peer must not be provisional"
             );
         }
+    }
+
+    /// A transaction id can make the visited bloom report the ring peer as
+    /// visited once the node and the gateway are marked. The ring retry above
+    /// then has nobody to ask and the subscribe fails, in about 1 draw in
+    /// 70,000. `tx_without_bloom_false_positive` must not return such an id.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn scripted_subscribes_avoid_ids_whose_bloom_hides_the_ring_peer() {
+        let [gateway_addr, ring_peer, _] = scripted_addrs();
+        let gateway = PeerKeyLocation::new(
+            crate::transport::TransportKeypair::new().public().clone(),
+            gateway_addr,
+        );
+        let (op_manager, _rx, _guards, _store) =
+            op_manager_with_gateway("sub-bloom-hides-ring-peer", gateway).await;
+        let own = op_manager.ring.connection_manager.get_own_addr().unwrap();
+        let hides_ring_peer = |tx: &Transaction| {
+            let mut visited = VisitedPeers::new(tx);
+            visited.mark_visited(own);
+            visited.mark_visited(gateway_addr);
+            visited.probably_visited(ring_peer)
+        };
+        let bad = (0..20_000_000)
+            .map(|_| Transaction::new::<SubscribeMsg>())
+            .find(hides_ring_peer)
+            .expect("an id whose bloom hides the ring peer");
+        let addrs = [own, gateway_addr, ring_peer];
+        assert!(bloom_confuses(&bad, &addrs));
+
+        let good = tx_without_bloom_false_positive::<SubscribeMsg>(&op_manager, &scripted_addrs());
+        assert!(!hides_ring_peer(&good));
+        assert_eq!(
+            first_without_bloom_false_positive(&addrs, [bad, good]),
+            good,
+            "the id that hides the ring peer is skipped"
+        );
     }
 
     /// Sample, once per virtual second for `total`, when the renewal loop last
@@ -6695,7 +6746,7 @@ mod bootstrap_subscription_tests {
         assert_eq!(add_ring_peer(&op_manager, 31002), upstream);
         let _result = drive_relay_subscribe(
             &op_manager,
-            Transaction::new::<SubscribeMsg>(),
+            tx_without_bloom_false_positive::<SubscribeMsg>(&op_manager, &scripted_addrs()),
             instance_id,
             3,
             VisitedPeers::new(&Transaction::new::<SubscribeMsg>()),
@@ -7053,7 +7104,7 @@ mod relay_subscribe_admission_tests {
     use crate::node::WaiterReply;
     use crate::operations::relay_admission::{PER_SOURCE_CAP, Refusal};
     use crate::operations::route_attempt::driver_test_support::{
-        op_manager_with_peers_and_store, overload_relay_lane,
+        op_manager_with_peers_and_store, overload_relay_lane, tx_without_bloom_false_positive,
     };
     use freenet_stdlib::prelude::{CodeHash, ContractKey, WrappedState};
     use std::net::SocketAddr;
@@ -9889,7 +9940,7 @@ mod relay_subscribe_admission_tests {
         });
 
         put_started_rx.await.expect("put_contract reached handler");
-        let tx = Transaction::new::<SubscribeMsg>();
+        let tx = tx_without_bloom_false_positive::<SubscribeMsg>(&op_manager, &[upstream()]);
         start_relay_subscribe(
             op_manager.clone(),
             tx,
@@ -10035,6 +10086,7 @@ mod not_found_backoff_driver_tests {
     };
     use crate::operations::route_attempt::driver_test_support::{
         Answer, Step, op_manager_with_peers_and_store, overload_client_lane, serve_attempts,
+        tx_without_bloom_false_positive,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -10134,7 +10186,7 @@ mod not_found_backoff_driver_tests {
         drive_client_subscribe_inner(
             op_manager,
             instance_id,
-            Transaction::new::<SubscribeMsg>(),
+            tx_without_bloom_false_positive::<SubscribeMsg>(op_manager, &[]),
             false,
             InterestOwner::Clients,
             None,
@@ -10214,7 +10266,7 @@ mod not_found_backoff_driver_tests {
             run_executor_subscribe(
                 op_manager.clone(),
                 instance_id,
-                Transaction::new::<SubscribeMsg>(),
+                tx_without_bloom_false_positive::<SubscribeMsg>(&op_manager, &[]),
             ),
         )
         .await;

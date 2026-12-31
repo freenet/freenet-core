@@ -704,8 +704,9 @@ pub(crate) mod driver_test_support {
     };
 
     use crate::contract::{ContractHandlerEvent, StoreResponse};
-    use crate::message::{MessageStats, NetMessage};
+    use crate::message::{MessageStats, NetMessage, Transaction, TxType};
     use crate::node::{OpExecutionPayload, OpManager, WaiterReply};
+    use crate::operations::VisitedPeers;
     use crate::ring::{Location, PeerKeyLocation};
 
     /// `(peer address, outcome is a Failure)` for every `EventKind::Route`
@@ -1181,6 +1182,56 @@ pub(crate) mod driver_test_support {
         let (op_manager, rx, peers, guards, _store) =
             build_op_manager(id, peers, None, gateways).await;
         (op_manager, rx, peers, guards)
+    }
+
+    /// True if `tx`'s visited bloom can mistake one of `addrs` for another:
+    /// with every other address marked, it reports the remaining one visited.
+    /// Marking fewer of them sets a subset of those bits, so `false` rules out
+    /// a false positive among `addrs` whatever the order they are visited in.
+    pub(crate) fn bloom_confuses(tx: &Transaction, addrs: &[SocketAddr]) -> bool {
+        addrs.iter().any(|unvisited| {
+            let mut bloom = VisitedPeers::new(tx);
+            for other in addrs.iter().filter(|a| *a != unvisited) {
+                bloom.mark_visited(*other);
+            }
+            bloom.probably_visited(*unvisited)
+        })
+    }
+
+    /// A transaction whose visited bloom has no false positive among the
+    /// node's own address, its ring connections and `others` (addresses the
+    /// test uses that are not ring connections yet, or never are).
+    ///
+    /// The bloom's hash keys come from the transaction id. With a random id a
+    /// rare draw reports a peer visited that never was, routing skips it, and
+    /// a test that scripted that peer's answer fails.
+    pub(crate) fn tx_without_bloom_false_positive<T: TxType>(
+        op_manager: &OpManager,
+        others: &[SocketAddr],
+    ) -> Transaction {
+        let manager = &op_manager.ring.connection_manager;
+        let mut addrs: Vec<SocketAddr> = manager
+            .get_connections_by_location()
+            .values()
+            .flatten()
+            .filter_map(|conn| conn.location.socket_addr())
+            .chain(manager.get_own_addr())
+            .chain(others.iter().copied())
+            .collect();
+        addrs.sort();
+        addrs.dedup();
+        first_without_bloom_false_positive(&addrs, std::iter::repeat_with(Transaction::new::<T>))
+    }
+
+    /// The first of `draws` whose visited bloom cannot confuse `addrs`.
+    pub(crate) fn first_without_bloom_false_positive(
+        addrs: &[SocketAddr],
+        draws: impl IntoIterator<Item = Transaction>,
+    ) -> Transaction {
+        draws
+            .into_iter()
+            .find(|tx| !bloom_confuses(tx, addrs))
+            .expect("a transaction whose bloom keeps the addresses apart")
     }
 
     // The stub contract handler answers a few events and leaves every other
