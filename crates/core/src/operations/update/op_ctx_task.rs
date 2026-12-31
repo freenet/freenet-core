@@ -215,7 +215,7 @@ async fn drive_client_update(
         match op_manager
             .ring
             .connection_manager
-            .get_peer_by_pub_key(pub_key)
+            .get_ring_peer_by_pub_key(pub_key)
         {
             Some(peer) => {
                 if peer

@@ -2861,6 +2861,17 @@ impl ConnectionManager {
         self.leaves.get(addr).is_some()
     }
 
+    /// Whether the peer `key` is a leaf this node serves.
+    pub(crate) fn is_leaf_key(&self, key: &TransportPublicKey) -> bool {
+        self.leaves.get_by_key(key).is_some()
+    }
+
+    /// Whether the peer at `addr` is in the ring or a leaf this node serves,
+    /// so its open connection is in use.
+    pub(crate) fn is_in_ring_or_leaf(&self, addr: SocketAddr) -> bool {
+        self.is_in_ring(addr) || self.is_leaf(addr)
+    }
+
     /// How many leaves this node serves.
     pub(crate) fn leaf_count(&self) -> usize {
         self.leaves.len()

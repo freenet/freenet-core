@@ -1775,6 +1775,15 @@ impl OpManager {
         if subscribers.is_empty() {
             return false;
         }
+        // A leaf is never anyone's upstream, so it depends on us wherever its
+        // address would place it (#7074).
+        let connections = &self.ring.connection_manager;
+        if subscribers
+            .iter()
+            .any(|peer| connections.is_leaf_key(&peer.0))
+        {
+            return true;
+        }
         let contract_location = Location::from(contract);
         let my_distance: Distance = my_location.distance(contract_location);
         // A subscriber we can't currently resolve to a connected location (it
@@ -4228,6 +4237,41 @@ mod tests {
             },
         );
         op_manager.neighbor_hosting.contracts_for_peer(hub)
+    }
+
+    /// #7074: a leaf depends on its gateway for updates wherever its address
+    /// would place it on the ring, so its subscription always keeps the
+    /// gateway subscribed. A ring peer's does only when it is farther out.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_leaf_counts_as_a_farther_subscriber_at_any_location() {
+        let (op_manager, _guards) =
+            build_reroot_test_op_manager_with_max_connections("7074-leaf-demand", None).await;
+        let connections = &op_manager.ring.connection_manager;
+        let leaf: std::net::SocketAddr = "[2001:db8:7074:1::1]:1".parse().unwrap();
+        let peer: std::net::SocketAddr = "198.51.100.1:1".parse().unwrap();
+        for (addr, seed, is_leaf) in [(leaf, 0x71, true), (peer, 0x72, false)] {
+            let key = reroot_contract_key(seed);
+            let subscriber = crate::transport::TransportKeypair::new().public().clone();
+            // This node is at the key itself, so no peer is closer; then
+            // opposite it, so every peer is.
+            let at_key = crate::ring::Location::from(&key);
+            let opposite = crate::ring::Location::new((at_key.as_f64() + 0.5) % 1.0);
+            if is_leaf {
+                connections.add_leaf(addr, subscriber.clone()).unwrap();
+            } else {
+                let location = crate::ring::Location::from_address(&addr);
+                assert!(connections.add_connection(location, addr, subscriber.clone(), false));
+            }
+            assert!(!op_manager.has_farther_downstream_subscriber(&key, at_key));
+            op_manager
+                .ring
+                .add_downstream_subscriber(&key, crate::ring::PeerKey(subscriber));
+            assert!(op_manager.has_farther_downstream_subscriber(&key, at_key));
+            assert_eq!(
+                op_manager.has_farther_downstream_subscriber(&key, opposite),
+                is_leaf
+            );
+        }
     }
 
     /// Shared fixture for the #5147 target-list tests: an op-manager whose

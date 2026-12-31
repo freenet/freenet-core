@@ -8431,6 +8431,10 @@ mod driver_timing_tests {
             self.inner.should_accept_first_hop_fallback(joiner, cause)
         }
 
+        fn leaf_admission(&self, joiner_addr: SocketAddr) -> Option<bool> {
+            self.inner.leaf_admission(joiner_addr)
+        }
+
         fn record_unreachable_joiner_report(&self, joiner_addr: SocketAddr) -> u32 {
             self.inner.record_unreachable_joiner_report(joiner_addr)
         }
@@ -10847,6 +10851,9 @@ mod driver_timing_tests {
             cause: crate::ring::FirstHopFallbackCause,
         ) -> bool {
             self.0.should_accept_first_hop_fallback(joiner, cause)
+        }
+        fn leaf_admission(&self, joiner_addr: SocketAddr) -> Option<bool> {
+            self.0.leaf_admission(joiner_addr)
         }
         fn record_unreachable_joiner_report(&self, joiner_addr: SocketAddr) -> u32 {
             self.0.record_unreachable_joiner_report(joiner_addr)

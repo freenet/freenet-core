@@ -1496,7 +1496,7 @@ impl Ring {
         // selection to `most_keyward_among` (unit-tested in `most_keyward_tests`).
         let candidates = hosting_neighbors
             .iter()
-            .filter_map(|pk| self.connection_manager.get_peer_by_pub_key(pk))
+            .filter_map(|pk| self.connection_manager.get_ring_peer_by_pub_key(pk))
             .filter_map(|pkl| {
                 let dist = pkl.location()?.distance(contract_location);
                 Some((pkl, dist))

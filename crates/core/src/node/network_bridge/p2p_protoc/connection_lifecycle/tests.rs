@@ -7355,6 +7355,58 @@ fn saturate_bridge_channel(mgr: &P2pConnManager) -> usize {
     filled
 }
 
+/// #7074: a gateway known by an IPv4 address serves an IPv6-only peer as a
+/// leaf. The peer can be found to deliver something to it, but no code that
+/// selects a ring peer sees it, and closing its connection ends the entry.
+#[tokio::test]
+async fn an_ipv6_only_peer_of_an_ipv4_gateway_becomes_a_leaf() {
+    let mut h = Harness::with_config("leaf-promotion", |config| {
+        config.own_addr = Some("192.0.2.174:31337".parse().unwrap());
+    })
+    .await;
+    let cm = h.mgr.bridge.op_manager.ring.connection_manager.clone();
+    let key = |_| crate::transport::TransportKeypair::new().public().clone();
+    let (leaf, leaf_key): (SocketAddr, _) = ("[2001:db8:7074::1]:9201".parse().unwrap(), key(0));
+    let (peer, peer_key): (SocketAddr, _) = ("198.51.100.174:9202".parse().unwrap(), key(1));
+    let _leaf_rx = insert_synthetic_connection(&mut h, leaf, 16);
+    let _peer_rx = insert_synthetic_connection(&mut h, peer, 16);
+    assert!(cm.try_register_transient(leaf, None));
+
+    for (addr, key) in [(leaf, &leaf_key), (peer, &peer_key)] {
+        for expected in [Promotion::Promoted, Promotion::AlreadyInRing] {
+            let promotion = h
+                .mgr
+                .promote_existing_connection(addr, key, None, &mut h.state)
+                .await;
+            assert_eq!(promotion, expected, "{addr}");
+        }
+        assert!(h.mgr.is_in_ring_for_this_conn(addr));
+    }
+
+    assert!(cm.is_leaf(leaf) && !cm.is_in_ring(leaf) && !cm.is_transient(leaf));
+    assert!(cm.is_in_ring(peer) && !cm.is_leaf(peer));
+    assert_eq!((cm.leaf_count(), cm.connection_count()), (1, 1));
+    let addr_of = |found: Option<PeerKeyLocation>| found.and_then(|p| p.socket_addr());
+    assert_eq!(addr_of(cm.get_peer_by_pub_key(&leaf_key)), Some(leaf));
+    assert_eq!(addr_of(cm.get_peer_by_addr(leaf)), Some(leaf));
+    assert_eq!(addr_of(cm.get_ring_peer_by_pub_key(&leaf_key)), None);
+    let no_skip = std::collections::HashSet::<SocketAddr>::new();
+    let candidates = cm.routing_candidates(Location::from_address(&leaf), None, &no_skip, false);
+    let candidates: Vec<_> = candidates.iter().filter_map(|p| p.socket_addr()).collect();
+    assert_eq!(candidates, [peer]);
+
+    h.mgr
+        .drop_connection_by_addr(
+            leaf,
+            &h.handshake,
+            crate::tracing::DisconnectReason::Explicit("test".into()),
+            &mut h.state,
+        )
+        .await;
+    assert_eq!((cm.leaf_count(), cm.connection_count()), (0, 1));
+    assert_eq!(addr_of(cm.get_peer_by_pub_key(&leaf_key)), None);
+}
+
 /// Regression test (Fix 1a): on-loop `handle_send_interest_message` and
 /// `handle_send_net_message` must dispatch directly to `self.connections`
 /// without looping through `ev_listener_tx`, so a saturated bridge channel

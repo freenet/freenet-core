@@ -182,14 +182,21 @@ impl P2pConnManager {
             Some(*addr) != exclude
                 && entry.promoted
                 && entry.pub_key() == Some(key)
-                && self.ring_key_at(*addr).as_ref() == Some(key)
+                && (self.ring_key_at(*addr).as_ref() == Some(key)
+                    || self
+                        .bridge
+                        .op_manager
+                        .ring
+                        .connection_manager
+                        .is_leaf(*addr))
         })
     }
 
     /// Whether the currently-open `ConnectionEntry` at `addr` itself has been
     /// promoted into the ring and is still present in `connections_by_location`.
     /// Distinguishes a live ring connection from an unpromoted transport
-    /// sitting over a pre-existing ghost at `addr` (#6686).
+    /// sitting over a pre-existing ghost at `addr` (#6686). Also true for the
+    /// connection of a leaf, which is promoted into the leaf table (#7074).
     pub(super) fn is_in_ring_for_this_conn(&self, addr: SocketAddr) -> bool {
         self.connections.get(&addr).is_some_and(|e| e.promoted)
             && self
@@ -197,7 +204,7 @@ impl P2pConnManager {
                 .op_manager
                 .ring
                 .connection_manager
-                .is_in_ring(addr)
+                .is_in_ring_or_leaf(addr)
     }
 
     /// Record a same-key relocation over a ghost at `addr`, excluding
@@ -907,6 +914,9 @@ impl P2pConnManager {
         };
         let key = key.clone();
         let connection_manager = &self.bridge.op_manager.ring.connection_manager;
+        if connection_manager.serves_as_leaf(peer_addr) {
+            return self.promote_leaf(peer_addr, &key).await;
+        }
         // Read, not removed: the connection keeps its transient slot unless
         // the ring takes it (`add_connection` removes the entry), so a
         // promotion refused at the cap leaves it counted. Read before
@@ -1100,6 +1110,53 @@ impl P2pConnManager {
             "a pruned different-key ghost always leaves needs_promotion true"
         );
         Promotion::AlreadyInRing
+    }
+
+    /// Promote the connection of an IPv6-only peer: it becomes a leaf of this
+    /// gateway instead of a ring connection (#7074).
+    async fn promote_leaf(&mut self, peer_addr: SocketAddr, key: &TransportPublicKey) -> Promotion {
+        let op_manager = self.bridge.op_manager.clone();
+        let connection_manager = &op_manager.ring.connection_manager;
+        let already_promoted = self.is_in_ring_for_this_conn(peer_addr);
+        let new = match connection_manager.add_leaf(peer_addr, key.clone()) {
+            Ok(new) => new,
+            Err(refusal) => {
+                tracing::info!(%peer_addr, ?refusal, "No room for another IPv6-only peer");
+                self.count_refused_promotion(peer_addr);
+                return Promotion::Refused;
+            }
+        };
+        if already_promoted && !new {
+            return Promotion::AlreadyInRing;
+        }
+        if let Some(entry) = self.connections.get_mut(&peer_addr) {
+            entry.promoted = true;
+        }
+        tracing::info!(
+            %peer_addr,
+            leaves = connection_manager.leaf_count(),
+            "Serving an IPv6-only peer as a leaf"
+        );
+        // No location: a leaf has none in the ring.
+        crate::node::network_status::record_peer_connected(
+            peer_addr,
+            None,
+            Some(PeerKeyLocation::new(key.clone(), peer_addr)),
+        );
+        for (target, msg) in op_manager.on_ring_connection_established(peer_addr, key) {
+            match self.try_send_to_connected_peer(target, msg).await {
+                DirectSendOutcome::Sent | DirectSendOutcome::NotConnected => {}
+                outcome @ (DirectSendOutcome::ChannelFull | DirectSendOutcome::ChannelClosed) => {
+                    tracing::warn!(
+                        %peer_addr,
+                        ?outcome,
+                        "Failed to send interest/cache data to a new leaf \
+                         (will re-sync via periodic InterestSync/renewal)"
+                    );
+                }
+            }
+        }
+        Promotion::Promoted
     }
 
     /// A connection the ring refused stays open outside it, so it must hold a
@@ -3503,6 +3560,26 @@ impl P2pConnManager {
                 let peer = peer_id
                     .as_ref()
                     .expect("promote_to_ring requires known peer_id");
+                if connection_manager.serves_as_leaf(peer_addr) {
+                    let key = peer.pub_key().clone();
+                    match self.promote_leaf(peer_addr, &key).await {
+                        Promotion::Promoted => self.tell_transport_peer_identity(peer_addr, &key),
+                        Promotion::AlreadyInRing => {}
+                        // Closed at once, as when the ring is at its cap below.
+                        Promotion::Refused => {
+                            crate::node::network_status::record_peer_disconnected(peer_addr);
+                            self.drop_connection_by_addr(
+                                peer_addr,
+                                handshake_commands,
+                                crate::tracing::DisconnectReason::ConnectionLimitReached,
+                                state,
+                            )
+                            .await;
+                        }
+                    }
+                    self.flush_deferred_ready_state(broadcast_ready).await;
+                    return Ok(());
+                }
                 let loc = pending_loc.unwrap_or_else(|| Location::from_address(&peer_addr));
                 tracing::info!(
                     %peer_addr,

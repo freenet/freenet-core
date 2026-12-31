@@ -594,6 +594,11 @@ pub(crate) trait RelayContext {
         cause: FirstHopFallbackCause,
     ) -> bool;
 
+    /// `None` for a joiner that can be in the ring with this node. For one that
+    /// has only IPv6 while this node is in the IPv4 ring (#7074), whether this
+    /// node can serve it as a leaf over the connection it holds to it.
+    fn leaf_admission(&self, joiner_addr: SocketAddr) -> Option<bool>;
+
     /// Records a first-hop fallback failure report (`ConnectFailed` or
     /// `Rejected`) for the joiner at `joiner_addr` and returns its reports in
     /// the current window, kept across the joiner's transactions (#6247,
@@ -724,6 +729,10 @@ pub(crate) enum RejectReason {
     /// the rule gets the ordinary topology reason, so this one marks private
     /// joiners only.
     JoinerOutOfScope,
+    /// The joiner has only an IPv6 address and this relay is in the IPv4 ring.
+    /// Only a gateway the joiner is connected to can serve it, as a leaf
+    /// (#7074), and this relay is not one or has no room.
+    JoinerIpv6Only,
 }
 
 impl RejectReason {
@@ -752,6 +761,7 @@ impl RejectReason {
             Self::TtlExhausted => "TTL exhausted",
             Self::RetryLimitReached => "relay retry limit reached",
             Self::JoinerOutOfScope => "joiner address out of relay scope",
+            Self::JoinerIpv6Only => "cannot serve IPv6-only joiner",
         }
     }
 }
@@ -1410,6 +1420,29 @@ impl RelayState {
             self.log_scope_exclusions(&scope, &actions);
             return actions;
         }
+        // An IPv6-only joiner cannot connect to the peers of an IPv4 ring, so
+        // it is never forwarded: the gateway it reached serves it as a leaf, or
+        // nobody does (#7074).
+        let joiner_addr = self.request.joiner.socket_addr();
+        if let Some(can_serve) = joiner_addr.and_then(|addr| ctx.leaf_admission(addr)) {
+            if self.accepted_locally {
+                return actions;
+            }
+            // Read before accepting, as `accept_first_hop_fallback` does.
+            let own_key = ctx.self_location().pub_key().clone();
+            let plan = self.plan_native(ctx, &own_key);
+            if can_serve && joiner_addr == Some(self.upstream_addr) && plan.declined().is_none() {
+                actions.accept = Some(self.accept_at_terminus(ctx, plan));
+            } else {
+                tracing::debug!(
+                    ?joiner_addr,
+                    upstream_addr = %self.upstream_addr,
+                    "connect: cannot serve IPv6-only joiner — rejecting"
+                );
+                actions.rejected = Some(RejectReason::JoinerIpv6Only);
+            }
+            return actions;
+        }
         // A private joiner is never forwarded (`ScopeFilter::joiner_private`).
         // Enforced here as well as by the selectors' candidate filter, so the
         // invariant does not rest on every `RelayContext` honouring `scope`.
@@ -1862,6 +1895,26 @@ impl RelayContext for RelayEnv<'_> {
             // admission promotes the connection this node already holds.
             connections.has_open_transport(addr) || connections.is_transient(addr),
         ) && connections.should_accept_first_hop_fallback(joiner.location(), addr, cause)
+    }
+
+    fn leaf_admission(&self, joiner_addr: SocketAddr) -> Option<bool> {
+        let own = self.self_location.socket_addr()?;
+        if !crate::ring::leaves::is_leaf_pair(own, joiner_addr) {
+            return None;
+        }
+        let connections = &self.op_manager.ring.connection_manager;
+        let holds_transport =
+            connections.has_open_transport(joiner_addr) || connections.is_transient(joiner_addr);
+        Some(
+            connections.serves_as_leaf(joiner_addr)
+                && !connections.is_leaf(joiner_addr)
+                && unreachable_joiner_gate(
+                    self.op_manager.blocked_addresses.as_deref(),
+                    joiner_addr,
+                    holds_transport,
+                )
+                && connections.has_room_for_leaf(joiner_addr).is_ok(),
+        )
     }
 
     fn record_unreachable_joiner_report(&self, joiner_addr: SocketAddr) -> u32 {
@@ -5501,6 +5554,8 @@ mod tests {
         real_admission: Option<std::sync::Arc<native::NativeConnectState>>,
         /// What `should_accept_first_hop_fallback` answers (#6247, #6735).
         accept_unreachable: bool,
+        /// Whether an IPv6-only joiner finds a free leaf slot here (#7074).
+        leaf_room: bool,
         /// Last [`FirstHopFallbackCause`] passed to `should_accept_first_hop_fallback`.
         last_fallback_cause: std::cell::Cell<Option<FirstHopFallbackCause>>,
         /// Failed-acceptor reports recorded for the joiner so far, as the
@@ -5524,6 +5579,7 @@ mod tests {
                 should_accept_calls: std::cell::Cell::new(0),
                 real_admission: None,
                 accept_unreachable: true,
+                leaf_room: true,
                 last_fallback_cause: std::cell::Cell::new(None),
                 unreachable_reports: std::cell::Cell::new(0),
             }
@@ -5636,6 +5692,11 @@ mod tests {
             self.accept_unreachable
         }
 
+        fn leaf_admission(&self, joiner_addr: SocketAddr) -> Option<bool> {
+            crate::ring::leaves::is_leaf_pair(self.self_loc.socket_addr()?, joiner_addr)
+                .then_some(self.leaf_room)
+        }
+
         fn record_unreachable_joiner_report(&self, _joiner_addr: SocketAddr) -> u32 {
             let n = self.unreachable_reports.get() + 1;
             self.unreachable_reports.set(n);
@@ -5740,6 +5801,56 @@ mod tests {
         let mut state = relay_state_from(upstream);
         state.request.joiner.set_addr(state.upstream_addr);
         state
+    }
+
+    /// #7074: a gateway in the IPv4 ring takes an IPv6-only joiner itself at
+    /// once, although it has closer peers and its topology filter would refuse,
+    /// and never forwards it: no peer of that ring could connect to it. Without
+    /// a free slot, or behind another relay, the joiner is rejected.
+    #[test]
+    fn ipv6_only_joiner_is_served_by_the_gateway_it_reached_or_by_nobody() {
+        const LEAF: &str = "[2001:db8:1::7]:40000";
+        let handle = |state: &mut RelayState, leaf_room: bool| {
+            let mut ctx = TestRelayContext::new(peer_at(PUBLIC_GATEWAY))
+                .accept(false)
+                .holds_transport(true)
+                .next_hop(Some(peer_at("198.51.100.9:31337")))
+                .uphill_hop(Some(peer_at("198.51.100.10:31337")));
+            ctx.leaf_room = leaf_room;
+            let actions = state.handle_request(
+                &ctx,
+                &HashMap::new(),
+                &mut HashMap::new(),
+                &ConnectForwardEstimator::new(),
+                Instant::now(),
+            );
+            assert_eq!(ctx.should_accept_calls.get(), 0, "reserves no ring slot");
+            actions
+        };
+
+        let mut state = relay_state_from(LEAF);
+        let actions = handle(&mut state, true);
+        assert!(actions.forward.is_none() && actions.rejected.is_none());
+        let accept = actions.accept.expect("served as a leaf");
+        assert_eq!(accept.joiner.socket_addr(), Some(LEAF.parse().unwrap()));
+        assert!(
+            actions.observed_address.is_some(),
+            "the leaf learns its address"
+        );
+
+        let mut full = relay_state_from(LEAF);
+        // Another gateway filled in the joiner's address and passed it on.
+        let mut behind = relay_state_from("198.51.100.20:31337");
+        behind.request.joiner.set_addr(LEAF.parse().unwrap());
+        for (state, leaf_room) in [(&mut full, false), (&mut behind, true)] {
+            let actions = handle(state, leaf_room);
+            assert!(actions.forward.is_none() && actions.accept.is_none());
+            assert_eq!(actions.rejected, Some(RejectReason::JoinerIpv6Only));
+        }
+
+        // An IPv4 joiner is still forwarded.
+        let actions = handle(&mut relay_state_from("198.51.100.21:40000"), true);
+        assert!(actions.forward.is_some() && actions.rejected.is_none());
     }
 
     /// #6247: the first hop takes a joiner its acceptors could not reach once
@@ -10097,6 +10208,11 @@ mod tests {
                 "RejectReason::JoinerOutOfScope",
                 "joiner address out of relay scope",
                 2,
+            ),
+            (
+                "RejectReason::JoinerIpv6Only",
+                "cannot serve IPv6-only joiner",
+                1,
             ),
         ] {
             let assignment = format!("actions.rejected = Some({variant});");
