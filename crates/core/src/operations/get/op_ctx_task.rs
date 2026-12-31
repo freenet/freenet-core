@@ -7425,7 +7425,7 @@ where
         // inflating `read_count`.
         crate::ring::DemandOrigin::RepairSubOp
     } else {
-        crate::ring::DemandOrigin::TransitGet
+        crate::ring::DemandOrigin::TransitGetFrom(crate::ring::RequestSource::of(upstream_addr))
     };
 
     // ── Update visited set: mark this peer and the upstream ─────────────
@@ -8060,6 +8060,7 @@ where
                     }
                     if did_send_forward && !originator_loopback {
                         op_manager.ring.record_forwarded_get_outcome(
+                            upstream_addr,
                             &instance_id,
                             was_hosted_before_forward,
                             last_forward_outcome,
@@ -8466,6 +8467,7 @@ where
                 };
                 if !originator_loopback {
                     op_manager.ring.record_forwarded_get_outcome(
+                        upstream_addr,
                         &instance_id,
                         was_hosted_before_forward,
                         crate::ring::ForwardedGetOutcome::Found,
@@ -8896,6 +8898,7 @@ where
                     );
                 }
                 op_manager.ring.record_forwarded_get_outcome(
+                    upstream_addr,
                     &instance_id,
                     was_hosted_before_forward,
                     stream_forward_outcome,
@@ -9118,6 +9121,7 @@ where
                     );
                 }
                 op_manager.ring.record_forwarded_get_outcome(
+                    upstream_addr,
                     &instance_id,
                     was_hosted_before_forward,
                     copy.forward_outcome,
@@ -14990,6 +14994,117 @@ mod route_attempt_driver_tests {
         assert!(!hosted, "scenario: a code-less delivery cannot be admitted");
         assert!(!registered, "no downstream subscriber without hosting");
         assert_eq!(unhosted, 0, "no contract in use but unhosted");
+    }
+
+    /// Drives relay GETs from given upstreams, with every peer answering Found
+    /// for `coded_id()` and NotFound for any other contract.
+    async fn relay_gets(
+        op_manager: &std::sync::Arc<OpManager>,
+        instance_id: ContractInstanceId,
+        upstreams: impl IntoIterator<Item = SocketAddr>,
+    ) {
+        let conn_manager = crate::operations::test_utils::MockNetworkBridge::new();
+        for upstream in upstreams {
+            let incoming_tx = tx_without_bloom_false_positive(op_manager, upstream);
+            let result = drive_relay_get_inner(
+                op_manager,
+                &conn_manager,
+                incoming_tx,
+                instance_id,
+                3,
+                upstream,
+                false,
+                VisitedPeers::new(&incoming_tx),
+                false,
+                false,
+            )
+            .await;
+            assert!(result.is_ok(), "{result:?}");
+        }
+    }
+
+    fn answer_coded_id_only(msg: &NetMessage) -> Step {
+        let answer = match msg {
+            NetMessage::V1(NetMessageV1::Get(GetMsg::Request { instance_id, .. })) => {
+                Answer::Reply(if *instance_id == coded_id() {
+                    found_with_code(msg, *instance_id)
+                } else {
+                    not_found(msg, *instance_id)
+                })
+            }
+            _ => Answer::DropWaiter,
+        };
+        Step { hop: None, answer }
+    }
+
+    /// A relay credits a hosted contract's read rate once per requesting peer,
+    /// however often that peer repeats the GET.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_get_counts_each_upstream_once_in_the_read_rate() {
+        let (op_manager, rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("get-relay-read-rate", 4).await;
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Get,
+            |_, msg, _| answer_coded_id_only(msg),
+        );
+        let (first, second) = (addr(&peers[0]), addr(&peers[1]));
+        relay_gets(
+            &op_manager,
+            coded_id(),
+            [first, first, first, second, first],
+        )
+        .await;
+
+        let entry = op_manager
+            .ring
+            .hosted_entry_for_test(&key_for(coded_id()))
+            .expect("the relay hosts the contract it fetched");
+        assert_eq!(entry.transit_read_count, 5);
+        assert!(
+            (entry.read_rate.discounted_transit_reads - 2.0).abs() < 0.01,
+            "two peers asked: {:?}",
+            entry.read_rate
+        );
+    }
+
+    /// A relay learns alternative retrievability from a bounded number of one
+    /// peer's GETs, and still from another peer's after that.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_get_outcome_samples_are_bounded_per_upstream() {
+        let (op_manager, rx, peers, _guards) =
+            op_manager_with_peers("get-relay-sample-share", 4).await;
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Get,
+            |_, msg, _| answer_coded_id_only(msg),
+        );
+        let samples = || {
+            op_manager
+                .ring
+                .hosting_manager_for_test()
+                .unified_diagnostics()
+                .alt_retrievability_samples
+        };
+        // Distinct contracts, so nothing else in the driver limits them.
+        for i in 0..60u8 {
+            let id = ContractInstanceId::new([i + 1; 32]);
+            relay_gets(&op_manager, id, [addr(&peers[0])]).await;
+        }
+        let from_first = samples();
+        assert!(
+            (30..45).contains(&from_first),
+            "60 GETs from one peer gave {from_first} samples"
+        );
+        relay_gets(
+            &op_manager,
+            ContractInstanceId::new([0x77; 32]),
+            [addr(&peers[1])],
+        )
+        .await;
+        assert_eq!(samples(), from_first + 1);
     }
 
     /// Driver-level relay test: `drive_relay_get_inner` forwards to its greedy

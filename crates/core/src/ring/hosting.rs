@@ -38,6 +38,7 @@ pub(crate) mod observation;
 // `pub(crate)` so `ring.rs` can re-export the reconcile controller to the node
 // layer for the shadow-mode wiring (keystone step-2, #4642).
 pub(crate) mod reconcile;
+mod request_source;
 mod subscriber_hold;
 
 use crate::util::backoff::{ExponentialBackoff, TrackedBackoff};
@@ -79,6 +80,7 @@ pub use decision::{RESOURCE_AXIS_COUNT, ResourceAxis, SUBSCRIPTION_TIER_COUNT, S
 pub(crate) use observation::{
     ForwardedGetObservation, ForwardedGetOutcome, HostingObservationSnapshot, HostingObservations,
 };
+pub use request_source::RequestSource;
 pub(crate) use subscriber_hold::SubscriberHold;
 // Re-exported (not just used internally) so the wasmtime disk-cache sizing
 // tests (#5328 review) can verify headroom against the SAME aggregate
@@ -1335,6 +1337,10 @@ pub(crate) struct HostingManager {
     /// `hosting_cache.write()` on every unhosted forwarded GET and prevents
     /// stale-snapshot overwrites across concurrent GET relays.
     alt_retrievability: RwLock<estimators::AltRetrievabilityEstimator>,
+
+    /// Bounds how many samples each requesting host adds to
+    /// `alt_retrievability`.
+    outcome_sample_limiter: super::resync_rate_limit::TokenBucketLimiter<RequestSource>,
 }
 
 impl HostingManager {
@@ -1353,6 +1359,8 @@ impl HostingManager {
     /// test control rather than wall time. The same `Arc` drives both the
     /// downstream-lease clock and the cache clock.
     pub fn with_time_source(budget_bytes: u64, time_source: DynTimeSource) -> Self {
+        let outcome_sample_limiter =
+            request_source::new_outcome_sample_limiter(time_source.clone());
         let backoff_config =
             ExponentialBackoff::new(INITIAL_SUBSCRIPTION_BACKOFF, MAX_SUBSCRIPTION_BACKOFF);
         Self {
@@ -1419,6 +1427,7 @@ impl HostingManager {
             write_refused: AtomicBool::new(false),
             observations: parking_lot::Mutex::new(HostingObservations::new()),
             alt_retrievability: RwLock::new(estimators::AltRetrievabilityEstimator::new()),
+            outcome_sample_limiter,
         }
     }
 
@@ -4416,8 +4425,12 @@ impl HostingManager {
     /// Record a forwarded GET outcome observed at the GET relay boundary (#6636)
     /// and atomically update the online monotone PAV `P_alt(d)` estimator for
     /// `!was_hosted` forwards without contending on `hosting_cache.write()`.
+    ///
+    /// `source` is the host that sent the request. Outcomes beyond its share
+    /// (see [`request_source`]) are observed but not learned from.
     pub(crate) fn record_forwarded_get_outcome(
         &self,
+        source: RequestSource,
         ring_distance: f64,
         was_hosted: bool,
         outcome: ForwardedGetOutcome,
@@ -4435,11 +4448,22 @@ impl HostingManager {
                 outcome,
             });
         }
-        if !was_hosted {
+        if !was_hosted && self.outcome_sample_limiter.check_and_record(source) {
             self.alt_retrievability
                 .write()
                 .observe_unhosted(clamped_distance, outcome);
         }
+    }
+
+    /// Forget requesting hosts that have been idle. Called by the Ring reaper.
+    pub(crate) fn cleanup_outcome_sample_limiter(&self) {
+        self.outcome_sample_limiter.cleanup();
+        tracing::debug!(
+            learned = self.outcome_sample_limiter.allowed_total(),
+            skipped = self.outcome_sample_limiter.suppressed_total(),
+            sources = self.outcome_sample_limiter.len(),
+            "Forwarded GET outcome samples since start"
+        );
     }
 
     /// Snapshot bounded hosting eviction and forwarding observations (#6636).
@@ -11904,6 +11928,91 @@ mod tests {
         );
     }
 
+    fn test_source(host: u8) -> RequestSource {
+        RequestSource::of(std::net::SocketAddr::from(([203, 0, 113, host], 1000)))
+    }
+
+    /// A manager that has learned from 200 hosts, ten outcomes each, over ten
+    /// minutes: GETs near this node mostly fail elsewhere, far ones succeed.
+    fn manager_with_learned_retrievability() -> (
+        HostingManager,
+        crate::util::time_source::SharedMockTimeSource,
+    ) {
+        let clock = crate::util::time_source::SharedMockTimeSource::new();
+        let manager = HostingManager::with_time_source(
+            DEFAULT_HOSTING_BUDGET_BYTES,
+            std::sync::Arc::new(clock.clone()),
+        );
+        for round in 0..10u32 {
+            for host in 0..200u8 {
+                let n = round * 200 + u32::from(host);
+                let distance = [0.001, 0.01, 0.05, 0.1, 0.2, 0.3, 0.4, 0.49][(n % 8) as usize];
+                let found = f64::from(n / 8 % 10) < 10.0 * (0.2 + 1.5 * distance);
+                let outcome = if found {
+                    ForwardedGetOutcome::Found
+                } else {
+                    ForwardedGetOutcome::NotFound
+                };
+                manager.record_forwarded_get_outcome(test_source(host), distance, false, outcome);
+            }
+            clock.advance_time(Duration::from_secs(60));
+        }
+        assert_eq!(
+            manager.unified_diagnostics().alt_retrievability_samples,
+            2000,
+            "ordinary traffic must not be limited"
+        );
+        (manager, clock)
+    }
+
+    /// What this node learns reflects its peers as a whole: a busy one moves the
+    /// estimate little, in either direction, while many moving together do.
+    #[test]
+    fn one_busy_host_barely_moves_alt_retrievability() {
+        for (distance, outcome) in [
+            (0.001, ForwardedGetOutcome::Found),
+            (0.45, ForwardedGetOutcome::NotFound),
+        ] {
+            let (manager, clock) = manager_with_learned_retrievability();
+            let before = manager.alt_retrievability.read().loss_weight(0.0);
+            for _ in 0..3000 {
+                manager.record_forwarded_get_outcome(test_source(250), distance, false, outcome);
+                clock.advance_time(Duration::from_millis(100));
+            }
+            let after = manager.alt_retrievability.read().loss_weight(0.0);
+            assert!(
+                (after - before).abs() < 0.1,
+                "one host moved loss_weight(0) from {before} to {after}"
+            );
+        }
+
+        let (manager, _clock) = manager_with_learned_retrievability();
+        let before = manager.alt_retrievability.read().loss_weight(0.0);
+        for i in 0..3000u32 {
+            manager.record_forwarded_get_outcome(
+                test_source((i % 200) as u8),
+                0.001,
+                false,
+                ForwardedGetOutcome::Found,
+            );
+        }
+        let after = manager.alt_retrievability.read().loss_weight(0.0);
+        assert!(
+            before - after > 0.3,
+            "a change seen by many hosts must still be learned: {before} to {after}"
+        );
+    }
+
+    /// The reaper forgets idle hosts, so the map does not fill up over time.
+    #[test]
+    fn idle_hosts_are_forgotten_by_the_outcome_sample_limiter() {
+        let (manager, clock) = manager_with_learned_retrievability();
+        assert_eq!(manager.outcome_sample_limiter.len(), 200);
+        clock.advance_time(Duration::from_secs(60 * 60));
+        manager.cleanup_outcome_sample_limiter();
+        assert_eq!(manager.outcome_sample_limiter.len(), 0);
+    }
+
     /// `#6636`: `record_forwarded_get_outcome` feeds `!was_hosted` outcomes into
     /// `AltRetrievabilityEstimator` (`P_alt(d)`) atomically without touching
     /// `hosting_cache.write()`, while `was_hosted == true` does not.
@@ -11911,7 +12020,12 @@ mod tests {
     fn record_forwarded_get_outcome_feeds_alt_retrievability_only_when_unhosted() {
         let manager = HostingManager::new(DEFAULT_HOSTING_BUDGET_BYTES);
         for _ in 0..10 {
-            manager.record_forwarded_get_outcome(0.05, true, ForwardedGetOutcome::Found);
+            manager.record_forwarded_get_outcome(
+                test_source(0),
+                0.05,
+                true,
+                ForwardedGetOutcome::Found,
+            );
         }
         assert_eq!(
             manager.unified_diagnostics().alt_retrievability_samples,
@@ -11925,7 +12039,7 @@ mod tests {
             } else {
                 (0.45, ForwardedGetOutcome::Found)
             };
-            manager.record_forwarded_get_outcome(d, false, outcome);
+            manager.record_forwarded_get_outcome(test_source(i as u8 % 10), d, false, outcome);
         }
         let diag = manager.unified_diagnostics();
         assert_eq!(diag.alt_retrievability_samples, 60);

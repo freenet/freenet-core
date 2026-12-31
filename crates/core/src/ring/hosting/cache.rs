@@ -36,6 +36,7 @@ use super::decision::{
 };
 use super::estimators::{AltRetrievabilityEstimator, ReadRatePriors, ReadRateState};
 use super::observation::{EvictionObservation, EvictionObservationReason};
+use super::request_source::{RecentTransitSources, RequestSource};
 use super::subscriber_hold::SubscriberHolds;
 use crate::ring::Location;
 use crate::ring::interest::PeerKey;
@@ -556,6 +557,9 @@ pub enum DemandOrigin {
     ClientGet,
     DelegateGet,
     TransitGet,
+    /// A [`Self::TransitGet`] from a known host. Its repeated reads of one
+    /// contract count once per window in the contract's read rate.
+    TransitGetFrom(RequestSource),
     ClientPut,
     TransitPut,
     Subscribe,
@@ -613,7 +617,7 @@ impl DemandOrigin {
 
     #[inline]
     pub const fn is_transit_read(self) -> bool {
-        matches!(self, Self::TransitGet)
+        matches!(self, Self::TransitGet | Self::TransitGetFrom(_))
     }
 
     /// Whether this origin counts as a genuine client/transit access that
@@ -624,6 +628,7 @@ impl DemandOrigin {
             Self::ClientGet
             | Self::DelegateGet
             | Self::TransitGet
+            | Self::TransitGetFrom(_)
             | Self::ClientPut
             | Self::TransitPut => true,
             Self::Subscribe | Self::RepairSubOp | Self::RemoteSubOp => false,
@@ -706,6 +711,9 @@ pub struct HostedContract {
     pub client_read_count: u32,
     /// Genuine forwarded transit GET reads observed over residency.
     pub transit_read_count: u32,
+    /// Hosts whose transit reads were recently counted in `read_rate` and
+    /// `tier0_post_admission_rate`. `transit_read_count` counts every read.
+    pub recent_transit_sources: RecentTransitSources,
     /// Most recent local client or delegate GET instant in this run.
     pub last_client_read: Option<Instant>,
     /// Most recent forwarded transit GET instant in this run.
@@ -1919,11 +1927,16 @@ impl<T: TimeSource> HostingCache<T> {
                 eviction_tier(&self.subscriber_holds, now, &key, subscriber_counts(&key))
                     != SubscriptionTier::Unsubscribed;
             let dt = now.saturating_duration_since(existing.read_rate_updated_at);
+            let rate_transit_read = if let DemandOrigin::TransitGetFrom(source) = origin {
+                existing.recent_transit_sources.count(source, now)
+            } else {
+                is_transit_read
+            };
             existing
                 .read_rate
-                .observe(dt, is_client_read, is_transit_read);
+                .observe(dt, is_client_read, rate_transit_read);
             existing.read_rate_updated_at = now;
-            existing.advance_tier0_rate(now, is_subscribed_now, is_client_read, is_transit_read);
+            existing.advance_tier0_rate(now, is_subscribed_now, is_client_read, rate_transit_read);
             existing.last_accessed = now;
             existing.persisted_idle_overflow = Duration::ZERO;
             existing.last_persisted_access = Some(now);
@@ -1988,6 +2001,10 @@ impl<T: TimeSource> HostingCache<T> {
                     != SubscriptionTier::Unsubscribed;
             let mut read_rate = ReadRateState::new();
             read_rate.observe(Duration::ZERO, is_client_read, is_transit_read);
+            let mut recent_transit_sources = RecentTransitSources::default();
+            if let DemandOrigin::TransitGetFrom(source) = origin {
+                recent_transit_sources.count(source, now);
+            }
             let contract = HostedContract {
                 size_bytes,
                 interest_bytes: 0,
@@ -2003,6 +2020,7 @@ impl<T: TimeSource> HostingCache<T> {
                 read_count: if is_read { 1 } else { 0 },
                 client_read_count: if is_client_read { 1 } else { 0 },
                 transit_read_count: if is_transit_read { 1 } else { 0 },
+                recent_transit_sources,
                 last_client_read: is_client_read.then_some(now),
                 last_transit_read: is_transit_read.then_some(now),
                 inserted_at: now,
@@ -2596,6 +2614,7 @@ impl<T: TimeSource> HostingCache<T> {
             read_count: 0,
             client_read_count: 0,
             transit_read_count: 0,
+            recent_transit_sources: RecentTransitSources::default(),
             last_client_read: None,
             last_transit_read: None,
             inserted_at: now,
@@ -2619,6 +2638,7 @@ impl<T: TimeSource> HostingCache<T> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::request_source::TRANSIT_READ_WINDOW;
     use super::*;
     use crate::util::time_source::SharedMockTimeSource;
     use freenet_stdlib::prelude::{CodeHash, ContractInstanceId};
@@ -3287,6 +3307,61 @@ mod tests {
         let evicted = cache.sweep_unified(|_| (0, 0), &ContractCostSnapshot::default(), None);
         assert_eq!(evicted.len(), 1);
         assert!(cache.current_bytes() <= 1000);
+    }
+
+    /// The read rate reflects how many hosts want a contract, not how often one
+    /// of them asks.
+    #[test]
+    fn repeated_transit_reads_from_one_host_count_once_per_window() {
+        fn read(cache: &mut HostingCache<SharedMockTimeSource>, addr: &str) {
+            cache.record_access_with_policy(
+                make_key(1),
+                200,
+                AccessType::Get,
+                1,
+                HostingCause::TransitGet,
+                DemandOrigin::TransitGetFrom(RequestSource::of(addr.parse().unwrap())),
+                AdmissionPolicy::Unconditional,
+                None,
+                |_| (0, 0),
+            );
+        }
+        fn rates(cache: &HostingCache<SharedMockTimeSource>) -> (f64, f64) {
+            let entry = cache.get(&make_key(1)).unwrap();
+            (
+                entry.read_rate.discounted_transit_reads,
+                entry.tier0_post_admission_rate.discounted_transit_reads,
+            )
+        }
+        let (mut cache, clock) = make_cache(10_000);
+
+        // The first read admits the contract, which the post-admission rate
+        // leaves out by design.
+        for _ in 0..1000 {
+            read(&mut cache, "203.0.113.7:1000");
+        }
+        assert_eq!(rates(&cache), (1.0, 0.0));
+
+        // The same host from another port, then another host.
+        read(&mut cache, "203.0.113.7:2000");
+        assert_eq!(rates(&cache), (1.0, 0.0));
+        read(&mut cache, "203.0.113.8:1000");
+        assert_eq!(rates(&cache), (2.0, 1.0));
+
+        // Repeats still refresh recency and the raw counters.
+        clock.advance_time(Duration::from_secs(60));
+        let before = cache.get(&make_key(1)).unwrap().recency_seq;
+        read(&mut cache, "203.0.113.7:1000");
+        let entry = cache.get(&make_key(1)).unwrap();
+        assert_eq!(entry.transit_read_count, 1003);
+        assert!(entry.recency_seq > before);
+        assert_eq!(entry.last_genuine_access, Some(clock.current_time()));
+        assert!(rates(&cache).0 < 2.0);
+
+        clock.advance_time(TRANSIT_READ_WINDOW);
+        read(&mut cache, "203.0.113.7:1000");
+        assert!(rates(&cache).0 > 2.9, "counts again after the window");
+        assert!(rates(&cache).1 > 1.9, "counts again after the window");
     }
 
     #[test]
