@@ -10731,8 +10731,8 @@ mod tests {
                         0 => {
                             let _ = cm.should_accept(loc, addr);
                         }
-                        // add_connection: acquires pending_reservations(W), location_for_peer(W),
-                        // connections_by_location(W)
+                        // add_connection: acquires location_for_peer(W), pending_reservations(W)
+                        // (released at once), then connections_by_location(W)
                         1 => {
                             let keypair = TransportKeypair::new();
                             cm.add_connection(loc, addr, keypair.public().clone(), rng.random());
