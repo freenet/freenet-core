@@ -237,3 +237,12 @@ of the attributes `focusKey` lists, or focus will follow the position and not
 the row. The swap is skipped while text in `<main>` is selected. Dialogs live
 outside `<main>` and close through `hideDialog`. Browser coverage is
 `tests/playwright/tests/dashboard-keyboard.spec.ts`.
+
+### 10. Load the app's frame with `navigateFrame`, and keep `navigate` and `hash`
+
+Setting `iframe.src`, even for the first load, sometimes adds a history entry in
+Chromium and WebKit when Back or Forward reloads the shell. An app whose
+contract id changes leaves a page at its old address that nobody can ever
+update (#6568). It forwards with the `navigate` and `hash` messages, so an
+incompatible change to either breaks old links for good. Browser coverage is
+`tests/playwright/tests/moved-app.spec.ts`.

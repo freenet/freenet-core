@@ -232,15 +232,15 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     }
     panel.appendChild(inner);
     // Remove the (not-yet-loaded, data-src) iframe and show the message. The
-    // iframe never had its .src set, so the app never started.
+    // iframe was never navigated, so the app never started.
     if (iframe && iframe.parentNode) {
       iframe.parentNode.removeChild(iframe);
     }
     document.body.appendChild(panel);
     document.title = 'Freenet: app not loaded here';
     // Keep listening for iframe messages purely so the WS-open handler can
-    // return an 'error' to any app that somehow loaded; but we never set
-    // iframe.src, so in practice nothing runs. Fall through to install the
+    // return an 'error' to any app that somehow loaded; but we never navigate
+    // the iframe, so in practice nothing runs. Fall through to install the
     // message listener (whose 'open' case refuses while hostedNoToken).
   } else {
     // Build iframe src from data-src, appending any URL hash for deep

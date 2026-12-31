@@ -14,7 +14,8 @@
   To use it for a real app:
 
   - Write the new contract id into the script. Reading it from `?to=`, as this
-    fixture does, would let anyone use the old address to send people anywhere.
+    fixture does, would let anyone use the old address to send people to any
+    other app.
   - The path is not carried over: a link to `<old>/page2.html` needs a page of
     its own.
 
@@ -58,6 +59,8 @@
       return p && p.indexOf('__sandbox=') !== 0;
     })
     .join('&');
+  var fragment = location.hash;
+  var loaded = false;
   var timer = null;
 
   function shell(message) {
@@ -65,7 +68,9 @@
     window.parent.postMessage(message, '*');
   }
 
-  function follow(fragment) {
+  // Points the link at the new address for the current fragment, and forwards
+  // there if the page has loaded and has not forwarded before.
+  function follow() {
     clearTimeout(timer);
     var hash = fragment.replace(MARK_AT_END, '');
     var target =
@@ -77,7 +82,9 @@
       status.textContent = 'too long';
     } else {
       status.textContent = 'forwarding';
+      if (!loaded) return;
       timer = setTimeout(function () {
+        status.textContent = 'stopped';
         var marked = (hash ? hash + '&' : '#') + MARK;
         history.replaceState(null, '', marked);
         shell({ type: 'hash', hash: marked });
@@ -86,9 +93,10 @@
     }
   }
 
-  var fragment = location.hash;
+  follow();
   window.addEventListener('load', function () {
-    follow(fragment);
+    loaded = true;
+    follow();
   });
   window.addEventListener('message', function (event) {
     var m = event.data;
@@ -97,10 +105,11 @@
       m &&
       m.__freenet_shell__ === true &&
       m.type === 'hash' &&
-      typeof m.hash === 'string'
+      typeof m.hash === 'string' &&
+      m.hash.charAt(0) === '#'
     ) {
       fragment = m.hash;
-      if (document.readyState === 'complete') follow(fragment);
+      follow();
     }
   });
 })();
