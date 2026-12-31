@@ -1506,11 +1506,9 @@ trigger_gateway_updates() {
     # Known gateways: host, SSH user, SSH options
     # The AWS gateway was retired 2026-09; its entry is removed so a fallback
     # release does not SSH to a host that no longer exists and record a failed
-    # update on every run. nova's second gateway (freenet-gateway-2) needs no
-    # entry of its own: it carries WantedBy=freenet-gateway.service, so the same
-    # stop/start cycle brings it up, and gateway-auto-update.sh now verifies
-    # companion units from the .wants symlinks rather than reporting success
-    # while one is down.
+    # update on every run. gw2 (freenet-gw2.service on vega.freenet.org) needs no
+    # entry: its own timer updates it, 20 minutes after it finds the release, so
+    # that both gateways do not restart together (#6336).
     local -a GATEWAYS=(
         "nova.locut.us:ian:"
     )
@@ -2161,7 +2159,8 @@ echo "   Wait 5-10 minutes, then check gateway logs for issues:"
 echo
 echo "   Quick check commands:"
 echo "   ssh ian@nova.locut.us 'sudo /usr/local/bin/freenet --version'"
-echo "   ssh ian@nova.locut.us 'systemctl is-active freenet-gateway freenet-gateway-2'"
+echo "   ssh ian@nova.locut.us 'systemctl is-active freenet-gateway'"
+echo "   ssh ian@vega.freenet.org '/opt/freenet-gw2/freenet --version; systemctl is-active freenet-gw2'   # after ~35 min"
 echo
 echo "   Look for: log spam, rapid log growth, new error patterns"
 echo "   See: ~/.claude/skills/freenet-release/SKILL.md for full checklist"

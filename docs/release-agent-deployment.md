@@ -1,14 +1,10 @@
 # Release-agent deployment
 
-> **nova runs TWO gateway processes**, `freenet-gateway` (:31337) and
-> `freenet-gateway-2` (:31338). Only the first has a release-agent. The second
-> is deliberately NOT `PartOf=`/`WantedBy=` the primary (#6336): after the
-> primary is updated, `gateway-auto-update.sh` queues
-> `freenet-gateway-stagger.service`, which restarts it about 10 minutes later,
-> once the primary has been healthy, and fails visibly if it does not land.
-> `install.sh nova` installs `gateway-staggered-restart.sh` and the gw2, stagger
-> and stagger-alert units, and enables the primary and gw2. Do NOT install a second
-> release-agent for it.
+> **gw2 has no release-agent.** It runs on vega.freenet.org as
+> `freenet-gw2.service` (:31338), and `freenet-gw2-update.timer` there checks for
+> a new release every 10 minutes. It installs one 20 minutes after finding it, so
+> that gw2 does not restart together with gw1 (#6336). Do not run `install.sh`
+> for it. Setup: [gw2 on vega](#gw2-on-vega).
 
 
 Per-gateway install steps for `freenet-release-agent`. Tracked in
@@ -317,3 +313,31 @@ agent and is used by the existing release flow.
 | Caddy can't get a cert | DNS A record not propagated yet, or Caddy not reachable on 80/tcp for the ACME HTTP-01 challenge. |
 
 For anything else: `journalctl -u freenet-release-agent --since "10 min ago"`.
+
+## gw2 on vega
+
+From a checkout on vega, as root:
+
+```bash
+install -d /opt/freenet-gw2
+install -d -o freenet -g freenet -m 0750 /srv/freenet-gw2
+install -m 0755 scripts/gateway-auto-update.sh scripts/deploy-local-gateway.sh /opt/freenet-gw2/
+install -m 0644 scripts/release-agent/freenet-gw2{,-update}.service \
+    scripts/release-agent/freenet-gw2-update.timer /etc/systemd/system/
+systemctl daemon-reload
+ufw allow 31338/udp comment 'Freenet gateway 2'
+```
+
+Put the release binary at `/opt/freenet-gw2/freenet`. `/srv/freenet-gw2` holds
+`config/`, `data/`, `logs/`, `public.gw1.pem` and the private key
+`gw2.x25519.pem` (mode 0600, owner `freenet`). Copy `data/` only while the old
+gateway is stopped: a database copied while in use does not open, and the node
+then exits at every start.
+
+**Never run two machines with that key.** Stop and disable the old one,
+remove its unit and take the key off it first. On nova, also remove
+`freenet-gateway-stagger.service` and `freenet-gateway-stagger-alert.service`:
+the update of gw1 queues the first, which starts `freenet-gateway-2` even if it is
+disabled. Run `systemctl daemon-reload` there. Then, on the new machine,
+`systemctl enable --now freenet-gw2.service freenet-gw2-update.timer`, and point
+`gw2.freenet.org` at its address.

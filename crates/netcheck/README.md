@@ -123,9 +123,8 @@ counts from the jsonl artifact until that table gains the columns
 
 ## Production use (nova + a GitHub-hosted runner)
 
-nova runs BOTH gateways: `freenet-gateway` on network port **31337** and
-`freenet-gateway-2` on **31338**. The AWS gateway that used to be the second
-host was retired in September 2026.
+nova runs gw1 (`freenet-gateway`) on network port **31337**. gw2
+(`freenet-gw2`) runs on another machine, vega.freenet.org, on **31338**.
 
 The nightly (`.github/workflows/netcheck-nightly.yml`, logic in
 `scripts/netcheck-nightly.sh`) runs in three jobs:
@@ -198,10 +197,7 @@ netcheck get --handoff handoff.json \
              --gateway-spec "${GW2_IP}:31338,${GW2_KEY}"
 ```
 
-gw1 and gw2 are separate processes on the SAME host, so the GET is answered
-by a different node than the PUT, but the PUT side no longer crosses a host
-the way it did with the retired gateway. If an off-host gateway exists
-again, prefer it here.
+gw1 (nova) and gw2 (vega) are on different machines.
 
 
 ## Local testing, fully isolated

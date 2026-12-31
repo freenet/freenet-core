@@ -1,0 +1,19 @@
+[Unit]
+Description=Update Freenet Gateway 2 to the latest release
+After=network-online.target
+Wants=network-online.target
+# No Requisite=, Requires=, BindsTo= or PartOf= on freenet-gw2.service: the update
+# stops that unit, and systemd would then stop the update as well.
+
+[Service]
+Type=oneshot
+Environment=SERVICE_NAME=freenet-gw2
+Environment=INSTALL_PATH=/opt/freenet-gw2/freenet
+Environment=LOG_FILE=/var/log/freenet-gw2-update.log
+# gw1 is updated within minutes of a release. Restarting both gateways together
+# doubled the share of SUBSCRIBEs that need extra hops for 10+ hours (#6336).
+Environment=UPDATE_DELAY_SECS=1200
+ExecStart=/opt/freenet-gw2/gateway-auto-update.sh
+# The wait above, plus the download (up to 19 min) and the restart. A timeout
+# during the restart would leave the gateway stopped.
+TimeoutStartSec=3600

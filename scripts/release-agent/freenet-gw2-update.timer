@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for a new Freenet release for Gateway 2 every 10 minutes
+
+[Timer]
+OnBootSec=10min
+OnUnitInactiveSec=10min
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target
