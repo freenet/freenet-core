@@ -1663,11 +1663,13 @@ mod executor_pin_tests {
         );
     }
 
-    /// The anti-deadlock invariant (#4531): off-loop export concurrency is
-    /// `min(MAX_CONCURRENT_EXPORTS, pool_size - 1)`, so at least one executor is
-    /// ALWAYS reserved for normal contract ops — exports can never hold every
-    /// executor and wedge the loop. On a 1-executor pool this is 0 (exports
-    /// disabled → Busy/503). Pure-function guard for the math.
+    /// One half of the anti-deadlock invariant (#4531): off-loop export
+    /// concurrency is `min(MAX_CONCURRENT_EXPORTS, pool_size - 1)`, so a full
+    /// pool keeps at least one executor for normal contract ops. The other half,
+    /// for whatever the pool holds at the moment, is in `try_begin_export`; the
+    /// `exports_leave_one_executor_*` tests in `pool.rs` cover it.
+    /// On a 1-executor pool this is 0 (exports disabled → Busy/503).
+    /// Pure-function guard for the math.
     #[test]
     fn effective_export_permits_always_reserves_one_executor() {
         use super::pool::{MAX_CONCURRENT_EXPORTS, effective_export_permits};

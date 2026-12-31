@@ -203,10 +203,11 @@ pub struct RuntimePool {
     /// (#4381 P5). Each admitted export holds one permit (in its `ExportJob`)
     /// AND one pool executor for its duration. Sized to
     /// [`effective_export_permits`] (`min(MAX_CONCURRENT_EXPORTS, pool_size-1)`)
-    /// so >=1 executor is ALWAYS reserved for normal contract ops — this is the
-    /// enforced anti-deadlock invariant (see `effective_export_permits`), not a
-    /// prose hope. `Arc` so an admitted `ExportJob` can hold an owned permit
-    /// across the spawned background task without borrowing the pool.
+    /// so that at full pool size >=1 executor is left for normal contract ops.
+    /// `try_begin_export` enforces that for whatever the pool holds right now
+    /// (see `effective_export_permits`). `Arc` so an admitted `ExportJob` can
+    /// hold an owned permit across the spawned background task without borrowing
+    /// the pool.
     ///
     /// NOTE: this is EXPORT-only. The live secret IMPORT (#4592) is handled
     /// on the contract loop and takes no permit here. What serializes it with
@@ -599,7 +600,8 @@ impl crate::contract::delegate_lane::DelegateRunner for PooledDelegateRunner {
 ///
 /// Small and fixed: exports are an occasional self-host-migration action, not a
 /// hot path, and each one holds a pool executor for its duration. The real cap
-/// is `min(this, pool_size - 1)` so >=1 executor is ALWAYS free for normal ops.
+/// is `min(this, pool_size - 1)`, and `try_begin_export` never takes the last
+/// available executor, so >=1 is ALWAYS free for normal ops.
 /// A request that arrives while that many exports are in flight (or that can't
 /// immediately reserve an executor) is rejected with a typed busy error (HTTP
 /// 503), never queued on the contract loop.
@@ -607,13 +609,17 @@ pub(crate) const MAX_CONCURRENT_EXPORTS: usize = 2;
 
 /// Effective off-loop export concurrency for a pool of `pool_size` executors.
 ///
-/// `min(MAX_CONCURRENT_EXPORTS, pool_size - 1)` — this is the load-bearing
+/// `min(MAX_CONCURRENT_EXPORTS, pool_size - 1)` — one half of the load-bearing
 /// anti-deadlock invariant, ENFORCED in code (not prose): an admitted export
 /// holds one pool executor off-loop, and the only executor-return path
 /// (`finish_export`) runs ON the contract loop. If exports could hold EVERY
 /// executor, a normal contract op would park the loop waiting for an executor
 /// that only the (now-parked) loop can return — a permanent self-deadlock.
 /// Reserving at least one executor for normal ops makes that impossible.
+///
+/// The other half is in `try_begin_export`, which refuses to take the last
+/// available executor. This number is fixed at start-up, so on its own it does
+/// not follow the number of executors the pool holds at a given moment.
 ///
 /// `pool_size == 1` → 0: exports are DISABLED on a single-executor node (they
 /// return the typed Busy → 503). That is correct, not a regression — a tiny
@@ -636,8 +642,9 @@ pub(crate) enum ExportAdmission {
     /// make every `ExportAdmission` (incl. the zero-size `Busy`/`Unsupported`)
     /// that large.
     Admitted(Box<ExportJob>),
-    /// `MAX_CONCURRENT_EXPORTS` exports are already running. The caller answers
-    /// the client with a typed busy error (HTTP 503); the export is NOT queued.
+    /// `MAX_CONCURRENT_EXPORTS` exports are already running, or the export would
+    /// take the last available executor. The caller answers the client with a
+    /// typed busy error (HTTP 503); the export is NOT queued.
     Busy,
     /// This executor kind keeps no on-disk secrets and cannot export (mock /
     /// test executors). The caller answers with the not-supported error.
@@ -1971,21 +1978,25 @@ impl ContractExecutor for RuntimePool {
         token: &[u8],
     ) -> ExportAdmission {
         // FULLY NON-BLOCKING admission — this runs ON the contract loop, so it
-        // must never await/park. Two non-blocking gates, in order:
+        // must never await/park. Three non-blocking steps, in order:
         //
-        // 1. Export-concurrency permit. Sized to `min(MAX_CONCURRENT_EXPORTS,
-        //    pool_size-1)` so admitted exports can never hold every executor. On
-        //    a 1-executor pool this is 0, so exports are disabled here. Over the
-        //    cap → Busy (HTTP 503), never queued.
+        // 1. Export-concurrency permit, `min(MAX_CONCURRENT_EXPORTS,
+        //    pool_size-1)`. On a 1-executor pool this is 0, so exports are
+        //    disabled here. Over the cap → Busy (HTTP 503), never queued.
         let Ok(permit) = self.export_semaphore.clone().try_acquire_owned() else {
             return ExportAdmission::Busy;
         };
-        // 2. A pool executor, taken NON-BLOCKING. If every executor is momentarily
-        //    busy with normal ops, we do NOT await (that would park the loop, the
-        //    whole #4531 deadlock) — we reject with Busy and the permit drops
-        //    here (restoring the export slot). The pool-size-1 invariant means
-        //    this only happens under genuine concurrent normal-op load, where a
-        //    "retry shortly" 503 is the correct answer.
+        // 2. Leave one executor for the loop, counting what the pool holds NOW
+        //    rather than its start-up size. Only the loop returns executors, so
+        //    it must never have to wait for one that an export holds. `&mut
+        //    self` means nothing else can take an executor between this check
+        //    and step 3.
+        if self.available.available_permits() < 2 {
+            return ExportAdmission::Busy;
+        }
+        // 3. A pool executor, taken NON-BLOCKING: awaiting one here would park
+        //    the loop (the #4531 deadlock). Step 2 means one is there; if not,
+        //    Busy, and the permit drops here (restoring the export slot).
         let Some(executor) = self.try_pop_executor() else {
             return ExportAdmission::Busy;
         };
@@ -3881,5 +3892,141 @@ mod tests {
         );
 
         drop(task_monitor);
+    }
+
+    /// A real pool of `size` executors for the export admission tests.
+    #[cfg(feature = "wasmtime-backend")]
+    async fn export_test_pool(id: &str, size: usize) -> RuntimePool {
+        let config_args = ConfigArgs {
+            id: Some(id.to_string()),
+            mode: Some(OperationMode::Local),
+            ..Default::default()
+        };
+        let node_config =
+            crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
+                .await
+                .expect("build NodeConfig");
+        let config = node_config.config.clone();
+        let (_notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, _ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, _result_router_rx) = tokio::sync::mpsc::channel(100);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = Arc::new(
+            OpManager::new(
+                notification_tx,
+                ops_ch_channel,
+                &node_config,
+                crate::tracing::DynamicRegister::new(vec![]),
+                connection_manager,
+                result_router_tx,
+                &task_monitor,
+            )
+            .expect("build OpManager"),
+        );
+        RuntimePool::new(
+            config,
+            op_manager,
+            NonZeroUsize::new(size).expect("nonzero pool size"),
+        )
+        .await
+        .expect("build RuntimePool")
+    }
+
+    /// Ask the pool to admit one export; `None` means `Busy`.
+    #[cfg(feature = "wasmtime-backend")]
+    fn admit_export(pool: &mut RuntimePool) -> Option<Box<ExportJob>> {
+        let user = UserSecretContext::from_token(b"export-admission-token");
+        match pool.try_begin_export(&user, b"export-admission-token") {
+            ExportAdmission::Admitted(job) => Some(job),
+            ExportAdmission::Busy => None,
+            ExportAdmission::Unsupported => panic!("a RuntimePool supports export"),
+        }
+    }
+
+    /// After an executor could not be replaced the pool is one smaller, and
+    /// exports must still leave one for the contract loop.
+    ///
+    /// FALSIFY: drop the `available_permits() < 2` check in
+    /// `try_begin_export`; the second export is admitted and none is left.
+    #[cfg(feature = "wasmtime-backend")]
+    #[tokio::test]
+    async fn exports_leave_one_executor_after_the_pool_shrinks() {
+        use futures::FutureExt;
+
+        let mut pool = export_test_pool("pool-export-shrunk", 3).await;
+
+        // At full size two exports run at once, and a third is refused.
+        let first = admit_export(&mut pool).expect("first export");
+        let second = admit_export(&mut pool).expect("second export");
+        assert!(admit_export(&mut pool).is_none(), "the cap is two");
+        for job in [first, second] {
+            let done = job.run().await;
+            let _result = pool.finish_export(done).await;
+        }
+        assert_eq!(pool.available.available_permits(), 3);
+
+        // Lose one executor for good: a file where the secrets directory was
+        // makes every replacement fail to build.
+        let secrets_dir = pool.config.secrets_dir();
+        if secrets_dir.exists() {
+            std::fs::remove_dir_all(&secrets_dir).expect("remove the secrets dir");
+        }
+        std::fs::write(&secrets_dir, b"not a directory").expect("block the secrets dir");
+        assert!(
+            pool.create_replacement_executor().await.is_err(),
+            "a replacement must fail to build, or this measures nothing"
+        );
+        drop(admit_export(&mut pool).expect("the export that is lost"));
+        assert!(
+            pool.finish_export(ExportDone::lost_to_drop())
+                .await
+                .is_err()
+        );
+        assert_eq!(pool.available.available_permits(), 2);
+
+        let _running = admit_export(&mut pool).expect("one export still fits");
+        assert!(
+            admit_export(&mut pool).is_none(),
+            "an export must not take the last executor"
+        );
+        assert!(
+            pool.pop_executor().now_or_never().is_some(),
+            "the contract loop must still get an executor"
+        );
+    }
+
+    /// The same on the smallest pool that can export: one executor stays with
+    /// the contract loop, and the next export is admitted after `finish_export`.
+    ///
+    /// FALSIFY: as for `exports_leave_one_executor_after_the_pool_shrinks`.
+    #[cfg(feature = "wasmtime-backend")]
+    #[tokio::test]
+    async fn exports_leave_one_executor_on_a_two_executor_pool() {
+        use futures::FutureExt;
+
+        let mut pool = export_test_pool("pool-export-two", 2).await;
+
+        let done = admit_export(&mut pool).expect("first export").run().await;
+        assert!(done.executor.is_some(), "the export must have completed");
+        assert_eq!(
+            pool.export_semaphore.available_permits(),
+            1,
+            "the export cap must not be what refuses the next one"
+        );
+        assert!(
+            admit_export(&mut pool).is_none(),
+            "an export must not take the last executor"
+        );
+        let executor = pool
+            .pop_executor()
+            .now_or_never()
+            .expect("the contract loop must still get an executor");
+        pool.return_executor(executor);
+
+        // The refusal was temporary: returned, the next export is admitted.
+        let _result = pool.finish_export(done).await;
+        assert!(admit_export(&mut pool).is_some());
     }
 }

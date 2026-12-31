@@ -380,13 +380,14 @@ pub(crate) async fn run_export(
                     "export exceeds the per-user size limit",
                 ));
             }
-            // The node is at its concurrent-export cap: a transient "retry
-            // later", not a failure. 503 so the caller can distinguish it.
+            // The node is at its concurrent-export cap or has no executor to
+            // spare: "retry later", not a failure. 503 so the caller can
+            // distinguish it.
             if e.is_export_busy() {
-                tracing::warn!(error = %e, "Rejected hosted export: node busy (concurrent-export cap)");
+                tracing::warn!(error = %e, "Rejected hosted export: node busy (export cap reached or no spare executor)");
                 return Err((
                     StatusCode::SERVICE_UNAVAILABLE,
-                    "node is busy with other exports; retry shortly",
+                    "node is too busy to export right now; retry later",
                 ));
             }
             // Executor-side failure (e.g. a secret failed to decrypt). Do not

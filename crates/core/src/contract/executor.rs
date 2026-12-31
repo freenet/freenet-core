@@ -231,15 +231,16 @@ impl std::error::Error for ExportTooLarge {}
 
 /// Typed marker carried by an [`ExecutorError`] when a hosted-mode export was
 /// rejected because `MAX_CONCURRENT_EXPORTS` exports are already running
-/// off-loop. Lets the hosted-export HTTP layer downcast and return a 503
-/// (Service Unavailable, "retry later") rather than a generic 500 — the export
-/// was not attempted and is not queued. See #4531 / #4381 P5.
+/// off-loop, or because it would take the last available pool executor. Lets
+/// the hosted-export HTTP layer downcast and return a 503 (Service Unavailable,
+/// "retry later") rather than a generic 500 — the export was not attempted and
+/// is not queued. See #4531 / #4381 P5.
 #[derive(Debug, Clone, Copy)]
 pub struct ExportBusy;
 
 impl std::fmt::Display for ExportBusy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("too many concurrent exports, try again later")
+        f.write_str("no executor to spare for an export, try again later")
     }
 }
 
@@ -842,7 +843,7 @@ impl ExecutorError {
 
     /// Returns true if this error is the typed [`ExportBusy`] marker (a
     /// hosted-mode export rejected because the node is at its concurrent-export
-    /// cap). The hosted-export HTTP handler gates a 503 response on this so the
+    /// cap or has no executor to spare). The hosted-export HTTP handler gates a 503 response on this so the
     /// caller can distinguish "retry later" from a real failure. See #4531 P5.
     pub fn is_export_busy(&self) -> bool {
         match &self.inner {
@@ -1407,8 +1408,9 @@ pub(crate) trait ContractExecutor: Send + 'static {
     /// export. Mock executors keep no on-disk secrets.
     /// NON-BLOCKING: runs on the contract loop, so it must never await/park (a
     /// blocking executor checkout here is the #4531 deadlock). Returns `Busy`
-    /// when the node is at its export-concurrency cap OR no executor is
-    /// immediately free; the loop answers a 503 and never queues the export.
+    /// when the node is at its export-concurrency cap OR the export would take
+    /// the last available executor; the loop answers a 503 and never queues the
+    /// export.
     fn try_begin_export(
         &mut self,
         _user_context: &UserSecretContext,

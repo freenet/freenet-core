@@ -8361,7 +8361,7 @@ where
                     });
                 }
                 executor::runtime::ExportAdmission::Busy => {
-                    // At MAX_CONCURRENT_EXPORTS already; do not queue on the loop.
+                    // At the cap, or no executor to spare; do not queue on the loop.
                     let err = ExecutorError::other(ExportBusy);
                     send_export_response_inline(contract_handler, id, Err(err)).await;
                 }
