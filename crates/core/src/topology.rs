@@ -401,7 +401,8 @@ impl TopologyManager {
     /// rule the exemption from the live-peer prune must be time-bounded.
     ///
     /// Two phases, both keyed on the last report and sharing the meter's
-    /// constants, so the two maps drop a source on the same schedule:
+    /// constants, so the two maps expire a source on the same schedule (at the
+    /// cap they may pick different victims among equally old last reports):
     ///
     /// 1. Drop every entry whose last report is older than
     ///    [`ATTRIBUTION_SOURCE_TTL`].
@@ -1711,7 +1712,6 @@ mod tests {
         report(&mut topo, &active, t0);
         report(&mut topo, &idle, t0);
 
-        // One second short of the TTL after its last report: still active.
         let last_report = t0 + ATTRIBUTION_SOURCE_TTL;
         report(&mut topo, &active, last_report);
         // A late sample with an older timestamp must not make it look idle.
@@ -1722,6 +1722,7 @@ mod tests {
             1.0,
             t0 + Duration::from_secs(1),
         );
+        // One second short of the TTL after its last report: still active.
         let now = last_report + ATTRIBUTION_SOURCE_TTL - Duration::from_secs(1);
         report(&mut topo, &contract_source_n(3), now);
 

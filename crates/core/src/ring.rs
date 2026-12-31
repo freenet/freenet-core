@@ -8910,7 +8910,8 @@ mod resource_meter_bridge_tests {
         );
         assert!(
             matches!(adjustment, TopologyAdjustment::RemoveConnections(_)),
-            "an overloaded node must still be able to drop a long-connected peer,              got {adjustment:?}"
+            "an overloaded node must still be able to drop a long-connected peer, \
+             got {adjustment:?}"
         );
         for &addr in &addrs {
             let source = AttributionSource::Peer(cm.get_peer_by_addr(addr).unwrap());
