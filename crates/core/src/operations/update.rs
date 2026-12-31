@@ -1200,7 +1200,8 @@ async fn contract_summary_or_empty(
 /// one through the WASM/contract-handler layer is the cost #5147 chose against.
 ///
 /// Registration lives HERE rather than in the two relay drivers that have a
-/// list, so that every apply registers: a client-local apply passes an EMPTY
+/// list, so that every UPDATE registers (other writes use
+/// `OpManager::register_local_write`): a client-local apply passes an EMPTY
 /// set, which intersects any concurrent relayed coverage down to nothing rather
 /// than letting a local update inherit someone else's list. See the store's
 /// rustdoc for the full race argument.

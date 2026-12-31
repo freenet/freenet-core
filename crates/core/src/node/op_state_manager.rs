@@ -255,8 +255,8 @@ pub(crate) struct OpManager {
     pub(crate) broadcast_tree: Arc<crate::operations::update::broadcast_tree::BroadcastTreeManager>,
     /// Originator target lists awaiting the fan-out they belong to (#5147).
     ///
-    /// Written by `update_contract` immediately before the apply enters the
-    /// contract handler, read by `handle_broadcast_state_change` when the
+    /// Written by every path that writes contract state, immediately before the
+    /// apply (`update_contract`, [`Self::register_local_write`]), read by `handle_broadcast_state_change` when the
     /// executor's `BroadcastStateChange` for that apply comes back. It exists
     /// because that event carries no provenance — see
     /// [`crate::ring::broadcast_coverage::BroadcastCoverageStore`].

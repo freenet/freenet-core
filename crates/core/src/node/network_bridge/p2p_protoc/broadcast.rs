@@ -386,7 +386,8 @@ impl P2pConnManager {
         // to. `BroadcastStateChange` carries none of that — the executor emits
         // it on any committed write and has no idea whether the write came from
         // a local client or an inbound broadcast — so it is parked on
-        // `broadcast_coverage` by `update_contract` and collected here. Absent
+        // `broadcast_coverage` by whoever started the write (`update_contract`,
+        // or `register_local_write` for the rest) and collected here. Absent
         // or expired yields `BroadcastOrigin::local()`, which suppresses
         // nothing and is exactly today's behaviour.
         //

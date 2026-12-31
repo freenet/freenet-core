@@ -20433,23 +20433,25 @@ mod hol_4391_tests {
             handler,
             crate::contract::user_input::AutoApprovePrompter,
         ));
-        for write in [
-            OutboundDelegateMsg::PutContractRequest(PutContractRequest::new(
-                contract,
-                WrappedState::new(b"state".to_vec()),
-                RelatedContracts::default(),
-            )),
+        let update = || {
             OutboundDelegateMsg::UpdateContractRequest(UpdateContractRequest::new(
                 id,
                 UpdateData::State(freenet_stdlib::prelude::State::from(b"newer".to_vec())),
-            )),
-        ] {
+            ))
+        };
+        let put = OutboundDelegateMsg::PutContractRequest(PutContractRequest::new(
+            contract,
+            WrappedState::new(b"state".to_vec()),
+            RelatedContracts::default(),
+        ));
+        // The repeated update changes nothing, so it has no fan-out.
+        for (write, fan_outs) in [(put, 1), (update(), 1), (update(), 0)] {
             script.lock().unwrap().push_back(vec![write].into());
             let relayed = relayed_update_in_flight(coverage, &id);
             send.send_to_handler(delegate_event(&delegate))
                 .await
                 .expect("the delegate run answers");
-            assert_write_reaches_everyone(coverage, &id, relayed, 1);
+            assert_write_reaches_everyone(coverage, &id, relayed, fan_outs);
         }
         handle.abort();
     }

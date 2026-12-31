@@ -3584,7 +3584,8 @@ where
             // on the commit path was the primary back-pressure source that
             // wedged both gateways on 2026-05-24 (#4145). A missed broadcast
             // heals via the next fan-out of this contract, which goes to every
-            // co-host (`BroadcastCoverageStore::fan_out_dropped`), or via
+            // co-host while `BroadcastCoverageStore::fan_out_dropped` remembers
+            // the drop, or via
             // summary-mismatch SyncStateToPeer rounds — the executor must not
             // stall here.
             if let Err(err) =

@@ -440,6 +440,12 @@ Parameters are charged to the hosting disk tracker with the state.
    `!ring.contract_in_use(&key)` at commit time; overwrites/merges of already-hosted
    state, subscribed contracts, and `PutOrigin::UpdateAutoFetch` still broadcast)
 
+A NEW path that starts a write (sends PutQuery/UpdateQuery, or upserts directly)
+must register its broadcast coverage first: `OpManager::register_local_write`,
+and `keep()` the guard if the state changed. Without it the fan-out can take a
+concurrent relayed update's covered list and skip peers that never got the write.
+A path that changes state but emits nothing calls `broadcast_coverage.no_fan_out`.
+
 If validation fails:
   → Reject update
   → Return error to caller

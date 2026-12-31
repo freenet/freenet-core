@@ -373,6 +373,8 @@ fn peer_hash(tx: &Transaction, pub_key: &TransportPublicKey) -> PeerHash {
 ///   the query can commit and emit afterwards.
 /// * A registered apply whose event waits in the event loop for longer than
 ///   [`COVERAGE_TTL`]: its expired entry can be replaced by a later apply's.
+/// * A dropped fan-out after either of these: the queued event is no longer
+///   counted, so it can use up the widening meant for the one after the drop.
 ///
 /// The no-target retry and the #4359 stash flush also emit without registering,
 /// but the event loop gives them [`BroadcastOrigin::local`] without a take
@@ -396,7 +398,9 @@ struct DroppedFanOut {
     ///
     /// One emitted after the drop carries the dropped state, but fan-outs
     /// emitted before it may still be queued, and those do not. This counts
-    /// every apply that may still have one queued, plus one.
+    /// every apply that may still have one queued, plus one. It is an upper
+    /// bound, because some of those applies have not emitted yet or never will:
+    /// a drop on a busy contract can cost suppression for several fan-outs.
     uncovered_fan_outs: u32,
     expires_at: Instant,
 }
@@ -405,11 +409,9 @@ struct DroppedFanOut {
 /// has compared state with the peers that missed it.
 const DROPPED_FAN_OUT_TTL: Duration = crate::ring::interest::INTEREST_HEARTBEAT_INTERVAL;
 
-/// How many contracts with a dropped fan-out are remembered at once. Past it a
-/// drop is not recorded, and the interest heartbeat alone makes up for it.
-/// Entries only age out, so a full table refuses new ones for at most
-/// [`DROPPED_FAN_OUT_TTL`]. Every drop is counted in the propagation summary,
-/// recorded here or not.
+/// How many contracts with a dropped fan-out are remembered at once. Past it the
+/// oldest is forgotten, and the interest heartbeat alone makes up for that one.
+/// Every drop is counted in the propagation summary, remembered here or not.
 const MAX_DROPPED_FAN_OUTS: usize = 1024;
 
 /// Entry count above which [`BroadcastCoverageStore::register`] sweeps expired
@@ -650,8 +652,12 @@ impl BroadcastCoverageStore {
     /// Each apply that changed state has one fan-out. The entry is removed when
     /// no other apply still relies on it; see the type rustdoc.
     pub(crate) fn take(&self, key: &ContractInstanceId) -> BroadcastOrigin {
+        // Before settling this fan-out: `fan_out_dropped` runs on another task
+        // and settles first. The other way round, a drop between the two steps
+        // would not count this fan-out, which would then use up its record.
+        let makes_up_for_a_drop = self.makes_up_for_a_drop(key);
         let (origin, _) = self.settle_fan_out(key);
-        if self.makes_up_for_a_drop(key) {
+        if makes_up_for_a_drop {
             BroadcastOrigin::local()
         } else {
             origin
@@ -675,7 +681,16 @@ impl BroadcastCoverageStore {
         if self.dropped.len() >= MAX_DROPPED_FAN_OUTS && !self.dropped.contains_key(key) {
             self.dropped.retain(|_, drop| drop.expires_at > now);
             if self.dropped.len() >= MAX_DROPPED_FAN_OUTS {
-                return;
+                // Its own statement: the iterator's shard locks must be released
+                // before the removal.
+                let oldest = self
+                    .dropped
+                    .iter()
+                    .min_by_key(|drop| drop.expires_at)
+                    .map(|drop| *drop.key());
+                if let Some(oldest) = oldest {
+                    self.dropped.remove(&oldest);
+                }
             }
         }
         self.dropped.insert(
@@ -1565,9 +1580,20 @@ mod tests {
             store.fan_out_dropped(&ContractInstanceId::new(bytes));
         }
         assert_eq!(store.resident_drops(), MAX_DROPPED_FAN_OUTS);
-        store.expire_all_for_test();
         store.fan_out_dropped(&key);
-        assert_eq!(store.resident_drops(), 1, "expired drops are swept");
+        store.fan_out_dropped(&key);
+        assert_eq!(store.resident_drops(), MAX_DROPPED_FAN_OUTS);
+        CoverageRegistration::new(&store, key, origin.clone()).keep();
+        assert_eq!(
+            store.take(&key),
+            BroadcastOrigin::local(),
+            "a full table forgets the oldest drop, not the newest"
+        );
+        store.expire_all_for_test();
+        store.fan_out_dropped(&other);
+        assert_eq!(store.resident_drops(), MAX_DROPPED_FAN_OUTS);
+        store.fan_out_dropped(&key);
+        assert_eq!(store.resident_drops(), 2, "expired drops are swept");
     }
 
     /// An apply that changes state without emitting an event is settled by the
