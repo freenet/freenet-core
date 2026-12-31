@@ -975,9 +975,10 @@ pub(crate) mod driver_test_support {
     }
 
     /// Make the stub contract handler of the test node built with `id` answer
-    /// every `GetQuery` and `PutQuery` sent at `Priority::NetworkRelay` with
-    /// the typed `ContractQueueFull` refusal, as a full relay lane does
-    /// (ANT-2026-K0YQ8CG4). Other priorities are answered as usual.
+    /// every `GetQuery`, `PutQuery` and `UpdateQuery` sent at
+    /// `Priority::NetworkRelay` with the typed `ContractQueueFull` refusal, as
+    /// a full relay lane does (ANT-2026-K0YQ8CG4). Other priorities are
+    /// answered as usual.
     pub(crate) fn overload_relay_lane(id: &str) {
         lane_overloads().insert((id.to_string(), crate::contract::Priority::NetworkRelay));
     }
@@ -1244,10 +1245,11 @@ pub(crate) mod driver_test_support {
                         event,
                         ContractHandlerEvent::GetQuery { .. }
                             | ContractHandlerEvent::PutQuery { .. }
+                            | ContractHandlerEvent::UpdateQuery { .. }
                     )
                 {
                     let refusal = crate::contract::queue_full_response_for(&event)
-                        .expect("GET and PUT queries have a typed refusal");
+                        .expect("GET, PUT and UPDATE queries have a typed refusal");
                     let _answered = ch_channel.send_to_sender(id, refusal).await;
                     continue;
                 }

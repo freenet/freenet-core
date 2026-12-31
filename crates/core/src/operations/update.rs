@@ -1254,8 +1254,8 @@ pub(crate) async fn update_contract(
             );
             // #5062: attribute this apply to where its CONTENT came from —
             // `origin`, never the `priority` above. Those are free to diverge
-            // (a scheduling lane is not a provenance claim) and at one call
-            // site they already do; see `ApplyOrigin`. `state_changed` is what
+            // (a scheduling lane is not a provenance claim); see
+            // `ApplyOrigin`. `state_changed` is what
             // causes the executor to emit a fan-out, modulo the residuals
             // enumerated there.
             op_manager.payload_mix.record_apply(origin, state_changed);
