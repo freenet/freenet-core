@@ -3726,8 +3726,10 @@ impl ConnectionManager {
             self.pending_reservations.write().remove(&addr);
         }
         let mut lop = self.location_for_peer.write();
+        // Held until the ring entry is in place: the reservation is already
+        // gone, so a `cleanup_stale_reservations` that got in between would take
+        // the new mapping for an orphan and remove it.
         let previous_location = lop.insert(addr, loc);
-        drop(lop);
 
         // Enforce the global cap when adding a new peer (relocations reuse the existing slot).
         // EXCEPTION (mechanism 3): admit a strictly-closer per-side
@@ -3753,10 +3755,10 @@ impl ConnectionManager {
         // a ceiling of 52). In production every add runs on the single p2p
         // event-loop task so the race never fired, but holding the guard across
         // the whole decision makes the bound hold regardless. Lock ordering is
-        // preserved: `location_for_peer` (lock #1) is inserted above and rolled
-        // back below OUTSIDE this guard (never acquired while it is held); the
-        // over-cap admission check reads the already-held `connections_by_location`
-        // map (#2) and BRIEFLY acquires `pending_reservations` (#3) for its
+        // preserved: `location_for_peer` (lock #1) is acquired above and held
+        // throughout, so the rollback below reuses that guard (locking it again
+        // would deadlock); the over-cap admission check reads the already-held
+        // `connections_by_location` map (#2) and BRIEFLY acquires `pending_reservations` (#3) for its
         // speculative-count term — in the documented order (#2 before #3), never
         // the reverse, so no ABBA (prune_connection nests #1→#2→#3 identically).
         // The candidate's own reservation was already removed above (`was_reserved`
@@ -3847,19 +3849,16 @@ impl ConnectionManager {
                         "add_connection: admitting nearest-neighbor lattice edge over cap (a long link will be pruned)"
                     );
                 } else {
-                    // Release the ring write lock BEFORE touching lock #1
-                    // (`location_for_peer`): acquiring it while holding
-                    // `connections_by_location` would reverse the documented lock
-                    // ordering.
+                    // Roll back bookkeeping since we're refusing the connection.
                     drop(cbl);
+                    lop.remove(&addr);
+                    drop(lop);
                     tracing::warn!(
                         addr = %addr,
                         peer_location = %loc,
                         max = self.max_connections,
                         "add_connection: rejecting new connection to enforce cap"
                     );
-                    // Roll back bookkeeping since we're refusing the connection.
-                    self.location_for_peer.write().remove(&addr);
                     if was_reserved {
                         self.pending_reservations.write().remove(&addr);
                     }
@@ -3914,6 +3913,7 @@ impl ConnectionManager {
             );
             (count_after, outcome)
         };
+        drop(lop);
 
         // Verify the insertion actually persisted — detect silent state corruption.
         let in_location_map = self.location_for_peer.read().contains_key(&addr);
@@ -4163,11 +4163,11 @@ impl ConnectionManager {
     ///
     /// Returns the number of stale entries removed (reservations + orphaned locations).
     pub(crate) fn cleanup_stale_reservations(&self) -> usize {
-        // Phase 1: Clean expired pending reservations and snapshot surviving addresses.
+        // Phase 1: Clean expired pending reservations.
         // We release the pending_reservations lock before phase 2 to avoid deadlock:
         // prune_connection acquires location_for_peer(W) → pending_reservations(W),
         // so we must not hold pending_reservations while acquiring location_for_peer.
-        let (stale_reservations, valid_pending_addrs, expired_addrs) = {
+        let (stale_reservations, expired_addrs) = {
             let now = Instant::now();
             let mut pending = self.pending_reservations.write();
             let before = pending.len();
@@ -4187,19 +4187,22 @@ impl ConnectionManager {
                 }
             });
             let stale = before - pending.len();
-            let valid: Vec<SocketAddr> = pending.keys().copied().collect();
-            (stale, valid, expired)
+            (stale, expired)
         }; // pending_reservations lock released
 
         // Phase 2: Clean orphaned location_for_peer entries — addresses with no
         // established connection and no valid pending reservation. These phantoms
         // cause has_connection_or_pending() to permanently return true (#3088).
         //
-        // Lock ordering matches prune_connection: location_for_peer(W) first,
-        // then connections_by_location(R). No pending_reservations lock held.
+        // Check the live reservations, not a copy from phase 1: one made since
+        // then would look like an orphan.
+        //
+        // Lock ordering matches prune_connection: location_for_peer(W), then
+        // connections_by_location(R), then pending_reservations(R).
         let orphaned_locations = {
             let mut locations = self.location_for_peer.write();
             let conns = self.connections_by_location.read();
+            let pending = self.pending_reservations.read();
             let before = locations.len();
             locations.retain(|addr, loc| {
                 // Keep if there's an established connection at this location for this address
@@ -4210,8 +4213,8 @@ impl ConnectionManager {
                 }) {
                     return true;
                 }
-                // Keep if there's a valid pending reservation (using phase 1 snapshot)
-                if valid_pending_addrs.contains(addr) {
+                // Keep if there's a pending reservation
+                if pending.contains_key(addr) {
                     return true;
                 }
                 if expired_addrs.contains(addr) {
