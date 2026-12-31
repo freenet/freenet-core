@@ -22,8 +22,8 @@
 //! - the queued packets (`inbound_packet_recv`, not yet read) would hold
 //!   their slots unread on QUIC, but the count also includes ACK-only
 //!   packets and fragments of streams already counted;
-//! - packets a gateway handshake buffered share one stamp, so a new gateway
-//!   connection's first messages count as arriving together.
+//! - packets a handshake buffered share one stamp, so a new connection's
+//!   first messages count as arriving together.
 //!
 //! Known undercounts:
 //! - a sample skipped at a snapshot boundary (see

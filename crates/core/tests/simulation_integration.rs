@@ -15509,7 +15509,7 @@ fn test_update_before_link_crosses_when_the_link_makes_a_new_host() {
         ("link-new-host-b", 0x1520_0001, NewerSide::KeyHosts),
         (
             "link-new-host-c",
-            0x1520_0003,
+            0x1520_0001,
             NewerSide::KeyHostsAfterSubscribe,
         ),
     ] {
@@ -15545,7 +15545,7 @@ fn test_update_before_link_crosses_when_the_link_makes_a_new_host() {
 fn test_relay_that_stores_after_answering_updates_an_older_subscriber() {
     let run = run_link_scenario(
         "link-late-store",
-        0x1520_0003,
+        0x1520_0004,
         0x46,
         NewerSide::KeyHosts,
         false,

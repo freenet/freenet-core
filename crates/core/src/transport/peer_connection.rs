@@ -127,7 +127,7 @@ pub(in crate::transport) const RESEND_YIELD_DELAY: Duration = Duration::from_mil
 /// as arriving together (see `inbound_concurrency`).
 ///
 /// Stamped at two sites: `try_send_established` in the listener, and
-/// `forward_handshake_buffered` for packets a gateway handshake buffered.
+/// `forward_handshake_buffered` for packets a handshake buffered.
 /// Stamps on one connection's channel never decrease (one producer at a
 /// time, the forwarded packets first); `inbound_concurrency` keeps its
 /// arrival times sorted on that basis and counts its window by binary
