@@ -206,6 +206,20 @@ impl ContractStore {
         }
     }
 
+    /// Delete the blob at `key_path` if it still does not hold the code that
+    /// hashes to `code_hash`. Checked again under the lock `store_contract`
+    /// holds while it writes, because it may have replaced the blob since.
+    fn delete_damaged_blob(&self, key_path: &std::path::Path, code_hash: &CodeHash) {
+        let blob_lock = self.db.contract_blob_lock();
+        let _blob_guard = blob_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok((code, _ver)) = ContractCode::load_versioned_from_path(key_path)
+            && code.hash() != code_hash
+            && let Err(error) = std::fs::remove_file(key_path)
+        {
+            tracing::warn!(path = %key_path.display(), %error, "could not delete a damaged blob");
+        }
+    }
+
     /// Install the test-only post-blob-write hook (issue #4216 regression test).
     #[cfg(test)]
     fn set_after_blob_write_hook(&self, hook: Box<dyn FnMut() + Send>) {
@@ -249,16 +263,23 @@ impl ContractStore {
         //    makes the answer a function of the instance alone.
         let code_hash = self.key_to_code_part.get(key.id()).map(|e| *e.value())?;
 
-        if let Some(data) = self.contract_cache.get(&code_hash) {
+        let key_path = self
+            .contracts_dir
+            .join(code_hash.encode())
+            .with_extension("wasm");
+        // Cached code counts only while its blob is on disk, as in
+        // `store_contract`. A GET caches the code it fetched before it asks
+        // whether this node holds the code; an answer from the cache alone
+        // would stop it from storing the code, which would then be lost again
+        // at the next restart.
+        if let Some(data) = self.contract_cache.get(&code_hash)
+            && key_path.exists()
+        {
             return Some(ContractContainer::Wasm(ContractWasmAPIVersion::V1(
                 WrappedContract::new(data, params.clone().into_owned()),
             )));
         }
 
-        let key_path = self
-            .contracts_dir
-            .join(code_hash.encode())
-            .with_extension("wasm");
         // Load with version prefix stripping (fixes #2924)
         // Files are stored with to_bytes_versioned() which adds a version prefix.
         // Must use load_versioned_from_path() to strip it before compilation.
@@ -270,16 +291,18 @@ impl ContractStore {
             .ok()?;
         // Loading hashes the bytes but does not compare the result with
         // anything, so a damaged blob loads without error. Caching it would
-        // hand the damaged bytes to every executor. `None` sends a GET to the
-        // network, and storing the code it brings back replaces the blob.
+        // hand the damaged bytes to every executor. Delete it, so that it
+        // counts as missing everywhere: `None` sends a GET to the network, and
+        // the code it brings back is stored.
         if code.hash() != &code_hash {
             tracing::warn!(
                 contract = %key,
                 expected = %code_hash,
                 actual = %code.hash(),
                 path = %key_path.display(),
-                "Contract .wasm blob on disk is damaged; not serving it"
+                "Contract .wasm blob on disk is damaged; deleting it"
             );
+            self.delete_damaged_blob(&key_path, &code_hash);
             return None;
         }
         let params = params.clone().into_owned();
@@ -882,8 +905,9 @@ impl ContractStore {
     /// blob-rewrite safety in `store_contract`. Disk is authoritative for "are
     /// the bytes on disk right now".
     ///
-    /// A damaged blob counts as stored. `store_contract` still replaces it, and
-    /// the next `refresh_wasm` picks up the difference in size.
+    /// A damaged blob counts as stored until `fetch_contract` finds and deletes
+    /// it, or `store_contract` replaces it. The next `refresh_wasm` picks up the
+    /// difference in size.
     pub fn code_blob_stored(&self, code_hash: &CodeHash) -> bool {
         self.contracts_dir
             .join(code_hash.encode())

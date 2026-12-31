@@ -59,7 +59,8 @@ pub struct SharedStores {
     pub delegate_index: SharedDelegateIndex,
     pub delegate_code: SharedDelegateCodeCache,
     /// Whether the `DelegateStore` built from these deletes temporary `.reg`
-    /// records. `false` here; set only for the delegate executor's store
+    /// records and `.wasm` blobs. `false` here; set only for the delegate
+    /// executor's store
     /// (`ExecutorFactory::create_delegate_executor`). See
     /// `DelegateStore::new_with_shared`.
     pub clean_delegate_tmp_records: bool,
