@@ -3510,6 +3510,10 @@ async fn cache_contract_locally(
                 new_value: Ok(answered),
                 state_changed,
             }) => {
+                // Wakes a SUBSCRIBE waiting for this body. Before the admission
+                // below, as in `put_contract`: its announce can wait up to 30 s,
+                // and a woken SUBSCRIBE runs its own admission.
+                op_manager.notify_contract_stored(&key);
                 if is_client_requester {
                     let held = match &local_state {
                         Ok(ContractHandlerEvent::GetResponse {
