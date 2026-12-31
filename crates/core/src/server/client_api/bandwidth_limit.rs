@@ -2,7 +2,8 @@
 //!
 //! Security boundary:
 //! 1. Refused on hosted nodes (`hosted_import::refuse_on_hosted_node`).
-//! 2. Requires loopback `ConnectInfo`, trusted dashboard `Origin` (rejecting
+//! 2. Requires the node's owner (a loopback peer on a node that is not
+//!    hosted), a trusted dashboard `Origin` (rejecting
 //!    missing `Origin`, `Origin: null`, and cross-site origins), and no
 //!    per-contract `AuthToken` (`hosted_import::import_gate_or_reject`).
 //! 3. Enforces exact same-origin (`permission_prompts::origin_is_exactly_same_origin`)
@@ -21,10 +22,11 @@ use axum::{Json, Router};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::hosted_export::ExportOpManagerHandle;
-use super::hosted_import::{import_gate_or_reject, refuse_on_hosted_node};
+use super::hosted_import::{import_gate_or_reject, is_hosted_node, refuse_on_hosted_node};
 use super::permission_prompts::{is_json_content_type, origin_is_exactly_same_origin};
 use super::{ApiVersion, OriginContractMap};
 use crate::client_events::client_peer::ClientPeer;
+use crate::client_events::principal::Principal;
 use crate::server::{AllowedHosts, AllowedSourceCidrs};
 use crate::transport::live_bandwidth::LiveBandwidthError;
 
@@ -89,7 +91,7 @@ async fn set_bandwidth_limit_handler(req: axum::extract::Request) -> Response {
 
     if let Err((status, reason)) = import_gate_or_reject(
         headers,
-        peer,
+        Principal::without_token(is_hosted_node(&parts.extensions), peer),
         allowed_hosts,
         allowed_source_cidrs,
         parts.uri.query(),

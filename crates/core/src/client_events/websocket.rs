@@ -446,6 +446,7 @@ use crate::{
 
 use super::chunk_reassembly::{BoundedReassembly, ReassemblyBudget};
 use super::client_peer::ClientPeer;
+use super::principal::{PrincipalRefusal, resolve_principal};
 use super::{
     ClientError, ClientEventsProxy, ClientId, ConnectionScope, HostNotification, OpenRequest,
 };
@@ -1489,11 +1490,13 @@ async fn connection_info(
     // Derive the per-connection user secret context (hosted mode, P2 of #4381),
     // gated by the refuse-plaintext-token secure-connection check below.
     //
-    // SECURITY-CRITICAL boundary: this is the ONE place a `UserSecretContext` is
-    // constructed. It happens here, at connection establishment, from the user
-    // token presented on the upgrade request — never from a `ClientRequest`, a
-    // delegate message, or anything reachable from WASM. Downstream the context
-    // is immutable and travels with the connection.
+    // SECURITY-CRITICAL boundary: this is the one place a client API
+    // connection's `UserSecretContext` is decided. It happens here, at
+    // connection establishment, from the user token presented on the upgrade
+    // request — never from a `ClientRequest`, a delegate message, or anything
+    // reachable from WASM. Downstream the context is immutable and travels with
+    // the connection. The decision itself is `resolve_principal`'s, which the
+    // permission routes share; they keep only the user's id from it.
     //
     // Token source: the `userToken` query parameter (canonical, supplied by the
     // browser shell page on the WS URL), OR an `X-Freenet-User-Token` header
@@ -1553,26 +1556,18 @@ async fn connection_info(
 
     // Borrow the token as a `&str` for the gate and derivation. This does NOT
     // copy the token: it borrows out of the `Zeroizing<String>` buffer, which
-    // still owns the bytes and wipes them on drop. `derive_user_context` keeps
-    // its `Option<&str>` signature, so `from_token` receives byte-identical
-    // input — the only change here is the owning container's zero-on-drop.
+    // still owns the bytes and wipes them on drop.
     let token_str: Option<&str> = user_token.as_deref().map(String::as_str);
 
-    // `has_token` is a NON-EMPTY check, matching `derive_user_context`'s
-    // empty-is-absent semantics: an empty `?userToken=` is treated as no token,
-    // so it is never gated as insecure here. On a hosted node a client-API
-    // connection with no token is then refused by `websocket_commands`; this
-    // middleware also runs for the shell and other HTTP routes, which need no
-    // token.
-    let user_context = match decide_user_token(
-        hosted_mode.0,
-        token_str.is_some_and(|t| !t.is_empty()),
-        peer,
-        xfp_https,
-    ) {
-        UserTokenDecision::Honor => derive_user_context(hosted_mode.0, token_str),
-        UserTokenDecision::Local => None,
-        UserTokenDecision::RejectInsecure => {
+    // Who is calling, decided by the same resolver the permission routes use
+    // (`resolve_principal`). An empty `?userToken=` counts as no token, so it
+    // is never refused as insecure here. On a hosted node a tokenless caller
+    // is anonymous and passes this middleware, because the shell and other
+    // HTTP routes need no token; `websocket_commands` refuses it on the client
+    // API itself.
+    let user_context = match resolve_principal(hosted_mode.0, peer, token_str, xfp_https) {
+        Ok(caller) => caller.user_context,
+        Err(PrincipalRefusal::InsecureToken) => {
             // Fail LOUD, not silent. Dropping the token and falling back to Local
             // would silently put the user on the WRONG (shared) namespace under a
             // public plaintext deployment; rejecting surfaces the misconfiguration

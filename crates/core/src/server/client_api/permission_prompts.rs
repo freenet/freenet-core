@@ -32,7 +32,7 @@
 //! each user only their own prompts. Every prompt records the user whose
 //! delegate run raised it (`PendingPrompt::owner`). `pending`, `events/ws` and
 //! `{nonce}/respond` resolve the requester from the token under the same rule
-//! as the client API ([`resolve_prompt_viewer`]) and list, replay, send and
+//! as the client API ([`resolve_permission_principal`]) and list, replay, send and
 //! accept answers only for that user's prompts. A request without a valid
 //! token is refused with 403, and another user's prompt answers 404 like an
 //! unknown nonce. The routes whose content is not scoped to one user (the
@@ -118,9 +118,9 @@ use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 
 use crate::client_events::client_peer::ClientPeer;
+use crate::client_events::principal::{Principal, PrincipalRefusal, resolve_principal};
 use crate::client_events::websocket::{
-    UserTokenDecision, decide_user_token, derive_user_context, host_header_ip_in_cidrs,
-    is_allowed_host, is_host_acceptable, is_localhost_origin,
+    host_header_ip_in_cidrs, is_allowed_host, is_host_acceptable, is_localhost_origin,
 };
 use crate::contract::delegate_capabilities::{AppIdentity, Grant, capability_description};
 use crate::contract::user_input::{
@@ -176,73 +176,44 @@ pub(super) fn routes() -> Router {
         )
 }
 
-/// Who is asking to see or answer prompts.
-///
-/// On a node that is not hosted the requester is the node's own user and may
-/// see every prompt ([`PromptViewer::Node`]). On a hosted node it is the user
-/// named by the token the request presents ([`PromptViewer::User`]), who may
-/// see only the prompts their own delegate runs raised.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PromptViewer {
-    Node,
-    User(UserId),
-}
-
-impl PromptViewer {
-    /// Whether this viewer may see, and answer, a prompt with this owner.
-    fn may_see(self, owner: Option<UserId>) -> bool {
-        match self {
-            PromptViewer::Node => true,
-            PromptViewer::User(id) => owner == Some(id),
-        }
-    }
-}
-
 /// Header carrying the hosted user's token on the permission routes. The same
 /// header the client API and the hosted export accept.
 const USER_TOKEN_HEADER: &str = "x-freenet-user-token";
 
-/// Decide the [`PromptViewer`] for a request.
+/// Decide the [`Principal`] for a request on the routes that show or answer
+/// prompts.
 ///
-/// Not hosted: always [`PromptViewer::Node`]; any token is ignored, so a node
-/// that is not hosted behaves exactly as before. Hosted: the token is taken
-/// from the header first and from the query (`?userToken=`, WebSocket route
-/// only) otherwise, and is honoured only under the same rule as the client
-/// API ([`decide_user_token`]): a loopback source carrying
-/// `X-Forwarded-Proto: https`. No token, an empty token, or an insecure
-/// connection is refused with 403. The token is never logged.
-pub(crate) fn resolve_prompt_viewer(
+/// The caller is resolved by [`resolve_principal`], as on the client API. The
+/// token is taken from the header first and from the query (`?userToken=`,
+/// WebSocket route only) otherwise. Then:
+///
+/// - Not hosted: the owner for a caller on this host, anonymous otherwise; any
+///   token is ignored. Neither is refused here: each handler refuses a caller
+///   that is not on this host itself (#3819).
+/// - Hosted: a token honoured under the client API's rule (a same-host source
+///   carrying `X-Forwarded-Proto: https`) names the user. No token, an empty
+///   token, or an insecure connection is refused with 403. A hosted node has no
+///   owner, and an anonymous caller sees no prompt, so these routes refuse it
+///   rather than serve it an empty view. The token is never logged.
+pub(crate) fn resolve_permission_principal(
     hosted: bool,
     header_token: Option<&str>,
     query_token: Option<&str>,
     peer: Option<ClientPeer>,
     xfp_https: bool,
-) -> Result<PromptViewer, (axum::http::StatusCode, &'static str)> {
+) -> Result<Principal, (axum::http::StatusCode, &'static str)> {
     use axum::http::StatusCode;
-    if !hosted {
-        return Ok(PromptViewer::Node);
-    }
     // The header wins when present, as in `connection_info`.
     let token = header_token.or(query_token);
-    let has_token = token.is_some_and(|t| !t.is_empty());
-    match decide_user_token(hosted, has_token, peer, xfp_https) {
-        UserTokenDecision::Honor => match derive_user_context(hosted, token) {
-            Some(ctx) => Ok(PromptViewer::User(*ctx.user_id())),
-            // Unreachable: `Honor` implies a non-empty token on a hosted node,
-            // for which `derive_user_context` returns `Some`. Refused rather
-            // than assumed.
-            None => Err((
-                StatusCode::FORBIDDEN,
-                "a hosted node requires a user token on the permission routes",
-            )),
-        },
-        UserTokenDecision::RejectInsecure => Err((
-            StatusCode::FORBIDDEN,
-            "hosted user token requires a secure (TLS/loopback) connection",
-        )),
-        UserTokenDecision::Local => Err((
+    match resolve_principal(hosted, peer, token, xfp_https) {
+        Ok(caller) if hosted && caller.principal == Principal::Anonymous => Err((
             StatusCode::FORBIDDEN,
             "a hosted node requires a user token on the permission routes",
+        )),
+        Ok(caller) => Ok(caller.principal),
+        Err(PrincipalRefusal::InsecureToken) => Err((
+            StatusCode::FORBIDDEN,
+            "hosted user token requires a secure (TLS/loopback) connection",
         )),
     }
 }
@@ -329,7 +300,7 @@ async fn resolve_and_run(
     } else {
         None
     };
-    match resolve_prompt_viewer(
+    match resolve_permission_principal(
         hosted,
         header_token.as_deref().map(String::as_str),
         query_token.as_deref().map(String::as_str),
@@ -436,7 +407,7 @@ const MAX_PERMISSION_SUBSCRIBERS: usize = 64;
 /// connection's buffers (the read buffer is cut to 1 KiB). Per prompt event:
 /// one wake-up of each pump, which gets a shared pointer to the prompt and drops
 /// it before serializing anything unless the prompt is that user's
-/// ([`PromptViewer::may_see`]); the node holds at most 32 prompts at a time, two
+/// ([`Principal::may_see`]); the node holds at most 32 prompts at a time, two
 /// events each.
 ///
 /// One user may hold [`MAX_PERMISSION_SUBSCRIBERS`] of these, as on their own
@@ -690,7 +661,7 @@ async fn pending_prompts(
     allowed_hosts: Option<Extension<AllowedHosts>>,
     allowed_source_cidrs: Option<Extension<AllowedSourceCidrs>>,
     Extension(pending): Extension<PendingPrompts>,
-    Extension(viewer): Extension<PromptViewer>,
+    Extension(viewer): Extension<Principal>,
 ) -> axum::response::Response {
     // Loopback-only boundary (#3819): this endpoint discloses raw nonces, so a
     // LAN peer must not reach it even when the main listener binds 0.0.0.0.
@@ -1095,7 +1066,7 @@ async fn permission_respond(
     allowed_hosts: Option<Extension<AllowedHosts>>,
     allowed_source_cidrs: Option<Extension<AllowedSourceCidrs>>,
     Extension(pending): Extension<PendingPrompts>,
-    Extension(viewer): Extension<PromptViewer>,
+    Extension(viewer): Extension<Principal>,
     Json(body): Json<PermissionResponse>,
 ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
     // Loopback-only boundary (#3819): approving a prompt is a capability, so a
@@ -1758,7 +1729,7 @@ async fn permission_events_ws(
     allowed_hosts: Option<Extension<AllowedHosts>>,
     allowed_source_cidrs: Option<Extension<AllowedSourceCidrs>>,
     Extension(pending): Extension<PendingPrompts>,
-    Extension(viewer): Extension<PromptViewer>,
+    Extension(viewer): Extension<Principal>,
 ) -> axum::response::Response {
     // Loopback-only boundary (#3819), identical to the SSE path: the stream
     // emits raw nonces, so a LAN peer must not reach it even when the main
@@ -1788,8 +1759,12 @@ async fn permission_events_ws(
 
     // Subscriber cap, shared with the SSE transport.
     let transport = match viewer {
-        PromptViewer::Node => SubscriberTransport::WebSocket,
-        PromptViewer::User(user) => SubscriberTransport::HostedWebSocket(user),
+        Principal::Owner => SubscriberTransport::WebSocket,
+        Principal::User(user) => SubscriberTransport::HostedWebSocket(user),
+        // Not reachable: a hosted node refuses an anonymous caller in
+        // `viewer_gate_ws`, and on any other node the same-host check above
+        // refuses everyone who is not the owner. Refused all the same.
+        Principal::Anonymous => return axum::http::StatusCode::FORBIDDEN.into_response(),
     };
     let guard = match try_claim_subscriber_slot(transport) {
         Ok(guard) => guard,
@@ -1889,7 +1864,7 @@ async fn pump_permission_events<Si, St, E>(
     _guard: PermissionSubscriberGuard,
     // Events for prompts this viewer may not see are skipped, so a hosted user
     // is sent only their own prompts' events.
-    viewer: PromptViewer,
+    viewer: Principal,
 ) where
     Si: futures::Sink<Message> + Unpin,
     St: futures::Stream<Item = Result<Message, E>> + Unpin,
@@ -2172,7 +2147,7 @@ mod tests {
             allowed_hosts.map(Extension),
             allowed_source_cidrs.map(Extension),
             Extension(pending),
-            Extension(PromptViewer::Node),
+            Extension(Principal::Owner),
         )
         .await
         .into_response();
@@ -2481,7 +2456,7 @@ mod tests {
                 None,
                 None,
                 Extension(pending.clone()),
-                Extension(PromptViewer::Node),
+                Extension(Principal::Owner),
                 Json(PermissionResponse { index: 0 }),
             )
             .await
@@ -2513,7 +2488,7 @@ mod tests {
             None,
             None,
             Extension(pending),
-            Extension(PromptViewer::Node),
+            Extension(Principal::Owner),
             Json(PermissionResponse { index: 0 }),
         )
         .await
@@ -2547,7 +2522,7 @@ mod tests {
             None,
             None,
             Extension(pending.clone()),
-            Extension(PromptViewer::Node),
+            Extension(Principal::Owner),
             Json(PermissionResponse { index: 2 }),
         )
         .await
@@ -3406,7 +3381,7 @@ mod tests {
             None,
             None,
             Extension(pending.clone()),
-            Extension(PromptViewer::Node),
+            Extension(Principal::Owner),
             Json(PermissionResponse { index: 0 }),
         )
         .await
@@ -3481,7 +3456,7 @@ mod tests {
             None,
             None,
             Extension(pending),
-            Extension(PromptViewer::Node),
+            Extension(Principal::Owner),
             Json(PermissionResponse { index: 0 }),
         )
         .await
@@ -3510,7 +3485,7 @@ mod tests {
             None,
             Some(Extension(cidrs)),
             Extension(pending),
-            Extension(PromptViewer::Node),
+            Extension(Principal::Owner),
             Json(PermissionResponse { index: 0 }),
         )
         .await
@@ -3537,7 +3512,7 @@ mod tests {
             None,
             None,
             Extension(pending),
-            Extension(PromptViewer::Node),
+            Extension(Principal::Owner),
             Json(PermissionResponse { index: 0 }),
         )
         .await
@@ -3563,7 +3538,7 @@ mod tests {
             None,
             None,
             Extension(pending),
-            Extension(PromptViewer::Node),
+            Extension(Principal::Owner),
             Json(PermissionResponse { index: 0 }),
         )
         .await
@@ -3589,7 +3564,7 @@ mod tests {
             Some(Extension(hosts)),
             None,
             Extension(pending),
-            Extension(PromptViewer::Node),
+            Extension(Principal::Owner),
             Json(PermissionResponse { index: 0 }),
         )
         .await
@@ -3619,7 +3594,7 @@ mod tests {
             Some(Extension(hosts)),
             None,
             Extension(pending),
-            Extension(PromptViewer::Node),
+            Extension(Principal::Owner),
             Json(PermissionResponse { index: 0 }),
         )
         .await
@@ -3644,7 +3619,7 @@ mod tests {
             None,
             None,
             Extension(pending),
-            Extension(PromptViewer::Node),
+            Extension(Principal::Owner),
             Json(PermissionResponse { index: 0 }),
         )
         .await
@@ -3862,7 +3837,7 @@ mod tests {
             None,
             Some(Extension(cidrs)),
             Extension(pending),
-            Extension(PromptViewer::Node),
+            Extension(Principal::Owner),
             Json(PermissionResponse { index: 0 }),
         )
         .await
@@ -5145,7 +5120,7 @@ mod tests {
             rx,
             Vec::new(),
             guard,
-            PromptViewer::Node,
+            Principal::Owner,
         ));
 
         let msg = tokio::time::timeout(Duration::from_secs(5), out.next())
@@ -5241,7 +5216,7 @@ mod tests {
             rx,
             Vec::new(),
             guard,
-            PromptViewer::Node,
+            Principal::Owner,
         ));
 
         tokio::time::timeout(Duration::from_secs(120), pump)
@@ -5293,7 +5268,7 @@ mod tests {
             rx,
             initial,
             guard,
-            PromptViewer::Node,
+            Principal::Owner,
         ));
         tokio::time::timeout(Duration::from_secs(120), pump)
             .await
@@ -5336,7 +5311,7 @@ mod tests {
             rx,
             vec![ws_envelope("resync", serde_json::json!({}))],
             guard,
-            PromptViewer::Node,
+            Principal::Owner,
         ));
 
         tokio::time::timeout(Duration::from_secs(120), pump)
@@ -5357,7 +5332,7 @@ mod tests {
     const TOKEN_B: &str = "hosted-perm-user-b";
 
     fn uid(token: &str) -> UserId {
-        *derive_user_context(true, Some(token))
+        *crate::client_events::websocket::derive_user_context(true, Some(token))
             .expect("a non-empty token derives a context")
             .user_id()
     }
@@ -5448,7 +5423,7 @@ mod tests {
     /// not another user's, and not one without an owner.
     ///
     /// FALSIFY: drop the `may_see` filter in `pending_prompts`, or make
-    /// `PromptViewer::may_see` return `true`; the other users' nonces appear.
+    /// `Principal::may_see` return `true`; the other users' nonces appear.
     #[tokio::test]
     async fn a_hosted_node_lists_only_the_requesting_users_prompts() {
         use tower::ServiceExt;
@@ -5489,7 +5464,7 @@ mod tests {
     /// that is not known to be TLS (no `X-Forwarded-Proto: https`) are each
     /// refused with 403, and a refused answer leaves the prompt pending.
     ///
-    /// FALSIFY: make `resolve_prompt_viewer` return `PromptViewer::Node` for a
+    /// FALSIFY: make `resolve_permission_principal` return `Principal::Owner` for a
     /// hosted request; every case below is served.
     #[tokio::test]
     async fn a_hosted_node_refuses_the_permission_routes_without_a_valid_token() {
@@ -5943,7 +5918,7 @@ mod tests {
             rx,
             Vec::new(),
             guard,
-            PromptViewer::User(uid(TOKEN_A)),
+            Principal::User(uid(TOKEN_A)),
         ));
 
         let mut seen = Vec::new();
@@ -5999,7 +5974,7 @@ mod tests {
             rx,
             Vec::new(),
             guard,
-            PromptViewer::Node,
+            Principal::Owner,
         ));
         for expected in ["owned", "ownerless"] {
             let msg = tokio::time::timeout(Duration::from_secs(5), out.next())
@@ -6161,68 +6136,89 @@ mod tests {
         }
     }
 
-    /// `resolve_prompt_viewer`'s decisions, each case named.
+    /// `resolve_permission_principal`'s decisions, each case named.
     #[test]
-    fn resolve_prompt_viewer_decisions() {
+    fn resolve_permission_principal_decisions() {
         use axum::http::StatusCode;
         let lo = Some(ClientPeer::tcp(SocketAddr::from(([127, 0, 0, 1], 40000))));
         let lan = Some(ClientPeer::tcp(SocketAddr::from(([192, 168, 1, 9], 40000))));
-        let a = PromptViewer::User(uid(TOKEN_A));
+        let a = Principal::User(uid(TOKEN_A));
 
-        // Not hosted: always the node's own user, whatever is presented.
-        for (h, q, ip, xfp) in [
-            (None, None, lo, false),
-            (Some(TOKEN_A), None, lo, true),
-            (None, Some(TOKEN_A), lan, true),
-            (Some(""), None, None, false),
+        // Not hosted: any token is ignored. A caller on this host is the
+        // node's own user; anyone else is anonymous, not the owner, and is not
+        // refused here, since each handler refuses a caller that is not on
+        // this host itself (#3819).
+        for (h, q, ip, xfp, expected) in [
+            (None, None, lo, false, Principal::Owner),
+            (Some(TOKEN_A), None, lo, true, Principal::Owner),
+            (None, Some(TOKEN_A), lan, true, Principal::Anonymous),
+            (Some(""), None, None, false, Principal::Anonymous),
         ] {
             assert_eq!(
-                resolve_prompt_viewer(false, h, q, ip, xfp),
-                Ok(PromptViewer::Node)
+                resolve_permission_principal(false, h, q, ip, xfp),
+                Ok(expected)
             );
         }
 
         // Hosted, honoured: header or query token, loopback, XFP https.
         assert_eq!(
-            resolve_prompt_viewer(true, Some(TOKEN_A), None, lo, true),
+            resolve_permission_principal(true, Some(TOKEN_A), None, lo, true),
             Ok(a)
         );
         assert_eq!(
-            resolve_prompt_viewer(true, None, Some(TOKEN_A), lo, true),
+            resolve_permission_principal(true, None, Some(TOKEN_A), lo, true),
             Ok(a)
         );
         // The header wins over the query.
         assert_eq!(
-            resolve_prompt_viewer(true, Some(TOKEN_A), Some(TOKEN_B), lo, true),
+            resolve_permission_principal(true, Some(TOKEN_A), Some(TOKEN_B), lo, true),
             Ok(a)
         );
 
         // Hosted, refused.
-        let refused = |r: Result<PromptViewer, (StatusCode, &'static str)>| {
+        let refused = |r: Result<Principal, (StatusCode, &'static str)>| {
             matches!(r, Err((StatusCode::FORBIDDEN, _)))
         };
         assert!(
-            refused(resolve_prompt_viewer(true, None, None, lo, true)),
+            refused(resolve_permission_principal(true, None, None, lo, true)),
             "no token"
         );
         assert!(
-            refused(resolve_prompt_viewer(true, Some(""), None, lo, true)),
+            refused(resolve_permission_principal(true, Some(""), None, lo, true)),
             "empty header"
         );
         assert!(
-            refused(resolve_prompt_viewer(true, None, Some(""), lo, true)),
+            refused(resolve_permission_principal(true, None, Some(""), lo, true)),
             "empty query"
         );
         assert!(
-            refused(resolve_prompt_viewer(true, Some(TOKEN_A), None, lo, false)),
+            refused(resolve_permission_principal(
+                true,
+                Some(TOKEN_A),
+                None,
+                lo,
+                false
+            )),
             "no XFP https"
         );
         assert!(
-            refused(resolve_prompt_viewer(true, Some(TOKEN_A), None, lan, true)),
+            refused(resolve_permission_principal(
+                true,
+                Some(TOKEN_A),
+                None,
+                lan,
+                true
+            )),
             "non-loopback source"
         );
         assert!(
-            refused(resolve_prompt_viewer(true, Some(TOKEN_A), None, None, true)),
+            refused(resolve_permission_principal(
+                true,
+                Some(TOKEN_A),
+                None,
+                None,
+                true
+            )),
             "unknown source"
         );
     }

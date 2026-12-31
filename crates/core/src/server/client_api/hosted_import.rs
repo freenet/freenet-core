@@ -35,10 +35,11 @@
 //! `AuthToken` origin or a sandboxed contract iframe. The gate
 //! ([`import_gate_or_reject`]) enforces, in order:
 //!
-//! 1. **Loopback peer** ([`ClientPeer::is_same_host`]), from the kernel-set
-//!    `ConnectInfo<SocketAddr>` (not spoofable off-host). A MISSING `ConnectInfo`
-//!    (only in unit tests that omit it) fails CLOSED — we cannot prove loopback,
-//!    so we reject. Mirrors the export handler's peer read.
+//! 1. **The node's owner** ([`Principal::is_node_owner`]): a node that is not
+//!    hosted, and a peer on this host ([`ClientPeer::is_same_host`]) from the
+//!    kernel-set `ConnectInfo<SocketAddr>` (not spoofable off-host). A MISSING
+//!    `ConnectInfo` (only in unit tests that omit it) fails CLOSED — we cannot
+//!    prove loopback, so we reject. Mirrors the export handler's peer read.
 //! 2. **Trusted dashboard/shell origin**, via the SAME
 //!    [`super::permission_prompts::is_origin_trusted`] decision the
 //!    permission-prompt CSRF guard uses: the `Origin` header must be present and
@@ -83,6 +84,7 @@ use axum::{
 
 use crate::client_events::AuthToken;
 use crate::client_events::client_peer::ClientPeer;
+use crate::client_events::principal::Principal;
 use crate::contract::{
     BundleKeyKind, ContractHandlerEvent, ImportBundle, ImportTargetScope, Priority, RedactedToken,
 };
@@ -157,10 +159,7 @@ pub(super) fn routes(version: ApiVersion) -> Router {
 /// `POST /v{1,2}/import` and the migration pull-import, which writes the same
 /// scope.
 pub(crate) fn refuse_on_hosted_node(extensions: &axum::http::Extensions) -> Option<Response> {
-    let hosted = extensions
-        .get::<crate::server::HostedMode>()
-        .is_some_and(|hm| hm.0);
-    hosted.then(|| {
+    is_hosted_node(extensions).then(|| {
         (
             StatusCode::FORBIDDEN,
             "a hosted Freenet node does not import into its node-local scope",
@@ -169,10 +168,22 @@ pub(crate) fn refuse_on_hosted_node(extensions: &axum::http::Extensions) -> Opti
     })
 }
 
+/// Whether the request is on a hosted node. A missing `HostedMode` extension
+/// (a standalone composition) is a node that is not hosted.
+pub(crate) fn is_hosted_node(extensions: &axum::http::Extensions) -> bool {
+    extensions
+        .get::<crate::server::HostedMode>()
+        .is_some_and(|hm| hm.0)
+}
+
 /// Apply the live-import gate. Pure + unit-testable: takes the request's headers,
-/// the transport's peer ([`ClientPeer`]), the host/CIDR allowlists, the (raw)
-/// query string, and the origin-contract map, and decides whether the request
-/// may import.
+/// the caller ([`Principal::without_token`] of the request's peer), the
+/// host/CIDR allowlists, the (raw) query string, and the origin-contract map,
+/// and decides whether the request may import.
+///
+/// Only the node's owner may import: the routes that use this gate write the
+/// node-local secret scope or change the node's own settings. Their handlers
+/// also refuse a hosted node first, with a message of their own.
 ///
 /// On rejection returns `(StatusCode::FORBIDDEN, reason)` with a fixed,
 /// non-secret reason string (never echoes the key or any token). See the module
@@ -191,15 +202,16 @@ pub(crate) fn refuse_on_hosted_node(extensions: &axum::http::Extensions) -> Opti
 /// `pull-import`, `bandwidth_limit` and `telemetry` do.
 pub(crate) fn import_gate_or_reject(
     headers: &HeaderMap,
-    peer: Option<ClientPeer>,
+    principal: Principal,
     allowed_hosts: Option<&AllowedHosts>,
     allowed_source_cidrs: Option<&AllowedSourceCidrs>,
     query: Option<&str>,
     origin_contracts: Option<&OriginContractMap>,
 ) -> Result<(), (StatusCode, &'static str)> {
-    // (1) Loopback source. A missing ConnectInfo cannot prove loopback ⇒ reject
-    // (fail closed), mirroring the export handler.
-    if !peer.is_some_and(|p| p.is_same_host()) {
+    // (1) The node's owner: a caller on this host, on a node that is not
+    // hosted. A missing peer cannot prove it is on this host, so it is not the
+    // owner (fail closed).
+    if !principal.is_node_owner() {
         return Err((
             StatusCode::FORBIDDEN,
             "import requires a loopback connection",
@@ -374,7 +386,7 @@ async fn import_handler(req: axum::extract::Request) -> Response {
 
     if let Err((status, reason)) = import_gate_or_reject(
         headers,
-        peer,
+        Principal::without_token(is_hosted_node(&parts.extensions), peer),
         allowed_hosts,
         allowed_source_cidrs,
         parts.uri.query(),
@@ -600,6 +612,11 @@ mod tests {
         }
     }
 
+    /// The caller a request from `peer` is on a node that is not hosted.
+    fn owner(peer: Option<ClientPeer>) -> Principal {
+        Principal::without_token(false, peer)
+    }
+
     const LOOPBACK: Option<ClientPeer> = Some(ClientPeer::tcp(SocketAddr::new(
         IpAddr::V4(Ipv4Addr::LOCALHOST),
         40000,
@@ -623,7 +640,7 @@ mod tests {
     #[test]
     fn gate_admits_loopback_dashboard_origin() {
         let headers = headers_with(Some(LOCAL_ORIGIN));
-        import_gate_or_reject(&headers, LOOPBACK, None, None, None, None)
+        import_gate_or_reject(&headers, owner(LOOPBACK), None, None, None, None)
             .expect("loopback dashboard request must be admitted");
     }
 
@@ -631,8 +648,27 @@ mod tests {
     #[test]
     fn gate_rejects_missing_source_ip() {
         let headers = headers_with(Some(LOCAL_ORIGIN));
-        let err = import_gate_or_reject(&headers, None, None, None, None, None).unwrap_err();
+        let err = import_gate_or_reject(&headers, owner(None), None, None, None, None).unwrap_err();
         assert_eq!(err.0, StatusCode::FORBIDDEN);
+    }
+
+    /// A hosted node has no owner, so the gate refuses even a same-host caller
+    /// with a good origin. Every route that uses the gate also refuses a hosted
+    /// node first; this holds without that check.
+    ///
+    /// FALSIFY: make `Principal::without_token` ignore `hosted`; this fails.
+    #[test]
+    fn gate_rejects_a_same_host_caller_on_a_hosted_node() {
+        let headers = headers_with(Some(LOCAL_ORIGIN));
+        let caller = Principal::without_token(true, LOOPBACK);
+        let err = import_gate_or_reject(&headers, caller, None, None, None, None).unwrap_err();
+        assert_eq!(
+            err,
+            (
+                StatusCode::FORBIDDEN,
+                "import requires a loopback connection"
+            )
+        );
     }
 
     /// A non-loopback source IP is never honored (403), even with a good origin.
@@ -640,7 +676,8 @@ mod tests {
     fn gate_rejects_non_loopback_source() {
         let headers = headers_with(Some(LOCAL_ORIGIN));
         let public = Some(tcp(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))));
-        let err = import_gate_or_reject(&headers, public, None, None, None, None).unwrap_err();
+        let err =
+            import_gate_or_reject(&headers, owner(public), None, None, None, None).unwrap_err();
         assert_eq!(err.0, StatusCode::FORBIDDEN);
     }
 
@@ -650,7 +687,7 @@ mod tests {
     fn gate_admits_ipv4_mapped_loopback() {
         let headers = headers_with(Some(LOCAL_ORIGIN));
         let mapped = Some(tcp(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped())));
-        import_gate_or_reject(&headers, mapped, None, None, None, None)
+        import_gate_or_reject(&headers, owner(mapped), None, None, None, None)
             .expect("ipv4-mapped loopback must be admitted");
     }
 
@@ -659,7 +696,8 @@ mod tests {
     #[test]
     fn gate_rejects_missing_origin() {
         let headers = headers_with(None);
-        let err = import_gate_or_reject(&headers, LOOPBACK, None, None, None, None).unwrap_err();
+        let err =
+            import_gate_or_reject(&headers, owner(LOOPBACK), None, None, None, None).unwrap_err();
         assert_eq!(err.0, StatusCode::FORBIDDEN);
     }
 
@@ -668,7 +706,8 @@ mod tests {
     #[test]
     fn gate_rejects_null_origin_sandbox_iframe() {
         let headers = headers_with(Some("null"));
-        let err = import_gate_or_reject(&headers, LOOPBACK, None, None, None, None).unwrap_err();
+        let err =
+            import_gate_or_reject(&headers, owner(LOOPBACK), None, None, None, None).unwrap_err();
         assert_eq!(err.0, StatusCode::FORBIDDEN);
     }
 
@@ -676,7 +715,8 @@ mod tests {
     #[test]
     fn gate_rejects_cross_site_origin() {
         let headers = headers_with(Some("https://evil.example.com"));
-        let err = import_gate_or_reject(&headers, LOOPBACK, None, None, None, None).unwrap_err();
+        let err =
+            import_gate_or_reject(&headers, owner(LOOPBACK), None, None, None, None).unwrap_err();
         assert_eq!(err.0, StatusCode::FORBIDDEN);
     }
 
@@ -694,8 +734,8 @@ mod tests {
             axum::http::header::AUTHORIZATION,
             HeaderValue::from_str("Bearer contract-token-xyz").unwrap(),
         );
-        let err =
-            import_gate_or_reject(&headers, LOOPBACK, None, None, None, Some(&map)).unwrap_err();
+        let err = import_gate_or_reject(&headers, owner(LOOPBACK), None, None, None, Some(&map))
+            .unwrap_err();
         assert_eq!(err.0, StatusCode::FORBIDDEN);
     }
 
@@ -712,8 +752,8 @@ mod tests {
             axum::http::header::COOKIE,
             HeaderValue::from_str("authorization=Bearer cookie-token-abc").unwrap(),
         );
-        let err =
-            import_gate_or_reject(&headers, LOOPBACK, None, None, None, Some(&map)).unwrap_err();
+        let err = import_gate_or_reject(&headers, owner(LOOPBACK), None, None, None, Some(&map))
+            .unwrap_err();
         assert_eq!(err.0, StatusCode::FORBIDDEN);
     }
 
@@ -727,7 +767,7 @@ mod tests {
             HeaderValue::from_str("Bearer some-unrelated-token").unwrap(),
         );
         let empty: OriginContractMap = std::sync::Arc::new(crate::util::compact_dashmap());
-        import_gate_or_reject(&headers, LOOPBACK, None, None, None, Some(&empty))
+        import_gate_or_reject(&headers, owner(LOOPBACK), None, None, None, Some(&empty))
             .expect("an unregistered bearer is not a contract origin");
     }
 
@@ -778,7 +818,8 @@ mod tests {
         let public6 = Some(tcp(IpAddr::V6(Ipv6Addr::new(
             0x2001, 0xdb8, 0, 0, 0, 0, 0, 1,
         ))));
-        let err = import_gate_or_reject(&headers, public6, None, None, None, None).unwrap_err();
+        let err =
+            import_gate_or_reject(&headers, owner(public6), None, None, None, None).unwrap_err();
         assert_eq!(err.0, StatusCode::FORBIDDEN);
     }
 
