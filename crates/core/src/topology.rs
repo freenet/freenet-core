@@ -438,6 +438,15 @@ impl TopologyManager {
         self.meter.report(attribution, resource, amount, at_time);
     }
 
+    /// When `source` was first reported, if it is still tracked. Test-only.
+    #[cfg(test)]
+    pub(crate) fn source_creation_time_for_test(
+        &self,
+        source: &AttributionSource,
+    ) -> Option<Instant> {
+        self.source_creation_times.get(source).copied()
+    }
+
     /// Outbound requests recorded for `peer` in the counter's window. Test-only.
     #[cfg(test)]
     pub(crate) fn outbound_request_count_for_test(&self, peer: &PeerKeyLocation) -> usize {
@@ -561,9 +570,18 @@ impl TopologyManager {
     /// below min_connections), bootstrap targets are used instead
     /// (`bootstrap_target_locations`). When own location is unknown, random targets
     /// are used as fallback.
+    ///
+    /// `neighbors` is every ring connection and `idle_neighbors` those that a
+    /// swap may replace (the caller leaves out peers with recent traffic,
+    /// unless every peer has some).
+    /// Removal always works from `neighbors`: a peer it cannot place on the
+    /// ring has no protection and only a default score, so leaving busy peers
+    /// out would make the nearest or a topology-critical one a likely victim.
+    /// Swaps and new targets look only at `idle_neighbors`.
     pub(crate) fn adjust_topology(
         &mut self,
-        neighbor_locations: &BTreeMap<Location, Vec<Connection>>,
+        neighbors: &BTreeMap<Location, Vec<Connection>>,
+        idle_neighbors: &BTreeMap<Location, Vec<Connection>>,
         my_location: &Option<Location>,
         at_time: Instant,
         current_connections: usize,
@@ -575,7 +593,7 @@ impl TopologyManager {
             // With 5+ connections, use gap-based targeting mixed with random
             // Kleinberg samples (see sample_targets)
             if current_connections >= DENSITY_SELECTION_THRESHOLD {
-                let locations = Self::sample_targets(my_location, neighbor_locations, needed);
+                let locations = Self::sample_targets(my_location, idle_neighbors, needed);
                 return TopologyAdjustment::AddConnections(locations);
             }
 
@@ -626,12 +644,7 @@ impl TopologyManager {
                 "Above max connections, removing"
             );
             self.update_connection_acquisition_strategy(ConnectionAcquisitionStrategy::Slow);
-            Ok(self.select_connections_to_remove(
-                &resource_type,
-                at_time,
-                my_location,
-                neighbor_locations,
-            ))
+            Ok(self.select_connections_to_remove(&resource_type, at_time, my_location, neighbors))
         } else if usage_proportion < increase_usage_if_below {
             // Cap growth: low bandwidth above this threshold likely reflects low
             // demand (few contract operations), not insufficient connections.
@@ -654,7 +667,7 @@ impl TopologyManager {
                     "Resource usage below threshold, adding connection"
                 );
                 self.update_connection_acquisition_strategy(ConnectionAcquisitionStrategy::Fast);
-                let locations = Self::sample_targets(my_location, neighbor_locations, 1);
+                let locations = Self::sample_targets(my_location, idle_neighbors, 1);
                 Ok(TopologyAdjustment::AddConnections(locations))
             }
         } else if usage_proportion > decrease_usage_if_above {
@@ -676,7 +689,7 @@ impl TopologyManager {
                     &resource_type,
                     at_time,
                     my_location,
-                    neighbor_locations,
+                    neighbors,
                 ))
             }
         } else {
@@ -690,13 +703,13 @@ impl TopologyManager {
             if matches!(adj, TopologyAdjustment::NoChange) {
                 if let Some(peer) = select_fallback_peer_to_drop(
                     self.nn_lattice_active(),
-                    neighbor_locations,
+                    neighbors,
                     my_location,
                     &self.lossy_peers,
                 ) {
                     let unpreferred = select_fallback_peer_to_drop(
                         self.nn_lattice_active(),
-                        neighbor_locations,
+                        neighbors,
                         my_location,
                         &[],
                     );
@@ -729,8 +742,7 @@ impl TopologyManager {
         // override it — the node already has min_connections so the swap's
         // topology improvement is more valuable than growing beyond min.
         if !suppress_swap && !matches!(adj, TopologyAdjustment::RemoveConnections(_)) {
-            let swap =
-                self.maybe_swap_connection(my_location, neighbor_locations, current_connections);
+            let swap = self.maybe_swap_connection(my_location, idle_neighbors, current_connections);
             if !matches!(swap, TopologyAdjustment::NoChange) {
                 return swap;
             }
@@ -1753,6 +1765,7 @@ mod tests {
 
         let adjustment = resource_manager.adjust_topology(
             &neighbor_locations,
+            &neighbor_locations,
             &None,
             Instant::now(),
             peers.len(),
@@ -1797,6 +1810,7 @@ mod tests {
 
         let adjustment = resource_manager.adjust_topology(
             &neighbor_locations,
+            &neighbor_locations,
             &None,
             Instant::now(),
             peers.len(),
@@ -1837,8 +1851,13 @@ mod tests {
             neighbor_locations.insert(peer.location().unwrap(), vec![]);
         }
 
-        let adjustment =
-            resource_manager.adjust_topology(&neighbor_locations, &None, report_time, peers.len());
+        let adjustment = resource_manager.adjust_topology(
+            &neighbor_locations,
+            &neighbor_locations,
+            &None,
+            report_time,
+            peers.len(),
+        );
 
         match adjustment {
             TopologyAdjustment::NoChange => {}
@@ -1887,6 +1906,7 @@ mod tests {
         // - Inner guard: current(5) <= min(5) → NoChange (not removal)
         let adjustment = resource_manager.adjust_topology(
             &neighbor_locations,
+            &neighbor_locations,
             &None,
             Instant::now(),
             5, // exactly at min_connections
@@ -1898,6 +1918,7 @@ mod tests {
 
         // Below min_connections should add, not remove
         let adjustment = resource_manager.adjust_topology(
+            &neighbor_locations,
             &neighbor_locations,
             &None,
             Instant::now(),
@@ -1915,6 +1936,7 @@ mod tests {
         // With 6 connections and min=5: passes threshold, enters resource eval.
         // Since current(6) > min(5), the inner guard allows removal.
         let adjustment = resource_manager.adjust_topology(
+            &neighbor_locations,
             &neighbor_locations,
             &None,
             Instant::now(),
@@ -1934,6 +1956,7 @@ mod tests {
         let my_location = Location::new(0.5);
 
         let adjustment = resource_manager.adjust_topology(
+            &neighbor_locations,
             &neighbor_locations,
             &Some(my_location),
             Instant::now(),
@@ -1982,6 +2005,7 @@ mod tests {
         let trials = 20;
         for _ in 0..trials {
             let adjustment = resource_manager.adjust_topology(
+                &neighbor_locations,
                 &neighbor_locations,
                 &Some(my_location),
                 Instant::now(),
@@ -2145,6 +2169,7 @@ mod tests {
         let my_location = Location::new(0.5);
         let adjustment = topology_manager.adjust_topology(
             &neighbor_locations,
+            &neighbor_locations,
             &Some(my_location),
             Instant::now(),
             1,
@@ -2196,6 +2221,7 @@ mod tests {
         let my_location = Location::new(0.5);
         let adjustment = topology_manager.adjust_topology(
             &neighbor_locations,
+            &neighbor_locations,
             &Some(my_location),
             Instant::now(),
             5, // at DENSITY_SELECTION_THRESHOLD
@@ -2245,6 +2271,7 @@ mod tests {
         let my_location = Location::new(0.25);
         let adjustment = topology_manager.adjust_topology(
             &neighbor_locations,
+            &neighbor_locations,
             &Some(my_location),
             Instant::now(),
             4,
@@ -2281,6 +2308,7 @@ mod tests {
 
         let my_location = Location::new(0.9);
         let adjustment = topology_manager.adjust_topology(
+            &neighbor_locations,
             &neighbor_locations,
             &Some(my_location),
             Instant::now(),
@@ -2328,8 +2356,13 @@ mod tests {
         let peer = PeerKeyLocation::random();
         neighbor_locations.insert(peer.location().unwrap(), vec![]);
 
-        let adjustment =
-            topology_manager.adjust_topology(&neighbor_locations, &None, Instant::now(), 1);
+        let adjustment = topology_manager.adjust_topology(
+            &neighbor_locations,
+            &neighbor_locations,
+            &None,
+            Instant::now(),
+            1,
+        );
 
         match adjustment {
             TopologyAdjustment::AddConnections(locations) => {
@@ -2683,6 +2716,7 @@ mod tests {
         report_outbound_requests(&mut resource_manager, &peers, &requests);
 
         let adjustment = resource_manager.adjust_topology(
+            &neighbor_locations,
             &neighbor_locations,
             &Some(my_location),
             Instant::now(),
@@ -3211,24 +3245,39 @@ mod tests {
         }
 
         // At 15 connections (min=10, cap=20): below cap, should still add
-        let adjustment =
-            resource_manager.adjust_topology(&neighbor_locations, &None, Instant::now(), 15);
+        let adjustment = resource_manager.adjust_topology(
+            &neighbor_locations,
+            &neighbor_locations,
+            &None,
+            Instant::now(),
+            15,
+        );
         assert!(
             matches!(adjustment, TopologyAdjustment::AddConnections(_)),
             "Should add connections when below low-usage cap, got {adjustment:?}"
         );
 
         // At 20 connections (= cap = min*2): should NOT add
-        let adjustment =
-            resource_manager.adjust_topology(&neighbor_locations, &None, Instant::now(), 20);
+        let adjustment = resource_manager.adjust_topology(
+            &neighbor_locations,
+            &neighbor_locations,
+            &None,
+            Instant::now(),
+            20,
+        );
         assert!(
             matches!(adjustment, TopologyAdjustment::NoChange),
             "Should not add connections at low-usage cap, got {adjustment:?}"
         );
 
         // At 25 connections (above cap): should NOT add
-        let adjustment =
-            resource_manager.adjust_topology(&neighbor_locations, &None, Instant::now(), 25);
+        let adjustment = resource_manager.adjust_topology(
+            &neighbor_locations,
+            &neighbor_locations,
+            &None,
+            Instant::now(),
+            25,
+        );
         assert!(
             matches!(adjustment, TopologyAdjustment::NoChange),
             "Should not add connections above low-usage cap, got {adjustment:?}"
@@ -3306,8 +3355,13 @@ mod tests {
             if let TopologyAdjustment::SwapConnection {
                 remove,
                 add_location,
-            } = tm.adjust_topology(&nb, &Some(my_loc), t0 + Duration::from_secs(60 * tick), 10)
-            {
+            } = tm.adjust_topology(
+                &nb,
+                &nb,
+                &Some(my_loc),
+                t0 + Duration::from_secs(60 * tick),
+                10,
+            ) {
                 assert!(
                     !(remove == lossy_peer && add_location == far),
                     "tick {tick}: a replacement toward the lossy peer's own location"
@@ -3500,7 +3554,7 @@ mod tests {
         let mut tm = loss_manager(5, 8);
         tm.set_link_quality(quality.clone());
         tm.set_lossy_peers(vec![far]);
-        match tm.adjust_topology(&nb, &Some(my_loc), Instant::now(), 10) {
+        match tm.adjust_topology(&nb, &nb, &Some(my_loc), Instant::now(), 10) {
             TopologyAdjustment::RemoveConnections(peers) => assert_eq!(peers, vec![far_peer]),
             other @ (TopologyAdjustment::AddConnections(_)
             | TopologyAdjustment::SwapConnection { .. }
@@ -3515,7 +3569,7 @@ mod tests {
         let mut tm = loss_manager(5, 8);
         tm.set_link_quality(quality.clone());
         tm.set_lossy_peers(vec![clean_addr]);
-        match tm.adjust_topology(&nb, &Some(my_loc), Instant::now(), 10) {
+        match tm.adjust_topology(&nb, &nb, &Some(my_loc), Instant::now(), 10) {
             TopologyAdjustment::RemoveConnections(peers) => assert_eq!(peers, vec![clean]),
             other @ (TopologyAdjustment::AddConnections(_)
             | TopologyAdjustment::SwapConnection { .. }

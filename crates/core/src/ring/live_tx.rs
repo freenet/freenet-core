@@ -292,15 +292,16 @@ impl LiveTransactionTracker {
         // `tx` against multiple peers leaves stale entries in the older
         // peers' `tx_per_peer` maps until `sweep_expired` drops them after
         // `LIVE_TX_RETENTION` (#4565), so a peer with no registration in that
-        // window drops out of `has_live_connection` and becomes a topology
+        // window drops out of `has_live_connection` and becomes a swap
         // candidate again. Rebind-safe semantics were attempted
         // in PR #4164 but interacted badly with topology maintenance:
         // the "inflated" Vec entries acted as a soft signal that masked
         // peers from neighbor consideration, and tightening that
         // semantic caused `test_six_peer_contract_lifecycle` to diverge
-        // (CRDT broadcast missed one peer). Until topology maintenance
-        // is decoupled from `has_live_connection`, keep the loose
-        // semantics here.
+        // (CRDT broadcast missed one peer). Choosing a connection to remove
+        // no longer depends on `has_live_connection`, but swaps and new
+        // connection targets still do (`evaluate_topology` in `ring.rs`).
+        // Until they are decoupled too, keep the loose semantics here.
         let now = self.time_source.now();
         self.peer_for_tx.insert(tx, (peer_addr, now));
         self.tx_per_peer
@@ -916,8 +917,9 @@ mod tests {
         assert!(pruned.is_empty());
     }
 
-    /// Pins the load-bearing invariant for `Ring::connection_maintenance`'s
-    /// `has_live_connection` neighbor filter (`crates/core/src/ring.rs:3110`):
+    /// Pins the load-bearing invariant for the `has_live_connection` filter
+    /// that `Ring::connection_maintenance` applies to swap candidates
+    /// (`evaluate_topology` in `crates/core/src/ring.rs`):
     /// once a `tx` has been
     /// registered against a peer, `has_live_connection(that_peer)` must
     /// remain `true` until the tx is explicitly cleared, even after the
@@ -925,10 +927,10 @@ mod tests {
     ///
     /// Tightening this (`add_transaction` made rebind-safe in an earlier
     /// commit of #4164) caused `test_six_peer_contract_lifecycle` to
-    /// diverge: topology saw a wider candidate-neighbor set and made a
-    /// different RemoveConnections decision, breaking a CRDT broadcast
-    /// chain. See the topology-coupling note in
-    /// `LiveTransactionTracker::add_transaction`'s rustdoc.
+    /// diverge: topology, which then used the filter for removals too, saw a
+    /// wider candidate-neighbor set and made a different RemoveConnections
+    /// decision, breaking a CRDT broadcast chain. See the topology-coupling
+    /// note in `LiveTransactionTracker::add_transaction`'s rustdoc.
     #[test]
     fn add_transaction_rebind_preserves_old_peer_has_live_connection() {
         let tracker = LiveTransactionTracker::new();
