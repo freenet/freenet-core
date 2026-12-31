@@ -500,18 +500,15 @@ impl PayloadArm {
 ///
 /// [`Priority`](crate::contract::Priority) is defined on very nearly this axis
 /// (`ClientLocal` / `NetworkRelay`) and deriving from it would have been free.
-/// It is wrong to do so, and there is already a live counter-example:
-/// `put::op_ctx_task`'s summary-first reverse-delta merge tags
-/// `Priority::ClientLocal` while applying content the REMOTE HOLDER sent back
-/// — its own comment says the tag is chosen to match the originator-loopback
-/// store's scheduling lane. Deriving provenance there would have booked a
-/// relayed apply into the originated bucket and deflated both published
-/// ratios, in the flattering direction.
-///
-/// The general point outlasts that one site: scheduling class and data
-/// provenance are free to diverge, and a future re-tag for queue-fairness
-/// reasons must not silently move a measurement's denominator. Hence an
-/// explicit argument the compiler demands at every call site.
+/// It is wrong to do so: scheduling class and data provenance are free to
+/// diverge, and a re-tag for queue-fairness reasons must not silently move a
+/// measurement's denominator. It has happened: `put::op_ctx_task`'s
+/// summary-first reverse-delta merge applies content the REMOTE HOLDER sent
+/// back, and ran at `Priority::ClientLocal` until it was moved to the relay
+/// lane. Deriving provenance there would have booked a relayed apply into the
+/// originated bucket and deflated both published ratios, in the flattering
+/// direction. Hence an explicit argument the compiler demands at every call
+/// site.
 ///
 /// ## Residuals, i.e. where `changed` and "a broadcast happened" come apart
 ///
@@ -3213,9 +3210,8 @@ mod tests {
             (client_total, relay_total),
             (2, 6),
             "8 production update_contract call sites: 2 client-originated, \
-             6 relayed. The put reverse-delta merge is deliberately RELAYED — \
-             it applies content the remote holder sent back, even though its \
-             `Priority` is ClientLocal for scheduling reasons."
+             6 relayed. The put reverse-delta merge is RELAYED: it applies \
+             content the remote holder sent back."
         );
     }
 

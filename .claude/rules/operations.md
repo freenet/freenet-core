@@ -282,7 +282,8 @@ Rules for choosing the class at a send site:
                    infer loopback from `upstream_addr == own_addr`.
 
   NetworkRelay → serving a remote peer's relayed op (the default). All
-                 drive_relay_* drivers, ResyncResponse apply, broadcast-path
+                 drive_relay_* drivers, ResyncResponse apply, the reverse delta
+                 a holder returns to a summary-first PUT, broadcast-path
                  summaries/deltas that propagate a real UPDATE. This is also
                  `Priority::DEFAULT`, so untagged callers fall here safely.
                  EvictContract disk reclamation runs here too

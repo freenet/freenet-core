@@ -1652,20 +1652,19 @@ async fn try_summary_first_put(
     // round-trip instead of only healing later via anti-entropy. Best-effort:
     // a merge failure does NOT un-complete the PUT — our own client value is
     // already stored locally (step (a)), and we converge on the next
-    // read/anti-entropy instead. `Priority::ClientLocal` matches step (a)'s
-    // originator-loopback store.
+    // read/anti-entropy instead. Unlike step (a)'s store, this applies the
+    // holder's content, not the client's, so it runs on the relay lane, as the
+    // holder's merge of the forward `ProbeReconcile` does.
     if let Some(reverse_delta) = reverse_delta {
         match crate::operations::update::update_contract(
             op_manager,
             key,
             UpdateData::Delta(reverse_delta),
             RelatedContracts::default(),
-            crate::contract::Priority::ClientLocal,
-            // Provenance, deliberately NOT derived from the `Priority` above:
-            // this delta is what the REMOTE HOLDER sent back, so for #5062 it
-            // is relayed content this node re-broadcasts. The `ClientLocal`
-            // tag is a scheduling-lane choice (see the comment above), and
-            // the two are free to disagree.
+            crate::contract::Priority::NetworkRelay,
+            // Provenance, named separately from the `Priority` above: this
+            // delta is what the REMOTE HOLDER sent back, so for #5062 it is
+            // relayed content this node re-broadcasts.
             crate::node::ApplyOrigin::NetworkRelay,
             // #5147: a PUT-path apply names no broadcast delivery targets, so
             // it attests to no coverage. Registering an EMPTY set rather than
@@ -15431,12 +15430,14 @@ mod relay_probe_failure_tests {
     /// merges by appending, summarizes a state as its own bytes, and computes
     /// the whole state as every delta.
     ///
-    /// Returns the outcome, the delta cached for the holder under the summary
-    /// of the state before the merge and after it, and the reconcile delta sent
-    /// to the holder.
+    /// Asserts that the originator ends up storing `expected_state`. Returns the
+    /// outcome, the delta cached for the holder under the summary of the state
+    /// before the merge and after it, and the reconcile delta sent to the
+    /// holder.
     async fn originator_with_holder_ahead(
         label: &str,
         reverse_delta_len: usize,
+        expected_state: Vec<u8>,
     ) -> (
         SummaryFirstOutcome,
         Option<StateDelta<'static>>,
@@ -15478,8 +15479,8 @@ mod relay_probe_failure_tests {
                 .lock()
                 .as_ref()
                 .map(|(_, state)| state.as_ref().to_vec()),
-            Some(merged.clone()),
-            "the reverse delta must have been merged, or this test exercises nothing"
+            Some(expected_state),
+            "the originator's stored state after the holder's reply"
         );
         let cached = |our_summary: &[u8]| {
             op_manager.interest_manager.get_cached_delta(
@@ -15510,7 +15511,7 @@ mod relay_probe_failure_tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn originator_caches_reconcile_delta_under_the_merged_summary() {
         let (outcome, under_old, under_merged, reconcile) =
-            originator_with_holder_ahead("originator-merged-summary", 8).await;
+            originator_with_holder_ahead("originator-merged-summary", 8, merged_state(8)).await;
         assert!(matches!(
             outcome,
             SummaryFirstOutcome::ReconciledExisting { .. }
@@ -15530,7 +15531,7 @@ mod relay_probe_failure_tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn originator_weighs_reconcile_delta_against_the_merged_state() {
         let (outcome, _, _, reconcile) =
-            originator_with_holder_ahead("originator-merged-size", 4096).await;
+            originator_with_holder_ahead("originator-merged-size", 4096, merged_state(4096)).await;
         assert!(matches!(
             outcome,
             SummaryFirstOutcome::ReconciledExisting { .. }
@@ -15544,10 +15545,31 @@ mod relay_probe_failure_tests {
     async fn originator_falls_through_when_the_merged_state_has_no_summary() {
         let label = "originator-merged-no-summary";
         crate::operations::route_attempt::driver_test_support::stop_summaries_after_update(label);
-        let (outcome, under_old, _, reconcile) = originator_with_holder_ahead(label, 8).await;
+        let (outcome, under_old, _, reconcile) =
+            originator_with_holder_ahead(label, 8, merged_state(8)).await;
         assert!(matches!(outcome, SummaryFirstOutcome::FallThrough));
         assert_eq!(reconcile, None);
         assert_eq!(under_old, None);
+    }
+
+    /// The holder's reverse delta is a peer's content, so it is merged on the
+    /// relay lane: when that lane is full the merge is refused, while the
+    /// client's own store, on the client lane, is not. The merge is best effort,
+    /// so the PUT still reconciles with the holder.
+    ///
+    /// FALSIFY: apply the reverse delta at `Priority::ClientLocal` in
+    /// `try_summary_first_put` (it is then merged despite the full relay lane).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn originator_merges_the_reverse_delta_on_the_relay_lane() {
+        let label = "originator-reverse-delta-lane";
+        crate::operations::route_attempt::driver_test_support::overload_relay_lane(label);
+        let (outcome, _, _, reconcile) =
+            originator_with_holder_ahead(label, 8, CLIENT_STATE.to_vec()).await;
+        assert!(matches!(
+            outcome,
+            SummaryFirstOutcome::ReconciledExisting { .. }
+        ));
+        assert_eq!(reconcile, Some(StateDelta::from(CLIENT_STATE.to_vec())));
     }
 
     /// A reverse delta larger than the streaming threshold is dropped, so the
