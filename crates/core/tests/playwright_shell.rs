@@ -462,8 +462,8 @@ async fn shell_smoke_via_playwright(ctx: &mut TestContext) -> TestResult {
     }
 
     // A second app: the same files under another signing key, hence another
-    // contract. Only geolocation.spec.ts uses it, so it is published only
-    // when the browser suite runs.
+    // contract. Only browser specs use it, so it is published only when the
+    // browser suite runs.
     let key_b = website_init(config_home.path(), SECOND_FIXTURE_KEY_NAME)?;
     website_publish_observed(config_home.path(), &ws_url, SECOND_FIXTURE_KEY_NAME);
     let shell_url_b = format!(
@@ -795,7 +795,8 @@ async fn publish_then_restart_hosted(
 /// A hosted node requires the user's token on the permission routes and
 /// shows each user only their own prompts; the `@hosted` specs in
 /// `tests/permission-user-token.spec.ts` check that the shell sends that
-/// token. Such a node cannot be prepared through `#[freenet_test]`, and a
+/// token. (`tests/moved-app.spec.ts` has one too: forwarding from one app to
+/// another.) Such a node cannot be prepared through `#[freenet_test]`, and a
 /// hosted node refuses the tokenless client-API connection `fdev website
 /// publish` would use, so this test:
 ///

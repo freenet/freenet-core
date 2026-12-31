@@ -24,6 +24,16 @@ function required(name: string): string {
 
 const app = (page: Page) => page.frameLocator("iframe#app");
 
+// Clicks the moved page's link and checks that a new tab shows the app at `url`.
+async function opensNewAddress(page: Page, url: string) {
+  const opened = page.waitForEvent("popup");
+  await app(page).locator("#moved-link").click();
+  const tab = await opened;
+  await tab.waitForURL(url);
+  await expect(app(tab).locator("#title")).toBeVisible();
+  await tab.close();
+}
+
 // Opens the old app at `oldRoot` and then its moved page, and checks that the
 // visitor arrives at `newRoot` with everything the link carried, and that Back
 // leads out again.
@@ -46,15 +56,13 @@ async function forwardsAndLetsGo(
     .evaluate(() => location.search + location.hash);
   expect(seen).toBe(`?__sandbox=1&${query}${HASH}`);
 
-  // Back shows the moved page at rest, or skips it if the browser replaced its
-  // history entry. Forwarding again would trap the visitor.
+  // Back shows the moved page at rest. Forwarding again would trap the visitor.
   await page.goBack();
-  await expect(page).not.toHaveURL((url) => url.href.startsWith(newRoot));
-  if (page.url().includes("moved.html")) {
-    await expect(app(page).locator("#status")).toHaveText("stopped");
-    await expect(app(page).locator("#moved-link")).toBeVisible();
-    await page.goBack();
-  }
+  await expect(app(page).locator("#status")).toHaveText("stopped");
+  await expect(page).toHaveURL(`${oldRoot}moved.html?${query}${HASH}&fn-moved`);
+  // Its link carries everything too, without the marker.
+  await opensNewAddress(page, `${newRoot}?${query}${HASH}`);
+  await page.goBack();
   await expect(page).toHaveURL(oldRoot);
   await expect(app(page).locator("#title")).toBeVisible();
 }
@@ -75,11 +83,21 @@ test("a link too long to forward still opens the new address from the moved page
   const query = `to=${newKey}&invitation=${"a".repeat(6000)}`;
   await page.goto(`${required("FREENET_SHELL_URL")}moved.html?${query}`);
   await expect(app(page).locator("#status")).toHaveText("too long");
-  const opened = page.waitForEvent("popup");
-  await app(page).locator("#moved-link").click();
-  const tab = await opened;
-  await tab.waitForURL(`${newRoot}?${query}`);
-  await expect(app(tab).locator("#title")).toBeVisible();
+  await opensNewAddress(page, `${newRoot}?${query}`);
+});
+
+test("another old link opened on the stopped page forwards to its own fragment", async ({
+  page,
+}) => {
+  const newRoot = required("FREENET_SHELL_URL_B");
+  const newKey = new URL(newRoot).pathname.split("/")[4];
+  const moved = `${required("FREENET_SHELL_URL")}moved.html?to=${newKey}`;
+  await page.goto(`${moved}#room=A&fn-moved`);
+  await expect(app(page).locator("#status")).toHaveText("stopped");
+  // Only the fragment differs, so the browser does not load the page again.
+  await page.evaluate((url) => location.assign(url), `${moved}#room=B`);
+  await page.waitForURL(`${newRoot}?to=${newKey}#room=B`);
+  await expect(app(page).locator("#title")).toBeVisible();
 });
 
 test("@hosted an app's old address forwards to its new one, and Back leads out", async ({

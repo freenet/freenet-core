@@ -26,9 +26,8 @@ lifecycle. It:
 
 Specs tagged `@hosted` (in `tests/permission-user-token.spec.ts` and
 `tests/moved-app.spec.ts`) need a hosted node behind TLS, so they run in a
-second harness test,
-`hosted_shell_permission_token_via_playwright`. It publishes the fixture on a
-standalone node that is not hosted, restarts the same data directory in hosted
+second harness test, `hosted_shell_permission_token_via_playwright`. It
+publishes the fixture on a standalone node that is not hosted, restarts the same data directory in hosted
 mode, puts `hosted-tls-proxy.mjs` in front of it (https with the test
 certificate in `crates/core/tests/data/tls_native_roots/`, adding
 `X-Forwarded-Proto: https` as a same-host TLS proxy does), and runs

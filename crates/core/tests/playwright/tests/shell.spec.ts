@@ -797,6 +797,36 @@ test("browser Back restores the previous subpage via the popstate handler (#3839
   await expect(page).toHaveURL(startUrl);
 });
 
+// When Back or Forward reloads the shell, a first load of the frame through
+// `iframe.src` sometimes adds a history entry (about 1 time in 20 in Chromium,
+// fewer in WebKit): Back must then be pressed twice, and Forward is gone. That
+// is too rare to catch by going Back, so this checks that the shell never sets
+// `src`.
+test("the shell loads the app's frame without setting iframe.src", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const proto = HTMLIFrameElement.prototype;
+    const src = Object.getOwnPropertyDescriptor(proto, "src")!;
+    const sets: string[] = [];
+    (window as unknown as { __srcSets: string[] }).__srcSets = sets;
+    Object.defineProperty(proto, "src", {
+      ...src,
+      set(value: string) {
+        sets.push(value);
+        src.set!.call(this, value);
+      },
+    });
+  });
+  await page.goto(shellUrl!);
+  await expect(page.frameLocator("iframe#app").locator("#title")).toBeVisible();
+  expect(
+    await page.evaluate(
+      () => (window as unknown as { __srcSets: string[] }).__srcSets,
+    ),
+  ).toEqual([]);
+});
+
 test("an in-place hop keeps the link's query in the address bar, without the shell's routing params (#6550)", async ({
   page,
 }) => {
