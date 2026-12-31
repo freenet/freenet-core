@@ -7083,10 +7083,10 @@ mod relay_subscribe_admission_tests {
     /// A relayed SUBSCRIBE that has to fetch the contract waits for it only
     /// `CONTRACT_WAIT_TIMEOUT_MS`, while the GET it started runs on. The
     /// request's permit stays taken until that GET ends, not only until the
-    /// driver exits.
+    /// driver exits. The GET asks the peer that answered `Subscribed` first.
     ///
-    /// FALSIFY: drop `permit` before the GET runs in
-    /// `get::op_ctx_task::start_relay_subscribe_get`.
+    /// FALSIFY: in `get::op_ctx_task::start_relay_subscribe_get`, drop `permit`
+    /// before the GET runs, or pass no target.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn relay_subscribe_permit_is_held_until_its_body_fetch_ends() {
         let (op_manager, mut rx, _peers, _guards, _store) =
@@ -7096,16 +7096,18 @@ mod relay_subscribe_admission_tests {
             CodeHash::new([0x8b; 32]),
         );
         let instance_id = *key.id();
-        // The downstream answers `Subscribed`; the body GET is never answered.
-        let gets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let seen_gets = gets.clone();
+        // The holder answers `Subscribed`; the body GET is never answered.
+        let asked = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let get_pins = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (asked_log, pin_log, node) = (asked.clone(), get_pins.clone(), op_manager.clone());
         tokio::spawn(async move {
             let mut held = Vec::new();
-            while let Some((reply_tx, msg, _target)) = rx.recv().await {
+            while let Some((reply_tx, msg, target)) = rx.recv().await {
                 match &msg {
                     NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request {
                         id, ..
                     })) => {
+                        asked_log.lock().push(target);
                         reply_tx
                             .try_send(WaiterReply::Reply(NetMessage::from(
                                 SubscribeMsg::Response {
@@ -7118,9 +7120,11 @@ mod relay_subscribe_admission_tests {
                             .expect("send downstream reply");
                     }
                     NetMessage::V1(NetMessageV1::Get(
-                        crate::operations::get::GetMsg::Request { .. },
+                        crate::operations::get::GetMsg::Request { id, .. },
                     )) => {
-                        seen_gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        pin_log
+                            .lock()
+                            .push(node.attempt_hop_registry().first_hop_pin(id));
                     }
                     _ => {}
                 }
@@ -7148,10 +7152,12 @@ mod relay_subscribe_admission_tests {
             !op_manager.active_relay_subscribe_txs.contains(&tx),
             "the driver has exited"
         );
+        let asked = asked.lock().clone();
+        assert!(matches!(asked[..], [Some(_)]), "one holder: {asked:?}");
         assert_eq!(
-            gets.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "the body GET is in its first attempt"
+            *get_pins.lock(),
+            asked,
+            "the body GET is in its first attempt, at the peer that answered `Subscribed`"
         );
         assert_eq!(
             op_manager.relay_driver_admission.in_flight(),

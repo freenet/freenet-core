@@ -4345,7 +4345,7 @@ pub(crate) fn start_targeted_sub_op_get(
         contract = %instance_id,
         ?target,
         ?put_origin,
-        "get: spawning targeted sub-op task (UPDATE auto-fetch)"
+        "get: spawning targeted sub-op task"
     );
 
     GlobalExecutor::spawn(run_sub_op_get(
@@ -4515,7 +4515,8 @@ async fn run_sub_op_get(
     put_origin: crate::contract::PutOrigin,
 ) {
     // A targeted sub-op: an UPDATE auto-fetch (fire-and-forget, or the
-    // originator's awaited form, #5809), or subscribe's stranded-holder fetch.
+    // originator's awaited form, #5809), or subscribe's body fetch or
+    // stranded-holder fetch.
     let targeted = initial_target.is_some();
     // RAII guard: same loopback-cleanup as ClientGetCompletionGuard (#4066).
     let _completion_guard = SubOpGetCompletionGuard {
@@ -4535,7 +4536,7 @@ async fn run_sub_op_get(
     )
     .await;
 
-    // Log an UPDATE auto-fetch's outcome when nobody receives it: the
+    // Log a targeted fetch's outcome when nobody receives it: the
     // fire-and-forget form, or an originator that stopped waiting (#5809), so
     // operators can still correlate the attempt to its result. A receiver
     // drop is otherwise acceptable.
@@ -4544,19 +4545,19 @@ async fn run_sub_op_get(
             SubOpGetOutcome::Found(_) => tracing::info!(
                 %tx,
                 contract = %instance_id,
-                "get (driver targeted sub-op): UPDATE auto-fetch succeeded"
+                "get (driver targeted sub-op): fetch succeeded"
             ),
             SubOpGetOutcome::NotFound(cause) => tracing::warn!(
                 %tx,
                 contract = %instance_id,
                 cause,
-                "get (driver targeted sub-op): UPDATE auto-fetch did not find state"
+                "get (driver targeted sub-op): fetch did not find state"
             ),
             SubOpGetOutcome::Infra(err) => tracing::warn!(
                 %tx,
                 contract = %instance_id,
                 error = %err,
-                "get (driver targeted sub-op): UPDATE auto-fetch hit infra error"
+                "get (driver targeted sub-op): fetch hit infra error"
             ),
         }
     }

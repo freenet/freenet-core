@@ -372,8 +372,10 @@ Relay drivers bound the relay lane per peer. `start_relay_get`,
 /64; 4096 per node) after their dedup gate (where applicable) and hold it until
 the driver exits; the node's own operations (originator loopback) are not
 counted. Work a driver starts and does not wait out must keep the permit until
-it ends: a relay SUBSCRIBE waits 2 s for the contract's body, and the GET that
-fetches it (`start_relay_subscribe_get`) shares the driver's permit.
+it ends, or have a bound of its own. A relay SUBSCRIBE waits 2 s for the
+contract's body, and the GET that fetches it (`start_relay_subscribe_get`)
+shares the driver's permit; the auto-fetch a relayed UPDATE starts
+(`try_auto_fetch_contract`) has its own per-contract cooldown instead.
 `start_relay_put_streaming` takes the relay driver permit before the
 unclaimed-stream permit so a driver-capped source cannot evict an honest peer's
 unclaimed stream. A refusal is answered upstream at once: GET and SUBSCRIBE
