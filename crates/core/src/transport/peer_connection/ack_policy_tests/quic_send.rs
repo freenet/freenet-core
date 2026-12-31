@@ -695,7 +695,7 @@ fn a_stream_waiting_for_the_path_ends_with_its_connection() {
             drop(conn);
             rig.path.settle(Duration::from_secs(3)).await;
             assert!(wire.try_recv().is_err(), "nothing may go on UDP");
-            assert!(heard.await.is_err(), "the send ended without an outcome");
+            assert_eq!(heard.await.unwrap(), StreamSendOutcome::Dropped);
         },
     );
 }

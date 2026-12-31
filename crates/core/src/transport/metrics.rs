@@ -3266,15 +3266,16 @@ impl TransportMetrics {
     ///
     /// Call this once per failed stream, from the OUTBOUND-stream arms of
     /// `PeerConnection::recv` — the place every outbound stream task's result
-    /// is observed. (`recv` also observes `inbound_stream_futures`; those are
-    /// not transfers this counter tracks.)
+    /// is observed — or when `PeerConnection::drop` aborts a task still
+    /// running. (`recv` also observes `inbound_stream_futures`; those are not
+    /// transfers this counter tracks.)
     ///
     /// It mirrors the `emit_transfer_failed` event for every stream whose
     /// result is observed there, but the two are NOT unconditionally 1:1: the
-    /// event is emitted inside the stream task, while this counter increments
-    /// only at the observation site, so a task that panics or is orphaned by
-    /// connection teardown diverges. See the call sites in `peer_connection.rs`
-    /// for both gaps and for the classification rationale.
+    /// event is emitted inside the stream task, so a task that panics, that
+    /// connection teardown aborts, or whose result teardown leaves untaken
+    /// diverges. See the call sites in `peer_connection.rs` for these gaps and
+    /// for the classification rationale.
     ///
     /// Unlike the success path this records ONLY the counter: a failed transfer
     /// has no meaningful duration, throughput, or payload size to aggregate,

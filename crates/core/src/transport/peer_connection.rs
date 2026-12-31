@@ -642,9 +642,9 @@ impl<S, T: TimeSource> Drop for PeerConnection<S, T> {
 /// again), holding its payload, until its window filled and
 /// `CWND_WAIT_TIMEOUT` passed.
 ///
-/// An aborted send drops its `completion_tx` unsignalled, which every waiter
-/// takes as "not delivered", and emits no `transfer_failed` event. What it
-/// charged to flight size goes with the connection's own controller.
+/// An aborted send answers `Dropped` ([`AnswerOnDrop`]) and emits no
+/// `transfer_failed` event. What it charged to flight size goes with the
+/// connection's own controller.
 fn abort_outbound_streams(
     sends: &FuturesUnordered<JoinHandle<OutboundStreamResult>>,
     peer_addr: SocketAddr,
@@ -661,6 +661,42 @@ fn abort_outbound_streams(
             aborted,
             "Aborted outbound streams on connection drop"
         );
+    }
+}
+
+/// Passes a stream send's outcome on to whoever waits for it once the send's
+/// task ends, or `Dropped` if the task was aborted before it had one.
+///
+/// A sender dropped without an answer is not enough: the originator-loopback
+/// PUT learns nothing from it and waits for its 240 s stall watchdog (#6592),
+/// unless the drop also pruned the peer, which replacing a UDP connection by a
+/// native one does not.
+struct AnswerOnDrop {
+    waiter: Option<tokio::sync::oneshot::Sender<super::StreamSendOutcome>>,
+    outcome: tokio::sync::oneshot::Receiver<super::StreamSendOutcome>,
+}
+
+impl AnswerOnDrop {
+    /// The sender to give the send, and the guard its task must own.
+    fn new(
+        waiter: tokio::sync::oneshot::Sender<super::StreamSendOutcome>,
+    ) -> (tokio::sync::oneshot::Sender<super::StreamSendOutcome>, Self) {
+        let (completion_tx, outcome) = tokio::sync::oneshot::channel();
+        let waiter = Some(waiter);
+        (completion_tx, Self { waiter, outcome })
+    }
+}
+
+impl Drop for AnswerOnDrop {
+    fn drop(&mut self) {
+        if let Some(waiter) = self.waiter.take() {
+            let outcome = self
+                .outcome
+                .try_recv()
+                .unwrap_or(super::StreamSendOutcome::Dropped);
+            // The waiter may have given up.
+            let _ignored = waiter.send(outcome);
+        }
     }
 }
 
@@ -4115,26 +4151,32 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
         if self.current_bandwidth_state() != self.last_applied_bandwidth_state {
             self.maybe_update_pacing_rate();
         }
+        let (completion_tx, answer) = completion_tx.map(AnswerOnDrop::new).unzip();
         let udp = self.udp_stream_sender();
         let allow_zstd =
             crate::transport::wire_compression::version_supports_wire_zstd(self.remote_version());
         let task = match self.quic_data_route() {
             Some(route) => GlobalExecutor::spawn(
-                quic_send::send_stream_on_path(
-                    route,
-                    stream_id,
-                    data,
-                    metadata,
-                    completion_tx,
-                    progress,
-                    udp,
-                    allow_zstd,
-                    on_delivered,
-                )
+                async move {
+                    let _answer = answer;
+                    quic_send::send_stream_on_path(
+                        route,
+                        stream_id,
+                        data,
+                        metadata,
+                        completion_tx,
+                        progress,
+                        udp,
+                        allow_zstd,
+                        on_delivered,
+                    )
+                    .await
+                }
                 .instrument(span!(tracing::Level::DEBUG, "outbound_stream")),
             ),
             None => GlobalExecutor::spawn(
                 async move {
+                    let _answer = answer;
                     let result = udp
                         .send_stream(stream_id, data, metadata, completion_tx, progress)
                         .await;

@@ -5941,8 +5941,9 @@ async fn clearing_per_connection_limit_raises_udp_token_bucket_rate_live() {
 }
 
 /// Dropping a connection ends the stream it was still sending: no datagram
-/// leaves after the drop, the payload is freed, the sender's completion
-/// resolves, and the transfer counts as failed. Dropping the task's
+/// leaves after the drop, the payload is freed, whoever waits for the stream
+/// hears `Dropped` (an unanswered PUT would wait for its stall watchdog,
+/// #6592), and the transfer counts as failed. Dropping the task's
 /// `JoinHandle` only detaches it, so the stream used to go on into the closed
 /// session until its window filled, then wait out `CWND_WAIT_TIMEOUT`.
 #[tokio::test(start_paused = true)]
@@ -5992,12 +5993,10 @@ async fn dropping_the_connection_ends_its_outbound_stream() {
         held.upgrade().is_none(),
         "the payload must be freed as soon as the connection is gone"
     );
-    assert!(
-        matches!(
-            completion_rx.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-        ),
-        "whoever waits for the stream must learn that it ended"
+    assert_eq!(
+        completion_rx.try_recv(),
+        Ok(crate::transport::StreamSendOutcome::Dropped),
+        "whoever waits for the stream must be told that it ended"
     );
     // Longer than filling the window (8 s of data) plus `CWND_WAIT_TIMEOUT`.
     tokio::time::sleep(Duration::from_secs(20)).await;
@@ -6010,5 +6009,35 @@ async fn dropping_the_connection_ends_its_outbound_stream() {
         crate::transport::metrics::thread_transfers_failed(),
         failed_before + 1,
         "the ended transfer counts as failed, once"
+    );
+}
+
+/// A stream that finished before its connection dropped is not counted as
+/// failed, though `recv` never took its result, and keeps its outcome.
+#[tokio::test(start_paused = true)]
+async fn dropping_the_connection_does_not_fail_a_finished_stream() {
+    let mut e = single(CAPABLE);
+    let (completion_tx, mut completion_rx) = tokio::sync::oneshot::channel();
+    e.conn
+        .outbound_stream_with_id(
+            StreamId::next(),
+            Bytes::from(vec![7u8; 3000]),
+            None,
+            Some(completion_tx),
+            None,
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(e.conn.outbound_stream_futures.len(), 1, "result not taken");
+    let failed_before = crate::transport::metrics::thread_transfers_failed();
+
+    drop(e.conn);
+    assert_eq!(
+        crate::transport::metrics::thread_transfers_failed(),
+        failed_before
+    );
+    assert_eq!(
+        completion_rx.try_recv(),
+        Ok(crate::transport::StreamSendOutcome::Delivered)
     );
 }
