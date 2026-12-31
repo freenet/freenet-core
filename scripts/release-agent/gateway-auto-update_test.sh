@@ -225,6 +225,25 @@ else
     fail "deploy_update: active service should succeed"
 fi
 
+# The deploy script must install where this run was told to: sudo strips the
+# environment, so INSTALL_PATH reaches it only as an argument. Without it, a host
+# whose gateway runs from another path (gw2 on vega) gets the new binary in
+# /usr/local/bin, and the gateway restarts on the old one.
+printf '#!/bin/bash\necho "$*" > "%s"\n' "$TMP/deploy-argv" > "$TMP/scriptdir/record.sh"
+cp "$LYING_DEPLOY" "$TMP/lying.sh"
+cp "$TMP/scriptdir/record.sh" "$LYING_DEPLOY"
+chmod +x "$LYING_DEPLOY"
+for all in false true; do
+    rm -f "$TMP/deploy-argv"
+    ( INSTALL_PATH=/opt/other/freenet ALL_INSTANCES=$all; deploy_update "$TMP/fake-binary" ) 2>/dev/null || true
+    if grep -qF -- "--install-path /opt/other/freenet" "$TMP/deploy-argv"; then
+        pass "deploy_update: passes INSTALL_PATH to the deploy script (ALL_INSTANCES=$all)"
+    else
+        fail "deploy_update: INSTALL_PATH not passed on (ALL_INSTANCES=$all): $(cat "$TMP/deploy-argv" 2>&1)"
+    fi
+done
+cp "$TMP/lying.sh" "$LYING_DEPLOY"
+
 # --all-instances deliberately skips the single-unit gate (the unit set is
 # dynamic there; deploy-local-gateway.sh verifies each instance and its exit
 # code is still checked). Pin the skip so a future edit can't accidentally
@@ -621,7 +640,7 @@ write_release() {
 # Per-run knobs; ru_reset restores the defaults (an upgrade 0.2.1 -> 0.2.999).
 ru_reset() {
     RU_KEY="$TEST_PUBKEY_HEX" RU_INSTALLED=0.2.1 RU_TARGET=0.2.999
-    RU_FORCE=false RU_ALLOW=false RU_SUDO_USER="" RU_DLDIR=""
+    RU_FORCE=false RU_ALLOW=false RU_SUDO_USER="" RU_DLDIR="" RU_DELAY=0
 }
 ru_reset
 
@@ -629,7 +648,7 @@ ru_reset
 run_update() {
     printf '#!/bin/bash\necho "Freenet version: %s"\n' "$RU_INSTALLED" > "$E2E/installed/freenet"
     chmod +x "$E2E/installed/freenet"
-    rm -f "$E2E/deployed" "$E2E/curl-argv"
+    rm -f "$E2E/deployed" "$E2E/curl-argv" "$E2E/slept"
     : > "$E2E/log"
     echo "active" > "$TMP/service-state"
     (
@@ -639,6 +658,7 @@ run_update() {
         SCRIPT_DIR="$E2E/scriptdir"
         INSTALL_PATH="$E2E/installed/freenet"
         DOWNLOAD_DIR="$RU_DLDIR"
+        UPDATE_DELAY_SECS="$RU_DELAY"
         TARGET_VERSION="$RU_TARGET"
         FORCE_UPDATE="$RU_FORCE" ALLOW_DOWNGRADE="$RU_ALLOW"
         CHECK_ONLY=false DRY_RUN=false ALL_INSTANCES=false
@@ -701,6 +721,36 @@ else
     fail "downloads: expected 3 hardened curl calls into /tmp/freenet-update.XXXXXX (calls=$calls hardened=$hardened fresh=$fresh)"
     sed 's/^/    | /' "$E2E/curl-argv" >&2
 fi
+
+# (1b) UPDATE_DELAY_SECS: wait before an update found by the timer, so that this
+# gateway does not restart together with gw1 (#6336). The wait comes before the
+# download, an operator's --force skips it, and a bad value stops the run.
+cat > "$E2E/bin/sleep" <<EOF
+#!/bin/bash
+[[ "\$1" -lt 100 ]] || { echo "\$1 \$([[ -e "$E2E/curl-argv" ]] && echo after || echo before)" >> "$E2E/slept"; }
+EOF
+chmod +x "$E2E/bin/sleep"
+RU_DELAY=1200
+rc=$(run_update)
+expect_installed "delayed update" "$rc" 0.2.999
+if [[ "$(cat "$E2E/slept" 2>/dev/null)" == "1200 before" ]]; then
+    pass "delay: waits UPDATE_DELAY_SECS once, before the download"
+else
+    fail "delay: expected one 1200s wait before the download, got '$(cat "$E2E/slept" 2>&1)'"
+fi
+RU_FORCE=true
+rc=$(run_update)
+expect_installed "--force with a delay set" "$rc" 0.2.999
+if [[ ! -e "$E2E/slept" ]]; then pass "delay: --force does not wait"; else fail "delay: --force must not wait"; fi
+RU_FORCE=false RU_INSTALLED=0.2.999
+rc=$(run_update)
+if [[ "$rc" == 0 && ! -e "$E2E/slept" ]]; then pass "delay: no wait when up to date"; else fail "delay: must not wait when up to date (rc=$rc)"; fi
+ru_reset
+RU_DELAY=20min
+rc=$(run_update)
+expect_refused "non-numeric UPDATE_DELAY_SECS" "$rc" "UPDATE_DELAY_SECS must be"
+ru_reset
+rm -f "$E2E/bin/sleep"
 
 # (2) The same, correctly signed release under the SHIPPED key: refused. Proves
 # the trusted key is the production one unless this harness replaces it.

@@ -5,14 +5,12 @@
 > rollout that motivated the post-deploy verify) and are kept deliberately —
 > they explain why a check exists. It is no longer a rollout target: the release
 > matrix, the AWS entry in `release.sh`'s legacy SSH driver (which now targets
-> nova only), and `RELEASE_AGENT_HMAC_VEGA` have all been removed. nova now runs two gateway processes; the second,
-> `freenet-gateway-2`, has no release-agent of its own. It is deliberately not
-> tied to the primary's stop/start (#6336: restarting both together doubled the
-> share of subscribes needing extra hops for 10+ hours). After the primary is
-> updated, `gateway-auto-update.sh` queues `freenet-gateway-stagger.service`,
-> which restarts gw2 once the primary has been active for 10 minutes and exits
-> non-zero (unit `failed`, crit-priority journal line) if gw2 does not come up
-> on the new binary.
+> nova only), and `RELEASE_AGENT_HMAC_VEGA` have all been removed. gw2 runs on a
+> different machine, vega.freenet.org (not the retired vega.locut.us), and has no
+> release-agent. `freenet-gw2-update.timer` there finds a release within about 10
+> minutes and installs it 20 minutes later, so that gw1 and gw2 do not restart
+> together (#6336: that doubled the share of subscribes needing extra hops for
+> 10+ hours). A failed update leaves `freenet-gw2-update.service` `failed`.
 
 
 The release pipeline is fully automated: one workflow trigger cascades into
@@ -1605,7 +1603,7 @@ Before raising it:
 
   ```bash
   sudo nice -n 19 ionice -c3 scripts/gateway_joins_below_floor.sh \
-      --reporter 5.9.111.215:31337 --reporter 5.9.111.215:31338 <new-floor> \
+      --reporter 5.9.111.215:31337 --reporter 173.231.20.210:31338 <new-floor> \
       /mnt/media/freenet-telemetry/logs.jsonl /mnt/media/freenet-telemetry/logs-*.jsonl
   ```
 
@@ -1622,7 +1620,7 @@ Before raising it:
 
   ```bash
   sudo nice -n 19 scripts/gateway_joins_below_floor.sh \
-      --reporter 5.9.111.215:31337 --reporter 5.9.111.215:31338 <new-floor> \
+      --reporter 5.9.111.215:31337 --reporter 173.231.20.210:31338 <new-floor> \
       /mnt/media/freenet-telemetry-shadow/shadow-2026-12-1*.jsonl.gz
   ```
 
@@ -2543,14 +2541,12 @@ verification skill if you have it):
 2. <https://github.com/freenet/freenet-core/releases/tag/vX.Y.Z> is
    published (not draft) with 16 assets.
 3. `curl https://nova.locut.us/release-agent/version` returns the new version,
-   and `systemctl is-active freenet-gateway freenet-gateway-2` on nova reports
-   both units `active`. These are separate checks: the first confirms the
-   binary was swapped and the primary is up. The second gateway restarts about
-   10-12 minutes after the primary (`freenet-gateway-stagger.service`), so check
-   it after that: `systemctl show freenet-gateway-stagger -p Result` is
-   `success` and `readlink /proc/<gw2 MainPID>/exe` does not end in
-   `(deleted)`. If gw2 is stuck on the old binary, run
-   `sudo systemctl start freenet-gateway-stagger`; do not restart the primary.
+   and `systemctl is-active freenet-gateway` on nova reports `active`. gw2, on
+   vega.freenet.org, updates 20 to 32 minutes after the release is published.
+   After that, `ssh ian@vega.freenet.org '/opt/freenet-gw2/freenet --version;
+   systemctl is-active freenet-gw2'` shows the new version and `active`. If not,
+   read `/var/log/freenet-gw2-update.log` there, then run
+   `sudo systemctl start freenet-gw2-update`.
 4. Matrix room shows the announcement.
 5. `sudo journalctl -u freenet-gateway --since "30 min ago"` on each
    gateway shows no errors.

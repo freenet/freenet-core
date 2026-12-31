@@ -1,0 +1,53 @@
+[Unit]
+Description=Freenet Gateway 2 (gw2.freenet.org)
+After=network-online.target
+Wants=network-online.target
+
+# Runs on vega.freenet.org (173.231.20.210), so that losing nova does not take
+# out both gw1 and gw2. It ran on nova as freenet-gateway-2.service until then.
+#
+# Never run two machines with this key. To move gw2 again: stop and disable it,
+# move the key, start it on the new machine, then change the DNS record.
+#
+# vega also holds a standby copy of nova's services, which owns /home/freenet,
+# /usr/local/bin/freenet and the unit name freenet-gateway-2 there. Hence the
+# separate name and paths here.
+
+[Service]
+Type=simple
+User=freenet
+WorkingDirectory=/srv/freenet-gw2
+ExecStart=/opt/freenet-gw2/freenet network \
+  --skip-load-from-network \
+  --is-gateway \
+  --transport-keypair /srv/freenet-gw2/gw2.x25519.pem \
+  --network-port 31338 \
+  --public-network-address 173.231.20.210 \
+  --public-network-port 31338 \
+  --ws-api-port 7510 \
+  --config-dir /srv/freenet-gw2/config \
+  --data-dir /srv/freenet-gw2/data \
+  --telemetry-enabled \
+  --telemetry-endpoint https://telemetry.freenet.org \
+  --reference-ping-enabled \
+  --gateways '{ "address": "5.9.111.215:31337", "public_key": "/srv/freenet-gw2/public.gw1.pem" }'
+
+Environment=RUST_BACKTRACE=1
+Environment=RUST_LOG=freenet=info
+# HOME holds the auto-update markers. The freenet user has no home on vega.
+Environment=HOME=/srv/freenet-gw2
+Environment=LOG_DIR=/srv/freenet-gw2/logs
+# The node exits when its QUIC endpoint dies only if something restarts it (#6249).
+Environment=FREENET_SUPERVISED=1
+# Contract compiles run in a bounded worker process, and code its check refuses
+# is not compiled. Needs MemoryMax >= 4 GiB and OOMPolicy=continue.
+Environment=FREENET_COMPILE_ISOLATION=enforce
+OOMPolicy=continue
+Restart=always
+RestartSec=10
+LimitNOFILE=524288
+MemoryHigh=8G
+MemoryMax=12G
+
+[Install]
+WantedBy=multi-user.target

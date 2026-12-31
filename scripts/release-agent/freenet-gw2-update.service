@@ -1,0 +1,19 @@
+[Unit]
+Description=Update Freenet Gateway 2 to the latest release
+After=network-online.target
+Wants=network-online.target
+# Without this, an update would start a gateway that was stopped on purpose.
+Requisite=freenet-gw2.service
+After=freenet-gw2.service
+
+[Service]
+Type=oneshot
+Environment=SERVICE_NAME=freenet-gw2
+Environment=INSTALL_PATH=/opt/freenet-gw2/freenet
+Environment=LOG_FILE=/var/log/freenet-gw2-update.log
+# gw1 is updated within minutes of a release. Restarting both gateways together
+# doubled the share of SUBSCRIBEs that need extra hops for 10+ hours (#6336).
+Environment=UPDATE_DELAY_SECS=1200
+ExecStart=/opt/freenet-gw2/gateway-auto-update.sh
+# The wait above, plus the download and the restart.
+TimeoutStartSec=2400

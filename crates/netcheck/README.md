@@ -123,9 +123,8 @@ counts from the jsonl artifact until that table gains the columns
 
 ## Production use (nova + a GitHub-hosted runner)
 
-nova runs BOTH gateways: `freenet-gateway` on network port **31337** and
-`freenet-gateway-2` on **31338**. The AWS gateway that used to be the second
-host was retired in September 2026.
+nova runs gw1 (`freenet-gateway`) on network port **31337**. gw2
+(`freenet-gw2`) runs on another machine, vega.freenet.org, on **31338**.
 
 The nightly (`.github/workflows/netcheck-nightly.yml`, logic in
 `scripts/netcheck-nightly.sh`) runs in three jobs:

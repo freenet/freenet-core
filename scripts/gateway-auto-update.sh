@@ -74,6 +74,11 @@ RELEASE_PUBKEY_HEX="eb2986604e34a3f985279a7e70852f3764d3347fe82074d92b1e4bc6336f
 # so the default path is correctly covered.)
 SERVICE_NAME="${SERVICE_NAME:-freenet-gateway}"
 
+# Seconds to wait between finding a newer release and installing it. gw2 (vega)
+# polls GitHub and sets this, so that it restarts well after gw1, which the
+# release agent updates (#6336). --force does not wait.
+UPDATE_DELAY_SECS="${UPDATE_DELAY_SECS:-0}"
+
 # Flags
 FORCE_UPDATE=false
 CHECK_ONLY=false
@@ -162,6 +167,9 @@ Environment Variables:
   GITHUB_REPO       GitHub repository (default: freenet/freenet-core)
   DOWNLOAD_DIR      Temporary download directory (default: a fresh mktemp -d)
   LOG_FILE          Log file path (default: /var/log/freenet-auto-update.log)
+  SERVICE_NAME      systemd unit to update (default: freenet-gateway)
+  UPDATE_DELAY_SECS Seconds to wait before installing an update that was found
+                    without --force (default: 0)
   GITHUB_TOKEN      GitHub token for API requests (optional, raises the
                     rate limit; only used if the release page redirect fails)
 
@@ -651,7 +659,8 @@ deploy_update() {
         return 1
     fi
 
-    local deploy_args=("--binary" "$binary_path")
+    # An argument, because sudo strips the environment.
+    local deploy_args=("--binary" "$binary_path" "--install-path" "$INSTALL_PATH")
 
     if [[ "$ALL_INSTANCES" == "true" ]]; then
         deploy_args+=("--all-instances")
@@ -714,9 +723,9 @@ deploy_update() {
 # exists for.
 #
 # On hosts that still use that wiring (a companion `WantedBy=` the primary) this
-# check applies. nova's freenet-gateway-2 no longer does (#6336): it is restarted
-# after the primary by freenet-gateway-stagger.service, which fails visibly on
-# its own, so this loop finds no companion there.
+# check applies. A companion restarted by freenet-gateway-stagger.service (#6336)
+# does not use it: that unit fails visibly on its own, so this loop finds no
+# companion there.
 #
 # Companions are read from the `.wants` SYMLINKS on disk, deliberately NOT from
 # `systemctl show -p ConsistsOf`. ConsistsOf reflects the LOADED unit graph and
@@ -860,7 +869,7 @@ unit_is_loaded() {
     return 3
 }
 
-# Hosts with a companion gateway (nova: freenet-gateway-2) install
+# Hosts with a companion gateway (none since gw2 moved to vega) install
 # freenet-gateway-stagger.service. The companion is deliberately NOT tied to the
 # primary's stop/start, so after a successful primary update this queues a
 # restart of the companion that waits until the primary has been up and healthy
@@ -902,6 +911,11 @@ main() {
     fi
 
     check_dependencies
+
+    if [[ ! "$UPDATE_DELAY_SECS" =~ ^[0-9]+$ ]]; then
+        log ERROR "UPDATE_DELAY_SECS must be a whole number of seconds (got: $UPDATE_DELAY_SECS)"
+        exit 1
+    fi
 
     # Get versions
     local current_version
@@ -960,6 +974,10 @@ main() {
 
     # Perform update if needed
     if [[ "$needs_update" == "true" ]]; then
+        if [[ "$FORCE_UPDATE" != "true" && "$DRY_RUN" != "true" ]] && ((UPDATE_DELAY_SECS > 0)); then
+            log INFO "Waiting ${UPDATE_DELAY_SECS}s before updating"
+            sleep "$UPDATE_DELAY_SECS"
+        fi
         prepare_download_dir || exit 1
         trap cleanup EXIT
 
