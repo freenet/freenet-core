@@ -2458,12 +2458,28 @@ impl ReDb {
         Self::commit_guarded(txn)
     }
 
-    /// Get the secret key hashes for a `(DelegateKey, UserId)` pair.
-    /// Test-only today; the runtime hydrates the whole table at startup via
-    /// [`Self::load_all_user_secrets_index`] and keeps an in-memory mirror,
-    /// so it never point-queries. Kept for parity with the single-user
-    /// `get_secrets_index` and for tests asserting on the durable row.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Write `value` as the raw user secrets index row, so a test can plant a
+    /// malformed one.
+    #[cfg(test)]
+    pub(crate) fn test_put_raw_user_secrets_index(
+        &self,
+        delegate_key: &DelegateKey,
+        user_id: &[u8; 32],
+        value: &[u8],
+    ) {
+        let key_bytes = Self::user_index_key(delegate_key, user_id);
+        let txn = self.begin_write().unwrap();
+        {
+            let mut tbl = txn.open_table(USER_SECRETS_INDEX_TABLE).unwrap();
+            tbl.insert(key_bytes.as_slice(), value).unwrap();
+        }
+        Self::commit_guarded(txn).unwrap();
+    }
+
+    /// Get the secret key hashes for a `(DelegateKey, UserId)` pair, or `None`
+    /// when there is no row. This is how `SecretsStore` reads the per-user
+    /// index; it keeps no copy in memory. A row whose length is not a multiple
+    /// of 32 is an `Io` error of kind `InvalidData`.
     pub fn get_user_secrets_index(
         &self,
         delegate_key: &DelegateKey,
