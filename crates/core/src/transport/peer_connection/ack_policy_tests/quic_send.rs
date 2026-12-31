@@ -674,6 +674,32 @@ fn a_stream_that_never_opened_goes_on_udp_under_its_id() {
     );
 }
 
+/// A stream still waiting for the path when its connection drops does not go on
+/// UDP instead: it ends with the connection.
+#[test]
+fn a_stream_waiting_for_the_path_ends_with_its_connection() {
+    run(
+        "quic-send-stream-conn-drop",
+        QuicPathLimits::DEFAULT,
+        |mut rig| async move {
+            let _held = rig.hold_stream_credit().await;
+            let (done, heard) = oneshot::channel();
+            rig.e
+                .conn
+                .outbound_stream_with_id(StreamId::next(), bytes_of(3000), None, Some(done), None)
+                .await;
+            rig.path.settle(Duration::from_millis(100)).await;
+            assert!(rig.udp_data().stream_ids.is_empty(), "still on the path");
+
+            let End { conn, mut wire, .. } = rig.e;
+            drop(conn);
+            rig.path.settle(Duration::from_secs(3)).await;
+            assert!(wire.try_recv().is_err(), "nothing may go on UDP");
+            assert!(heard.await.is_err(), "the send ended without an outcome");
+        },
+    );
+}
+
 /// A message past one packet that cannot open goes on UDP as a stream of its own.
 #[test]
 fn a_large_short_that_never_opened_goes_on_udp_as_a_stream() {

@@ -371,6 +371,8 @@ impl Drop for NativePeerConnection {
         if let Some(global) = &self.global_bandwidth {
             global.unregister_connection();
         }
+        // Closing the path also ends the tasks in `outbound`, which have no
+        // other transport to go on.
         self.route.path().end_as_data_path();
         self.route.path().close(QuicCloseCode::NodeDroppedPeer);
         *self.refused_streams.write() = None;

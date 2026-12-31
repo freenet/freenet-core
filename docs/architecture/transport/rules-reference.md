@@ -3895,8 +3895,9 @@ QUIC receive flow (#5940 e5b-4):
   → Consumer lets go later: the UDP sweep or the next admission short of room.
   → Complete and unclaimed with the path gone and the connection alive: the orphan
     timeout (60 s), as for UDP.
-  → Connection drop: PeerConnection::drop ends the session and cancels every
-    unclaimed stream of both paths. Nothing needs the room after that.
+  → Connection drop: PeerConnection::drop aborts the outbound stream tasks, ends the
+    session and cancels every unclaimed stream of both paths. Nothing needs the room
+    after that.
   A UDP session's timers keep running: nothing here writes last_received_nanos or
   last_inbound_nanos. sample_inbound_concurrency does not run on these arms.
   record_inbound_completed does: a Short counts its payload at the arm, a Stream

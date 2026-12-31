@@ -5939,3 +5939,76 @@ async fn clearing_per_connection_limit_raises_udp_token_bucket_rate_live() {
     );
     assert_eq!(e.conn.last_applied_bandwidth_state, (None, true));
 }
+
+/// Dropping a connection ends the stream it was still sending: no datagram
+/// leaves after the drop, the payload is freed, the sender's completion
+/// resolves, and the transfer counts as failed. Dropping the task's
+/// `JoinHandle` only detaches it, so the stream used to go on into the closed
+/// session until its window filled, then wait out `CWND_WAIT_TIMEOUT`.
+#[tokio::test(start_paused = true)]
+async fn dropping_the_connection_ends_its_outbound_stream() {
+    struct Payload(Arc<Vec<u8>>);
+    impl AsRef<[u8]> for Payload {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    let mut e = single(CAPABLE);
+    let payload = Arc::new(vec![7u8; 4 * 1024 * 1024]);
+    let held = Arc::downgrade(&payload);
+    let (completion_tx, mut completion_rx) = tokio::sync::oneshot::channel();
+    e.conn
+        .outbound_stream_with_id(
+            StreamId::next(),
+            Bytes::from_owner(Payload(payload)),
+            None,
+            Some(completion_tx),
+            None,
+        )
+        .await;
+
+    // Nothing is ever acknowledged. The stream is under way, not done.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let mut before_drop = 0;
+    while e.wire.try_recv().is_ok() {
+        before_drop += 1;
+    }
+    assert!(before_drop > 0, "the stream must have started");
+    assert!(
+        matches!(
+            completion_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ),
+        "the stream must still be under way when the connection drops"
+    );
+    let failed_before = crate::transport::metrics::thread_transfers_failed();
+
+    let End { conn, mut wire, .. } = e;
+    drop(conn);
+    tokio::time::sleep(Duration::from_millis(1)).await;
+
+    assert!(
+        held.upgrade().is_none(),
+        "the payload must be freed as soon as the connection is gone"
+    );
+    assert!(
+        matches!(
+            completion_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ),
+        "whoever waits for the stream must learn that it ended"
+    );
+    // Longer than filling the window (8 s of data) plus `CWND_WAIT_TIMEOUT`.
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let mut after_drop = 0;
+    while wire.try_recv().is_ok() {
+        after_drop += 1;
+    }
+    assert_eq!(after_drop, 0, "nothing may be sent after the drop");
+    assert_eq!(
+        crate::transport::metrics::thread_transfers_failed(),
+        failed_before + 1,
+        "the ended transfer counts as failed, once"
+    );
+}

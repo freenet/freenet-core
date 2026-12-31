@@ -582,6 +582,8 @@ impl<S, T: TimeSource> Drop for PeerConnection<S, T> {
                 "Refused further inbound streams before the connection closed"
             );
         }
+        // Before the path closes: a send waiting on it would otherwise go on UDP.
+        abort_outbound_streams(&self.outbound_stream_futures, self.remote_conn.remote_addr);
         // End the session first: its connection closes, and whatever a helper holds
         // of the path ends with it, before the walk below looks at what is live.
         drop(self.quic_path.take());
@@ -629,6 +631,36 @@ impl<S, T: TimeSource> Drop for PeerConnection<S, T> {
             );
             handle.abort();
         }
+    }
+}
+
+/// End the stream sends still running when their connection drops, and count
+/// each as a failed transfer.
+///
+/// Dropping a `JoinHandle` only detaches its task. A detached send would go on
+/// into a session nobody receives for (so nothing is acknowledged or sent
+/// again), holding its payload, until its window filled and
+/// `CWND_WAIT_TIMEOUT` passed.
+///
+/// An aborted send drops its `completion_tx` unsignalled, which every waiter
+/// takes as "not delivered", and emits no `transfer_failed` event. What it
+/// charged to flight size goes with the connection's own controller.
+fn abort_outbound_streams(
+    sends: &FuturesUnordered<JoinHandle<OutboundStreamResult>>,
+    peer_addr: SocketAddr,
+) {
+    let mut aborted = 0usize;
+    for send in sends.iter().filter(|send| !send.is_finished()) {
+        send.abort();
+        super::TRANSPORT_METRICS.record_transfer_failed();
+        aborted += 1;
+    }
+    if aborted > 0 {
+        tracing::debug!(
+            %peer_addr,
+            aborted,
+            "Aborted outbound streams on connection drop"
+        );
     }
 }
 
@@ -2337,8 +2369,8 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                         // yields one result, `FuturesUnordered` yields that
                         // result exactly once, and nothing awaits between the
                         // yield and the increment. (Counted zero times in the
-                        // orphan case below, so this is an upper bound, not an
-                        // exact count.)
+                        // unobserved case below, so this is an upper bound, not
+                        // an exact count.)
                         //
                         // Relation to the `emit_transfer_failed` event stream:
                         // that event is emitted INSIDE the stream task, whereas
@@ -2349,14 +2381,14 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                         //    `TransportError::Other`, so it reaches neither arm
                         //    and is missing from BOTH the counter and the event
                         //    stream (symmetric).
-                        //  - A task ORPHANED at teardown: `Drop` does not abort
-                        //    or drain `outbound_stream_futures`, and dropping a
-                        //    `JoinHandle` detaches the task — it runs on and
-                        //    still emits its event, but no `recv()` remains to
-                        //    observe its result (ASYMMETRIC: the event fires,
-                        //    the counter does not). This concentrates at
-                        //    teardown, and `record_transfer_completed` above has
-                        //    the same gap.
+                        //  - A task still running at teardown: `Drop` aborts it
+                        //    and counts it as failed (`abort_outbound_streams`),
+                        //    but an aborted task emits no event (ASYMMETRIC: the
+                        //    counter moves, the event does not fire).
+                        //  - A task that finished just before teardown, its
+                        //    result not yet taken here: its event fired, but it
+                        //    is not counted, and `record_transfer_completed`
+                        //    above has the same gap.
                         Err(e) if e.is_transient() => {
                             super::TRANSPORT_METRICS.record_transfer_failed();
                             #[cfg(test)]
