@@ -4326,21 +4326,28 @@ impl Ring {
     ///
     /// `size_bytes` is the offer's full on-disk size: its state plus its
     /// parameters (callers add `container_params_size` to the state size).
-    pub fn would_admit_offer(&self, key: &ContractKey, size_bytes: u64) -> bool {
+    /// `code_bytes` is the size of its code.
+    pub fn would_admit_offer(&self, key: &ContractKey, size_bytes: u64, code_bytes: u64) -> bool {
         let own_loc = self.connection_manager.own_location().location();
         self.hosting_manager
-            .would_admit_offer(key, size_bytes, own_loc)
+            .would_admit_offer(key, size_bytes, code_bytes, own_loc)
     }
 
     /// Pre-check whether `(key, size_bytes)` would be admitted under `policy`.
-    /// `size_bytes` as in [`Self::would_admit_offer`].
-    pub fn would_admit(&self, key: &ContractKey, size_bytes: u64, policy: AdmissionPolicy) -> bool {
+    /// Sizes as in [`Self::would_admit_offer`].
+    pub fn would_admit(
+        &self,
+        key: &ContractKey,
+        size_bytes: u64,
+        code_bytes: u64,
+        policy: AdmissionPolicy,
+    ) -> bool {
         match policy {
             AdmissionPolicy::Unconditional => true,
             AdmissionPolicy::RemoteDemand => self
                 .hosting_manager
-                .would_admit_remote_demand(key, size_bytes),
-            AdmissionPolicy::Offer => self.would_admit_offer(key, size_bytes),
+                .would_admit_remote_demand(key, size_bytes, code_bytes),
+            AdmissionPolicy::Offer => self.would_admit_offer(key, size_bytes, code_bytes),
         }
     }
 
@@ -4360,10 +4367,15 @@ impl Ring {
         self.hosting_manager.params_size(key)
     }
 
+    /// The size of `key`'s code on disk, 0 when it is not there.
+    pub(crate) fn code_size(&self, key: &ContractKey) -> u64 {
+        self.hosting_manager.code_size(key.code_hash())
+    }
+
     /// See [`HostingManager::note_remote_host_declined`].
-    pub fn note_remote_host_declined(&self, key: &ContractKey, size_bytes: u64) {
+    pub fn note_remote_host_declined(&self, key: &ContractKey, size_bytes: u64, code_bytes: u64) {
         self.hosting_manager
-            .note_remote_host_declined(key, size_bytes);
+            .note_remote_host_declined(key, size_bytes, code_bytes);
     }
 
     /// See [`HostingManager::note_remote_host_lacks_related`].

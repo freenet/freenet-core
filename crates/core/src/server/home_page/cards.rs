@@ -2186,7 +2186,7 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
 
     // The state-byte tile was labelled "RAM used" until 2026-09. It is not RAM:
     // `used_bytes` is `HostingCacheStats::current_bytes`, the tracked contract
-    // STATE bytes on disk, bounded by `disk_budget - wasm_bytes - compile_cache_bytes`
+    // STATE bytes on disk, bounded by what WASM code and compile cache leave of the disk budget
     // (or an explicit `--max-hosting-storage` cap). Resident memory overhead is
     // tracked independently in the Contract memory row below.
     let state_tooltip = format!(

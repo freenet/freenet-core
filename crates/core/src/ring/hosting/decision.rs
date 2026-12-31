@@ -7,7 +7,7 @@
 //!
 //! - **Objective**: minimize expected retrievability loss
 //!   `B_i = lambda_i * (1 - P_alt(d_i))` subject to 6 resource constraints:
-//!   disk/state bytes, resident memory overhead, update CPU rate, fan-out
+//!   disk bytes (state and code), resident memory overhead, update CPU rate, fan-out
 //!   bandwidth rate, update message rate, and Tier-0 (unsubscribed) hosted
 //!   contract count.
 //! - **Subscription-first tiering**: unsubscribed contracts (Tier 0) are always
@@ -27,10 +27,11 @@
 //!   so high-cost storm contracts re-offered via transit GET/PUT are priced at
 //!   their true resource cost instead of zero.
 
-use std::collections::VecDeque;
+use std::cmp::Ordering;
+use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
-use freenet_stdlib::prelude::{ContractInstanceId, ContractKey};
+use freenet_stdlib::prelude::{CodeHash, ContractInstanceId, ContractKey};
 use tokio::time::Instant;
 
 use crate::ring::hosting::estimators::READ_RATE_DECAY_PER_SEC;
@@ -58,7 +59,7 @@ pub const TIER0_SOFT_HEADROOM_FLOOR_FRAC: f64 = 0.20;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
 pub enum ResourceAxis {
-    /// On-disk state footprint (bytes).
+    /// On-disk footprint (bytes): state, parameters and a share of the code.
     DiskBytes = 0,
     /// Resident in-memory hosting overhead (`HOSTED_ENTRY_BYTES + interest_bytes`).
     ResidentMemBytes = 1,
@@ -201,8 +202,13 @@ pub struct DecisionItem {
     pub downstream_sub_count: usize,
     /// Expected retrievability loss if evicted (`lambda_i * (1 - P_alt(d_i))`).
     pub benefit: f64,
-    /// 6-axis resource cost vector `C_{i,r}`.
+    /// 6-axis resource cost vector `C_{i,r}`, without the contract's code.
     pub costs: ResourceVec,
+    /// Size of the contract's code, or 0 if it is not to be charged to anyone.
+    pub code_bytes: f64,
+    /// The part of `code_bytes` that counts as this contract's cost on the
+    /// `DiskBytes` axis; set by [`share_code`].
+    pub code_share: f64,
     /// Whether this item is protected by the op-scoped backstop (currently
     /// being admitted/served in the triggering operation).
     pub protected: bool,
@@ -233,11 +239,104 @@ pub fn sanitize_resource_vec(v: ResourceVec) -> ResourceVec {
     out
 }
 
-/// Effective cost of `item` on `axis`: `0.0` for subscribed items on axes that
-/// never count subscribed copies (`Tier0ContractCount`), sanitized non-negative
-/// otherwise.
+/// Charge each code once: split evenly among the contracts of the strongest tier
+/// that uses it, where contracts protected in this decision are the strongest.
+/// The others are charged nothing for it, since evicting them does not free it.
+///
+/// Shares are whole bytes, rounded down, so that their sum is exact and never
+/// more than the code.
+pub fn share_code(items: &mut [DecisionItem]) {
+    let strength = |item: &DecisionItem| (item.protected, item.tier);
+    let mut users: HashMap<CodeHash, ((bool, SubscriptionTier), usize)> = HashMap::new();
+    for item in items.iter().filter(|item| item.code_bytes > 0.0) {
+        let (strongest, count) = users
+            .entry(*item.key.code_hash())
+            .or_insert((strength(item), 0));
+        match strength(item).cmp(strongest) {
+            Ordering::Greater => (*strongest, *count) = (strength(item), 1),
+            Ordering::Equal => *count += 1,
+            Ordering::Less => {}
+        }
+    }
+    for item in items {
+        item.code_share = match users.get(item.key.code_hash()) {
+            Some((strongest, count)) if strength(item) == *strongest => {
+                (item.code_bytes / *count as f64).floor()
+            }
+            _ => 0.0,
+        };
+    }
+}
+
+/// Which codes are still in use while a decision evicts contracts one by one.
+/// A code takes up disk until the last contract that uses it goes.
+struct CodeInUse {
+    /// Per code, the contracts left that use it and what they were charged.
+    codes: HashMap<CodeHash, (usize, f64)>,
+    /// What is charged for all codes still in use.
+    charged: f64,
+}
+
+impl CodeInUse {
+    fn new<'a>(items: impl IntoIterator<Item = &'a DecisionItem>) -> Self {
+        let mut codes = HashMap::new();
+        let mut total = 0.0;
+        for item in items {
+            let (users, charged) = codes.entry(*item.key.code_hash()).or_insert((0, 0.0));
+            *users += 1;
+            *charged += item.code_share;
+            total += item.code_share;
+        }
+        Self {
+            codes,
+            charged: total,
+        }
+    }
+
+    /// Evict `item`. Returns the code bytes that frees.
+    fn release(&mut self, item: &DecisionItem) -> f64 {
+        let Some((users, charged)) = self.codes.get_mut(item.key.code_hash()) else {
+            return 0.0;
+        };
+        *users = users.saturating_sub(1);
+        if *users > 0 {
+            return 0.0;
+        }
+        self.charged -= *charged;
+        *charged
+    }
+
+    /// Undo the eviction of `item` if its code is still in use.
+    fn rejoin(&mut self, item: &DecisionItem) -> bool {
+        match self.codes.get_mut(item.key.code_hash()) {
+            Some((users, _)) if *users > 0 => {
+                *users += 1;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Effective cost of `item` on `axis`: [`cost_without_code`], plus its share of
+/// its code on the `DiskBytes` axis.
 #[inline]
 fn effective_cost(axis: ResourceAxis, item: &DecisionItem) -> f64 {
+    let code = match axis {
+        ResourceAxis::DiskBytes => item.code_share,
+        ResourceAxis::ResidentMemBytes
+        | ResourceAxis::UpdateCpuMicrosPerSec
+        | ResourceAxis::FanoutBandwidthBytesPerSec
+        | ResourceAxis::UpdateMsgRatePerSec
+        | ResourceAxis::Tier0ContractCount => 0.0,
+    };
+    cost_without_code(axis, item) + code
+}
+
+/// `0.0` for subscribed items on axes that never count subscribed copies
+/// (`Tier0ContractCount`), sanitized non-negative otherwise.
+#[inline]
+fn cost_without_code(axis: ResourceAxis, item: &DecisionItem) -> f64 {
     if !axis.counts_subscribed() && item.tier != SubscriptionTier::Unsubscribed {
         return 0.0;
     }
@@ -445,6 +544,13 @@ pub fn item_net_score(benefit: f64, costs: &ResourceVec, prices: &ResourceVec) -
 ///    cost-rate axes or `Tier0ContractCount`.
 /// 5. **Targeted shedding**: only evicts an item if it actually relieves at
 ///    least one currently overloaded axis it is permitted to relieve.
+/// 6. **Shared code**: a code counts as freed only once every contract that
+///    uses it is a victim. Victims whose code stays are spared again if the
+///    others make enough room without them.
+/// 7. **Own clients**: locally-subscribed contracts (Tier 2) are not evicted
+///    for code. On the `DiskBytes` axis they go only if state and parameters
+///    alone exceed the capacity, so not for the code of a contract that is just
+///    being admitted.
 pub fn plan_evictions(items: &[DecisionItem], capacities: &ResourceVec) -> EvictionPlan {
     let mut total_use = total_usage(items);
     let mut tier0_use = [0.0; RESOURCE_AXIS_COUNT];
@@ -542,7 +648,8 @@ pub fn plan_evictions(items: &[DecisionItem], capacities: &ResourceVec) -> Evict
             .then_with(|| a.key.as_bytes().cmp(b.key.as_bytes()))
     });
 
-    let mut victims = Vec::new();
+    let mut code_in_use = CodeInUse::new(items);
+    let mut victims: Vec<(usize, ResourceAxis)> = Vec::new();
     for idx in ranked {
         let item = &items[idx];
         let is_subscribed = item.tier != SubscriptionTier::Unsubscribed;
@@ -550,14 +657,22 @@ pub fn plan_evictions(items: &[DecisionItem], capacities: &ResourceVec) -> Evict
         let mut dom: Option<(ResourceAxis, f64)> = None;
         for axis in ResourceAxis::ALL {
             let r = axis.index();
-            let cost = effective_cost(axis, item);
-            if cost <= 0.0 {
+            let on_disk = axis == ResourceAxis::DiskBytes;
+            // A contract that takes no disk itself can still keep a code there
+            // that is charged to a stronger tier.
+            let holds_code = on_disk && item.code_bytes > 0.0;
+            if effective_cost(axis, item) <= 0.0 && !holds_code {
                 continue;
             }
             if axis.can_evict_subscribed() {
                 let cap = capacities[r];
-                if cap.is_finite() && cap >= 0.0 && total_use[r] > cap {
-                    let ratio = (total_use[r] - cap) / cap.max(1.0);
+                let used = if on_disk && item.tier == SubscriptionTier::LocalSubscribed {
+                    total_use[r] - code_in_use.charged
+                } else {
+                    total_use[r]
+                };
+                if cap.is_finite() && cap >= 0.0 && used > cap {
+                    let ratio = (used - cap) / cap.max(1.0);
                     if dom.is_none_or(|(_, best)| ratio > best) {
                         dom = Some((axis, ratio));
                     }
@@ -583,17 +698,53 @@ pub fn plan_evictions(items: &[DecisionItem], capacities: &ResourceVec) -> Evict
         };
         for axis in ResourceAxis::ALL {
             let r = axis.index();
-            let cost = effective_cost(axis, item);
+            let cost = cost_without_code(axis, item);
             total_use[r] = (total_use[r] - cost).max(0.0);
             if !is_subscribed {
                 tier0_use[r] = (tier0_use[r] - cost).max(0.0);
             }
         }
-        victims.push((item.key, dom_axis));
+        let disk = ResourceAxis::DiskBytes.index();
+        total_use[disk] = (total_use[disk] - code_in_use.release(item)).max(0.0);
+        victims.push((idx, dom_axis));
+    }
+
+    // Strongest first, spare victims whose code stays for other contracts.
+    let all_fit = |total: &ResourceVec, tier0: &ResourceVec| {
+        ResourceAxis::ALL.iter().all(|axis| {
+            let r = axis.index();
+            let (used, cap) = if axis.can_evict_subscribed() {
+                (total[r], capacities[r])
+            } else {
+                (tier0[r], tier0_caps[r])
+            };
+            !cap.is_finite() || cap < 0.0 || used <= cap
+        })
+    };
+    for pos in (0..victims.len()).rev() {
+        let item = &items[victims[pos].0];
+        if item.code_bytes <= 0.0 {
+            continue;
+        }
+        let (mut total, mut tier0) = (total_use, tier0_use);
+        for axis in ResourceAxis::ALL {
+            let cost = cost_without_code(axis, item);
+            total[axis.index()] += cost;
+            if item.tier == SubscriptionTier::Unsubscribed {
+                tier0[axis.index()] += cost;
+            }
+        }
+        if all_fit(&total, &tier0) && code_in_use.rejoin(item) {
+            (total_use, tier0_use) = (total, tier0);
+            victims.remove(pos);
+        }
     }
 
     EvictionPlan {
-        victims,
+        victims: victims
+            .into_iter()
+            .map(|(idx, axis)| (items[idx].key, axis))
+            .collect(),
         shadow_prices,
     }
 }
@@ -622,7 +773,9 @@ pub fn evaluate_offer(
     candidate: &DecisionItem,
     capacities: &ResourceVec,
 ) -> bool {
-    let cand_costs = sanitize_resource_vec(candidate.costs);
+    // Its share is all of a new code, and nothing of one that is here already.
+    let mut cand_costs = sanitize_resource_vec(candidate.costs);
+    cand_costs[ResourceAxis::DiskBytes.index()] += candidate.code_share;
 
     // 1. Single-item feasibility guard (§5.4).
     for (&cap, &cost) in capacities.iter().zip(&cand_costs) {
@@ -706,6 +859,7 @@ pub fn evaluate_offer(
         .collect();
     let mut cand = candidate.clone();
     cand.costs = cand_costs;
+    cand.code_share = 0.0;
     cand.tier = SubscriptionTier::Unsubscribed;
     cand.local_sub_count = 0;
     cand.downstream_sub_count = 0;
@@ -727,14 +881,18 @@ pub fn evaluate_offer(
             .then_with(|| a.tiebreak_recency_seq.cmp(&b.tiebreak_recency_seq))
             .then_with(|| a.key.as_bytes().cmp(b.key.as_bytes()))
     });
+    // Counts the candidate, so that code it shares with the victims stays.
+    let mut code_in_use = CodeInUse::new(&tier0_plus);
     for victim in weaker {
         if offer_fits(&rem_usage) {
             return true;
         }
         for axis in ResourceAxis::ALL {
             let r = axis.index();
-            rem_usage[r] = (rem_usage[r] - effective_cost(axis, victim)).max(0.0);
+            rem_usage[r] = (rem_usage[r] - cost_without_code(axis, victim)).max(0.0);
         }
+        let disk = ResourceAxis::DiskBytes.index();
+        rem_usage[disk] = (rem_usage[disk] - code_in_use.release(victim)).max(0.0);
     }
     offer_fits(&rem_usage)
 }
@@ -898,6 +1056,8 @@ mod tests {
                 costs5[4],
                 tier0_count,
             ],
+            code_bytes: 0.0,
+            code_share: 0.0,
             protected: false,
             tiebreak_recency_seq: 0,
         }
@@ -905,6 +1065,134 @@ mod tests {
 
     fn caps5(c: [f64; 5]) -> ResourceVec {
         [c[0], c[1], c[2], c[3], c[4], f64::INFINITY]
+    }
+
+    /// `item` with a code of `code_bytes` identified by `code`.
+    fn coded(id: u8, tier: SubscriptionTier, benefit: f64, code: u8, bytes: f64) -> DecisionItem {
+        let mut coded = item(id, tier, benefit, [1.0, 0.0, 0.0, 0.0, 0.0]);
+        coded.key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([id; 32]),
+            CodeHash::new([code; 32]),
+        );
+        coded.code_bytes = bytes;
+        coded
+    }
+
+    fn victims_within(disk: f64, items: &mut [DecisionItem]) -> Vec<ContractKey> {
+        share_code(items);
+        let inf = f64::INFINITY;
+        let plan = plan_evictions(items, &caps5([disk, inf, inf, inf, inf]));
+        plan.victims.into_iter().map(|(key, _)| key).collect()
+    }
+
+    #[test]
+    fn a_code_is_charged_once_to_its_strongest_users() {
+        use SubscriptionTier::*;
+        let mut items = [
+            coded(1, Unsubscribed, 1.0, 9, 100.0),
+            coded(2, DownstreamSubscribed, 1.0, 9, 100.0),
+            coded(3, DownstreamSubscribed, 1.0, 9, 100.0),
+            coded(4, Unsubscribed, 1.0, 8, 30.0),
+        ];
+        share_code(&mut items);
+        assert_eq!(
+            items.each_ref().map(|i| i.code_share),
+            [0.0, 50.0, 50.0, 30.0]
+        );
+        assert_eq!(total_usage(&items)[0], 134.0);
+
+        // Protected in this decision, so evicting the others frees nothing.
+        items[0].protected = true;
+        share_code(&mut items);
+        assert_eq!(
+            items.each_ref().map(|i| i.code_share),
+            [100.0, 0.0, 0.0, 30.0]
+        );
+    }
+
+    #[test]
+    fn shared_code_is_freed_with_its_last_user() {
+        use SubscriptionTier::*;
+        let shared = |id| coded(id, Unsubscribed, 1.0, 9, 90.0);
+        let mut items = [shared(1), shared(2), shared(3)];
+        assert_eq!(victims_within(50.0, &mut items).len(), 3);
+        assert_eq!(victims_within(92.0, &mut items).len(), 1, "state is enough");
+        assert!(victims_within(93.0, &mut items).is_empty());
+    }
+
+    /// Copies whose code stays, because another contract keeps it, are evicted
+    /// only if their state is needed.
+    #[test]
+    fn copies_whose_code_stays_are_spared() {
+        use SubscriptionTier::*;
+        let mut items = [
+            coded(1, Unsubscribed, 0.1, 9, 90.0),
+            coded(2, Unsubscribed, 0.1, 9, 90.0),
+            coded(3, Unsubscribed, 1000.0, 9, 90.0),
+            coded(4, Unsubscribed, 100.0, 8, 60.0),
+        ];
+        assert_eq!(victims_within(100.0, &mut items), [items[3].key]);
+    }
+
+    /// A contract without state or parameters has no cost of its own on disk, but
+    /// the code it shares is freed only if it goes too.
+    #[test]
+    fn an_empty_contract_goes_with_the_code_it_shares() {
+        use SubscriptionTier::*;
+        let mut empty = coded(1, Unsubscribed, 1.0, 9, 90.0);
+        empty.costs[0] = 0.0;
+        let mut items = [
+            empty,
+            coded(2, DownstreamSubscribed, 1.0, 9, 90.0),
+            coded(3, LocalSubscribed, 1.0, 7, 0.0),
+        ];
+        let both = [items[0].key, items[1].key];
+        assert_eq!(victims_within(60.0, &mut items), both);
+        assert!(victims_within(92.0, &mut items).is_empty());
+
+        // Spared if its code stays anyway.
+        items[1].protected = true;
+        items[2] = coded(3, DownstreamSubscribed, 1.0, 8, 5.0);
+        assert_eq!(victims_within(92.0, &mut items), [items[2].key]);
+    }
+
+    #[test]
+    fn own_clients_contracts_do_not_go_for_code_being_admitted() {
+        use SubscriptionTier::*;
+        let mut incoming = coded(1, Unsubscribed, 1.0, 9, 90.0);
+        incoming.protected = true;
+        let own = |id| coded(id, LocalSubscribed, 1.0, id, 0.0);
+        let mut items = [
+            incoming,
+            coded(2, Unsubscribed, 1.0, 8, 9.0),
+            own(3),
+            own(4),
+        ];
+        assert_eq!(victims_within(50.0, &mut items), [items[1].key]);
+        assert_eq!(victims_within(2.0, &mut items).len(), 2, "for their state");
+    }
+
+    #[test]
+    fn an_offer_is_charged_for_its_code_only_if_it_is_new() {
+        use SubscriptionTier::*;
+        let inf = f64::INFINITY;
+        let mut hosted = [coded(1, DownstreamSubscribed, 1.0, 9, 90.0)];
+        share_code(&mut hosted);
+        let offer = |code, share| DecisionItem {
+            code_share: share,
+            ..coded(2, Unsubscribed, 1.0, code, share)
+        };
+        let caps = caps5([100.0, inf, inf, inf, inf]);
+        assert!(evaluate_offer(&hosted, &offer(9, 0.0), &caps));
+        assert!(evaluate_offer(&hosted, &offer(8, 8.0), &caps));
+        assert!(!evaluate_offer(&hosted, &offer(8, 9.0), &caps));
+
+        // Evicting the only other user of its code would not free that code.
+        let mut weak = [coded(1, Unsubscribed, 0.0, 9, 99.0)];
+        share_code(&mut weak);
+        let caps = caps5([99.0, inf, inf, inf, inf]);
+        assert!(!evaluate_offer(&weak, &offer(9, 0.0), &caps));
+        assert!(evaluate_offer(&weak, &offer(8, 50.0), &caps));
     }
 
     #[test]
