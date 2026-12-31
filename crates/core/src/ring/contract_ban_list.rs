@@ -40,6 +40,9 @@
 //!   `_subscribe` / `_update` call `operations::reject_if_contract_banned`
 //!   before spawning the driver, returning `OpError::ContractBanned` to
 //!   the local client.
+//! - **Related-contract fetches.** `related_fetch::refuse_if_banned`
+//!   refuses to fetch a banned contract that a PUT or UPDATE of another
+//!   contract names, before the GET starts.
 //! - **Delegate-driven UPDATE fan-out.** `handle_broadcast_state_change`
 //!   (p2p_protoc.rs) skips the broadcast for a banned contract.
 //! - **Proactive state egress for already-hosted contracts**
@@ -51,7 +54,10 @@
 //!
 //! ## Two ways entries get added
 //!
-//! 1. **Automatic** (this PR): `GovernanceManager` transitions a
+//! Neither exists today, so the list stays empty outside tests: the reaper
+//! in 1 was removed and the command in 2 is not built.
+//!
+//! 1. **Automatic** (removed): `GovernanceManager` transitions a
 //!    contract into `Banned`. The reaper loop sees the decision and
 //!    pushes the id to this list with the configured `ban_ttl`. When
 //!    the matching `BanLifted` transition fires, the entry is removed.

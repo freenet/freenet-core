@@ -359,8 +359,8 @@ enum Joined {
 /// peer's GET may be declined for room that this node's own demand would get,
 /// so the two are not shared with each other. The GET task owns a slot of
 /// `class` until it ends. A banned contract is refused before any of that, even
-/// when a GET of it is still running. `hosted_key`: when set, the task counts, as it ends,
-/// whether this node hosts that contract.
+/// when a GET of it is still running. `hosted_key`: when set, the task counts,
+/// as it ends, whether this node hosts that contract.
 fn join_or_start(
     op_manager: &Arc<crate::node::OpManager>,
     id: ContractInstanceId,
