@@ -3267,8 +3267,7 @@ impl P2pConnManager {
         // until the holder closes or goes quiet (`release_identity` then
         // binds it, and promotes it when this connection would have been
         // promoted now).
-        let promote_on_bind =
-            !is_transient || self.bridge.op_manager.ring.connection_manager.is_gateway();
+        let promote_on_bind = !is_transient;
         // Whether another connection holds the key, so this one is not bound
         // under it now.
         let mut held_back = false;
@@ -3392,10 +3391,12 @@ impl P2pConnManager {
         // Only promote to ring if we know the peer's identity.
         // For transient connections without known identity, we keep them as transport-only
         // until the peer identifies itself (e.g., via ConnectRequest).
+        // A transient dial of our own waits for the CONNECT to be accepted, in
+        // gateway mode too: promoted now, the link would be in our ring but not
+        // in the other end's, which then sends us no updates (#2524).
         // A connection is bound only when no other connection holds its key,
         // so promoting it never puts its key in the ring at a second address.
-        let promote_to_ring =
-            peer_id.is_some() && (!is_transient || connection_manager.is_gateway());
+        let promote_to_ring = peer_id.is_some() && !is_transient;
         // A connection that is not promoted here because another connection
         // holds its key releases the reservation the connect op made for it,
         // which would otherwise wait for its expiry. One left out of the ring
@@ -3479,9 +3480,9 @@ impl P2pConnManager {
             }
             if promote_to_ring {
                 // Consume any pending reservation silently before the cap check
-                // so a real reservation (including gateway-to-gateway bootstrap)
-                // is neither double-counted at cap nor leaked on cap rejection,
-                // while an unreserved transient connection incurs no warn noise.
+                // so a real reservation is neither double-counted at cap nor
+                // leaked on cap rejection, while an unreserved connection incurs
+                // no warn noise.
                 let pending_loc = connection_manager.take_pending_reservation(peer_addr);
                 // Safe to unwrap: promote_to_ring is only true when peer_id.is_some()
                 let peer = peer_id
@@ -3548,10 +3549,9 @@ impl P2pConnManager {
                     return Ok(());
                 }
                 tracing::info!(%peer_addr, %loc, "handle_successful_connection: promoting connection into ring");
-                // #4787 instrumentation: this is the OTHER promotion path, and
-                // on a gateway it is the one inbound connections with a known
-                // peer_id actually take (`promote_to_ring` above is true for
-                // any transient when `is_gateway()`). Leaving it uncounted made
+                // #4787 instrumentation: this is the OTHER promotion path, the
+                // one non-transient connections with a known peer_id take.
+                // Leaving it uncounted made
                 // the `transient_expired : promoted_to_ring` ratio the PR's own
                 // doc tells operators to build read far worse than reality.
                 // Gated on `added` for the same reason as the `handle_connect_peer`
@@ -3645,7 +3645,7 @@ impl P2pConnManager {
                     connection_manager.drop_transient(peer_addr);
                 }
             } else {
-                // Not promoting to ring - either unknown identity or transient on non-gateway.
+                // Not promoting to ring - either unknown identity or transient.
                 //
                 // IMPORTANT: Before registering as transient, check if the connection was already
                 // promoted to ring by another code path (e.g., handle_connect_peer running during

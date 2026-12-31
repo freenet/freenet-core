@@ -7991,10 +7991,45 @@ async fn handle_connect_peer_early_returns_release_pending_reservation() {
     );
 }
 
+/// A node in gateway mode that dials another gateway to join through it does
+/// not count that gateway as a ring neighbour until its CONNECT is accepted,
+/// like any other node. Promoted at the dial, the link would be one-sided: the
+/// remote end holds us as a transient, registers none of our subscriptions and
+/// sends us no updates, while we keep renewing through it.
 #[tokio::test]
-async fn handle_successful_connection_gateway_transient_promotion_consumes_reservation_without_warn()
- {
-    let mut h = Harness::new("gw-transient-promotion-no-prune").await;
+async fn gateway_mode_dial_joins_the_ring_only_once_accepted() {
+    let mut h = Harness::new("gw-dial-waits-for-accept").await;
+    let addr: SocketAddr = "198.51.100.241:31337".parse().unwrap();
+    let peer = PeerKeyLocation::new(TransportKeypair::new().public().clone(), addr);
+    let cm = h.mgr.bridge.op_manager.ring.connection_manager.clone();
+    assert!(cm.is_gateway(), "test setup: harness ring must be gateway");
+
+    h.establish(addr, Some(peer.clone()), true).await;
+    assert!(!cm.is_in_ring(addr), "not accepted yet");
+    assert!(cm.is_transient(addr));
+
+    // The acceptor's ConnectResponse makes the connect op dial it.
+    let (cb_tx, _cb_rx) = mpsc::channel(1);
+    h.mgr
+        .handle_connect_peer(
+            peer,
+            Box::new(cb_tx),
+            Transaction::new::<crate::operations::connect::ConnectMsg>(),
+            &h.handshake,
+            &mut h.state,
+            false,
+            crate::transport::NatAttemptOrigin::ConnectJoiner,
+            crate::operations::connect::native::DialTransport::Udp,
+        )
+        .await
+        .expect("handle_connect_peer");
+    assert!(cm.is_in_ring(addr), "accepted");
+    assert!(!cm.is_transient(addr));
+}
+
+#[tokio::test]
+async fn handle_successful_connection_promotion_consumes_reservation_without_warn() {
+    let mut h = Harness::new("gw-promotion-no-prune").await;
     let unreserved_addr: SocketAddr = "198.51.100.240:9414".parse().unwrap();
     let reserved_addr: SocketAddr = "198.51.100.240:9421".parse().unwrap();
     let peer_key = TransportKeypair::new().public().clone();
@@ -8002,19 +8037,19 @@ async fn handle_successful_connection_gateway_transient_promotion_consumes_reser
     let cm = h.mgr.bridge.op_manager.ring.connection_manager.clone();
     assert!(cm.is_gateway(), "test setup: harness ring must be gateway");
 
-    // 1. Unreserved inbound transient on gateway promotes cleanly with no prune/warn noise.
+    // 1. An unreserved identified connection promotes cleanly with no prune/warn noise.
     let (logs, guard) = crate::util::test_log_capture::install();
     h.establish(
         unreserved_addr,
         Some(PeerKeyLocation::new(peer_key, unreserved_addr)),
-        true,
+        false,
     )
     .await;
     drop(guard);
 
     assert!(
         cm.is_in_ring(unreserved_addr),
-        "gateway must promote transient connection with known identity into ring"
+        "a non-transient connection with known identity is promoted into the ring"
     );
     {
         let captured = logs.lock().unwrap();
@@ -8030,11 +8065,11 @@ async fn handle_successful_connection_gateway_transient_promotion_consumes_reser
                 line.contains("Pruning connection from ring topology")
                     && line.contains(&unreserved_addr.to_string())
             }),
-            "gateway transient promotion must NOT call prune_in_transit_connection; captured: {captured:?}"
+            "promotion must NOT call prune_in_transit_connection; captured: {captured:?}"
         );
     }
 
-    // 2. Reserved transient on gateway (e.g. gateway-to-gateway bootstrap) consumes
+    // 2. A reserved connection consumes
     //    its pending reservation BEFORE refuses_connection_at_cap and uses the
     //    reserved location instead of recomputing Location::from_address.
     let reserved_loc = Location::new(0.42);
@@ -8048,22 +8083,22 @@ async fn handle_successful_connection_gateway_transient_promotion_consumes_reser
     h.establish(
         reserved_addr,
         Some(PeerKeyLocation::new(reserved_key, reserved_addr)),
-        true,
+        false,
     )
     .await;
     assert!(cm.is_in_ring(reserved_addr));
     assert_eq!(
         cm.get_configured_location_for_peer(reserved_addr),
         Some(reserved_loc),
-        "gateway transient promotion must preserve the reserved location returned by take_pending_reservation"
+        "promotion must preserve the reserved location returned by take_pending_reservation"
     );
     assert_eq!(
         cm.get_reserved_connections(),
         0,
-        "gateway transient promotion must consume its pending reservation"
+        "promotion must consume its pending reservation"
     );
 
-    // 3. At-cap gateway refusal: transient connection with a pending reservation
+    // 3. At-cap refusal: a connection with a pending reservation
     //    is rejected by refuses_connection_at_cap (add_connection skipped), and
     //    the reservation is still consumed without leaking.
     let mut h_cap = Harness::with_config("gw-transient-at-cap-no-leak", |cfg| {
@@ -8101,7 +8136,7 @@ async fn handle_successful_connection_gateway_transient_promotion_consumes_reser
             Box::new(IdleConnection::new(cap_rejected_addr)),
             &mut h_cap.state,
             None,
-            true,
+            false,
             &h_cap.handshake,
             IdentitySource::Dialled,
             None,
