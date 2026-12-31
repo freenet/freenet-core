@@ -2161,7 +2161,8 @@ pub(crate) fn client_put_payload_size(value: &WrappedState, contract: &ContractC
 /// wait starts at about that moment. A relay that waited longer would answer
 /// nobody, and the originator would blame the relay for a hop further on. The
 /// `OPERATION_TTL` between the two is for this node's store before the wait and
-/// for the answer's way back.
+/// for the answer's way back. It does not stagger successive relays: each waits
+/// equally long, so one can still give up just before the next one answers.
 const RELAY_PUT_REPLY_WAIT_CAP: Duration = Duration::from_secs(
     crate::operations::stream_progress::STREAM_OP_INACTIVITY_TIMEOUT.as_secs()
         - OPERATION_TTL.as_secs(),
@@ -7389,7 +7390,8 @@ where
         let ctx_for_recv = op_manager.op_ctx(incoming_tx);
         // The assembled length, not the `total_size` the sender announced.
         let reply_wait = relay_put_reply_wait(op_manager, stream_data.len());
-        // Decoded above; do not hold a second copy of the payload for the wait.
+        // Decoded above; do not hold this copy for the wait. (`stream_handle`
+        // still holds the fragments.)
         drop(stream_data);
         let reply = match tokio::time::timeout(reply_wait, ctx_for_recv.recv_waiter_reply(&mut rx))
             .await
