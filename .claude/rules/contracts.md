@@ -732,6 +732,11 @@ MUST:
     use, one GET per related id shared by concurrent callers, and a slot
     held until its GET ends. A deferral does not know which peer caused it,
     so it counts as unattributed unless the event ran on the client lane.
+    A related contract this node has banned is refused before it takes a
+    fetch slot (`refuse_if_banned`, also on the inline path): the node does not
+    serve its own GET for a banned contract, so the fetch could not succeed.
+    Do not move that check into `start_sub_op_get`: its repair callers are
+    not gated on purpose.
 ```
 
 ### WHEN a contract's validate_state returns RequestRelated

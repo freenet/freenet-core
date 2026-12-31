@@ -308,7 +308,7 @@ pub(crate) fn reject_if_contract_banned_on(
         tracing::debug!(
             %instance_id,
             phase = "egress_banned_reject",
-            "rejecting client-originated request for banned contract"
+            "rejecting locally started request for banned contract"
         );
         return Err(OpError::ContractBanned {
             instance_id: *instance_id,
