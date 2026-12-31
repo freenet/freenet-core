@@ -997,6 +997,9 @@ impl Executor<Runtime> {
 /// - `op_manager.is_none()` → return `MissingRelated`. This preserves the
 ///   legacy local-only outcome for mock executors and unit tests that
 ///   never wire up a real op_manager.
+/// - `id` is banned on this node → return `MissingRelated` at once. The node
+///   does not serve its own GET for a banned contract, so the fetch could not
+///   succeed.
 /// - `op_manager.is_some()` → drive a sub-op GET via
 ///   `start_sub_op_get`. `Found` resolves to the fetched state;
 ///   `NotFound`/`Infra` map back to `MissingRelated`.
@@ -1015,6 +1018,11 @@ async fn fetch_related_via_network(
             key: *id,
         }));
     };
+    if crate::contract::related_fetch::refuse_if_banned(op_manager, id).is_err() {
+        return Err(ExecutorError::request(StdContractError::MissingRelated {
+            key: *id,
+        }));
+    }
     // `_tx` is named for clarity; not a drop guard. `Transaction` is
     // `Copy` so the binding has no lifetime effect today.
     let (_tx, rx) = crate::operations::get::op_ctx_task::start_sub_op_get(
@@ -1127,6 +1135,57 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn set_test_sub_op_get_override(stub: Option<SubOpGetStub>) {
     TEST_SUB_OP_GET_OVERRIDE.with(|cell| *cell.borrow_mut() = stub);
+}
+
+#[cfg(test)]
+mod banned_related_fetch_tests {
+    use super::*;
+
+    /// The inline fetch of a related contract this node has banned reports it
+    /// missing at once and starts no GET. The unbanned id shows that this
+    /// harness does see a GET when one starts.
+    /// FALSIFY: drop the `refuse_if_banned` check in
+    /// `fetch_related_via_network`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn an_inline_fetch_of_a_banned_contract_is_missing_without_a_get() {
+        let (op_manager, mut attempts, _peers, _guards) =
+            crate::operations::route_attempt::driver_test_support::op_manager_with_peers(
+                "inline-related-fetch-banned",
+                1,
+            )
+            .await;
+        let banned = ContractInstanceId::new([10u8; 32]);
+        let allowed = ContractInstanceId::new([11u8; 32]);
+        op_manager.ring.contract_ban_list.ban(
+            banned,
+            tokio::time::Instant::now() + Duration::from_secs(3600),
+            crate::ring::contract_ban_list::BanReason::AutoMad,
+        );
+
+        let started = tokio::time::Instant::now();
+        let err = tokio::time::timeout(
+            RELATED_FETCH_TIMEOUT,
+            fetch_related_via_network(Some(&op_manager), &banned),
+        )
+        .await
+        .expect("answered before the fetch budget ran out")
+        .expect_err("a banned contract is not fetched");
+        assert_eq!(started.elapsed(), Duration::ZERO, "at once");
+        assert_eq!(err.missing_related_id(), Some(banned));
+        assert_eq!(op_manager.related_fetches.refused_banned(), 1, "counted");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(attempts.try_recv().is_err(), "no GET for the banned id");
+
+        let fetch = fetch_related_via_network(Some(&op_manager), &allowed);
+        tokio::pin!(fetch);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut fetch)
+                .await
+                .is_err(),
+            "waits for its GET"
+        );
+        assert!(attempts.try_recv().is_ok(), "a GET for the unbanned id");
+    }
 }
 
 #[cfg(test)]

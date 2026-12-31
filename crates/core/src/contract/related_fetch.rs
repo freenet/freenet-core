@@ -124,6 +124,9 @@ pub(crate) struct RelatedFetches {
     flights: DashMap<(ContractInstanceId, FetchDemand), tokio::sync::watch::Receiver<FlightState>>,
     /// Refusals by class since process start (`Local`, `Remote`, `Unattributed`).
     refused: [std::sync::atomic::AtomicU64; 3],
+    /// Fetches refused because this node has banned the contract, since
+    /// process start. Kept apart from `refused`: no limit was reached.
+    refused_banned: std::sync::atomic::AtomicU64,
 }
 
 /// `None` while the GET runs; then the fetched state, or `None` inside for a
@@ -146,6 +149,7 @@ impl Default for RelatedFetches {
             counts: parking_lot::Mutex::new(Counts::default()),
             flights: crate::util::compact_dashmap(),
             refused: Default::default(),
+            refused_banned: Default::default(),
         }
     }
 }
@@ -171,6 +175,13 @@ impl RelatedFetches {
     #[cfg(test)]
     pub(crate) fn refused(&self, class: FetchClass) -> u64 {
         self.refused[Self::class_index(class)].load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Fetches of banned contracts refused since process start.
+    #[cfg(test)]
+    pub(crate) fn refused_banned(&self) -> u64 {
+        self.refused_banned
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn class_index(class: FetchClass) -> usize {
@@ -270,7 +281,8 @@ pub(crate) enum FetchOutcome {
     /// The GET ended without the contract, or the caller's deadline passed
     /// first (the GET, if still running, keeps its slot until it ends).
     Failed,
-    /// No fetch was started: the class's limit is reached.
+    /// No fetch was started: the class's limit is reached, or this node has
+    /// banned the contract.
     Refused,
 }
 
@@ -307,8 +319,33 @@ pub(crate) async fn fetch_single_flight(
     }
 }
 
-/// A fetch that was not started because the class's limit is reached.
+/// A fetch that was not started because the class's limit is reached or this
+/// node has banned the contract.
 pub(crate) struct Refused;
+
+/// Refuse to fetch `id` while this node has banned it, as the client entry
+/// points do: the node does not serve its own GET for a banned contract, so
+/// the fetch could not succeed. A refusal is counted.
+///
+/// The check belongs here and not in `start_sub_op_get`, whose repair callers
+/// are not gated on purpose.
+pub(crate) fn refuse_if_banned(
+    op_manager: &crate::node::OpManager,
+    id: &ContractInstanceId,
+) -> Result<(), Refused> {
+    crate::operations::reject_if_contract_banned(op_manager, id).map_err(|_| {
+        count_decision(
+            &op_manager.related_fetches.refused_banned,
+            "related_fetch_refused_banned",
+        );
+        tracing::debug!(
+            related = %id,
+            phase = "related_fetch_refused",
+            "related-contract fetch refused: contract is banned on this node"
+        );
+        Refused
+    })
+}
 
 /// What [`join_or_start`] did.
 enum Joined {
@@ -321,7 +358,8 @@ enum Joined {
 /// Share the running GET of `id` for `demand`, starting it when none runs. A
 /// peer's GET may be declined for room that this node's own demand would get,
 /// so the two are not shared with each other. The GET task owns a slot of
-/// `class` until it ends. `hosted_key`: when set, the task counts, as it ends,
+/// `class` until it ends. A banned contract is refused before any of that, even
+/// when a GET of it is still running. `hosted_key`: when set, the task counts, as it ends,
 /// whether this node hosts that contract.
 fn join_or_start(
     op_manager: &Arc<crate::node::OpManager>,
@@ -330,6 +368,7 @@ fn join_or_start(
     demand: FetchDemand,
     hosted_key: Option<ContractKey>,
 ) -> Result<Joined, Refused> {
+    refuse_if_banned(op_manager, &id)?;
     let fetches = &op_manager.related_fetches;
     match fetches.flights.entry((id, demand)) {
         dashmap::mapref::entry::Entry::Occupied(entry) => Ok(Joined::Shared(entry.get().clone())),
@@ -725,6 +764,102 @@ mod tests {
             0,
             "released when the GET ends"
         );
+        GET_HOOKS.remove(&id);
+    }
+
+    /// A related contract this node has banned is refused at once: no GET
+    /// starts, no slot is taken and no flight is recorded, whichever entry
+    /// point asks. A flight that was running when the ban began is not joined.
+    /// Once the ban ends the contract is fetched again.
+    /// FALSIFY: drop the `refuse_if_banned` call in `join_or_start`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_banned_contract_is_refused_without_a_get_or_a_slot() {
+        let (op_manager, _rx, _peers, _guards) =
+            crate::operations::route_attempt::driver_test_support::op_manager_with_peers(
+                "related-fetch-banned",
+                0,
+            )
+            .await;
+        let id = ContractInstanceId::new([9u8; 32]);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        {
+            let calls = calls.clone();
+            let gate = gate.clone();
+            set_get(
+                id,
+                Arc::new(move |_id| {
+                    let calls = calls.clone();
+                    let gate = gate.clone();
+                    Box::pin(async move {
+                        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        gate.notified().await;
+                        true
+                    })
+                }),
+            );
+        }
+        let gets = || calls.load(std::sync::atomic::Ordering::SeqCst);
+        let ban = || {
+            op_manager.ring.contract_ban_list.ban(
+                id,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(3600),
+                crate::ring::contract_ban_list::BanReason::AutoMad,
+            )
+        };
+        let source = src("203.0.113.10:4000");
+        let class = FetchClass::Remote(source);
+        let fetches = &op_manager.related_fetches;
+        let deadline = || tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+
+        ban();
+        let started = tokio::time::Instant::now();
+        for class in [class, FetchClass::Unattributed, FetchClass::Local] {
+            assert!(
+                fetch_shared(&op_manager, id, class, FetchDemand::Peer, deadline())
+                    .await
+                    .is_err(),
+                "refused for {class:?}"
+            );
+        }
+        assert_eq!(
+            fetch_single_flight(&op_manager, id, class, FetchDemand::Own, deadline()).await,
+            FetchOutcome::Refused
+        );
+        start_hosting_get(
+            &op_manager,
+            ContractKey::from_id_and_code(id, freenet_stdlib::prelude::CodeHash::new([1u8; 32])),
+            class,
+        );
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO, "at once");
+        // Let a GET task run, had one been spawned.
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        assert_eq!(gets(), 0, "no GET");
+        assert!(fetches.demands_in_flight(id).is_empty(), "no flight");
+        assert_eq!(fetches.in_flight(), 0, "every slot is free");
+        assert_eq!(fetches.refused_banned(), 5, "each refusal is counted");
+        assert_eq!(fetches.refused(class), 0, "no limit was reached");
+
+        // Not banned: the GET runs and holds its slot.
+        op_manager.ring.contract_ban_list.unban(&id);
+        let hosted = tokio::spawn({
+            let op_manager = op_manager.clone();
+            let deadline = deadline();
+            async move { fetch_single_flight(&op_manager, id, class, FetchDemand::Peer, deadline).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        assert_eq!((gets(), fetches.held_by(source)), (1, 1));
+
+        // Banned while it runs: a new caller does not wait on it.
+        ban();
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            fetch_single_flight(&op_manager, id, class, FetchDemand::Peer, deadline()).await,
+            FetchOutcome::Refused
+        );
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO, "at once");
+        gate.notify_one();
+        assert_eq!(hosted.await.unwrap(), FetchOutcome::Fetched);
         GET_HOOKS.remove(&id);
     }
 
