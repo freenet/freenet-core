@@ -82,8 +82,9 @@ Within ~30–60 minutes you should see:
 6. The undraft fires `release.published` → `Gateway Update`,
    `Release Announcements`, `Publish Docker Image` and `Release sync` all
    auto-trigger.
-7. nova's gateways converge to the new version (verified by the
-   workflow polling `/version` after the update).
+7. nova's gateway (gw1) converges to the new version (verified by the
+   workflow polling `/version` after the update). gw2 follows 20 to 32 minutes
+   after the release.
 8. A Matrix message lands in `#freenet-locutus:matrix.org`. A River chat
    announcement is sent via nova's release-agent.
 9. `Release sync` opens `build: sync main to X.Y.Z after release`, which
@@ -1785,7 +1786,7 @@ through the `freenet:release` skill. Its preconditions still apply to a
 fix-forward release.
 
 For a serious regression that needs immediate rollback, the operator path
-for nova's gateways is this command, run against the previous good version:
+for nova's gateway (gw1) is this command, run against the previous good version:
 
 ```bash
 ssh ian@nova 'sudo gateway-auto-update.sh --force --target-version vX.Y.Z --allow-downgrade'
@@ -1796,6 +1797,22 @@ The script refuses any downgrade without `--allow-downgrade` (even with
 flag when sudo reports the caller as the release-agent account; the agent
 itself answers 403 to a downgrade. The rolled-back release is still
 signature-checked.
+
+### Rolling back gw2 (vega)
+
+Stop its timer first, or it installs the bad release again. Never leave out the
+two variables: the script would then change the standby copy of gw1 on vega.
+
+```bash
+sudo systemctl disable --now freenet-gw2-update.timer
+sudo systemctl stop freenet-gw2-update.service
+sudo env SERVICE_NAME=freenet-gw2 INSTALL_PATH=/opt/freenet-gw2/freenet \
+    /opt/freenet-gw2/gateway-auto-update.sh --force \
+    --target-version vX.Y.Z --allow-downgrade
+```
+
+When a good newer release is out:
+`sudo systemctl enable --now freenet-gw2-update.timer`.
 
 ### Rolling back gw3 (lyra)
 
@@ -2545,11 +2562,18 @@ verification skill if you have it):
    vega.freenet.org, updates 20 to 32 minutes after the release is published.
    After that, `ssh ian@vega.freenet.org '/opt/freenet-gw2/freenet --version;
    systemctl is-active freenet-gw2'` shows the new version and `active`. If not,
-   read `/var/log/freenet-gw2-update.log` there, then run
-   `sudo systemctl start freenet-gw2-update`.
+   read `/var/log/freenet-gw2-update.log` and `journalctl -u freenet-gw2-update`
+   there. To install the latest release at once, also when gw2 is down:
+
+   ```bash
+   sudo systemctl stop freenet-gw2-update.service
+   sudo env SERVICE_NAME=freenet-gw2 INSTALL_PATH=/opt/freenet-gw2/freenet \
+       /opt/freenet-gw2/gateway-auto-update.sh --force
+   sudo systemctl enable freenet-gw2
+   ```
 4. Matrix room shows the announcement.
-5. `sudo journalctl -u freenet-gateway --since "30 min ago"` on each
-   gateway shows no errors.
+5. `sudo journalctl -u freenet-gateway --since "30 min ago"` on nova, and the
+   same with `-u freenet-gw2` on vega, shows no errors.
 6. The `Auto-update self-update canary` job in the tag's `cross-compile` run
    is green — a node on the previous release reached this one on its own. If
    it is red, read the job log before concluding anything: a red job can mean

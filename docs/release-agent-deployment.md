@@ -334,6 +334,9 @@ Put the release binary at `/opt/freenet-gw2/freenet`. `/srv/freenet-gw2` holds
 gateway is stopped: a database copied while in use does not open, and the node
 then exits at every start.
 
-**Never run two machines with that key.** Stop and disable the old one and take
-the key off it first. Then `systemctl enable --now freenet-gw2.service
+**Never run two machines with that key.** Stop and disable the old one,
+remove its unit and take the key off it first. On nova, also remove
+`freenet-gateway-stagger.service` and `freenet-gateway-stagger-alert.service`:
+the update of gw1 queues the first, which starts `freenet-gateway-2` even if it is
+disabled. Then `systemctl enable --now freenet-gw2.service
 freenet-gw2-update.timer`, and point `gw2.freenet.org` at the new address.

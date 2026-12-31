@@ -197,10 +197,7 @@ netcheck get --handoff handoff.json \
              --gateway-spec "${GW2_IP}:31338,${GW2_KEY}"
 ```
 
-gw1 and gw2 are separate processes on the SAME host, so the GET is answered
-by a different node than the PUT, but the PUT side no longer crosses a host
-the way it did with the retired gateway. If an off-host gateway exists
-again, prefer it here.
+gw1 (nova) and gw2 (vega) are on different machines.
 
 
 ## Local testing, fully isolated

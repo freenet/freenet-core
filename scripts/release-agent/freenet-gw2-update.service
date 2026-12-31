@@ -2,9 +2,8 @@
 Description=Update Freenet Gateway 2 to the latest release
 After=network-online.target
 Wants=network-online.target
-# Without this, an update would start a gateway that was stopped on purpose.
-Requisite=freenet-gw2.service
-After=freenet-gw2.service
+# No Requisite=, Requires=, BindsTo= or PartOf= on freenet-gw2.service: the update
+# stops that unit, and systemd would then stop the update as well.
 
 [Service]
 Type=oneshot
@@ -15,5 +14,6 @@ Environment=LOG_FILE=/var/log/freenet-gw2-update.log
 # doubled the share of SUBSCRIBEs that need extra hops for 10+ hours (#6336).
 Environment=UPDATE_DELAY_SECS=1200
 ExecStart=/opt/freenet-gw2/gateway-auto-update.sh
-# The wait above, plus the download and the restart.
-TimeoutStartSec=2400
+# The wait above, plus the download (up to 19 min) and the restart. A timeout
+# during the restart would leave the gateway stopped.
+TimeoutStartSec=3600

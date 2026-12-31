@@ -977,6 +977,16 @@ main() {
         if [[ "$FORCE_UPDATE" != "true" && "$DRY_RUN" != "true" ]] && ((UPDATE_DELAY_SECS > 0)); then
             log INFO "Waiting ${UPDATE_DELAY_SECS}s before updating"
             sleep "$UPDATE_DELAY_SECS"
+            # The deploy starts the gateway, so leave one alone that was stopped
+            # on purpose. A crash loop shows as "activating" and is updated.
+            if [[ "$(systemctl is-active "$SERVICE_NAME" 2>/dev/null)" == "inactive" ]]; then
+                log WARN "$SERVICE_NAME was stopped; not updating it. Start it first, or use --force"
+                exit 0
+            fi
+            # Start over: the release or the installed version may have changed.
+            UPDATE_DELAY_SECS=0
+            main
+            return
         fi
         prepare_download_dir || exit 1
         trap cleanup EXIT

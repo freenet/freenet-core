@@ -746,11 +746,45 @@ RU_FORCE=false RU_INSTALLED=0.2.999
 rc=$(run_update)
 if [[ "$rc" == 0 && ! -e "$E2E/slept" ]]; then pass "delay: no wait when up to date"; else fail "delay: must not wait when up to date (rc=$rc)"; fi
 ru_reset
+# While it waits, an operator may stop the gateway or update it by hand.
+sed -i "\$a [[ \"\$1\" -lt 100 ]] || . \"$E2E/during-wait\"" "$E2E/bin/sleep"
+RU_DELAY=1200
+echo "echo inactive > '$TMP/service-state'" > "$E2E/during-wait"
+rc=$(run_update)
+if [[ "$rc" == 0 && ! -e "$E2E/deployed" ]] && grep -q "was stopped" "$E2E/log"; then
+    pass "delay: a gateway stopped during the wait stays stopped"
+else
+    fail "delay: must not deploy to a gateway stopped during the wait (rc=$rc)"; dump_log
+fi
+# A crash loop is not a deliberate stop: the update may be the fix.
+echo "echo activating > '$TMP/service-state'" > "$E2E/during-wait"
+rc=$(run_update)
+if [[ -e "$E2E/deployed" ]]; then
+    pass "delay: a crash-looping gateway is still updated"
+else
+    fail "delay: must update a crash-looping gateway (rc=$rc)"; dump_log
+fi
+echo "echo 'echo Freenet version: 0.2.999' > '$E2E/installed/freenet'" > "$E2E/during-wait"
+rc=$(run_update)
+if [[ "$rc" == 0 && ! -e "$E2E/deployed" ]]; then
+    pass "delay: checks the versions again after the wait"
+else
+    fail "delay: must not redeploy a version installed during the wait (rc=$rc)"; dump_log
+fi
+ru_reset
 RU_DELAY=20min
 rc=$(run_update)
 expect_refused "non-numeric UPDATE_DELAY_SECS" "$rc" "UPDATE_DELAY_SECS must be"
 ru_reset
 rm -f "$E2E/bin/sleep"
+
+# systemd passes a stop on through these, so the update unit would be killed by
+# its own deploy when that stops the gateway, leaving it stopped and disabled.
+if grep -nE '^(Requisite|Requires|BindsTo|PartOf|StopPropagatedFrom)=' "$(dirname "${BASH_SOURCE[0]}")/freenet-gw2-update.service"; then
+    fail "freenet-gw2-update.service: must not depend on the gateway it stops"
+else
+    pass "freenet-gw2-update.service: survives stopping its gateway"
+fi
 
 # (2) The same, correctly signed release under the SHIPPED key: refused. Proves
 # the trusted key is the production one unless this harness replaces it.

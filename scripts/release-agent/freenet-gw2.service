@@ -14,6 +14,8 @@ Wants=network-online.target
 # separate name and paths here.
 
 [Service]
+# --disable-auto-update: freenet-gw2-update.timer replaces the binary. Without the
+# flag, a node that sees a release first exits and restarts on the old binary.
 Type=simple
 User=freenet
 WorkingDirectory=/srv/freenet-gw2
@@ -30,6 +32,7 @@ ExecStart=/opt/freenet-gw2/freenet network \
   --telemetry-enabled \
   --telemetry-endpoint https://telemetry.freenet.org \
   --reference-ping-enabled \
+  --disable-auto-update \
   --gateways '{ "address": "5.9.111.215:31337", "public_key": "/srv/freenet-gw2/public.gw1.pem" }'
 
 Environment=RUST_BACKTRACE=1
