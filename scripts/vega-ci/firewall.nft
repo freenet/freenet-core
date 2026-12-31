@@ -1,0 +1,30 @@
+#!/usr/sbin/nft -f
+# What CI virtual machines may reach: the public internet over IPv4, and nothing
+# of ours. Their traffic leaves the host from qemu's own sockets, which belong to
+# the user ci-vm, so one chain for that user covers all of it. No bridge and no
+# IP forwarding are needed.
+#
+# The rule must pick out ci-vm, never "everyone but the others": the kernel's own
+# packets (resets, ping replies, neighbour discovery, data still queued after a
+# program closed its socket) have no user, so they match neither == nor !=.
+table inet vega_ci
+delete table inet vega_ci
+table inet vega_ci {
+    chain output {
+        type filter hook output priority filter; policy accept;
+        meta skuid "ci-vm" jump vm
+    }
+    chain vm {
+        # Loopback and Tailscale are both "not the uplink". Loopback also covers
+        # the host's own public addresses.
+        oifname != "enp2s0f1" counter drop
+        meta nfproto != ipv4 counter drop
+        ip daddr {
+            0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16,
+            172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3,
+            173.231.20.208/29, # this host's subnet
+            5.9.111.215        # nova
+        } counter drop
+        tcp dport 25 counter drop
+    }
+}

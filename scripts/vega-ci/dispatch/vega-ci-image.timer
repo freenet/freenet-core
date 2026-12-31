@@ -1,0 +1,9 @@
+[Unit]
+Description=Rebuild the CI VM image
+
+[Timer]
+OnCalendar=Sun *-*-* 02:50:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -7,8 +7,8 @@ name: CI
 #    permanently unmergeable, so it is confined to the trigger where no
 #    required check is at stake.
 #    This is a REAL cost increase, not a relocation: since #5571 a docs-only PR
-#    pays the full PR suite (Unit & Integration and Simulation on
-#    ubicloud-standard-16; NAT Validation, Clippy and the macOS/Windows unit
+#    pays the full PR suite (Unit & Integration on ubicloud-standard-16, and
+#    Simulation too unless our own machine is free, see pick_runner; NAT Validation, Clippy and the macOS/Windows unit
 #    jobs on free GitHub runners) PLUS a paid Claude rule review, on top of
 #    the merge_group run it already paid. That was accepted because docs-only
 #    merges are rare (15 in the year to 2026-09-05) and the alternative —
@@ -285,6 +285,13 @@ jobs:
       # release pre-flight ignores "Warm cache:" check runs.
       - name: Self-test cache-warm parity guard
         run: bash scripts/cache_warm_parity_test.sh
+
+      # Which jobs run on our own machine. A wrong answer sends code from a fork
+      # there, or leaves a required check waiting for a machine that is down.
+      - name: Self-test CI runner choice
+        run: |
+          bash scripts/ci_pick_runner_test.sh
+          bash scripts/vega-ci/test.sh
 
       # Release selection and the checksum gate of the mixed-version test's
       # binary resolver (semver ordering, junk tags, tampered and unlisted
@@ -1711,18 +1718,46 @@ jobs:
           if (Test-Path 'HKCU:\Software\Classes\freenet') { throw 'still registered after unregister' }
           Write-Host 'ok - unregister removed the key'
 
+  # Decides whether Simulation runs on our own machine or on the paid runner.
+  # Not a required context, and cannot block a merge: if it fails, its output is
+  # empty and the job takes the paid runner. See scripts/ci_pick_runner.sh.
+  pick_runner:
+    name: Pick Runner
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/v')
+    permissions:
+      contents: read
+    outputs:
+      simulation: ${{ steps.pick.outputs.simulation }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Pick
+        id: pick
+        env:
+          VEGA_CI: ${{ vars.VEGA_CI }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO: ${{ github.repository }}
+        run: bash scripts/ci_pick_runner.sh | tee -a "$GITHUB_OUTPUT"
+
   test_simulation:
     name: Simulation
     # Run on the heavy runner for PRs (validates the change) and for release
     # merge_group entries (the full-suite release gate). Skip the real steps on
     # non-release merge_group entries to avoid contending for ubicloud-standard-16
     # slots on every queue entry — the runner stays cheap there since every step
-    # is gated off (see skip_check below).
-    runs-on: "${{ (github.event_name == 'merge_group' && !startsWith(github.event.merge_group.head_commit.message, 'build: release')) && 'ubuntu-latest' || 'ubicloud-standard-16' }}"
+    # is gated off (see skip_check below). A PR from a branch of this repo runs on
+    # our own machine when that has a free VM (see pick_runner).
+    needs: pick_runner
+    runs-on: "${{ (github.event_name == 'merge_group' && !startsWith(github.event.merge_group.head_commit.message, 'build: release')) && 'ubuntu-latest' || needs.pick_runner.outputs.simulation || 'ubicloud-standard-16' }}"
     timeout-minutes: 40
     # Same conditions as test_unit (see test_unit comment for details). On a
     # release push the runner and skip_check below both resolve to the full run.
+    # `!cancelled()` as in test_unit: pick_runner is skipped on most events.
     if: |
+      !cancelled() &&
       (github.event_name == 'pull_request' || github.event_name == 'merge_group' ||
        (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/v'))) &&
       !startsWith(github.head_ref, 'release/v')

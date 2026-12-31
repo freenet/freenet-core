@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# Feeds GitHub Actions jobs to the CI host. Runs on another machine, which holds
+# the GitHub credentials: the CI host only ever sees single-use runner configs.
+#
+#   vega-ci-dispatch slot N      keep one fresh VM waiting for a job, forever
+#   vega-ci-dispatch heartbeat   keep the repo variable VEGA_CI up to date
+#   vega-ci-dispatch warm        build main in a VM and keep its build cache
+#   vega-ci-dispatch image       rebuild the VM image
+#
+# VEGA_CI is "<unix time> <idle VMs>". scripts/ci_pick_runner.sh reads it, and
+# ignores it when it is old. If this program or the CI host stops, new jobs go
+# to the paid runners again without anyone doing anything.
+set -euo pipefail
+
+REPO=${VEGA_CI_REPO:-freenet/freenet-core}
+HOST=${VEGA_CI_HOST:-vega}
+LABEL=vega
+BEAT_SECS=30
+# A run with a job that has waited this long for a VM starts again.
+WAIT_LIMIT_SECS=1200
+
+log() { echo "$*" >&2; }
+on_host() {
+    ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=4 \
+        "$HOST" sudo -n "$@"
+}
+
+# The label is the only one, so that no job asking for `self-hosted` lands here.
+runner_config() {
+    gh api -X POST "repos/$REPO/actions/runners/generate-jitconfig" \
+        -f name="$1" -F runner_group_id=1 -f "labels[]=$LABEL" --jq .encoded_jit_config
+}
+
+# A VM outlives a lost connection and a restart of this program. Starting another
+# one next to it would take more memory than the host has for us.
+slot_is_free() {
+    local running
+    running=$(on_host vega-ci-vm list) || return 1
+    ! grep -q "^vega-$1-" <<<"$running"
+}
+
+cmd_slot() {
+    local slot=$1 name config began pause=10
+    [[ $slot =~ ^[0-9]+$ ]] || { log "slot needs a number"; exit 2; }
+    while true; do
+        until slot_is_free "$slot"; do sleep 30; done
+        name=vega-$slot-$(date +%s)
+        began=$SECONDS
+        if config=$(runner_config "$name") && [[ -n $config ]]; then
+            on_host vega-ci-vm run "$name" <<<"$config" || log "$name ended with an error"
+            on_host vega-ci-vm discard "$name" || log "$name was not cleaned up"
+        else
+            log "GitHub gave no runner config"
+        fi
+        # A VM that ends at once did not run a job: do not spin.
+        if ((SECONDS - began < 60)); then
+            sleep "$pause"
+            pause=$((pause * 2 > 600 ? 600 : pause * 2))
+        else
+            pause=10
+        fi
+    done
+}
+
+# Prints the number of VMs that wait for a job.
+count_idle() {
+    local runners
+    runners=$(gh api --paginate "repos/$REPO/actions/runners?per_page=100" --jq '.runners[]') || return 1
+    jq -s --arg label "$LABEL" '
+        map(select(.status == "online" and (.busy | not) and any(.labels[]; .name == $label)))
+        | length' <<<"$runners"
+}
+
+# The value of VEGA_CI for a number of idle VMs.
+status_value() { echo "$(date +%s) $1"; }
+
+# A run that was cancelled is no longer found by move_stranded, so this must not
+# give up early. GitHub refuses until the last job of the run has stopped. After
+# a newer push the old run must stay cancelled: it would cancel the newer one.
+start_again() { # start_again RUN BRANCH SHA
+    local try head
+    gh run cancel --repo "$REPO" "$1" || return 0 # it has just finished
+    for try in {1..60}; do
+        sleep 10
+        head=$(gh api "repos/$REPO/git/ref/heads/$2" --jq .object.sha) || continue
+        [[ $head == "$3" ]] || { log "run $1 is out of date"; return 0; }
+        gh run rerun --repo "$REPO" "$1" 2> /dev/null && return 0
+    done
+    log "run $1 is cancelled and did not start again after $try tries: start it by hand"
+}
+
+# Runs with a job that waits for a VM. A job cannot change its runner, so the
+# whole run starts again, and its new runner check sends it elsewhere.
+move_stranded() {
+    local status run attempt branch sha
+    for status in queued in_progress; do
+        gh api "repos/$REPO/actions/runs?status=$status&per_page=100" \
+            --jq '.workflow_runs[] | "\(.id) \(.run_attempt) \(.head_branch) \(.head_sha)"'
+    done | sort -u | while read -r run attempt branch sha; do
+        gh api "repos/$REPO/actions/runs/$run/jobs?per_page=100" |
+            jq -e --arg label "$LABEL" --argjson limit "$WAIT_LIMIT_SECS" 'any(.jobs[];
+                .status == "queued" and any(.labels[]; . == $label)
+                and now - (.created_at | fromdate) > $limit)' > /dev/null || continue
+        if ((attempt > 2)); then
+            log "run $run waits for a CI VM in attempt $attempt: not starting it again"
+            continue
+        fi
+        log "run $run has waited too long for a CI VM: starting it again"
+        start_again "$run" "$branch" "$sha"
+    done
+}
+
+cmd_heartbeat() {
+    local idle told='' told_at=0 looked_at=0
+    while true; do
+        if ! idle=$(count_idle); then
+            log "could not list the runners"
+        elif [[ $idle != "$told" ]] || ((SECONDS - told_at >= 120)); then
+            if gh variable set VEGA_CI --repo "$REPO" --body "$(status_value "$idle")"; then
+                told=$idle told_at=$SECONDS
+            else
+                log "VEGA_CI was not updated"
+            fi
+        fi
+        # In the background, so that a slow restart does not stop the news.
+        if ((SECONDS - looked_at >= 300)) && [[ -z $(jobs -r) ]]; then
+            looked_at=$SECONDS
+            { move_stranded || log "looking for waiting jobs failed"; } &
+        fi
+        sleep "$BEAT_SECS"
+    done
+}
+
+cmd_warm() {
+    local name
+    name=warm-$(date +%s)
+    # Only this command keeps a cache, and what it builds is main: a pull
+    # request cannot leave anything behind for the next job.
+    on_host vega-ci-vm run "$name" < "$(dirname "$(readlink -f "$0")")/warm.sh"
+    on_host vega-ci-vm keep-cache "$name"
+}
+
+[[ ${BASH_SOURCE[0]} == "$0" ]] || return 0 # the tests source this file
+case ${1:-} in
+    slot) cmd_slot "${2:-}" ;;
+    heartbeat) cmd_heartbeat ;;
+    warm) cmd_warm ;;
+    image) on_host vega-ci-vm build-image ;;
+    *) sed -n '2,/^set /{/^#/p}' "$0"; exit 2 ;;
+esac

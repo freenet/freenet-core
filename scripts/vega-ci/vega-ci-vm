@@ -1,0 +1,243 @@
+#!/usr/bin/env bash
+# Runs one CI job in one throwaway virtual machine. Lives on the CI host (Vega)
+# as root; the dispatcher calls it over SSH. See README.md.
+#
+#   vega-ci-vm run NAME         start a VM; the runner's one-job config is read
+#                               from stdin; returns when the VM has shut down
+#   vega-ci-vm keep-cache NAME  make NAME's build cache the one later VMs read
+#   vega-ci-vm discard NAME     delete what NAME left behind
+#   vega-ci-vm stop NAME        power a VM off now
+#   vega-ci-vm list             names of the running VMs
+#   vega-ci-vm build-image      build the disk image VMs start from
+set -euo pipefail
+
+ROOT=${VEGA_CI_ROOT:-/var/lib/vega-ci}
+LIB=${VEGA_CI_LIB:-/usr/local/lib/vega-ci}
+VM_USER=ci-vm
+CPUS=${VEGA_CI_CPUS:-12}
+# One rustc needs 16 GiB for the tests of the freenet library.
+MEMORY_MIB=${VEGA_CI_MEMORY_MIB:-28672}
+DISK=80G
+CACHE_DISK=60G
+SCCACHE_VERSION=0.23.0
+UBUNTU=https://cloud-images.ubuntu.com/noble/current
+IMAGE=noble-server-cloudimg-amd64.img
+
+die() { echo "vega-ci-vm: $*" >&2; exit 1; }
+
+need_name() {
+    [[ ${1:-} =~ ^[a-z0-9][a-z0-9-]{0,60}$ ]] || die "bad VM name '${1:-}'"
+}
+
+# The firewall is what keeps a job away from Tailscale, nova and this host, so
+# no VM starts without it.
+need_firewall() {
+    local rules
+    rules=$(nft -n list table inet vega_ci 2>/dev/null) || die "firewall table inet vega_ci is not loaded"
+    [[ $rules == *"hook output"* && $rules == *drop* ]] || die "firewall table inet vega_ci is incomplete"
+    # nft stores the number the user had when the rules were loaded.
+    [[ $rules == *"meta skuid $(id -u "$VM_USER") jump vm"* ]] || die "the firewall is for another user ID: restart vega-ci-firewall"
+}
+
+# A second fence, held by systemd, in case the firewall is reloaded while a VM
+# runs. It lacks the rule for the mail port.
+DENY='127.0.0.0/8 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 169.254.0.0/16 172.16.0.0/12
+    192.168.0.0/16 224.0.0.0/3 173.231.20.208/29 5.9.111.215 ::/0'
+
+as_vm_user() { runuser -u "$VM_USER" -- "$@"; }
+
+# start_vm NAME DIR [extra qemu arguments]: boots DIR/disk.qcow2 and waits.
+start_vm() {
+    local name=$1 dir=$2
+    shift 2
+    need_firewall
+    systemd-run --quiet --wait --collect --unit="ci-vm-$name" --slice=ci.slice \
+        --uid="$VM_USER" --gid="$VM_USER" \
+        -p SupplementaryGroups=kvm \
+        -p NoNewPrivileges=yes -p ProtectSystem=strict -p ProtectHome=yes \
+        `# Busy VMs last minutes. One this old is idle or stuck.` \
+        -p RuntimeMaxSec=3d \
+        `# No file of a VM may fill the host disk: its console log has no limit.` \
+        -p LimitFSIZE=90G \
+        -p IPAddressDeny="${DENY//$'\n'/ }" \
+        -p PrivateTmp=yes -p ProtectKernelTunables=yes -p ProtectControlGroups=yes \
+        -p CapabilityBoundingSet= -p RestrictSUIDSGID=yes \
+        -p RestrictAddressFamilies='AF_UNIX AF_INET' \
+        -p DevicePolicy=closed -p DeviceAllow='/dev/kvm rw' \
+        -p InaccessiblePaths='-/run/tailscale -/run/dbus -/run/ssh-unix-local' \
+        -p ReadWritePaths="$dir" \
+        -p ExecStopPost="/bin/rm -f $dir/disk.qcow2 $dir/jit" \
+        qemu-system-x86_64 -name "$name" -accel kvm -machine q35 -cpu host,svm=off,vmx=off \
+        -smp "$CPUS" -m "$MEMORY_MIB" -nodefaults -no-user-config -display none \
+        -sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny \
+        -device virtio-rng-pci \
+        -netdev user,id=net0,ipv6=off -device virtio-net-pci,netdev=net0 \
+        -drive "file=$dir/disk.qcow2,if=none,id=root,format=qcow2,cache=unsafe,discard=unmap" \
+        -device virtio-blk-pci,drive=root,bootindex=1 \
+        -serial "file:$dir/console.log" -no-reboot "$@"
+}
+
+prune() {
+    local dir name
+    for dir in "$ROOT"/run/*/; do
+        [[ -d $dir ]] || continue
+        name=$(basename "$dir")
+        systemctl is-active --quiet "ci-vm-$name" && continue
+        [[ -n $(find "$dir" -maxdepth 0 -mmin +360) ]] && rm -rf -- "$dir"
+    done
+    return 0
+}
+
+# Held until this program ends or closes file 9.
+take_lock() {
+    exec 9> "$ROOT/lock"
+    flock 9
+}
+
+cmd_run() {
+    need_name "$1"
+    local dir=$ROOT/run/$1
+    [[ -f $ROOT/images/golden.qcow2 ]] || die "no image yet: run build-image"
+    prune
+    install -d -o "$VM_USER" -g "$VM_USER" -m 0700 "$dir"
+    (umask 077; head -c 65536 > "$dir/jit")
+    [[ -s $dir/jit ]] || die "no runner config on stdin"
+    truncate -s 64K "$dir/jit" # a disk has whole sectors; the guest drops the zeros
+    chown "$VM_USER:$VM_USER" "$dir/jit"
+    # An overlay on the shared cache: every VM can read it, and what a VM
+    # writes stays in its own copy unless keep-cache is called for it.
+    # The lock keeps drop_unused from deleting the files between the lookup of
+    # their current names and the overlays that show they are in use.
+    local golden cache
+    take_lock
+    golden=$(readlink -f "$ROOT/images/golden.qcow2")
+    cache=$(readlink -f "$ROOT/cache/current.qcow2")
+    as_vm_user qemu-img create -q -f qcow2 -F qcow2 -b "$golden" "$dir/disk.qcow2"
+    as_vm_user qemu-img create -q -f qcow2 -F qcow2 -b "$cache" "$dir/cache.qcow2"
+    exec 9>&-
+    start_vm "$1" "$dir" \
+        -drive "file=$dir/cache.qcow2,if=none,id=cache,format=qcow2,cache=unsafe,discard=unmap" \
+        -device virtio-blk-pci,drive=cache,serial=vega-ci-cache \
+        -drive "file=$dir/jit,if=none,id=jit,format=raw,readonly=on" \
+        -device virtio-blk-pci,drive=jit,serial=vega-ci-jit
+}
+
+cmd_keep_cache() {
+    need_name "$1"
+    local dir=$ROOT/run/$1 new
+    systemctl is-active --quiet "ci-vm-$1" && die "$1 is still running"
+    [[ -f $dir/cache.qcow2 ]] || die "$1 left no cache"
+    grep -q 'vega-ci: clean shutdown' "$dir/console.log" || die "$1 did not shut down cleanly"
+    grep -q 'vega-ci: exited 0' "$dir/console.log" || die "the work in $1 failed: see $dir/console.log"
+    new=$ROOT/cache/cache-$1.qcow2
+    # Runs as the VM user: the image was written by a guest.
+    as_vm_user qemu-img convert -f qcow2 -O qcow2 "$dir/cache.qcow2" "$dir/flat.qcow2"
+    install -o root -g "$VM_USER" -m 0640 "$dir/flat.qcow2" "$new"
+    ln -sfn "$new" "$ROOT/cache/.next" && mv -T "$ROOT/cache/.next" "$ROOT/cache/current.qcow2"
+    rm -rf -- "$dir"
+    drop_unused "$ROOT/cache" "$new"
+}
+
+# Delete image files in DIR that are neither KEEP nor the base of a VM's disk.
+drop_unused() {
+    local dir=$1 keep=$2 file used
+    # If one disk cannot be read, delete nothing: the next call tries again.
+    used=$(for file in "$ROOT"/run/*/*.qcow2; do
+        [[ -f $file ]] || continue
+        as_vm_user qemu-img info -U --output=json "$file" |
+            jq -r '.["full-backing-filename"] // empty' || exit 1
+    done) || return 0
+    for file in "$dir"/*-*.qcow2; do
+        [[ -f $file && $file != "$keep" ]] || continue
+        grep -qxF "$file" <<<"$used" || rm -f -- "$file"
+    done
+}
+
+cmd_discard() {
+    need_name "$1"
+    systemctl is-active --quiet "ci-vm-$1" && die "$1 is still running"
+    rm -rf -- "${ROOT:?}/run/$1"
+}
+
+cmd_stop() { need_name "$1"; systemctl stop "ci-vm-$1"; }
+
+cmd_list() {
+    systemctl list-units --plain --no-legend --state=active 'ci-vm-*.service' |
+        awk '{sub(/^ci-vm-/, "", $1); sub(/\.service$/, "", $1); print $1}'
+}
+
+cmd_build_image() {
+    local name dir new runner_version
+    # Always the newest: GitHub turns away runners that are a month behind.
+    runner_version=$(curl -fsSL --retry 3 https://api.github.com/repos/actions/runner/releases/latest | jq -r .tag_name)
+    [[ $runner_version =~ ^v([0-9.]+)$ ]] || die "no runner version from GitHub"
+    runner_version=${BASH_REMATCH[1]}
+    name=image-$(date +%Y%m%d%H%M%S)
+    dir=$ROOT/run/$name
+    install -d -o "$VM_USER" -g "$VM_USER" -m 0700 "$dir"
+    curl -fsSL --retry 3 -o "$dir/SHA256SUMS" "$UBUNTU/SHA256SUMS"
+    curl -fsSL --retry 3 -o "$dir/SHA256SUMS.gpg" "$UBUNTU/SHA256SUMS.gpg"
+    gpgv --quiet --keyring /usr/share/keyrings/ubuntu-cloudimage-keyring.gpg \
+        "$dir/SHA256SUMS.gpg" "$dir/SHA256SUMS"
+    curl -fsSL --retry 3 -o "$dir/$IMAGE" "$UBUNTU/$IMAGE"
+    (cd "$dir" && grep -F "*$IMAGE" SHA256SUMS | sha256sum --check --quiet)
+    qemu-img convert -f qcow2 -O qcow2 "$dir/$IMAGE" "$dir/disk.qcow2"
+    qemu-img resize -q "$dir/disk.qcow2" "$DISK"
+    # A second name, because start_vm's cleanup deletes disk.qcow2.
+    ln "$dir/disk.qcow2" "$dir/built.qcow2"
+    sed -e "s/@RUNNER_VERSION@/$runner_version/g" -e "s/@SCCACHE_VERSION@/$SCCACHE_VERSION/g" \
+        "$LIB/guest/setup.sh" > "$dir/setup.sh"
+    {
+        echo '#cloud-config'
+        echo 'write_files:'
+        local file target
+        for file in setup.sh:/root/setup.sh run-job.sh:/opt/vega-ci/run-job.sh \
+            job-started.sh:/opt/vega-ci/job-started.sh; do
+            target=${file#*:} file=${file%%:*}
+            [[ $file == setup.sh ]] && file=$dir/$file || file=$LIB/guest/$file
+            printf -- "- path: %s\n  permissions: '0755'\n  encoding: b64\n  content: %s\n" \
+                "$target" "$(base64 -w0 "$file")"
+        done
+        echo 'runcmd:'
+        # A login prompt that starts on the serial port hangs up whoever is
+        # writing to it, and setup.sh would die of a write error with no message.
+        echo '- [systemctl, mask, --now, serial-getty@ttyS0.service]'
+        echo '- [sh, -c, "/root/setup.sh >/dev/ttyS0 2>&1; poweroff"]'
+    } > "$dir/user-data"
+    cloud-localds --network-config="$LIB/guest/network.yaml" "$dir/seed.img" "$dir/user-data"
+    chown "$VM_USER:$VM_USER" "$dir"/*
+    start_vm "$name" "$dir" -drive "file=$dir/seed.img,if=virtio,format=raw,readonly=on"
+    grep -q 'vega-ci: image ready' "$dir/console.log" ||
+        die "the image did not build: see $dir/console.log"
+    new=$ROOT/images/golden-$name.qcow2
+    as_vm_user qemu-img convert -f qcow2 -O qcow2 "$dir/built.qcow2" "$dir/flat.qcow2"
+    take_lock
+    install -o root -g "$VM_USER" -m 0640 "$dir/flat.qcow2" "$new"
+    ln -sfn "$new" "$ROOT/images/.next" && mv -T "$ROOT/images/.next" "$ROOT/images/golden.qcow2"
+    if [[ ! -e $ROOT/cache/current.qcow2 ]]; then
+        qemu-img create -q -f qcow2 "$ROOT/cache/cache-empty.qcow2" "$CACHE_DISK"
+        chgrp "$VM_USER" "$ROOT/cache/cache-empty.qcow2"
+        chmod 0640 "$ROOT/cache/cache-empty.qcow2"
+        ln -s "$ROOT/cache/cache-empty.qcow2" "$ROOT/cache/current.qcow2"
+    fi
+    rm -rf -- "$dir"
+    drop_unused "$ROOT/images" "$new"
+}
+
+main() {
+    local cmd=${1:-}
+    shift || true
+    case $cmd in
+        run | stop) "cmd_$cmd" "${1:-}" ;;
+        keep-cache | discard)
+            take_lock
+            "cmd_${cmd//-/_}" "${1:-}"
+            ;;
+        list) cmd_list ;;
+        build-image) cmd_build_image ;;
+        *) die "unknown command '$cmd' (see the top of this file)" ;;
+    esac
+}
+
+[[ ${BASH_SOURCE[0]} == "$0" ]] || return 0 # the tests source this file
+main "$@"

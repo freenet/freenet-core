@@ -1,0 +1,23 @@
+[Unit]
+Description=Keep CI virtual machines away from this host, Tailscale and nova
+# As in nftables.service: with the default dependencies this unit would wait for
+# sysinit.target, which cloud-init makes wait for the network, which waits for
+# this unit. systemd breaks such a loop by dropping a unit, possibly the network.
+DefaultDependencies=no
+RequiresMountsFor=/usr/local/lib/vega-ci
+Wants=network-pre.target
+Before=network-pre.target shutdown.target
+Conflicts=shutdown.target
+After=nftables.service
+# Its restart and reload flush all rules, these included.
+PartOf=nftables.service
+ReloadPropagatedFrom=nftables.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /usr/local/lib/vega-ci/firewall.nft
+ExecReload=/usr/sbin/nft -f /usr/local/lib/vega-ci/firewall.nft
+
+[Install]
+WantedBy=multi-user.target

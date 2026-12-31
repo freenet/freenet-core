@@ -1,0 +1,10 @@
+[Unit]
+Description=Build main into the CI build cache
+
+[Timer]
+# At night, because it needs as much memory as a job.
+OnCalendar=*-*-* 04:20:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

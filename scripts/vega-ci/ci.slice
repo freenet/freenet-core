@@ -1,0 +1,9 @@
+[Unit]
+Description=CI virtual machines
+
+[Slice]
+# The default weight is 100: other work on the host goes first when it is busy.
+CPUWeight=50
+IOWeight=50
+MemoryMax=60G
+MemorySwapMax=0
