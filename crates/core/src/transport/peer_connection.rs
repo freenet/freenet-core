@@ -989,8 +989,9 @@ enum InboundStreamRejection {
     PreviouslyRefused,
     /// The stream already completed and its state was released.
     AlreadyCompleted,
-    /// A QUIC stream of the same peer holds this id. Senders never use an id
-    /// on both paths, so only a faulty peer or a bug causes this.
+    /// A QUIC stream of the same peer holds this id. A sender repeats a QUIC
+    /// stream's id on UDP only when nothing was charged for it here, so only a
+    /// faulty peer or a bug causes this.
     HeldOnQuic,
 }
 
