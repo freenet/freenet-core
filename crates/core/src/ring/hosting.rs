@@ -230,16 +230,15 @@ fn write_gate_bytes(base: u64, available: u64) -> u64 {
 /// What compiled modules, code that no hosted contract uses, and a reserve take
 /// off the disk budget. The rest is for state and the code of hosted contracts.
 ///
-/// The reserve is the room writes need below the budget while free disk is short
-/// and the write gate is the budget itself ([`write_gate_bytes`]): without it,
-/// hosted contracts could fill the budget and every write would be refused.
+/// The reserve keeps room for writes while free disk is short and the write gate
+/// is the budget itself ([`write_gate_bytes`]).
 fn disk_used_beside_hosting(
     stats: &DiskUsageStats,
     known_code: u64,
     disk_budget: u64,
-    available: u64,
+    keep_reserve: bool,
 ) -> u64 {
-    let reserve = if available < SHRINK_PACE_MIN_FREE_DISK_BYTES {
+    let reserve = if keep_reserve {
         (disk_budget / SHRINK_PACE_DIVISOR).min(WRITE_ADMISSION_HEADROOM_BYTES)
     } else {
         0
@@ -1723,7 +1722,7 @@ impl HostingManager {
             &stats,
             hosted_code.saturating_add(unhosted_code),
             disk_budget,
-            available,
+            self.keeps_write_reserve(available),
         );
         let unfloored_ceiling = disk_budget.saturating_sub(beside_hosting);
         let floor = cache::MIN_STATE_DISK_FLOOR_BYTES.min(disk_budget);
@@ -1848,7 +1847,7 @@ impl HostingManager {
                 &stats,
                 hosted_code.saturating_add(unhosted_code),
                 disk_budget,
-                available,
+                self.keeps_write_reserve(available),
             ))
             .max(floor);
         let ceiling = self
@@ -1859,9 +1858,8 @@ impl HostingManager {
         // A configured cap binds when the disk budget hit `max-hosting-disk`
         // or `max-hosting-storage` is below what the disk would allow. Only
         // then is a shrink paced; a free-disk-driven drop is shed at once.
-        // Except where code leaves state no more than the floor: that excess
-        // was built up while code was not evicted for its size, and the write
-        // gate keeps it from growing.
+        // Except where code leaves state no more than the floor: the write gate
+        // keeps that excess from growing, so there is no hurry.
         let cap_binds = disk_budget >= cap
             || configured_state_cap <= raw_ceiling.saturating_sub(hosted_code).max(floor);
         let code_fills_disk = hosted_code > 0 && raw_ceiling < hosted_code.saturating_add(floor);
@@ -2442,6 +2440,12 @@ impl HostingManager {
             .read()
             .as_ref()
             .map_or(0, |tracker| tracker.wasm_blob_bytes(code))
+    }
+
+    /// Whether [`disk_used_beside_hosting`] includes the reserve: with free disk
+    /// short, but not while restored contracts still look unsubscribed.
+    fn keeps_write_reserve(&self, available: u64) -> bool {
+        available < SHRINK_PACE_MIN_FREE_DISK_BYTES && !self.in_startup_grace()
     }
 
     /// Snapshot the disk-usage gauges for per-node telemetry, or `None` before
@@ -13980,7 +13984,7 @@ mod shrink_pacing_tests {
         contracts: u32,
         /// How many of `contracts`, counted from the first, have a client.
         subscribed: u32,
-        /// How many of the next ones have one subscriber, the same remote peer.
+        /// How many of the next ones have a downstream subscriber.
         peer_subscribed: u32,
         /// Further contracts that share one code of `shared_code` bytes.
         sharing: u32,
@@ -14014,7 +14018,7 @@ mod shrink_pacing_tests {
         }
     }
 
-    /// The subscriber of `peer_subscribed` contracts.
+    /// The downstream subscriber of `peer_subscribed` contracts.
     fn peer() -> crate::ring::PeerKey {
         crate::ring::PeerKey(crate::transport::TransportPublicKey::from_bytes([7; 32]))
     }
@@ -14360,11 +14364,10 @@ mod shrink_pacing_tests {
         assert!(manager.would_admit_offer(&new, 1024, 0, None));
     }
 
-    /// When only peers subscribe to the code filling the disk, contracts are shed
-    /// until writes fit again. Those shed are no longer in use, so that their
-    /// files can be deleted.
+    /// Contracts with downstream subscribers are shed down to the budget too.
+    /// They are no longer in use then, so that their files can be deleted.
     #[tokio::test]
-    async fn code_that_only_peers_subscribe_to_is_shed_until_writes_fit() {
+    async fn subscribed_code_is_shed_to_fit_the_budget() {
         for available in [500 * MIB, 100 * GIB] {
             let mut node = CodeHeavy {
                 contracts: 210,
@@ -14496,7 +14499,7 @@ mod shrink_pacing_tests {
     async fn large_codes_go_although_small_contracts_keep_arriving() {
         for (case, spec) in [
             (
-                "peers subscribe to the large codes",
+                "subscribed large codes",
                 CodeHeavy {
                     contracts: 126,
                     peer_subscribed: 126,
@@ -14594,7 +14597,12 @@ mod shrink_pacing_tests {
     /// re-register.
     #[tokio::test]
     async fn a_node_far_over_its_budget_sheds_code_gradually() {
-        for available in [500 * MIB, 100 * GIB] {
+        // The last budget is a share of the disk, not a configured cap.
+        for (available, pct, cap) in [
+            (500 * MIB, 0.5, 128 * MIB),
+            (100 * GIB, 0.5, 128 * MIB),
+            (100 * GIB, 0.00125, 100 * GIB),
+        ] {
             let mut node = CodeHeavy {
                 contracts: 600,
                 available,
@@ -14602,6 +14610,7 @@ mod shrink_pacing_tests {
             }
             .node()
             .await;
+            node.manager.configure_disk_budget(pct, cap);
             *node.manager.startup_grace_until.lock() =
                 Some(node.manager.time_source.now() + super::STARTUP_SHRINK_GRACE);
             assert_eq!(node.run(10), 0, "startup grace");
@@ -14615,9 +14624,92 @@ mod shrink_pacing_tests {
                 assert!(shed.iter().all(|&n| n <= 129), "{shed:?}");
             }
             let kept = node.manager.hosting_contract_keys().len();
-            assert!((120..=128).contains(&kept), "{kept} kept, {shed:?}");
+            assert!((120..=129).contains(&kept), "{kept} kept, {shed:?}");
             assert!(node.admits());
         }
+    }
+
+    /// Admitting a contract never costs this node's own clients theirs, however
+    /// large its code: its client subscribes only after it is stored.
+    #[tokio::test]
+    async fn a_new_contract_does_not_displace_own_clients_contracts() {
+        for (own, code) in [(128, MIB), (100, 28 * MIB), (100, 10 * MIB)] {
+            let mut node = CodeHeavy {
+                contracts: own,
+                subscribed: own,
+                available: 100 * GIB,
+                ..Default::default()
+            }
+            .node()
+            .await;
+            node.run(2);
+            assert!(node.manager.admit_new_code(code, true).is_ok());
+            let new = key(9_999);
+            std::fs::File::create(blob_path(&node.contracts_dir, &new))
+                .and_then(|file| file.set_len(code))
+                .expect("create blob");
+            node.host(&new);
+            node.manager
+                .add_client_subscription(new.id(), crate::client_events::ClientId::next());
+            node.run(5);
+            assert!((0..own).all(|i| node.manager.is_hosting_contract(&key(i))));
+            assert!(node.manager.is_hosting_contract(&new));
+        }
+    }
+
+    /// Contracts without state or parameters go with the code they share.
+    #[tokio::test]
+    async fn empty_contracts_do_not_keep_code_that_has_to_go() {
+        for state in [0, 1024] {
+            let mut node = CodeHeavy {
+                contracts: 26,
+                subscribed: 26,
+                peer_subscribed: 1,
+                sharing: 2,
+                shared_code: 100 * MIB,
+                state,
+                ..Default::default()
+            }
+            .node()
+            .await;
+            assert_eq!(node.run(5), 2);
+            assert!((0..26).all(|i| node.manager.is_hosting_contract(&key(i))));
+            assert!(node.admits());
+        }
+    }
+
+    /// Before the first budget recompute the ceiling is for state alone.
+    #[tokio::test]
+    async fn code_is_not_charged_before_the_first_recompute() {
+        let mut node = CodeHeavy::default().node().await;
+        node.manager.set_hosting_budget_for_test(10 * MIB);
+        node.manager.refresh_disk_usage();
+        assert_eq!(node.manager.hosting_cache.read().code_bytes(), 150 * MIB);
+        assert!(node.manager.sweep_expired_hosting().expired.is_empty());
+        node.run(2);
+        assert!(node.manager.hosting_contract_keys().len() < 150, "control");
+    }
+
+    /// A contract declined for its code is remembered with that code's size.
+    #[tokio::test]
+    async fn a_declined_contract_has_no_room_until_its_code_fits() {
+        let mut node = CodeHeavy {
+            contracts: 100,
+            peer_subscribed: 100,
+            ..Default::default()
+        }
+        .node()
+        .await;
+        node.run(2);
+        let (large, small) = (key(9_998), key(9_999));
+        assert_eq!(node.manager.code_size(key(9_999).code_hash()), 0);
+        node.manager.note_remote_host_declined(&large, 1, 30 * MIB);
+        node.manager.note_remote_host_declined(&small, 1, 10 * MIB);
+        assert!(!node.manager.has_room_for_remote_host(large.id()));
+        assert!(node.manager.has_room_for_remote_host(small.id()));
+        node.manager.configure_disk_budget(0.5, 256 * MIB);
+        node.run(1);
+        assert!(node.manager.has_room_for_remote_host(large.id()));
     }
 
     /// A dip in free disk of under three minutes costs no contract.
@@ -14662,7 +14754,7 @@ mod shrink_pacing_tests {
     /// Evicted code that has yet to be deleted must not evict more contracts,
     /// unless it stays for so long that it will never be deleted.
     #[tokio::test]
-    async fn undeleted_code_costs_other_contracts_only_after_an_hour() {
+    async fn undeleted_code_costs_other_contracts_only_after_a_day() {
         let mut node = CodeHeavy::default().node().await;
         node.stuck = usize::MAX;
         let first = node.run(super::cache::UNHOSTED_CODE_MAX_SURVEYS as usize - 5);

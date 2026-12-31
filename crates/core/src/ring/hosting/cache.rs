@@ -857,9 +857,9 @@ struct UnhostedCode {
 /// Surveys, one a minute, after which code that no hosted contract uses is taken
 /// to stay on disk for good, and other contracts have to make room for it. Not
 /// all code can be deleted: a blob stays while an index row of a contract that
-/// is not hosted may still refer to it. Deletion normally takes seconds, and
-/// evicting more contracts any earlier would not free disk any faster.
-pub(crate) const UNHOSTED_CODE_MAX_SURVEYS: u32 = 60;
+/// is not hosted may still refer to it. Deletion normally takes seconds. A day,
+/// so that a node that cannot delete anything loses its copies slowly.
+pub(crate) const UNHOSTED_CODE_MAX_SURVEYS: u32 = 24 * 60;
 
 /// Unified resource-aware hosting cache.
 pub struct HostingCache<T: TimeSource> {
@@ -1089,7 +1089,11 @@ impl<T: TimeSource> HostingCache<T> {
 
     /// Size of the code on disk that is about to be deleted or hosted.
     pub(crate) fn unhosted_code_bytes(&self) -> u64 {
-        self.unhosted_code.values().map(|code| code.bytes).sum()
+        self.unhosted_code
+            .values()
+            .filter(|code| code.surveys < UNHOSTED_CODE_MAX_SURVEYS)
+            .map(|code| code.bytes)
+            .sum()
     }
 
     /// The part of hosted code that counts against the disk ceiling.
@@ -1132,8 +1136,8 @@ impl<T: TimeSource> HostingCache<T> {
     pub(crate) fn note_code_survey(&mut self, sizes: Vec<(CodeHash, u64)>) {
         for (code, bytes) in sizes {
             if let Some(unhosted) = self.unhosted_code.get_mut(&code) {
-                unhosted.surveys += 1;
-                if bytes == 0 || unhosted.surveys >= UNHOSTED_CODE_MAX_SURVEYS {
+                unhosted.surveys = unhosted.surveys.saturating_add(1);
+                if bytes == 0 {
                     self.unhosted_code.remove(&code);
                 }
             } else if self.code.contains_key(&code) {
@@ -1224,8 +1228,10 @@ impl<T: TimeSource> HostingCache<T> {
 
     /// Charge `items` for their code and return the disk capacity they compete
     /// for. Code that this node's own clients use is charged to nobody: it takes
-    /// its room off the ceiling, but no contract is evicted for it.
-    fn charge_code_to(&self, items: &mut [DecisionItem]) -> f64 {
+    /// its room off the ceiling, but no contract is evicted for it. At the least,
+    /// the state of their contracts, and of the one being `admitted`, stays up to
+    /// [`MIN_STATE_DISK_FLOOR_BYTES`].
+    fn charge_code_to(&self, items: &mut [DecisionItem], admitted: Option<&ContractKey>) -> f64 {
         let own = items
             .iter()
             .filter(|item| item.tier == SubscriptionTier::LocalSubscribed)
@@ -1240,7 +1246,11 @@ impl<T: TimeSource> HostingCache<T> {
         share_code(items);
         let mut left = self.disk_ceiling_bytes.saturating_sub(own_code);
         if own_code > 0 {
-            left = left.max(own_state.min(MIN_STATE_DISK_FLOOR_BYTES));
+            let admitted_state = admitted
+                .and_then(|key| self.contracts.get(key))
+                .map_or(0, |entry| entry.size_bytes);
+            let state = own_state.saturating_add(admitted_state);
+            left = left.max(state.min(MIN_STATE_DISK_FLOOR_BYTES));
         }
         left as f64
     }
@@ -1414,7 +1424,8 @@ impl<T: TimeSource> HostingCache<T> {
             !allow_evict_subscribed,
         );
         if self.charges_code && !for_state_cap {
-            capacities[ResourceAxis::DiskBytes.index()] = self.charge_code_to(&mut items);
+            capacities[ResourceAxis::DiskBytes.index()] =
+                self.charge_code_to(&mut items, protected);
         }
         let plan = plan_evictions(&items, &capacities);
         self.last_shadow_prices = plan.shadow_prices;
@@ -1583,10 +1594,8 @@ impl<T: TimeSource> HostingCache<T> {
     /// counts only if no hosted contract uses the same.
     ///
     /// Uses an O(1) single-item ceiling guard and an O(1) aggregate slack fast
-    /// path, so with slack on every axis nothing is scanned or allocated. That
-    /// path counts subscribed contracts towards the Tier-0 count bound: a node
-    /// hosting more than that many contracts evaluates every offer, even if few
-    /// of them are unsubscribed. Without slack, at most [`OFFER_SCAN_PER_SEC`] goes into evaluating offers,
+    /// path, so with slack on every axis nothing is scanned or allocated (that
+    /// path counts all contracts towards the Tier-0 count bound). Without slack, at most [`OFFER_SCAN_PER_SEC`] goes into evaluating offers,
     /// and those beyond it are declined: they are optional copies.
     pub fn would_admit_offer<G>(
         &self,
@@ -1750,7 +1759,7 @@ impl<T: TimeSource> HostingCache<T> {
             capacities[disk] = self.disk_ceiling_bytes as f64;
         }
         if self.charges_code {
-            capacities[disk] = self.charge_code_to(&mut incumbents);
+            capacities[disk] = self.charge_code_to(&mut incumbents, None);
             candidate.code_bytes = new_code as f64;
             candidate.code_share = new_code as f64;
         }
@@ -4302,6 +4311,42 @@ mod tests {
             (cache.code_bytes(), cache.unhosted_code_bytes()),
             (1_000, 10)
         );
+    }
+
+    /// An offer needs room for its code, unless a hosted contract uses the same,
+    /// and for its state under `--max-hosting-storage`.
+    #[test]
+    fn an_offer_needs_room_for_new_code_and_for_its_state() {
+        let (mut cache, _time) = make_cache(1 << 30);
+        let subscribed = make_key(1);
+        cache.set_disk_ceilings(1_000, 100);
+        cache.note_code_size(*subscribed.code_hash(), 400);
+        cache.record_access(subscribed, 50, AccessType::Get, 0, |_| (0, 1));
+        let subs = |key: &ContractKey| (0, usize::from(*key == subscribed));
+        let shares_code = ContractKey::from_id_and_code(
+            ContractInstanceId::new([77; 32]),
+            *subscribed.code_hash(),
+        );
+        assert!(cache.would_admit_offer(&make_key(3), 10, 540, None, &subs));
+        assert!(!cache.would_admit_offer(&make_key(3), 10, 541, None, &subs));
+        assert!(cache.would_admit_offer(&shares_code, 50, 5_000, None, &subs));
+        assert!(!cache.would_admit_offer(&shares_code, 51, 5_000, None, &subs));
+
+        for (key, code, admitted) in [(make_key(3), 541, false), (shares_code, 0, true)] {
+            cache.note_code_size(*key.code_hash(), code);
+            let recorded = cache.record_access_with_policy(
+                key,
+                10,
+                AccessType::Get,
+                0,
+                HostingCause::TransitGet,
+                DemandOrigin::from_cause_and_access(HostingCause::TransitGet, AccessType::Get),
+                AdmissionPolicy::Offer,
+                None,
+                subs,
+            );
+            assert_eq!(recorded.admitted, admitted);
+        }
     }
 
     /// A peer's contract needs room for its code beside the subscribed ones,

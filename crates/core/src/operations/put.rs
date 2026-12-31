@@ -1133,6 +1133,19 @@ mod tests {
     use crate::operations::test_utils::make_contract_key;
 
     #[test]
+    fn container_sizes_are_those_of_code_and_parameters() {
+        use freenet_stdlib::prelude::{
+            ContractCode, ContractContainer, ContractWasmAPIVersion, Parameters, WrappedContract,
+        };
+        let contract = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+            std::sync::Arc::new(ContractCode::from(vec![1u8; 5])),
+            Parameters::from(vec![2u8; 3]),
+        )));
+        assert_eq!(super::container_code_size(&contract), 5);
+        assert_eq!(super::container_params_size(&contract), 3);
+    }
+
+    #[test]
     fn put_msg_id_returns_transaction() {
         let tx = Transaction::new::<PutMsg>();
         let msg = PutMsg::Response {

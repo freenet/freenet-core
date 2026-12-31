@@ -270,33 +270,45 @@ pub fn share_code(items: &mut [DecisionItem]) {
 
 /// Which codes are still in use while a decision evicts contracts one by one.
 /// A code takes up disk until the last contract that uses it goes.
-struct CodeInUse(HashMap<CodeHash, (usize, f64)>);
+struct CodeInUse {
+    /// Per code, the contracts left that use it and what they were charged.
+    codes: HashMap<CodeHash, (usize, f64)>,
+    /// What is charged for all codes still in use.
+    charged: f64,
+}
 
 impl CodeInUse {
     fn new<'a>(items: impl IntoIterator<Item = &'a DecisionItem>) -> Self {
         let mut codes = HashMap::new();
+        let mut total = 0.0;
         for item in items {
             let (users, charged) = codes.entry(*item.key.code_hash()).or_insert((0, 0.0));
             *users += 1;
             *charged += item.code_share;
+            total += item.code_share;
         }
-        Self(codes)
+        Self {
+            codes,
+            charged: total,
+        }
     }
 
     /// Evict `item`. Returns the code bytes that frees.
     fn release(&mut self, item: &DecisionItem) -> f64 {
-        match self.0.get_mut(item.key.code_hash()) {
-            Some((users, charged)) => {
-                *users = users.saturating_sub(1);
-                if *users == 0 { *charged } else { 0.0 }
-            }
-            None => 0.0,
+        let Some((users, charged)) = self.codes.get_mut(item.key.code_hash()) else {
+            return 0.0;
+        };
+        *users = users.saturating_sub(1);
+        if *users > 0 {
+            return 0.0;
         }
+        self.charged -= *charged;
+        *charged
     }
 
     /// Undo the eviction of `item` if its code is still in use.
     fn rejoin(&mut self, item: &DecisionItem) -> bool {
-        match self.0.get_mut(item.key.code_hash()) {
+        match self.codes.get_mut(item.key.code_hash()) {
             Some((users, _)) if *users > 0 => {
                 *users += 1;
                 true
@@ -535,6 +547,10 @@ pub fn item_net_score(benefit: f64, costs: &ResourceVec, prices: &ResourceVec) -
 /// 6. **Shared code**: a code counts as freed only once every contract that
 ///    uses it is a victim. Victims whose code stays are spared again if the
 ///    others make enough room without them.
+/// 7. **Own clients**: locally-subscribed contracts (Tier 2) are not evicted
+///    for code. On the `DiskBytes` axis they go only if state and parameters
+///    alone exceed the capacity, so not for the code of a contract that is just
+///    being admitted.
 pub fn plan_evictions(items: &[DecisionItem], capacities: &ResourceVec) -> EvictionPlan {
     let mut total_use = total_usage(items);
     let mut tier0_use = [0.0; RESOURCE_AXIS_COUNT];
@@ -641,14 +657,22 @@ pub fn plan_evictions(items: &[DecisionItem], capacities: &ResourceVec) -> Evict
         let mut dom: Option<(ResourceAxis, f64)> = None;
         for axis in ResourceAxis::ALL {
             let r = axis.index();
-            let cost = effective_cost(axis, item);
-            if cost <= 0.0 {
+            let on_disk = axis == ResourceAxis::DiskBytes;
+            // A contract that takes no disk itself can still keep a code there
+            // that is charged to a stronger tier.
+            let holds_code = on_disk && item.code_bytes > 0.0;
+            if effective_cost(axis, item) <= 0.0 && !holds_code {
                 continue;
             }
             if axis.can_evict_subscribed() {
                 let cap = capacities[r];
-                if cap.is_finite() && cap >= 0.0 && total_use[r] > cap {
-                    let ratio = (total_use[r] - cap) / cap.max(1.0);
+                let used = if on_disk && item.tier == SubscriptionTier::LocalSubscribed {
+                    total_use[r] - code_in_use.charged
+                } else {
+                    total_use[r]
+                };
+                if cap.is_finite() && cap >= 0.0 && used > cap {
+                    let ratio = (used - cap) / cap.max(1.0);
                     if dom.is_none_or(|(_, best)| ratio > best) {
                         dom = Some((axis, ratio));
                     }
@@ -699,7 +723,7 @@ pub fn plan_evictions(items: &[DecisionItem], capacities: &ResourceVec) -> Evict
     };
     for pos in (0..victims.len()).rev() {
         let item = &items[victims[pos].0];
-        if item.code_share <= 0.0 {
+        if item.code_bytes <= 0.0 {
             continue;
         }
         let (mut total, mut tier0) = (total_use, tier0_use);
@@ -1108,6 +1132,44 @@ mod tests {
             coded(4, Unsubscribed, 100.0, 8, 60.0),
         ];
         assert_eq!(victims_within(100.0, &mut items), [items[3].key]);
+    }
+
+    /// A contract without state or parameters has no cost of its own on disk, but
+    /// the code it shares is freed only if it goes too.
+    #[test]
+    fn an_empty_contract_goes_with_the_code_it_shares() {
+        use SubscriptionTier::*;
+        let mut empty = coded(1, Unsubscribed, 1.0, 9, 90.0);
+        empty.costs[0] = 0.0;
+        let mut items = [
+            empty,
+            coded(2, DownstreamSubscribed, 1.0, 9, 90.0),
+            coded(3, LocalSubscribed, 1.0, 7, 0.0),
+        ];
+        let both = [items[0].key, items[1].key];
+        assert_eq!(victims_within(60.0, &mut items), both);
+        assert!(victims_within(92.0, &mut items).is_empty());
+
+        // Spared if its code stays anyway.
+        items[1].protected = true;
+        items[2] = coded(3, DownstreamSubscribed, 1.0, 8, 5.0);
+        assert_eq!(victims_within(92.0, &mut items), [items[2].key]);
+    }
+
+    #[test]
+    fn own_clients_contracts_do_not_go_for_code_being_admitted() {
+        use SubscriptionTier::*;
+        let mut incoming = coded(1, Unsubscribed, 1.0, 9, 90.0);
+        incoming.protected = true;
+        let own = |id| coded(id, LocalSubscribed, 1.0, id, 0.0);
+        let mut items = [
+            incoming,
+            coded(2, Unsubscribed, 1.0, 8, 9.0),
+            own(3),
+            own(4),
+        ];
+        assert_eq!(victims_within(50.0, &mut items), [items[1].key]);
+        assert_eq!(victims_within(2.0, &mut items).len(), 2, "for their state");
     }
 
     #[test]
