@@ -4,8 +4,11 @@
 # flags copy the build steps in ci.yml. If they drift apart, jobs get slower and
 # nothing breaks.
 set -euxo pipefail
-git clone -q --depth 1 https://github.com/freenet/freenet-core "$HOME/freenet-core"
-cd "$HOME/freenet-core"
+# The path of a real job: the compiler cache tells crates of the repo apart by it.
+dir=$HOME/actions-runner/_work/freenet-core/freenet-core
+mkdir -p "$(dirname "$dir")"
+git clone -q --depth 1 https://github.com/freenet/freenet-core "$dir"
+cd "$dir"
 sudo apt-get -q update
 sudo apt-get -q install -y mold
 toolchain=$(python3 -c '

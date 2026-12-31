@@ -8,16 +8,16 @@
 #   vega-ci-dispatch image       rebuild the VM image
 #
 # VEGA_CI is "<unix time> <idle VMs>". scripts/ci_pick_runner.sh reads it, and
-# ignores it when it is old: if this program or the CI host stops, new jobs go
+# ignores it when it is old. If this program or the CI host stops, new jobs go
 # to the paid runners again without anyone doing anything.
 set -euo pipefail
 
 REPO=${VEGA_CI_REPO:-freenet/freenet-core}
 HOST=${VEGA_CI_HOST:-vega}
 LABEL=vega
-BEAT_SECS=60
-# Jobs that wait this long while no VM is online move to the paid runners.
-STRANDED_SECS=600
+BEAT_SECS=30
+# A job that has waited this long for a VM moves to the paid runners.
+WAIT_LIMIT_SECS=1200
 
 log() { echo "$*" >&2; }
 on_host() {
@@ -62,12 +62,28 @@ cmd_slot() {
     done
 }
 
-# Prints "<online VMs> <idle VMs>".
-count_runners() {
-    gh api --paginate "repos/$REPO/actions/runners?per_page=100" --jq '.runners[]' |
-        jq -rs --arg label "$LABEL" '
-            map(select(.status == "online" and any(.labels[]; .name == $label)))
-            | "\(length) \(map(select(.busy | not)) | length)"'
+# Prints the number of VMs that wait for a job.
+count_idle() {
+    local runners
+    runners=$(gh api --paginate "repos/$REPO/actions/runners?per_page=100" --jq '.runners[]') || return 1
+    jq -s --arg label "$LABEL" '
+        map(select(.status == "online" and (.busy | not) and any(.labels[]; .name == $label)))
+        | length' <<<"$runners"
+}
+
+# The value of VEGA_CI for a number of idle VMs.
+status_value() { echo "$(date +%s) $1"; }
+
+# A run that was cancelled is no longer found by move_stranded, so this must not
+# give up early. GitHub refuses until the last job of the run has stopped.
+start_again() {
+    local try
+    gh run cancel --repo "$REPO" "$1" || return 0 # it has just finished
+    for try in {1..60}; do
+        sleep 10
+        gh run rerun --repo "$REPO" "$1" 2> /dev/null && return 0
+    done
+    log "run $1 is cancelled and did not start again after $try tries: start it by hand"
 }
 
 # Runs with a job that waits for a VM. A job cannot change its runner, so the
@@ -78,28 +94,30 @@ move_stranded() {
         gh api "repos/$REPO/actions/runs?status=$status&per_page=100" --jq '.workflow_runs[].id'
     done | sort -u | while read -r run; do
         gh api "repos/$REPO/actions/runs/$run/jobs?per_page=100" |
-            jq -e --arg label "$LABEL" 'any(.jobs[]; .status == "queued" and any(.labels[]; . == $label))' \
-                > /dev/null || continue
-        log "run $run waits for a CI VM and none is online: starting it again"
-        gh run cancel --repo "$REPO" "$run" || continue
-        timeout 120 gh run watch --repo "$REPO" "$run" > /dev/null || true
-        gh run rerun --repo "$REPO" "$run" || log "run $run did not start again"
+            jq -e --arg label "$LABEL" --argjson limit "$WAIT_LIMIT_SECS" 'any(.jobs[];
+                .status == "queued" and any(.labels[]; . == $label)
+                and now - (.created_at | fromdate) > $limit)' > /dev/null || continue
+        log "run $run has waited too long for a CI VM: starting it again"
+        start_again "$run"
     done
 }
 
 cmd_heartbeat() {
-    local online idle last_online=$SECONDS
+    local idle told='' told_at=0 looked_at=0
     while true; do
-        if read -r online idle < <(count_runners) && [[ -n $idle ]]; then
-            gh variable set VEGA_CI --repo "$REPO" --body "$(date +%s) $idle" || log "VEGA_CI was not updated"
-            if ((online > 0)); then
-                last_online=$SECONDS
-            elif ((SECONDS - last_online > STRANDED_SECS)); then
-                move_stranded || log "looking for waiting jobs failed"
-                last_online=$SECONDS
-            fi
-        else
+        if ! idle=$(count_idle); then
             log "could not list the runners"
+        elif [[ $idle != "$told" ]] || ((SECONDS - told_at >= 120)); then
+            if gh variable set VEGA_CI --repo "$REPO" --body "$(status_value "$idle")"; then
+                told=$idle told_at=$SECONDS
+            else
+                log "VEGA_CI was not updated"
+            fi
+        fi
+        # In the background, so that a slow restart does not stop the news.
+        if ((SECONDS - looked_at >= 300)) && [[ -z $(jobs -r) ]]; then
+            looked_at=$SECONDS
+            { move_stranded || log "looking for waiting jobs failed"; } &
         fi
         sleep "$BEAT_SECS"
     done

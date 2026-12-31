@@ -15,6 +15,8 @@ pick() { # pick VEGA_CI [HEAD_REPO] [EVENT]
 check "a free VM takes the job" simulation=vega "$(pick '1800000000 1')"
 check "a status of 5 minutes is still good" simulation=vega "$(pick '1799999700 2')"
 check "an older one is not" simulation= "$(pick '1799999699 2')"
+check "a clock slightly ahead" simulation=vega "$(pick '1800000060 1')"
+check "a clock far ahead" simulation= "$(pick '1800000061 1')"
 check "no free VM" simulation= "$(pick '1800000000 0')"
 check "008 is a number" simulation=vega "$(pick '1800000000 008')"
 check "no variable" simulation= "$(pick '')"
@@ -36,5 +38,13 @@ check "Simulation waits for the check" pick_runner "$(job test_simulation .needs
 check "Simulation runs even if the check fails" true "$(job test_simulation '.if | startswith("!cancelled() &&")')"
 check "Simulation falls back to the paid runner" true \
     "$(job test_simulation ".[\"runs-on\"] | endswith(\"|| needs.pick_runner.outputs.simulation || 'ubicloud-standard-16' }}\")")"
+# Wrong wiring here would send forks to our machine, or nobody.
+picked() { job pick_runner ".steps[] | select(.id == \"pick\") | $1"; }
+check "the head repo is the pull request's" '${{ github.event.pull_request.head.repo.full_name }}' "$(picked .env.HEAD_REPO)"
+check "the repo is ours" '${{ github.repository }}' "$(picked .env.REPO)"
+check "the event" '${{ github.event_name }}' "$(picked .env.EVENT_NAME)"
+check "the status of Vega" '${{ vars.VEGA_CI }}' "$(picked .env.VEGA_CI)"
+check "the result reaches the job output" 'bash scripts/ci_pick_runner.sh | tee -a "$GITHUB_OUTPUT"' "$(picked .run)"
+check "the job output" '${{ steps.pick.outputs.simulation }}' "$(job pick_runner .outputs.simulation)"
 
 ((fails == 0)) || { echo "$fails failed"; exit 1; }

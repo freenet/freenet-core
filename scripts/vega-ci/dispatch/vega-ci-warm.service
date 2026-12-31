@@ -1,5 +1,7 @@
 [Unit]
 Description=Build main into the CI build cache
+# Both start a large VM, and a missed run starts late: one after the other.
+After=vega-ci-image.service
 
 [Service]
 Type=oneshot

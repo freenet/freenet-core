@@ -16,17 +16,28 @@ after it.
 
 - Vega or the dispatcher stops: the variable `VEGA_CI` is no longer updated, and
   after 5 minutes new jobs take the paid runner.
-- All VMs are busy: the job takes the paid runner.
-- A job was already waiting for Vega: after 10 minutes without any VM online, the
-  dispatcher starts that run again, which chooses anew. If the dispatcher itself
-  is down, start the run again by hand.
-- Turn it off: `systemctl --user stop 'vega-ci-*'` on nova.
+- All VMs are busy: the job takes the paid runner. Nothing reserves a VM, so
+  pull requests that arrive within the same half minute can choose the same one,
+  and then they wait for each other.
+- A job has waited 20 minutes for Vega: the dispatcher cancels that run and
+  starts it again, and it chooses anew.
+- The dispatcher stops while a job waits: a VM that is already up still takes one
+  job. Any other waiting run must be started again by hand.
+
+To turn it off, on nova, in this order:
+
+    systemctl --user disable --now vega-ci-heartbeat
+    gh variable delete VEGA_CI --repo freenet/freenet-core
+    systemctl --user disable --now vega-ci-slot@1 vega-ci-warm.timer vega-ci-image.timer
+
+Then, on Vega, `vega-ci-vm list`, and `vega-ci-vm stop NAME` for each idle VM.
 
 ## Who may run code there
 
 Pull requests from forks never do. `ci_pick_runner.sh` sends them elsewhere, and
-as a fork can edit that, `guest/job-started.sh` refuses the job inside the VM
-before its first step.
+as a fork can edit that, `guest/job-started.sh` switches the VM off before the
+first step of such a job. GitHub then reports a lost runner. The repo setting
+that outside contributors need approval for each run is a third barrier.
 
 Jobs read a build cache that only `vega-ci-dispatch warm` writes, from main.
 

@@ -7,8 +7,8 @@ name: CI
 #    permanently unmergeable, so it is confined to the trigger where no
 #    required check is at stake.
 #    This is a REAL cost increase, not a relocation: since #5571 a docs-only PR
-#    pays the full PR suite (Unit & Integration and Simulation on
-#    ubicloud-standard-16; NAT Validation, Clippy and the macOS/Windows unit
+#    pays the full PR suite (Unit & Integration on ubicloud-standard-16, and
+#    Simulation too unless our own machine is free, see pick_runner; NAT Validation, Clippy and the macOS/Windows unit
 #    jobs on free GitHub runners) PLUS a paid Claude rule review, on top of
 #    the merge_group run it already paid. That was accepted because docs-only
 #    merges are rare (15 in the year to 2026-09-05) and the alternative —
