@@ -4459,11 +4459,12 @@ impl ConnectionManager {
             // (Vec ordering may vary based on async connection establishment order)
             let mut sorted_conns: Vec<_> = conns.iter().collect();
             sorted_conns.sort_by_key(|c| c.location.clone());
-            // Filter before picking: peers in one IPv4 /24 or IPv6 /48 share a location,
-            // so a pick made first could land on an ineligible peer and hide the others.
+            let first_pick = GlobalRng::choose(&sorted_conns).map(|c| &c.location);
+            // Peers in one IPv4 /24 or IPv6 /48 share a location, so check them all: an
+            // ineligible first pick must not hide the others.
             let mut ready = Vec::new();
             let mut not_ready = Vec::new();
-            for conn in sorted_conns {
+            for conn in &sorted_conns {
                 let Some(addr) = conn.location.socket_addr() else {
                     continue;
                 };
@@ -4481,11 +4482,18 @@ impl ConnectionManager {
             }
             // Peers that haven't advertised readiness are only a fallback, for when no
             // location has a ready peer (CONNECT bypasses the readiness check).
-            if let Some(peer) = GlobalRng::choose(&ready) {
-                candidates.push((*peer).clone());
-            } else if let Some(peer) = GlobalRng::choose(&not_ready) {
-                not_ready_fallback.push((*peer).clone());
-            }
+            let (pool, picks) = if ready.is_empty() {
+                (&not_ready, &mut not_ready_fallback)
+            } else {
+                (&ready, &mut candidates)
+            };
+            // Draw again only if the first pick is unusable and another peer can replace
+            // it. Every peer in the pool is equally likely, and which peers are eligible
+            // does not otherwise shift the random sequence of a seeded simulation.
+            let pick = first_pick
+                .filter(|peer| pool.contains(peer))
+                .or_else(|| GlobalRng::choose(pool).copied());
+            picks.extend(pick.cloned());
         }
 
         // If all connected peers failed the readiness check, fall back to using them anyway.
@@ -10720,6 +10728,23 @@ mod tests {
 
         let both = HashSet::from([a, b]);
         assert!(candidate_addrs(&cm, None, &both, true).is_empty());
+    }
+
+    /// A location costs one `GlobalRng` draw even when no peer there is eligible.
+    /// Skipping that draw shifted the random sequence of every seeded simulation
+    /// and broke eight of them that pin a seed.
+    #[test]
+    fn routing_candidates_draws_once_for_a_location_without_eligible_peers() {
+        let (cm, a, b) = two_peers_sharing_a_location();
+        let next_draw_after = |skip: &HashSet<SocketAddr>| {
+            let _guard = GlobalRng::seed_guard(42);
+            candidate_addrs(&cm, None, skip, false);
+            GlobalRng::random_range(0..u64::MAX)
+        };
+        assert_eq!(
+            next_draw_after(&HashSet::from([a, b])),
+            next_draw_after(&HashSet::new())
+        );
     }
 
     #[test]
