@@ -319,11 +319,20 @@ fn peer_hash(tx: &Transaction, pub_key: &TransportPublicKey) -> PeerHash {
 /// `active` is 0 that group is empty and `owed` counts exactly the fan-outs
 /// still to come.
 ///
-/// A fan-out event dropped on a full channel is taken by the sender
-/// (`OpManager::try_notify_node_event`), so it does not stay owed.
+/// An apply that changes state but emits no event (a fresh install from a GET
+/// reply, or an install whose replayed operations already fanned out) is
+/// settled by the executor ([`Self::no_fan_out`]), so it does not stay owed.
 ///
-/// For these applies the price is suppression, never delivery: while applies of
+/// For these applies the price is suppression, not delivery: while applies of
 /// one contract keep overlapping, the entry keeps the intersection of them all.
+///
+/// # Dropped fan-outs
+///
+/// A `BroadcastStateChange` dropped on a full channel (#4145) is settled by its
+/// sender (`OpManager::try_notify_node_event`, [`Self::fan_out_dropped`]). That
+/// one does cost delivery: its peers miss the state until something else brings
+/// it. So the next fan-out of the contract covers nobody, because a relayed
+/// list says who got the relayed update, not who got the dropped one.
 ///
 /// Three things keep the intersection from being merely decorative rather than
 /// the common case:
@@ -341,22 +350,27 @@ fn peer_hash(tx: &Transaction, pub_key: &TransportPublicKey) -> PeerHash {
 ///
 /// # Residual, stated rather than hidden
 ///
-/// Only `update_contract` registers. Every other path that commits a state write
-/// emits `BroadcastStateChange` WITHOUT registering, so its fan-out can take an
-/// entry belonging to a concurrent relay apply of the same contract. That IS
-/// over-suppression. Such a take is also counted against `owed`, so the entry
-/// can go one fan-out too early. The complete list, which must be kept complete
-/// — a partial one is worse than none, because it reads as an audit:
+/// A write that emits `BroadcastStateChange` WITHOUT a registration behind it
+/// can take an entry belonging to a concurrent relay apply of the same contract.
+/// That IS over-suppression. Such a take is also counted against `owed`, so the
+/// entry can go one fan-out too early.
 ///
-/// * Every PUT: `ContractHandlerEvent::PutQuery` (network PUTs and states cached
-///   by a GET) and the client PUT commit sites in `contract_ops.rs`.
-/// * Delegate PUT and UPDATE requests, which `contract.rs` upserts directly.
-/// * The full-state `ResyncResponse` apply in `node.rs`, which sends its own
-///   `UpdateQuery`.
-/// * The executor-internal replay in `executor_impl.rs`.
-/// * An `update_contract` call that ends (its wait for the handler timed out, or
-///   its task was dropped) while its `UpdateQuery` is still queued: the guard
-///   releases the entry, and the query can commit and emit afterwards.
+/// So every path that commits a write registers. `update_contract` registers
+/// what its caller knows is covered. The rest know of nobody and register
+/// [`BroadcastOrigin::local`] through `OpManager::register_local_write`: the
+/// `PutQuery` senders (`put_contract`, and `cache_contract_locally` for a GET
+/// reply), delegate PUTs and UPDATEs in `contract.rs`, the `ResyncResponse`
+/// apply in `node.rs`, and the replay of queued operations in
+/// `executor_impl.rs`. A NEW write path must register too: neither the executor
+/// nor the event loop can tell that it did not. The commits in
+/// `contract_ops.rs` do not, because only a local-only node runs them, and it
+/// has no peers and no `OpManager` to emit through.
+///
+/// What is left:
+///
+/// * A caller that ends (its wait for the handler timed out, or its task was
+///   dropped) while its query is still queued: the guard releases the entry, and
+///   the query can commit and emit afterwards.
 /// * A registered apply whose event waits in the event loop for longer than
 ///   [`COVERAGE_TTL`]: its expired entry can be replaced by a later apply's.
 ///
@@ -366,14 +380,37 @@ fn peer_hash(tx: &Transaction, pub_key: &TransportPublicKey) -> PeerHash {
 ///
 /// Each needs a same-contract emission while a relayed update's entry is held:
 /// from its registration until it and every apply that overlaps it are done.
-/// The interest heartbeat heals the result. Closing them means either threading
-/// provenance through the WASM/contract-handler layer — the tradeoff #5147
-/// chose against — or having each of these paths register
-/// [`BroadcastOrigin::local`], which is cheap and is the better fix for the
-/// commit sites. Neither is done yet.
+/// The interest heartbeat heals the result. Closing them means threading
+/// provenance through the WASM/contract-handler layer, the tradeoff #5147 chose
+/// against.
 pub(crate) struct BroadcastCoverageStore {
     entries: DashMap<ContractInstanceId, CoverageEntry>,
+    /// Contracts with a dropped fan-out that no later one has made up for yet.
+    dropped: DashMap<ContractInstanceId, DroppedFanOut>,
 }
+
+/// A `BroadcastStateChange` that was dropped on a full channel, so the peers
+/// it was for never got that state from this node.
+struct DroppedFanOut {
+    /// How many of the next fan-outs must cover nobody.
+    ///
+    /// One emitted after the drop carries the dropped state, but fan-outs
+    /// emitted before it may still be queued, and those do not. This counts
+    /// every apply that may still have one queued, plus one.
+    uncovered_fan_outs: u32,
+    expires_at: Instant,
+}
+
+/// How long a dropped fan-out widens later ones. By then the interest heartbeat
+/// has compared state with the peers that missed it.
+const DROPPED_FAN_OUT_TTL: Duration = crate::ring::interest::INTEREST_HEARTBEAT_INTERVAL;
+
+/// How many contracts with a dropped fan-out are remembered at once. Past it a
+/// drop is not recorded, and the interest heartbeat alone makes up for it.
+/// Entries only age out, so a full table refuses new ones for at most
+/// [`DROPPED_FAN_OUT_TTL`]. Every drop is counted in the propagation summary,
+/// recorded here or not.
+const MAX_DROPPED_FAN_OUTS: usize = 1024;
 
 /// Entry count above which [`BroadcastCoverageStore::register`] sweeps expired
 /// entries before inserting a new contract.
@@ -383,7 +420,7 @@ pub(crate) struct BroadcastCoverageStore {
 /// finished and its last fan-out has taken it, so one that is registered,
 /// `keep()`-ed, and then never consumed stays forever. No known path does that
 /// today: the event loop takes the coverage for a banned contract too, and a
-/// `BroadcastStateChange` dropped on a full channel (#4145) is taken by its
+/// `BroadcastStateChange` dropped on a full channel (#4145) is settled by its
 /// sender. Both used to leak an entry, hardest under load, so the sweep stays
 /// as the backstop.
 ///
@@ -517,6 +554,7 @@ impl BroadcastCoverageStore {
     pub(crate) fn new() -> Self {
         Self {
             entries: crate::util::compact_dashmap(),
+            dropped: crate::util::compact_dashmap(),
         }
     }
 
@@ -612,22 +650,83 @@ impl BroadcastCoverageStore {
     /// Each apply that changed state has one fan-out. The entry is removed when
     /// no other apply still relies on it; see the type rustdoc.
     pub(crate) fn take(&self, key: &ContractInstanceId) -> BroadcastOrigin {
+        let (origin, _) = self.settle_fan_out(key);
+        if self.makes_up_for_a_drop(key) {
+            BroadcastOrigin::local()
+        } else {
+            origin
+        }
+    }
+
+    /// A registered apply changed state but emits no `BroadcastStateChange`, so
+    /// nothing will [`Self::take`] the coverage it leaves.
+    pub(crate) fn no_fan_out(&self, key: &ContractInstanceId) {
+        self.settle_fan_out(key);
+    }
+
+    /// The `BroadcastStateChange` for one fan-out was dropped.
+    ///
+    /// Nothing will take its coverage, and its peers still lack that state. A
+    /// later relayed update merges it in, but its list only says who got the
+    /// update, so the fan-out that makes up for the drop must cover nobody.
+    pub(crate) fn fan_out_dropped(&self, key: &ContractInstanceId) {
+        let (_, may_be_queued) = self.settle_fan_out(key);
+        let now = Instant::now();
+        if self.dropped.len() >= MAX_DROPPED_FAN_OUTS && !self.dropped.contains_key(key) {
+            self.dropped.retain(|_, drop| drop.expires_at > now);
+            if self.dropped.len() >= MAX_DROPPED_FAN_OUTS {
+                return;
+            }
+        }
+        self.dropped.insert(
+            *key,
+            DroppedFanOut {
+                uncovered_fan_outs: may_be_queued.saturating_add(1),
+                expires_at: now + DROPPED_FAN_OUT_TTL,
+            },
+        );
+    }
+
+    /// Whether the fan-out now running must cover nobody because of an earlier
+    /// drop. Counts it.
+    fn makes_up_for_a_drop(&self, key: &ContractInstanceId) -> bool {
+        let dashmap::mapref::entry::Entry::Occupied(mut occupied) = self.dropped.entry(*key) else {
+            return false;
+        };
+        let drop = occupied.get_mut();
+        drop.uncovered_fan_outs = drop.uncovered_fan_outs.saturating_sub(1);
+        let live = drop.expires_at > Instant::now();
+        if !live || drop.uncovered_fan_outs == 0 {
+            occupied.remove();
+        }
+        live
+    }
+
+    /// Count one fan-out as served.
+    ///
+    /// Returns its coverage, and how many other applies may still have a fan-out
+    /// queued or to come. An apply whose fan-out was served before it finished
+    /// is in `active` and is subtracted from `owed`, so the sum leaves it out.
+    fn settle_fan_out(&self, key: &ContractInstanceId) -> (BroadcastOrigin, u32) {
         let dashmap::mapref::entry::Entry::Occupied(mut occupied) = self.entries.entry(*key) else {
-            return BroadcastOrigin::local();
+            return (BroadcastOrigin::local(), 0);
         };
         let entry = occupied.get_mut();
         entry.owed = entry.owed.saturating_sub(1);
+        let outstanding = i64::from(entry.active) + i64::from(entry.owed);
+        let outstanding = u32::try_from(outstanding.max(0)).unwrap_or(u32::MAX);
         let live = entry.expires_at > Instant::now();
         let origin = if entry.is_done() {
             occupied.remove().origin
         } else {
             entry.origin.clone()
         };
-        if live {
+        let origin = if live {
             origin
         } else {
             BroadcastOrigin::local()
-        }
+        };
+        (origin, outstanding)
     }
 
     /// Record that one registered apply has finished.
@@ -661,6 +760,9 @@ impl BroadcastCoverageStore {
         for mut entry in self.entries.iter_mut() {
             entry.expires_at = past;
         }
+        for mut drop in self.dropped.iter_mut() {
+            drop.expires_at = past;
+        }
     }
 
     #[cfg(test)]
@@ -680,6 +782,11 @@ impl BroadcastCoverageStore {
     #[cfg(test)]
     pub(crate) fn resident_entries(&self) -> usize {
         self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resident_drops(&self) -> usize {
+        self.dropped.len()
     }
 
     /// Insert an entry with an explicit deadline, left by an apply that has
@@ -717,7 +824,7 @@ impl Default for BroadcastCoverageStore {
 
 /// Scope guard tying a registered coverage entry to the apply that wrote it.
 ///
-/// Held across `update_contract`'s `UpdateQuery` round trip. If the apply
+/// Held from before the write until its outcome is known. If the apply
 /// changes state, [`Self::keep`] leaves the entry for the fan-out that is about
 /// to run; otherwise the drop releases it, so an entry never outlives an apply
 /// that will not produce a `BroadcastStateChange`.
@@ -754,6 +861,52 @@ impl<'a> CoverageRegistration<'a> {
 impl Drop for CoverageRegistration<'_> {
     fn drop(&mut self) {
         self.store.finish(&self.key, self.keep);
+    }
+}
+
+/// For tests of the write paths: each must register its write, so that a relayed
+/// update in flight for the same contract cannot narrow its fan-out.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// A relayed update of `key` that is still being applied, and whose sender
+    /// says it already reached some peer.
+    pub(crate) fn relayed_update_in_flight<'a>(
+        store: &'a BroadcastCoverageStore,
+        key: &ContractInstanceId,
+    ) -> CoverageRegistration<'a> {
+        let peer = crate::transport::TransportKeypair::new().public().clone();
+        let origin = BroadcastOrigin::relayed(
+            "127.0.0.1:1".parse().unwrap(),
+            HashSet::from([PeerKey::from(peer)]),
+        );
+        CoverageRegistration::new(store, *key, origin)
+    }
+
+    /// Assert that the write just made registered `fan_outs` fan-outs, and that
+    /// they skip nobody although `relayed` was in flight. Takes them, standing
+    /// in for the event loop.
+    pub(crate) fn assert_write_reaches_everyone(
+        store: &BroadcastCoverageStore,
+        key: &ContractInstanceId,
+        relayed: CoverageRegistration<'_>,
+        fan_outs: i32,
+    ) {
+        assert_eq!(
+            store.entries.get(key).map(|entry| entry.owed),
+            Some(fan_outs),
+            "the write must leave coverage for exactly the fan-outs it emits"
+        );
+        for _ in 0..fan_outs {
+            assert_eq!(
+                store.take(key),
+                BroadcastOrigin::local(),
+                "the write's fan-out took the relayed update's covered list"
+            );
+        }
+        drop(relayed);
+        assert_eq!(store.resident_entries(), 0);
     }
 }
 
@@ -1329,7 +1482,8 @@ mod tests {
         assert_eq!(store.resident_entries(), 0);
     }
 
-    /// A fan-out from a path that never registered, such as a PUT, counts one
+    /// A fan-out from a write that is no longer registered, because its caller
+    /// stopped waiting for it, counts one
     /// take too many. That must not leave the entry behind.
     #[test]
     fn an_unregistered_take_leaves_no_entry() {
@@ -1340,6 +1494,92 @@ mod tests {
         let no_change = CoverageRegistration::new(&store, key, claim);
         store.take(&key);
         drop(no_change);
+
+        assert_eq!(store.resident_entries(), 0);
+    }
+
+    /// After a dropped fan-out, the next one goes to everybody: a relayed list
+    /// says who got the relayed update, not who got the dropped state. The one
+    /// after that is suppressed as usual.
+    #[test]
+    fn a_dropped_fan_out_widens_the_next_one_once() {
+        let store = BroadcastCoverageStore::new();
+        let key = instance_id();
+        let origin = relayed(HashSet::from([PeerKey::from(pub_key())]));
+
+        CoverageRegistration::new(&store, key, origin.clone()).keep();
+        store.fan_out_dropped(&key);
+        assert_eq!(store.resident_entries(), 0);
+
+        CoverageRegistration::new(&store, key, origin.clone()).keep();
+        assert_eq!(store.take(&key), BroadcastOrigin::local());
+        assert_eq!(store.resident_drops(), 0);
+
+        CoverageRegistration::new(&store, key, origin.clone()).keep();
+        assert_eq!(store.take(&key), origin);
+    }
+
+    /// A fan-out queued before the drop carries an older state, so it does not
+    /// make up for it. The first one emitted after the drop still must.
+    #[test]
+    fn a_fan_out_queued_before_a_drop_does_not_make_up_for_it() {
+        let store = BroadcastCoverageStore::new();
+        let key = instance_id();
+        let origin = relayed(HashSet::from([PeerKey::from(pub_key())]));
+
+        CoverageRegistration::new(&store, key, origin.clone()).keep();
+        // The executor emits, and so drops, before the apply is finished.
+        let dropped = CoverageRegistration::new(&store, key, origin.clone());
+        store.fan_out_dropped(&key);
+        dropped.keep();
+        CoverageRegistration::new(&store, key, origin.clone()).keep();
+
+        assert_eq!(store.take(&key), BroadcastOrigin::local(), "queued before");
+        assert_eq!(store.take(&key), BroadcastOrigin::local(), "emitted after");
+        assert_eq!(store.resident_drops(), 0);
+        assert_eq!(store.resident_entries(), 0);
+    }
+
+    /// A drop on one contract leaves the others alone, stops mattering once the
+    /// heartbeat has run, and does not stay in memory for ever.
+    #[test]
+    fn a_dropped_fan_out_is_per_contract_and_expires() {
+        let store = BroadcastCoverageStore::new();
+        let key = instance_id();
+        let other = *crate::operations::test_utils::make_contract_key(2).id();
+        let origin = relayed(HashSet::from([PeerKey::from(pub_key())]));
+
+        store.fan_out_dropped(&key);
+        CoverageRegistration::new(&store, other, origin.clone()).keep();
+        assert_eq!(store.take(&other), origin);
+        assert_eq!(store.resident_drops(), 1);
+
+        store.expire_all_for_test();
+        CoverageRegistration::new(&store, key, origin.clone()).keep();
+        assert_eq!(store.take(&key), origin);
+        assert_eq!(store.resident_drops(), 0);
+
+        for i in 0..=MAX_DROPPED_FAN_OUTS as u64 {
+            let mut bytes = [0u8; 32];
+            bytes[0..8].copy_from_slice(&i.to_le_bytes());
+            store.fan_out_dropped(&ContractInstanceId::new(bytes));
+        }
+        assert_eq!(store.resident_drops(), MAX_DROPPED_FAN_OUTS);
+        store.expire_all_for_test();
+        store.fan_out_dropped(&key);
+        assert_eq!(store.resident_drops(), 1, "expired drops are swept");
+    }
+
+    /// An apply that changes state without emitting an event is settled by the
+    /// executor before the apply finishes, and leaves nothing behind.
+    #[test]
+    fn a_changed_apply_without_a_fan_out_leaves_no_entry() {
+        let store = BroadcastCoverageStore::new();
+        let key = instance_id();
+
+        let registration = CoverageRegistration::new(&store, key, BroadcastOrigin::local());
+        store.no_fan_out(&key);
+        registration.keep();
 
         assert_eq!(store.resident_entries(), 0);
     }

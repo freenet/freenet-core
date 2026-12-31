@@ -771,3 +771,46 @@ fn blank_comments_and_strings(src: &str) -> String {
     );
     out
 }
+
+/// Every operation replayed after a contract's initialization has a fan-out of
+/// its own, which must reach every co-host, also while a relayed update of the
+/// contract is being applied.
+#[tokio::test(flavor = "current_thread")]
+async fn replayed_operations_fan_out_to_everyone_during_a_relayed_update() {
+    use crate::contract::executor::init_tracker::QueuedOperation;
+    use crate::ring::broadcast_coverage::test_support::{
+        assert_write_reaches_everyone, relayed_update_in_flight,
+    };
+
+    let (op_manager, _notifications, _guards) = build_op_manager("replay-coverage").await;
+    let mut executor = build_executor(&op_manager).await;
+    let contract = test_contract(b"replay_coverage_contract");
+    let key = contract.key();
+    let mut installed = WrappedState::new(b"S0".to_vec());
+    executor
+        .upsert_contract_state(
+            key,
+            Either::Left(installed.clone()),
+            RelatedContracts::default(),
+            Some(contract),
+        )
+        .await
+        .expect("initial install");
+
+    let coverage = &op_manager.broadcast_coverage;
+    let relayed = relayed_update_in_flight(coverage, key.id());
+    let queued = [&b"S1"[..], b"S2"]
+        .map(|state| QueuedOperation {
+            update: Either::Left(WrappedState::new(state.to_vec())),
+            related_contracts: RelatedContracts::default(),
+            queued_at_nanos: 0,
+        })
+        .into();
+    let committed = executor
+        .replay_queued_ops(key, &Parameters::from(vec![]), &mut installed, queued, 0)
+        .await;
+
+    assert!(committed);
+    assert_eq!(installed.as_ref(), b"S2");
+    assert_write_reaches_everyone(coverage, key.id(), relayed, 2);
+}

@@ -1546,14 +1546,32 @@ impl OpManager {
                     self, &contract, ev,
                 );
             }
-            // The fan-out this event asked for will never run, so take its
-            // coverage here. Otherwise the store waits for it, and meanwhile
-            // narrows the coverage of every later apply of this contract.
+            // The fan-out this event asked for will never run. Say so, or the
+            // store waits for it, and a later relayed update can skip peers
+            // that never got this state.
             if let Some(contract) = takes_coverage {
-                self.broadcast_coverage.take(&contract);
+                self.broadcast_coverage.fan_out_dropped(&contract);
             }
         }
         result
+    }
+
+    /// Register a write whose fan-out must reach every co-host, because nobody
+    /// is known to have it already (#5147).
+    ///
+    /// Hold the guard across the write and `keep()` it if the state changed.
+    /// Without it, the write's fan-out can take the covered list of a relayed
+    /// update in flight for the same contract, and skip peers that never got
+    /// this write.
+    pub(crate) fn register_local_write(
+        &self,
+        key: &ContractKey,
+    ) -> crate::ring::broadcast_coverage::CoverageRegistration<'_> {
+        crate::ring::broadcast_coverage::CoverageRegistration::new(
+            &self.broadcast_coverage,
+            *key.id(),
+            crate::ring::broadcast_coverage::BroadcastOrigin::local(),
+        )
     }
 
     // The blocking `notify_node_event` is still used by callers that
@@ -6496,7 +6514,8 @@ mod tests {
     /// A fan-out event dropped on a full channel must still release the coverage
     /// its apply left for it. Otherwise the entry waits for a fan-out that
     /// never comes and narrows every later apply of the contract, so suppression
-    /// fades just when the node is overloaded.
+    /// fades just when the node is overloaded. The fan-out after it goes to
+    /// everybody.
     #[tokio::test]
     async fn a_dropped_fan_out_event_releases_its_coverage() {
         use crate::operations::route_attempt::driver_test_support::op_manager_with_peers_and_store_on;
@@ -6538,6 +6557,15 @@ mod tests {
             store.resident_entries(),
             0,
             "no fan-out is coming, so nothing may wait for it"
+        );
+
+        // The peers that missed it may be on the next relayed update's list,
+        // which says nothing about the dropped state.
+        CoverageRegistration::new(store, *key.id(), relayed("127.0.0.1:3")).keep();
+        assert_eq!(
+            store.take(key.id()),
+            BroadcastOrigin::local(),
+            "the fan-out after a drop must skip nobody"
         );
 
         // A dropped retry or re-emission belongs to no registered apply, so it

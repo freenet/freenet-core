@@ -1007,6 +1007,9 @@ where
                                 // the dropped leg once before). Call the helper;
                                 // do not re-inline.
                                 if replay_committed {
+                                    if let Some(op_manager) = &self.op_manager {
+                                        op_manager.broadcast_coverage.no_fan_out(key.id());
+                                    }
                                     // The last successful replay already ran the
                                     // full fan-out with exactly this state via
                                     // `commit_state_update`. Emitting it again
@@ -2882,6 +2885,7 @@ where
         if broadcast {
             self.broadcast_state_change(*key, new_state.clone()).await;
         } else if let Some(op_manager) = &self.op_manager {
+            op_manager.broadcast_coverage.no_fan_out(key.id());
             crate::operations::update::propagation_stats::record_propagation_event(
                 op_manager,
                 key.id(),
@@ -3125,8 +3129,17 @@ where
                     };
 
                     if valid && new_state.as_ref() != installed_state.as_ref() {
+                        // The caller's registration covers one fan-out, and
+                        // each replayed operation has its own.
+                        let op_manager = self.op_manager.clone();
+                        let coverage = op_manager
+                            .as_ref()
+                            .map(|op_manager| op_manager.register_local_write(&key));
                         match self.commit_state_update(&key, params, &new_state).await {
                             Ok(()) => {
+                                if let Some(coverage) = coverage {
+                                    coverage.keep();
+                                }
                                 *installed_state = new_state;
                                 replay_committed = true;
                             }
@@ -3569,9 +3582,11 @@ where
         if let Some(op_manager) = &self.op_manager {
             // Non-blocking emit: a 30-second `notify_node_event(...).await`
             // on the commit path was the primary back-pressure source that
-            // wedged both gateways on 2026-05-24 (#4145). Missed broadcasts
-            // heal via the next UPDATE or via summary-mismatch
-            // SyncStateToPeer rounds — the executor must not stall here.
+            // wedged both gateways on 2026-05-24 (#4145). A missed broadcast
+            // heals via the next fan-out of this contract, which goes to every
+            // co-host (`BroadcastCoverageStore::fan_out_dropped`), or via
+            // summary-mismatch SyncStateToPeer rounds — the executor must not
+            // stall here.
             if let Err(err) =
                 op_manager.try_notify_node_event(crate::message::NodeEvent::BroadcastStateChange {
                     key,
@@ -3580,9 +3595,8 @@ where
                     is_reemit: false,
                 })
             {
-                // Best-effort by design (see #4145): a missed broadcast
-                // heals via the next UPDATE or summary-mismatch
-                // SyncStateToPeer round. Per-occurrence WARN here flooded
+                // Best-effort by design (see #4145 and above).
+                // Per-occurrence WARN here flooded
                 // gateways under fan-out at the same rate as the
                 // helper-internal log it mirrored (#4238). The
                 // rate-limited `notify_node_event: Notification channel

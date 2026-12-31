@@ -876,6 +876,61 @@ where
     Ok(stored)
 }
 
+/// Upsert a delegate's write through the deferrable path.
+///
+/// A delegate's write goes straight to the executor, so it registers its own
+/// broadcast coverage; see `OpManager::register_local_write`.
+async fn delegate_upsert_deferrable<CH>(
+    contract_handler: &mut CH,
+    key: ContractKey,
+    update: Either<WrappedState, StateDelta<'static>>,
+    related_contracts: RelatedContracts<'static>,
+    code: Option<ContractContainer>,
+) -> Result<UpsertOutcome, ExecutorError>
+where
+    CH: ContractHandler + Send + 'static,
+{
+    let op_manager = contract_handler.executor().op_manager_handle();
+    let coverage = op_manager
+        .as_ref()
+        .map(|op_manager| op_manager.register_local_write(&key));
+    let result = contract_handler
+        .executor()
+        .upsert_contract_state_deferrable(key, update, related_contracts, code)
+        .await;
+    if let (Some(coverage), Ok(UpsertOutcome::Completed(UpsertResult::Updated(_)))) =
+        (coverage, &result)
+    {
+        coverage.keep();
+    }
+    result
+}
+
+/// [`delegate_upsert_deferrable`], but fetching missing related contracts inline.
+async fn delegate_upsert_inline<CH>(
+    contract_handler: &mut CH,
+    key: ContractKey,
+    update: Either<WrappedState, StateDelta<'static>>,
+    related_contracts: RelatedContracts<'static>,
+    code: Option<ContractContainer>,
+) -> Result<UpsertResult, ExecutorError>
+where
+    CH: ContractHandler + Send + 'static,
+{
+    let op_manager = contract_handler.executor().op_manager_handle();
+    let coverage = op_manager
+        .as_ref()
+        .map(|op_manager| op_manager.register_local_write(&key));
+    let result = contract_handler
+        .executor()
+        .upsert_contract_state(key, update, related_contracts, code)
+        .await;
+    if let (Some(coverage), Ok(UpsertResult::Updated(_))) = (coverage, &result) {
+        coverage.keep();
+    }
+    result
+}
+
 /// Run a deferred upsert INLINE, related fetch and all.
 ///
 /// The fallback when there is no parking context, or when the node-wide park
@@ -891,15 +946,14 @@ where
     CH: ContractHandler + Send + 'static,
 {
     let contract_id = *pending.key.id();
-    let result = contract_handler
-        .executor()
-        .upsert_contract_state(
-            pending.key,
-            pending.update,
-            pending.related_contracts,
-            pending.code,
-        )
-        .await;
+    let result = delegate_upsert_inline(
+        contract_handler,
+        pending.key,
+        pending.update,
+        pending.related_contracts,
+        pending.code,
+    )
+    .await;
     let result = if pending.is_put {
         publish_delegate_put(contract_handler, delegate_key, pending.key, result)
     } else {
@@ -959,15 +1013,14 @@ where
             // pattern `contracts.md` requires for work on the serial loop.
             // Without the cap a contract could defer indefinitely and hold this
             // delegate's exclusion open.
-            let outcome = contract_handler
-                .executor()
-                .upsert_contract_state_deferrable(
-                    pending.key,
-                    pending.update,
-                    related_contracts,
-                    pending.code,
-                )
-                .await;
+            let outcome = delegate_upsert_deferrable(
+                contract_handler,
+                pending.key,
+                pending.update,
+                related_contracts,
+                pending.code,
+            )
+            .await;
             match outcome {
                 Ok(UpsertOutcome::Completed(r)) => Ok(r),
                 Ok(UpsertOutcome::DeferRelated(missing)) => {
@@ -2378,15 +2431,14 @@ where
                 // the serial loop (#5544 stall 1). Where parking is
                 // unavailable the fetch still happens, just inline, below.
                 let update = Either::Left(req.state);
-                let outcome = contract_handler
-                    .executor()
-                    .upsert_contract_state_deferrable(
-                        contract_key,
-                        update.clone(),
-                        req.related_contracts.clone(),
-                        Some(req.contract.clone()),
-                    )
-                    .await;
+                let outcome = delegate_upsert_deferrable(
+                    contract_handler,
+                    contract_key,
+                    update.clone(),
+                    req.related_contracts.clone(),
+                    Some(req.contract.clone()),
+                )
+                .await;
 
                 let result = match outcome {
                     Ok(UpsertOutcome::Completed(r)) => Ok(r),
@@ -2431,15 +2483,14 @@ where
                     Ok(UpsertOutcome::DeferRelated(_)) => {
                         // No parking context at all (direct unit-test calls):
                         // keep the legacy inline fetch rather than failing.
-                        contract_handler
-                            .executor()
-                            .upsert_contract_state(
-                                contract_key,
-                                update,
-                                req.related_contracts,
-                                Some(req.contract),
-                            )
-                            .await
+                        delegate_upsert_inline(
+                            contract_handler,
+                            contract_key,
+                            update,
+                            req.related_contracts,
+                            Some(req.contract),
+                        )
+                        .await
                     }
                     Err(err) => Err(err),
                 };
@@ -2668,15 +2719,14 @@ where
                         // Deferrable, exactly as the PUT arm above (#5544
                         // stall 1): a missing related contract off-loads its
                         // network GET instead of pinning the serial loop.
-                        let outcome = contract_handler
-                            .executor()
-                            .upsert_contract_state_deferrable(
-                                full_key,
-                                update_value.clone(),
-                                RelatedContracts::default(),
-                                None,
-                            )
-                            .await;
+                        let outcome = delegate_upsert_deferrable(
+                            contract_handler,
+                            full_key,
+                            update_value.clone(),
+                            RelatedContracts::default(),
+                            None,
+                        )
+                        .await;
                         match outcome {
                             Ok(UpsertOutcome::Completed(r)) => Ok(r),
                             Ok(UpsertOutcome::DeferRelated(missing))
@@ -2711,15 +2761,14 @@ where
                             Ok(UpsertOutcome::DeferRelated(_)) => {
                                 // No parking context: keep the legacy inline
                                 // fetch rather than failing the update.
-                                contract_handler
-                                    .executor()
-                                    .upsert_contract_state(
-                                        full_key,
-                                        update_value,
-                                        RelatedContracts::default(),
-                                        None,
-                                    )
-                                    .await
+                                delegate_upsert_inline(
+                                    contract_handler,
+                                    full_key,
+                                    update_value,
+                                    RelatedContracts::default(),
+                                    None,
+                                )
+                                .await
                             }
                             Err(err) => Err(err),
                         }
@@ -12651,6 +12700,7 @@ mod hol_4391_tests {
         }
 
         // 1. Fresh install via GetCacheWrite: no network broadcast, local legs still fire.
+        let coverage = op_manager.register_local_write(&key_a);
         send_put(
             &send,
             contract_a.clone(),
@@ -12658,6 +12708,12 @@ mod hol_4391_tests {
             PutOrigin::GetCacheWrite,
         )
         .await;
+        coverage.keep();
+        assert_eq!(
+            op_manager.broadcast_coverage.resident_entries(),
+            0,
+            "no fan-out is coming, so no coverage may wait for one"
+        );
         let bcasts_a1 = drain_broadcasts_for(&mut notifications, key_a);
         assert!(
             bcasts_a1.is_empty(),
@@ -20325,6 +20381,77 @@ mod hol_4391_tests {
         update.pending.is_put = false;
         apply_resolved_upsert(&mut handler, &delegate, update).await;
         assert!(!op_manager.delegate_puts.is_pending(key.id()));
+    }
+
+    /// A delegate's PUT and UPDATE must reach every co-host, also while a relayed
+    /// update of the same contract is being applied. Covers the contract loop,
+    /// a write resumed after its related contracts were fetched, and the inline
+    /// fallback.
+    #[tokio::test]
+    async fn delegate_writes_fan_out_to_everyone_during_a_relayed_update() {
+        use crate::ring::broadcast_coverage::test_support::{
+            assert_write_reaches_everyone, relayed_update_in_flight,
+        };
+        use freenet_stdlib::prelude::{UpdateContractRequest, UpdateData};
+
+        let _guard = TEST_GUARD.lock().await;
+        let (op_manager, _notifications, _guards) =
+            build_op_manager_for_gcw("delegate-coverage").await;
+        let coverage = &op_manager.broadcast_coverage;
+        let (send, rcv_halve, _wait) = handler::contract_handler_channel();
+        let mut handler = MockWasmContractHandler::new_test(
+            rcv_halve,
+            Some(op_manager.clone()),
+            "delegate_coverage",
+        )
+        .await;
+        let delegate = test_delegate_key();
+        let related = ContractInstanceId::new([72u8; 32]);
+
+        let resumed = make_contract(b"delegate_coverage_resumed");
+        let id = *resumed.key().id();
+        let relayed = relayed_update_in_flight(coverage, &id);
+        apply_resolved_upsert(
+            &mut handler,
+            &delegate,
+            resolved_put(resumed, related, Ok(vec![])),
+        )
+        .await;
+        assert_write_reaches_everyone(coverage, &id, relayed, 1);
+
+        let inline = make_contract(b"delegate_coverage_inline");
+        let id = *inline.key().id();
+        let relayed = relayed_update_in_flight(coverage, &id);
+        let pending = resolved_put(inline, related, Ok(vec![])).pending;
+        run_deferred_upsert_inline(&mut handler, &delegate, pending).await;
+        assert_write_reaches_everyone(coverage, &id, relayed, 1);
+
+        let contract = make_contract(b"delegate_coverage_loop");
+        let id = *contract.key().id();
+        let script = handler.runtime_mut().delegate_script.clone();
+        let handle = GlobalExecutor::spawn(contract_handling(
+            handler,
+            crate::contract::user_input::AutoApprovePrompter,
+        ));
+        for write in [
+            OutboundDelegateMsg::PutContractRequest(PutContractRequest::new(
+                contract,
+                WrappedState::new(b"state".to_vec()),
+                RelatedContracts::default(),
+            )),
+            OutboundDelegateMsg::UpdateContractRequest(UpdateContractRequest::new(
+                id,
+                UpdateData::State(freenet_stdlib::prelude::State::from(b"newer".to_vec())),
+            )),
+        ] {
+            script.lock().unwrap().push_back(vec![write].into());
+            let relayed = relayed_update_in_flight(coverage, &id);
+            send.send_to_handler(delegate_event(&delegate))
+                .await
+                .expect("the delegate run answers");
+            assert_write_reaches_everyone(coverage, &id, relayed, 1);
+        }
+        handle.abort();
     }
 
     /// #6409. The ordinary delegate PUT, through the contract loop: it is stored

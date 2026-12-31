@@ -3496,6 +3496,7 @@ async fn cache_contract_locally(
         );
         (false, false)
     } else if let Some(contract_code) = contract {
+        let coverage = op_manager.register_local_write(&key);
         match op_manager
             .notify_contract_handler(ContractHandlerEvent::PutQuery {
                 key,
@@ -3510,6 +3511,9 @@ async fn cache_contract_locally(
                 new_value: Ok(answered),
                 state_changed,
             }) => {
+                if state_changed {
+                    coverage.keep();
+                }
                 if is_client_requester {
                     let held = match &local_state {
                         Ok(ContractHandlerEvent::GetResponse {
@@ -26603,6 +26607,43 @@ mod code_hash_first_get_tests {
                 crate::contract::PutOrigin::GetCacheWrite,
             ],
         );
+    }
+
+    /// A GET reply stored over another copy fans out the merged state, which no
+    /// peer has yet. A relayed update being applied to the same contract must
+    /// not make that fan-out skip the peers on its list.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn cache_contract_locally_fans_out_to_everyone_during_a_relayed_update() {
+        use crate::ring::broadcast_coverage::test_support::{
+            assert_write_reaches_everyone, relayed_update_in_flight,
+        };
+        let label = "get-cache-coverage";
+        let (op_manager, _rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store(label, 1).await;
+        let coverage = &op_manager.broadcast_coverage;
+        for (seed, state_changed) in [(95, true), (96, false)] {
+            crate::operations::route_attempt::driver_test_support::set_put_state_changed(
+                label,
+                state_changed,
+            );
+            let (contract, key, _code) = clean_contract(seed);
+            let relayed = relayed_update_in_flight(coverage, key.id());
+            let outcome = cache_contract_locally(
+                &op_manager,
+                key.id(),
+                key,
+                WrappedState::new(vec![1u8; 32]),
+                Some(contract),
+                false,
+                crate::ring::HostingCause::SubOpGet,
+                false,
+                crate::ring::DemandOrigin::RepairSubOp,
+                crate::contract::PutOrigin::GetCacheWrite,
+            )
+            .await;
+            assert!(outcome.local_copy);
+            assert_write_reaches_everyone(coverage, key.id(), relayed, i32::from(state_changed));
+        }
     }
 
     /// A contract that fits but whose related contract was declined for room
