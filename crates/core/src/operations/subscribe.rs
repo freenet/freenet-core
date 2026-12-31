@@ -16,11 +16,14 @@
 //! `register_downstream_subscriber` survive here because the
 //! drivers consume them.
 
+use std::sync::Arc;
+
 use either::Either;
 
 pub(crate) use self::messages::{SubscribeMsg, SubscribeMsgResult};
 use super::OpError;
 use super::bootstrap::bootstrap_gateway_target;
+use super::relay_admission::RelayDriverPermit;
 use crate::ring::PeerKeyLocation;
 use crate::tracing::NetEventLog;
 use crate::{
@@ -729,12 +732,17 @@ async fn complete_local_subscription(
 /// (the originator's subscribe still completes — the contract may arrive
 /// later via UPDATE), and `Err` only for local infrastructure failures
 /// (channel closed, etc.).
+///
+/// `driver_permit` is the relay driver permit of the SUBSCRIBE this fetch is
+/// for, or `None` when it is this node's own. The GET holds the permit until
+/// it ends, which can be long after this function has stopped waiting.
 pub(super) async fn fetch_contract_if_missing(
     op_manager: &OpManager,
     instance_id: ContractInstanceId,
     directed_holder: Option<PeerKeyLocation>,
-    originator_loopback: bool,
+    driver_permit: Option<&Arc<RelayDriverPermit>>,
 ) -> Result<Option<ContractKey>, OpError> {
+    let originator_loopback = driver_permit.is_none();
     match has_contract_for_relay(op_manager, instance_id, originator_loopback).await? {
         LocalContractWait::Found(key) => return Ok(Some(key)),
         LocalContractWait::HandlerOverloaded if !originator_loopback => return Ok(None),
@@ -745,32 +753,35 @@ pub(super) async fn fetch_contract_if_missing(
     // about the structured `SubOpGetOutcome`, only the side effect of caching
     // the contract locally. `wait_for_contract_with_timeout_for_relay` (storage
     // poll + wait_for_contract channel + timeout) detects arrival.
-    // A relayed SUBSCRIBE's fetch is the peer's demand, not this node's.
-    let demand_origin = if originator_loopback {
-        crate::ring::DemandOrigin::RepairSubOp
-    } else {
-        crate::ring::DemandOrigin::RemoteSubOp
-    };
-    match directed_holder {
+    match (driver_permit, directed_holder) {
+        // A relayed SUBSCRIBE's fetch is the peer's demand, not this node's.
+        (Some(permit), holder) => {
+            let _tx = super::get::op_ctx_task::start_relay_subscribe_get(
+                op_manager,
+                instance_id,
+                holder,
+                permit.clone(),
+            );
+        }
         // Placement nudge: fetch the body THROUGH the holder, not greedily.
         // A greedy GET toward the key could dead-end at the close non-hosting
         // cluster (the very failure the migration resolves), leaving this peer
         // subscribed-but-bodyless.
-        Some(holder) => {
+        (None, Some(holder)) => {
             let _tx = super::get::op_ctx_task::start_targeted_sub_op_get(
                 op_manager,
                 instance_id,
                 holder,
-                demand_origin,
+                crate::ring::DemandOrigin::RepairSubOp,
                 crate::contract::PutOrigin::GetCacheWrite,
             );
         }
-        None => {
+        (None, None) => {
             let (_tx, _rx) = super::get::op_ctx_task::start_sub_op_get(
                 op_manager,
                 instance_id,
                 true,
-                demand_origin,
+                crate::ring::DemandOrigin::RepairSubOp,
             );
         }
     }
@@ -942,7 +953,7 @@ pub(super) async fn finalize_originator_subscribe(
             .get_peer_by_addr(upstream_addr)
     });
     let have_body =
-        match fetch_contract_if_missing(op_manager, *key.id(), directed_fetch_target, true).await {
+        match fetch_contract_if_missing(op_manager, *key.id(), directed_fetch_target, None).await {
             Ok(Some(_)) => true,
             Ok(None) => {
                 tracing::debug!(
@@ -1228,10 +1239,13 @@ pub(super) async fn finalize_host_subscribe(
     // `Subscribed` upstream — a chain hole that drops updates). `None` = ordinary
     // greedy fetch (used by the local-hit path, where state is already present).
     directed_holder: Option<PeerKeyLocation>,
-    originator_loopback: bool,
+    // The relay driver permit of this request; `None` for this node's own. A
+    // body fetch that outlives the driver keeps it.
+    driver_permit: Option<&Arc<RelayDriverPermit>>,
     tx: &Transaction,
     warn_suffix: &str,
 ) -> HostFormation {
+    let originator_loopback = driver_permit.is_none();
     // Capture the responder's interest key BEFORE the fetch consumes
     // `directed_holder` (review Fix D). On the forwarded relay path the
     // `directed_holder` is the peer that answered `Subscribed` — this hop's
@@ -1254,7 +1268,7 @@ pub(super) async fn finalize_host_subscribe(
         op_manager,
         *key.id(),
         directed_holder,
-        originator_loopback,
+        driver_permit,
     )
     .await
     {
@@ -2192,7 +2206,7 @@ mod pr6636_subscribe_admission_tests {
             requester,
             Some(requester),
             None,
-            false,
+            Some(&op_manager.relay_driver_admission.admit_for_test(requester)),
             &Transaction::new::<SubscribeMsg>(),
             "",
         )
@@ -2206,23 +2220,34 @@ mod pr6636_subscribe_admission_tests {
         assert!(!op_manager.ring.has_room_for_remote_host(key.id()));
     }
 
-    /// The body fetch of a relayed SUBSCRIBE is attributed to the peer.
+    /// The body fetch of a relayed SUBSCRIBE is attributed to the peer, and this
+    /// node's own is not.
     ///
-    /// FALSIFY: pass `RepairSubOp` for both in `fetch_contract_if_missing`.
+    /// FALSIFY: swap the demand origins of the two.
     #[test]
     fn relayed_subscribe_fetch_is_remote_demand() {
-        let src = include_str!("subscribe.rs");
-        let body = src
-            .split("async fn fetch_contract_if_missing(")
-            .nth(1)
-            .and_then(|rest| rest.split("\n}\n").next())
-            .expect("fetch_contract_if_missing");
-        let compact: String = body.split_whitespace().collect();
-        assert!(compact.contains(concat!(
-            "letdemand_origin=iforiginator_loopback{crate::ring::DemandOrigin::RepairSubOp}",
-            "else{crate::ring::DemandOrigin::RemoteSubOp};"
-        )));
-        assert_eq!(compact.matches("demand_origin,").count(), 2, "{body}");
+        fn compact_body(src: &str, signature: &str) -> String {
+            src.split(signature)
+                .nth(1)
+                .and_then(|rest| rest.split("\n}\n").next())
+                .expect(signature)
+                .split_whitespace()
+                .collect()
+        }
+        let fetch = compact_body(
+            include_str!("subscribe.rs"),
+            "async fn fetch_contract_if_missing(",
+        );
+        assert!(fetch.contains(
+            "(Some(permit),holder)=>{let_tx=super::get::op_ctx_task::start_relay_subscribe_get("
+        ));
+        assert_eq!(fetch.matches("DemandOrigin::RepairSubOp").count(), 2);
+        assert!(!fetch.contains("DemandOrigin::RemoteSubOp"));
+        let relayed = compact_body(
+            include_str!("get/op_ctx_task.rs"),
+            "fn start_relay_subscribe_get(",
+        );
+        assert!(relayed.contains("DemandOrigin::RemoteSubOp"));
     }
 
     /// Drive `finalize_host_subscribe` for a relayed request from `requester`
@@ -2239,7 +2264,7 @@ mod pr6636_subscribe_admission_tests {
             requester,
             Some(requester),
             None,
-            false,
+            Some(&op_manager.relay_driver_admission.admit_for_test(requester)),
             &tx,
             "",
         )
@@ -2577,7 +2602,7 @@ mod pr6636_subscribe_admission_tests {
                 requester,
                 Some(requester),
                 None,
-                false,
+                Some(&node.relay_driver_admission.admit_for_test(requester)),
                 &tx,
                 "",
             )
@@ -2757,7 +2782,7 @@ mod pr6636_subscribe_admission_tests {
                 requester,
                 Some(requester),
                 None,
-                false,
+                Some(&worker.relay_driver_admission.admit_for_test(requester)),
                 &tx,
                 "",
             )

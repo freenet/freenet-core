@@ -3188,8 +3188,9 @@ impl Ring {
     ///
     /// It stays under the relay slots a neighbour gives one source
     /// (`relay_admission::PER_SOURCE_CAP`, asserted at `LEASED_RENEWALS_PER_LEASELESS`), so one tick cannot
-    /// use them all up. Two ticks could, if they all went through one
-    /// neighbour whose next hop hangs; it then answers `NotFound` and the
+    /// use them all up. Several ticks could, if they all went through one
+    /// neighbour whose next hop hangs, or which keeps the slots while it
+    /// fetches the contracts' bodies; it then answers `NotFound` and the
     /// renewals back off.
     const MAX_RECOVERY_ATTEMPTS_PER_INTERVAL: usize =
         crate::contract::executor::MAX_SUBSCRIPTIONS_PER_CLIENT

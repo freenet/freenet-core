@@ -7,7 +7,8 @@
 //! handler's bounded relay lane (`contract::handler::RELAY_CHANNEL_CAPACITY`)
 //! and wait for the answer. A permit is taken when the driver starts and held
 //! for the driver's lifetime, so the drivers serving one source, and the
-//! node's total, are bounded.
+//! node's total, are bounded. A SUBSCRIBE driver that starts a GET for the
+//! contract's body shares its permit with that GET, which can outlive it.
 //!
 //! - **Per source**, at most [`PER_SOURCE_CAP`] drivers. A source is the
 //!   previous hop's IPv4 address or IPv6 /64, the same unit as
@@ -230,7 +231,9 @@ struct State {
     per_source: HashMap<Source, usize>,
 }
 
-/// One admitted driver. Dropping it releases the slot.
+/// One admitted driver. Dropping it releases the slot. A driver that leaves
+/// work running behind it shares its permit with that work (`Arc`), so the slot
+/// is released when the last of them ends.
 pub(crate) struct RelayDriverPermit {
     admission: Arc<RelayDriverAdmission>,
     source: Source,
@@ -325,12 +328,19 @@ impl RelayDriverAdmission {
         result
     }
 
+    /// The permit of an admitted relay driver, for tests that call into a
+    /// driver directly.
+    #[cfg(test)]
+    pub(crate) fn admit_for_test(self: &Arc<Self>, from: SocketAddr) -> Arc<RelayDriverPermit> {
+        Arc::new(self.try_admit(from).expect("under the caps"))
+    }
+
     /// Requests refused so far.
     pub(crate) fn refused_total(&self) -> u64 {
         self.refused_total.load(Ordering::Relaxed)
     }
 
-    /// Drivers currently holding a permit.
+    /// Permits currently held.
     pub(crate) fn in_flight(&self) -> usize {
         self.state.lock().total
     }

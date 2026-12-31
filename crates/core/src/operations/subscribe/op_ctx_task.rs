@@ -42,6 +42,7 @@ use crate::client_events::HostResult;
 use crate::config::{GlobalExecutor, GlobalRng, OPERATION_TTL};
 use crate::message::{NetMessage, NetMessageV1, Transaction};
 use crate::node::OpManager;
+use crate::operations::relay_admission::RelayDriverPermit;
 use crate::operations::{OpError, VisitedPeers};
 use crate::ring::{PeerKeyLocation, RingError};
 
@@ -1722,7 +1723,8 @@ pub(crate) async fn start_relay_subscribe(
     let dedup_guard = RelaySubscribeDedupGuard::new(&op_manager, incoming_tx);
 
     // Bound the relay drivers one source may have in flight, and the node's
-    // total. Held for the driver's lifetime via `RelaySubscribeInflightGuard`.
+    // total. Held for the driver's lifetime via `RelaySubscribeInflightGuard`,
+    // and by the body fetch it may start (`start_relay_subscribe_get`).
     // Originator loopback is exempt. Taken after the dedup gate so a duplicate
     // takes no slot. `dedup_guard` keeps `incoming_tx` in
     // `active_relay_subscribe_txs` across the refusal send and cleans it up on
@@ -1734,7 +1736,7 @@ pub(crate) async fn start_relay_subscribe(
             .relay_driver_admission
             .try_admit_logged(upstream_addr, "subscribe")
         {
-            Ok(permit) => Some(permit),
+            Ok(permit) => Some(Arc::new(permit)),
             Err(_refusal) => {
                 let max_htl = op_manager.ring.max_hops_to_live;
                 let hop_count = max_htl.saturating_sub(htl.min(max_htl));
@@ -1771,7 +1773,7 @@ pub(crate) async fn start_relay_subscribe(
     let guard = RelaySubscribeInflightGuard {
         op_manager: op_manager.clone(),
         incoming_tx,
-        _driver_permit: driver_permit,
+        driver_permit,
     };
 
     // Routing/hosting attribution (Group C): count this as a genuine relayed
@@ -1848,11 +1850,13 @@ impl Drop for RelaySubscribeDedupGuard<'_> {
 /// RAII guard that decrements `RELAY_SUBSCRIBE_INFLIGHT`, bumps
 /// `RELAY_SUBSCRIBE_COMPLETED_TOTAL`, removes the driver's
 /// `incoming_tx` from `active_relay_subscribe_txs`, and releases its relay
-/// driver admission permit on drop.
+/// driver admission permit on drop. A body fetch that the driver started and
+/// that is still running keeps the permit until it ends.
 struct RelaySubscribeInflightGuard {
     op_manager: Arc<OpManager>,
     incoming_tx: Transaction,
-    _driver_permit: Option<crate::operations::relay_admission::RelayDriverPermit>,
+    /// `None` for this node's own request (originator loopback).
+    driver_permit: Option<Arc<RelayDriverPermit>>,
 }
 
 impl Drop for RelaySubscribeInflightGuard {
@@ -1877,8 +1881,6 @@ async fn run_relay_subscribe(
     upstream_addr: std::net::SocketAddr,
     originator_loopback: bool,
 ) {
-    let _guard = guard;
-
     if let Err(err) = drive_relay_subscribe(
         &op_manager,
         incoming_tx,
@@ -1887,7 +1889,7 @@ async fn run_relay_subscribe(
         visited,
         is_renewal,
         upstream_addr,
-        originator_loopback,
+        guard.driver_permit.as_ref(),
     )
     .await
     {
@@ -1976,8 +1978,10 @@ async fn drive_relay_subscribe(
     visited: VisitedPeers,
     is_renewal: bool,
     upstream_addr: std::net::SocketAddr,
-    originator_loopback: bool,
+    // The permit this relay driver holds; `None` for originator loopback.
+    driver_permit: Option<&Arc<RelayDriverPermit>>,
 ) -> Result<(), OpError> {
+    let originator_loopback = driver_permit.is_none();
     // The sender writes `htl`, so bound it by this node's own limit before
     // anything reads it, as the GET relay does (ANT-2026-QLQ8OSNJ). The visited
     // bloom alone does not stop a long walk.
@@ -2213,6 +2217,7 @@ async fn drive_relay_subscribe(
                 key,
                 upstream_addr,
                 hop_count,
+                driver_permit,
                 &mut unadmitted,
             )
             .await;
@@ -2441,6 +2446,7 @@ async fn drive_relay_subscribe(
             key,
             upstream_addr,
             hop_count,
+            driver_permit,
             &mut unadmitted,
         )
         .await;
@@ -2473,7 +2479,7 @@ async fn drive_relay_subscribe(
             upstream_addr,
             Some(upstream_addr),
             Some(responder),
-            originator_loopback,
+            driver_permit,
             &incoming_tx,
             " (driver relay registration on Response)",
         )
@@ -3017,6 +3023,7 @@ async fn host_recovered_contract(
     key: freenet_stdlib::prelude::ContractKey,
     upstream_addr: std::net::SocketAddr,
     hop_count: usize,
+    driver_permit: Option<&Arc<RelayDriverPermit>>,
     unadmitted: &mut super::UnadmittedRecorder<'_>,
 ) -> Result<(), OpError> {
     let formation = super::finalize_host_subscribe(
@@ -3025,7 +3032,7 @@ async fn host_recovered_contract(
         upstream_addr,
         Some(upstream_addr),
         None,
-        false,
+        driver_permit,
         &incoming_tx,
         " (stranded-holder recovery)",
     )
@@ -5357,7 +5364,7 @@ mod route_attempt_driver_tests {
             VisitedPeers::new(&Transaction::new::<SubscribeMsg>()),
             false,
             upstream,
-            false,
+            Some(&op_manager.relay_driver_admission.admit_for_test(upstream)),
         )
         .await;
         let targets = targets.lock().clone();
@@ -5579,7 +5586,7 @@ mod route_attempt_driver_tests {
                 VisitedPeers::new(&Transaction::new::<SubscribeMsg>()),
                 is_renewal,
                 upstream,
-                false,
+                Some(&op_manager.relay_driver_admission.admit_for_test(upstream)),
             )
             .await;
             // Let the stubbed event loop record the relay's last send.
@@ -5667,7 +5674,7 @@ mod route_attempt_driver_tests {
                 VisitedPeers::new(&Transaction::new::<SubscribeMsg>()),
                 false,
                 upstream,
-                false,
+                Some(&op_manager.relay_driver_admission.admit_for_test(upstream)),
             )
             .await;
             let forwarded = downstream.lock().expect("the relay forwarded downstream");
@@ -6630,7 +6637,7 @@ mod bootstrap_subscription_tests {
             VisitedPeers::new(&Transaction::new::<SubscribeMsg>()),
             false,
             downstream,
-            false,
+            Some(&op_manager.relay_driver_admission.admit_for_test(downstream)),
         )
         .await;
         assert_eq!(
@@ -6737,6 +6744,8 @@ mod bootstrap_subscription_tests {
         originator_loopback: bool,
     ) -> Vec<(std::net::SocketAddr, SubscribeMsgResult)> {
         let seen = serve(op_manager, rx, store, key);
+        let permit = (!originator_loopback)
+            .then(|| op_manager.relay_driver_admission.admit_for_test(requester));
         let _result = drive_relay_subscribe(
             op_manager,
             Transaction::new::<SubscribeMsg>(),
@@ -6745,7 +6754,7 @@ mod bootstrap_subscription_tests {
             VisitedPeers::new(&Transaction::new::<SubscribeMsg>()),
             false,
             requester,
-            originator_loopback,
+            permit.as_ref(),
         )
         .await;
         // The answer is fire-and-forget: let the scripted loop drain it.
@@ -7069,6 +7078,101 @@ mod relay_subscribe_admission_tests {
             "permit must be released when subscribe driver exits"
         );
         drop(held);
+    }
+
+    /// A relayed SUBSCRIBE that has to fetch the contract waits for it only
+    /// `CONTRACT_WAIT_TIMEOUT_MS`, while the GET it started runs on. The
+    /// request's permit stays taken until that GET ends, not only until the
+    /// driver exits. The GET asks the peer that answered `Subscribed` first.
+    ///
+    /// FALSIFY: in `get::op_ctx_task::start_relay_subscribe_get`, drop `permit`
+    /// before the GET runs, or pass no target.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_subscribe_permit_is_held_until_its_body_fetch_ends() {
+        let (op_manager, mut rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store("relay-sub-admission-fetch", 2).await;
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0x8a; 32]),
+            CodeHash::new([0x8b; 32]),
+        );
+        let instance_id = *key.id();
+        // The holder answers `Subscribed`; the body GET is never answered.
+        let asked = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let get_pins = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (asked_log, pin_log, node) = (asked.clone(), get_pins.clone(), op_manager.clone());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some((reply_tx, msg, target)) = rx.recv().await {
+                match &msg {
+                    NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request {
+                        id, ..
+                    })) => {
+                        asked_log.lock().push(target);
+                        reply_tx
+                            .try_send(WaiterReply::Reply(NetMessage::from(
+                                SubscribeMsg::Response {
+                                    id: *id,
+                                    instance_id,
+                                    result: SubscribeMsgResult::Subscribed { key },
+                                    hop_count: 2,
+                                },
+                            )))
+                            .expect("send downstream reply");
+                    }
+                    NetMessage::V1(NetMessageV1::Get(
+                        crate::operations::get::GetMsg::Request { id, .. },
+                    )) => {
+                        pin_log
+                            .lock()
+                            .push(node.attempt_hop_registry().first_hop_pin(id));
+                    }
+                    _ => {}
+                }
+                held.push(reply_tx);
+            }
+        });
+
+        let tx = Transaction::new::<SubscribeMsg>();
+        start_relay_subscribe(
+            op_manager.clone(),
+            tx,
+            instance_id,
+            5,
+            VisitedPeers::new(&tx),
+            false,
+            upstream(),
+            false,
+        )
+        .await
+        .expect("admitted subscribe starts");
+
+        // Well past the wait for the body, and within the GET's first attempt.
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        assert!(
+            !op_manager.active_relay_subscribe_txs.contains(&tx),
+            "the driver has exited"
+        );
+        let asked = asked.lock().clone();
+        assert!(matches!(asked[..], [Some(_)]), "one holder: {asked:?}");
+        assert_eq!(
+            *get_pins.lock(),
+            asked,
+            "the body GET is in its first attempt, at the peer that answered `Subscribed`"
+        );
+        assert_eq!(
+            op_manager.relay_driver_admission.in_flight(),
+            1,
+            "one permit, held while the GET runs"
+        );
+
+        // The GET gives up on its own once its attempts time out.
+        tokio::time::sleep(Duration::from_secs(1800)).await;
+        assert_eq!(
+            op_manager.relay_driver_admission.in_flight(),
+            0,
+            "the permit is released when the GET ends"
+        );
+        assert!(!op_manager.ring.has_downstream_subscribers(&key));
     }
 
     /// When the relay contract-handler lane is overloaded, a remote
@@ -7565,6 +7669,7 @@ mod relay_subscribe_admission_tests {
             key,
             requester,
             1,
+            Some(&op_manager.relay_driver_admission.admit_for_test(requester)),
             &mut recorder,
         )
         .await
@@ -8346,7 +8451,7 @@ mod relay_subscribe_admission_tests {
             own_addr,
             None,
             None,
-            false,
+            Some(&op_manager.relay_driver_admission.admit_for_test(own_addr)),
             &tx,
             " (non-loopback own_addr test)",
         )

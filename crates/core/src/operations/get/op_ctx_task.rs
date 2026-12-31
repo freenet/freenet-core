@@ -4323,8 +4323,8 @@ pub(crate) fn start_delegate_sub_op_get(
 /// broadcast fails because the recipient lacks the contract's
 /// parameters: the directed target is the UPDATE sender, who is
 /// known to host the contract. Also used by `subscribe::fetch_contract_if_missing`
-/// with a directed holder (a relay subscribe fetching from the peer that
-/// answered `Subscribed`). The target is pinned as the first attempt's first
+/// with a directed holder (this node's own migration subscribe fetching from the
+/// peer that answered `Subscribed`). The target is pinned as the first attempt's first
 /// hop (#5846; before that the loopback relay ranked its own first hop and the
 /// target was never asked). If the directed peer responds
 /// `NotFound`, the retry loop falls back to `k_closest_potentially_hosting`
@@ -4345,7 +4345,7 @@ pub(crate) fn start_targeted_sub_op_get(
         contract = %instance_id,
         ?target,
         ?put_origin,
-        "get: spawning targeted sub-op task (UPDATE auto-fetch)"
+        "get: spawning targeted sub-op task"
     );
 
     GlobalExecutor::spawn(run_sub_op_get(
@@ -4358,6 +4358,47 @@ pub(crate) fn start_targeted_sub_op_get(
         demand_origin,
         put_origin,
     ));
+
+    tx
+}
+
+/// Spawn the GET that fetches a contract's body for a relayed SUBSCRIBE, with
+/// `target` (the peer that answered `Subscribed`) as its first hop when given.
+/// Fire-and-forget, and a peer's demand (`RemoteSubOp`).
+///
+/// The subscribe driver waits only `CONTRACT_WAIT_TIMEOUT_MS` for the body, and
+/// the GET can run for minutes after that. It shares the driver's `permit`, so
+/// the request stays counted against its source until both have ended.
+pub(crate) fn start_relay_subscribe_get(
+    op_manager: &OpManager,
+    instance_id: ContractInstanceId,
+    target: Option<PeerKeyLocation>,
+    permit: Arc<crate::operations::relay_admission::RelayDriverPermit>,
+) -> Transaction {
+    let op_manager = Arc::new(op_manager.clone());
+    let tx = Transaction::new::<GetMsg>();
+
+    tracing::debug!(
+        %tx,
+        contract = %instance_id,
+        ?target,
+        "get: spawning sub-op task (relayed SUBSCRIBE body fetch)"
+    );
+
+    GlobalExecutor::spawn(async move {
+        let _permit = permit;
+        run_sub_op_get(
+            op_manager,
+            tx,
+            instance_id,
+            true,
+            target,
+            None,
+            crate::ring::DemandOrigin::RemoteSubOp,
+            crate::contract::PutOrigin::GetCacheWrite,
+        )
+        .await;
+    });
 
     tx
 }
@@ -4474,7 +4515,8 @@ async fn run_sub_op_get(
     put_origin: crate::contract::PutOrigin,
 ) {
     // A targeted sub-op: an UPDATE auto-fetch (fire-and-forget, or the
-    // originator's awaited form, #5809), or subscribe's stranded-holder fetch.
+    // originator's awaited form, #5809), or subscribe's body fetch or
+    // stranded-holder fetch.
     let targeted = initial_target.is_some();
     // RAII guard: same loopback-cleanup as ClientGetCompletionGuard (#4066).
     let _completion_guard = SubOpGetCompletionGuard {
@@ -4494,7 +4536,7 @@ async fn run_sub_op_get(
     )
     .await;
 
-    // Log an UPDATE auto-fetch's outcome when nobody receives it: the
+    // Log a targeted fetch's outcome when nobody receives it: the
     // fire-and-forget form, or an originator that stopped waiting (#5809), so
     // operators can still correlate the attempt to its result. A receiver
     // drop is otherwise acceptable.
@@ -4503,19 +4545,19 @@ async fn run_sub_op_get(
             SubOpGetOutcome::Found(_) => tracing::info!(
                 %tx,
                 contract = %instance_id,
-                "get (driver targeted sub-op): UPDATE auto-fetch succeeded"
+                "get (driver targeted sub-op): fetch succeeded"
             ),
             SubOpGetOutcome::NotFound(cause) => tracing::warn!(
                 %tx,
                 contract = %instance_id,
                 cause,
-                "get (driver targeted sub-op): UPDATE auto-fetch did not find state"
+                "get (driver targeted sub-op): fetch did not find state"
             ),
             SubOpGetOutcome::Infra(err) => tracing::warn!(
                 %tx,
                 contract = %instance_id,
                 error = %err,
-                "get (driver targeted sub-op): UPDATE auto-fetch hit infra error"
+                "get (driver targeted sub-op): fetch hit infra error"
             ),
         }
     }
