@@ -3326,7 +3326,9 @@ fn note_reply_not_for_request() {
 ///    local store first. If the existing bytes match the incoming
 ///    state, skip `PutQuery` entirely so contracts that enforce
 ///    identical-state rejection in `update_state()` aren't invoked
-///    redundantly.
+///    redundantly. The exception is a node that lost the contract's code
+///    and gets it with this reply: the `PutQuery` then stores the code, and
+///    the executor returns before `update_state()` for identical bytes.
 /// 2. **Hosting refresh** — `record_get_access` and interest-manager
 ///    eviction cleanup run when the state is held after this call
 ///    (state-matches short-circuit or an accepted write), and also for a
@@ -3410,22 +3412,25 @@ async fn cache_contract_locally(
     // A token, not the bare write count, which restarts when an evicted contract
     // is stored again.
     let token_before_read = op_manager.ring.state_hash_token(&key);
+    // The code is asked for only to learn whether it is there, and only when
+    // the reply could replace it. The store keeps recently used code in memory.
     let local_state = op_manager
         .notify_contract_handler(ContractHandlerEvent::GetQuery {
             instance_id: *key.id(),
-            return_contract_code: false,
+            return_contract_code: contract.is_some(),
         })
         .await;
-    let state_matches = matches!(
-        &local_state,
+    let (state_matches, code_held) = match &local_state {
         Ok(ContractHandlerEvent::GetResponse {
-            response: Ok(StoreResponse {
-                state: Some(local),
-                ..
-            }),
+            response:
+                Ok(StoreResponse {
+                    state: Some(local),
+                    contract: local_code,
+                }),
             ..
-        }) if local.as_ref() == state.as_ref(),
-    );
+        }) => (local.as_ref() == state.as_ref(), local_code.is_some()),
+        _ => (false, false),
+    };
 
     // `for_subscription` and a `RemoteSubOp` fetch are a peer's demand, so they
     // may not evict a contract that has subscribers. A loopback relay's store
@@ -3462,13 +3467,13 @@ async fn cache_contract_locally(
     let reply_code_size = contract
         .as_ref()
         .map_or(0, crate::operations::put::container_code_size);
-    if !state_matches
-        && contract.is_some()
-        && !op_manager.ring.is_hosting_contract(&key)
-        && !op_manager
-            .ring
-            .would_admit(&key, reply_size, reply_code_size, admission_policy)
-    {
+    let may_host = || {
+        op_manager.ring.is_hosting_contract(&key)
+            || op_manager
+                .ring
+                .would_admit(&key, reply_size, reply_code_size, admission_policy)
+    };
+    if !state_matches && contract.is_some() && !may_host() {
         op_manager.ring.record_offer_declined();
         if admission_policy == crate::ring::AdmissionPolicy::RemoteDemand {
             op_manager
@@ -3487,6 +3492,9 @@ async fn cache_contract_locally(
     // (2) Decide whether PutQuery must run. If local state already
     // matches or we lack the contract code (issue #2306), skip the
     // PutQuery; step (3) decides what hosting side effects still run.
+    // Matching state whose code this node lost is sent all the same, to store
+    // the code, unless the contract would not be hosted.
+    let restore_code = state_matches && !code_held && contract.is_some() && may_host();
     let pre_write_gen = op_manager.ring.state_generation(&key);
     let client_contract = if is_client_requester {
         contract.clone()
@@ -3494,7 +3502,7 @@ async fn cache_contract_locally(
         None
     };
     let mut client_state = state_matches.then(|| state.clone());
-    let (put_persisted, put_state_changed) = if state_matches {
+    let (put_persisted, put_state_changed) = if state_matches && !restore_code {
         tracing::debug!(
             %key,
             "get: local state matches, skipping redundant PutQuery"
@@ -3641,7 +3649,9 @@ async fn cache_contract_locally(
         demand_origin,
         admission_policy,
         is_client_requester,
-        put_persisted,
+        // A store that only restored the code is not taken at its word: the
+        // re-host check reads the code back.
+        put_persisted && !state_matches,
         state_matches,
         matches!(cause, crate::ring::HostingCause::TransitGet),
     )
@@ -13751,8 +13761,8 @@ mod route_attempt_driver_tests {
     use crate::message::MessageStats;
     use crate::operations::route_attempt::driver_test_support::{
         Answer, Step, failed_addrs, failure_window, health_inputs, op_manager_with_peers,
-        op_manager_with_peers_and_gateways, op_manager_with_peers_and_store, recorded_sources,
-        reject_stores, route_log, serve_attempts,
+        op_manager_with_peers_and_gateways, op_manager_with_peers_and_store, put_origins,
+        recorded_sources, reject_stores, route_log, serve_attempts, set_put_state_changed,
     };
     use crate::router::dataset::RouteSource;
     use std::sync::atomic::Ordering;
@@ -21884,6 +21894,41 @@ mod route_attempt_driver_tests {
             }
         }
     }
+
+    /// A node that holds a contract's state but lost its code stores the code
+    /// again from a reply with that same state, so a sub-op GET that wants the
+    /// code ends Found with it, and the next one is answered locally.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn sub_op_get_stores_the_lost_code_from_a_reply_with_the_same_state() {
+        let label = "get-subop-lost-code";
+        let (op_manager, peer, _subscribes, _guards) = node_missing_the_code(label, true).await;
+        // An executor given the state it holds answers "unchanged".
+        set_put_state_changed(label, false);
+        for round in 1..=2 {
+            let outcome = drive_sub_op_get(
+                &op_manager,
+                Transaction::new::<GetMsg>(),
+                coded_id(),
+                true,
+                Some(peer.clone()),
+                false,
+                crate::ring::DemandOrigin::RepairSubOp,
+                crate::contract::PutOrigin::GetCacheWrite,
+            )
+            .await;
+            let SubOpGetOutcome::Found(found) = outcome else {
+                panic!("round {round}: the reply carried the code, got {outcome:?}");
+            };
+            assert_eq!(found.state.as_ref(), [1, 2, 3], "round {round}");
+            let code = found.contract.expect("Found with the code");
+            assert_eq!(code.key().code_hash(), key_for(coded_id()).code_hash());
+            assert_eq!(
+                put_origins(label).len(),
+                1,
+                "round {round}: only the lost code is a reason to store unchanged state"
+            );
+        }
+    }
 }
 
 /// Which GET selections write routing-dataset decision lines: only the relay's
@@ -22513,7 +22558,8 @@ mod outbound_budget_relay_tests {
 mod reply_hosting_gate_tests {
     use super::*;
     use crate::operations::route_attempt::driver_test_support::{
-        op_manager_with_peers_and_store, reject_stores,
+        lose_stores, op_manager_with_peers_and_store, put_origins, reject_stores,
+        set_put_state_changed, set_stored_contract,
     };
     use crate::operations::test_utils::make_contract_key;
     use freenet_stdlib::prelude::CodeHash;
@@ -22749,6 +22795,118 @@ mod reply_hosting_gate_tests {
             real.code_hash(),
             "hosted under the stored key, not the named one"
         );
+    }
+
+    /// Deliver, to a node that already holds exactly the reply's state, a reply
+    /// that carries the code.
+    async fn deliver_held_state(
+        op_manager: &OpManager,
+        store: &parking_lot::Mutex<Option<(ContractKey, WrappedState)>>,
+        code: &ContractContainer,
+        cause: crate::ring::HostingCause,
+    ) -> CacheOutcome {
+        let key = code.key();
+        *store.lock() = Some((key, WrappedState::new(vec![5; 8])));
+        cache_contract_locally(
+            op_manager,
+            key.id(),
+            key,
+            WrappedState::new(vec![5; 8]),
+            Some(code.clone()),
+            false,
+            cause,
+            false,
+            crate::ring::DemandOrigin::Other,
+            crate::contract::PutOrigin::GetCacheWrite,
+        )
+        .await
+    }
+
+    /// Unchanged state is not sent to the executor when the node has the code
+    /// (issue #2018).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn unchanged_state_is_not_stored_again_when_the_code_is_held() {
+        let label = "gate-unchanged-coded";
+        let (code, _) = contract(22);
+        let (op_manager, _rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store(label, 1).await;
+        set_stored_contract(label, Some(code.clone()));
+        let outcome =
+            deliver_held_state(&op_manager, &store, &code, crate::ring::HostingCause::Other).await;
+        assert!(outcome.accepted_remote && outcome.local_copy);
+        assert!(put_origins(label).is_empty(), "no redundant store");
+    }
+
+    /// When the executor refuses the lost code, the node still holds the state,
+    /// as before.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn held_state_still_counts_when_the_lost_code_is_refused() {
+        let label = "gate-code-refused";
+        let (code, key) = contract(23);
+        let (op_manager, _rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store(label, 1).await;
+        reject_stores(label);
+        let outcome =
+            deliver_held_state(&op_manager, &store, &code, crate::ring::HostingCause::Other).await;
+        assert_eq!(put_origins(label).len(), 1, "the store was tried");
+        assert!(outcome.accepted_remote && outcome.local_copy);
+        assert!(op_manager.ring.is_hosting_contract(&key));
+    }
+
+    /// A contract hosted off state that was already on disk is advertised only
+    /// once its code is really back: a store that answers "accepted" but leaves
+    /// no code does not count.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_rehost_is_advertised_only_when_the_lost_code_is_back() {
+        for (label, code_kept) in [("gate-code-back", true), ("gate-code-still-lost", false)] {
+            let (code, key) = contract(25);
+            let (op_manager, _rx, _peers, _guards, store) =
+                op_manager_with_peers_and_store(label, 1).await;
+            set_put_state_changed(label, false);
+            if !code_kept {
+                lose_stores(label);
+            }
+            let outcome =
+                deliver_held_state(&op_manager, &store, &code, crate::ring::HostingCause::Other)
+                    .await;
+            assert_eq!(put_origins(label).len(), 1, "{label}");
+            assert!(outcome.local_copy, "{label}");
+            // True only if host formation had not registered it already.
+            let was_unregistered = op_manager.interest_manager.register_local_hosting(&key);
+            assert_eq!(was_unregistered, !code_kept, "{label}");
+        }
+    }
+
+    /// A contract the hosting cache has no room for does not get its code back:
+    /// the blob would belong to a contract this node does not host.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn lost_code_is_not_stored_for_a_contract_there_is_no_room_for() {
+        let label = "gate-code-no-room";
+        let (code, key) = contract(24);
+        let (op_manager, _rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store(label, 1).await;
+        op_manager.ring.set_hosting_budget_for_test(16);
+        let incumbent = make_contract_key(91);
+        op_manager
+            .ring
+            .add_client_subscription(incumbent.id(), crate::client_events::ClientId::next());
+        op_manager.ring.host_contract(
+            incumbent,
+            16,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+        );
+        let outcome = deliver_held_state(
+            &op_manager,
+            &store,
+            &code,
+            crate::ring::HostingCause::TransitGet,
+        )
+        .await;
+        assert!(put_origins(label).is_empty(), "no code stored");
+        assert!(!outcome.local_copy);
+        assert!(!op_manager.ring.is_hosting_contract(&key));
+        assert!(op_manager.ring.is_hosting_contract(&incumbent));
     }
 
     /// A rejected reply for a held contract refreshes the entry, charged at the

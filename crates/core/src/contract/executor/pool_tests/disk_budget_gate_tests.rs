@@ -1348,6 +1348,48 @@ async fn v1_put_partial_store_params_and_delete_failure_preserves_code_and_clear
     );
 }
 
+/// A PUT of the state already stored brings back lost code, without counting as
+/// a state change. The GET reply path relies on it
+/// (`cache_contract_locally` in `operations/get/op_ctx_task.rs`).
+#[tokio::test(flavor = "current_thread")]
+async fn reput_of_the_stored_state_restores_lost_code() {
+    let contract = test_contract(b"reput_restores_lost_code");
+    let key = contract.key();
+    let state = WrappedState::new(vec![0x11u8; 24]);
+    let mut executor = Executor::new_mock_wasm("t", MockStateStorage::new(), None, None)
+        .await
+        .expect("build mock-wasm executor");
+    let put = (Either::Left(state.clone()), Some(contract));
+    executor
+        .upsert_contract_state(
+            key,
+            put.0.clone(),
+            RelatedContracts::default(),
+            put.1.clone(),
+        )
+        .await
+        .expect("initial PUT must succeed");
+    executor
+        .mock_runtime_mut()
+        .contract_store
+        .lose_code(key.code_hash());
+    let (held, code) = executor.fetch_contract(key, true).await.expect("GET");
+    assert_eq!(held.as_ref(), Some(&state), "the state outlives the code");
+    assert!(code.is_none(), "the fixture must have lost the code");
+
+    let result = executor
+        .upsert_contract_state(key, put.0, RelatedContracts::default(), put.1)
+        .await
+        .expect("re-PUT must succeed");
+    assert!(
+        matches!(result, crate::contract::UpsertResult::NoChange),
+        "got {result:?}"
+    );
+    let (held, code) = executor.fetch_contract(key, true).await.expect("GET");
+    assert_eq!(held, Some(state));
+    assert_eq!(code.map(|code| code.key()), Some(key));
+}
+
 // ============================================================================
 // Direct `Executor<Runtime>::verify_and_store_contract` rollback tests
 // ============================================================================
