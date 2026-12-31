@@ -14034,8 +14034,8 @@ mod shrink_pacing_tests {
         /// Delete shed code after the tick's disk walk instead of before it.
         /// Production does either, since deletion is asynchronous.
         deletes_late: bool,
-        /// The peer subscribes again to every contract shed whose code is still
-        /// on disk, and to these before their code can be deleted.
+        /// Subscriptions are renewed for every contract shed whose code is still
+        /// on disk, and for these before their code can be deleted.
         comes_back: Option<Vec<ContractKey>>,
         /// Contracts from `store_small_contracts` so far.
         small_stored: u32,
@@ -14164,8 +14164,7 @@ mod shrink_pacing_tests {
             }
         }
 
-        /// Peers store `count` new contracts, each with a code of 1 KiB, and do
-        /// not subscribe to them.
+        /// Host `count` new unsubscribed contracts, each with a code of 1 KiB.
         fn store_small_contracts(&mut self, count: u32) {
             for _ in 0..count {
                 self.small_stored += 1;
@@ -14629,8 +14628,8 @@ mod shrink_pacing_tests {
         }
     }
 
-    /// Admitting a contract never costs this node's own clients theirs, however
-    /// large its code: its client subscribes only after it is stored.
+    /// Admitting a contract does not cost this node's own clients theirs for its
+    /// code: its client subscribes only after it is stored.
     #[tokio::test]
     async fn a_new_contract_does_not_displace_own_clients_contracts() {
         for (own, code) in [(128, MIB), (100, 28 * MIB), (100, 10 * MIB)] {
@@ -14662,9 +14661,9 @@ mod shrink_pacing_tests {
     async fn empty_contracts_do_not_keep_code_that_has_to_go() {
         for state in [0, 1024] {
             let mut node = CodeHeavy {
-                contracts: 26,
+                contracts: 36,
                 subscribed: 26,
-                peer_subscribed: 1,
+                peer_subscribed: 11, // The last of them shares the large code.
                 sharing: 2,
                 shared_code: 100 * MIB,
                 state,
@@ -14673,9 +14672,28 @@ mod shrink_pacing_tests {
             .node()
             .await;
             assert_eq!(node.run(5), 2);
-            assert!((0..26).all(|i| node.manager.is_hosting_contract(&key(i))));
+            assert!((0..36).all(|i| node.manager.is_hosting_contract(&key(i))));
             assert!(node.admits());
         }
+    }
+
+    /// The room kept for writes while free disk is short is made only after the
+    /// startup grace.
+    #[tokio::test]
+    async fn the_write_reserve_waits_for_the_startup_grace() {
+        let mut node = CodeHeavy {
+            contracts: 10,
+            state: 11 * MIB + 600 * 1024,
+            ..Default::default()
+        }
+        .node()
+        .await;
+        *node.manager.startup_grace_until.lock() =
+            Some(node.manager.time_source.now() + super::STARTUP_SHRINK_GRACE);
+        assert_eq!(node.run(5), 0, "126 MiB fit the budget of 128 MiB");
+        node.manager.end_startup_grace_for_test();
+        assert_eq!(node.run(5), 1);
+        assert!(node.admits());
     }
 
     /// Before the first budget recompute the ceiling is for state alone.

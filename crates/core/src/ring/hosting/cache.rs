@@ -854,11 +854,9 @@ struct UnhostedCode {
     surveys: u32,
 }
 
-/// Surveys, one a minute, after which code that no hosted contract uses is taken
-/// to stay on disk for good, and other contracts have to make room for it. Not
-/// all code can be deleted: a blob stays while an index row of a contract that
-/// is not hosted may still refer to it. Deletion normally takes seconds. A day,
-/// so that a node that cannot delete anything loses its copies slowly.
+/// Surveys, one a minute, for which code that no hosted contract uses is left out
+/// of the hosting ceiling while it awaits deletion. Afterwards it counts like any
+/// other file that takes up the disk budget.
 pub(crate) const UNHOSTED_CODE_MAX_SURVEYS: u32 = 24 * 60;
 
 /// Unified resource-aware hosting cache.
@@ -1246,7 +1244,13 @@ impl<T: TimeSource> HostingCache<T> {
         share_code(items);
         let mut left = self.disk_ceiling_bytes.saturating_sub(own_code);
         if own_code > 0 {
+            let counted = |key: &ContractKey| {
+                items
+                    .iter()
+                    .any(|i| i.key == *key && i.tier == SubscriptionTier::LocalSubscribed)
+            };
             let admitted_state = admitted
+                .filter(|key| !counted(key))
                 .and_then(|key| self.contracts.get(key))
                 .map_or(0, |entry| entry.size_bytes);
             let state = own_state.saturating_add(admitted_state);
@@ -1595,7 +1599,8 @@ impl<T: TimeSource> HostingCache<T> {
     ///
     /// Uses an O(1) single-item ceiling guard and an O(1) aggregate slack fast
     /// path, so with slack on every axis nothing is scanned or allocated (that
-    /// path counts all contracts towards the Tier-0 count bound). Without slack, at most [`OFFER_SCAN_PER_SEC`] goes into evaluating offers,
+    /// path counts all contracts towards the Tier-0 count bound).
+    /// Without slack, at most [`OFFER_SCAN_PER_SEC`] goes into evaluating offers,
     /// and those beyond it are declined: they are optional copies.
     pub fn would_admit_offer<G>(
         &self,
@@ -4347,6 +4352,24 @@ mod tests {
             );
             assert_eq!(recorded.admitted, admitted);
         }
+    }
+
+    /// Code that outlived its surveys stays known as such, also when a contract
+    /// that uses it is offered again.
+    #[test]
+    fn code_that_outlived_its_surveys_is_not_awaited_again() {
+        let (mut cache, _time) = make_cache(1 << 30);
+        let code = *make_key(1).code_hash();
+        cache.note_code_size(code, 400);
+        for _ in 0..UNHOSTED_CODE_MAX_SURVEYS {
+            assert_eq!(cache.unhosted_code_bytes(), 400);
+            cache.note_code_survey(vec![(code, 400)]);
+        }
+        cache.note_code_size(code, 400);
+        assert_eq!(cache.unhosted_code_bytes(), 0);
+
+        cache.note_code_survey(vec![(code, 0)]);
+        assert!(cache.codes_to_survey().is_empty());
     }
 
     /// A peer's contract needs room for its code beside the subscribed ones,
