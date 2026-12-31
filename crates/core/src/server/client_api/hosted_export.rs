@@ -24,7 +24,7 @@
 //! mode ON + a loopback source + `X-Forwarded-Proto: https`. The token is read
 //! from the `X-Freenet-User-Token` HEADER (never a query param, so it cannot
 //! land in an access log or the URL). The gate primitives
-//! ([`decide_user_token`], [`is_loopback_source`], [`derive_user_context`]) are
+//! ([`decide_user_token`], [`ClientPeer::is_same_host`], [`derive_user_context`]) are
 //! shared verbatim with the WS middleware — this module only adds the
 //! export-specific twist that a no-token / `Local` outcome is REJECTED (an
 //! export of "no user scope" is meaningless here). The WS path likewise refuses
@@ -69,14 +69,13 @@
 
 use axum::{
     Router,
-    extract::ConnectInfo,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
 };
-use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock, Weak};
 
+use crate::client_events::client_peer::ClientPeer;
 use crate::client_events::websocket::{UserTokenDecision, decide_user_token, derive_user_context};
 use crate::node::OpManager;
 use crate::wasm_runtime::UserSecretContext;
@@ -149,7 +148,7 @@ pub(super) fn routes(version: ApiVersion) -> Router {
 /// material).
 ///
 /// This reuses the WS gate verbatim ([`decide_user_token`] /
-/// [`is_loopback_source`] / [`derive_user_context`]) so the export endpoint and
+/// [`ClientPeer::is_same_host`] / [`derive_user_context`]) so the export endpoint and
 /// the WebSocket `userToken` honor IDENTICAL security rules. The one
 /// difference, intrinsic to export: `Local` (no/empty token) is REJECTED here,
 /// because exporting "no user scope" is meaningless — the user must present
@@ -160,7 +159,7 @@ pub(super) fn routes(version: ApiVersion) -> Router {
 /// fixed, non-secret string (never echoes the token).
 pub(crate) fn export_user_context_or_reject(
     req_headers: &HeaderMap,
-    source_ip: Option<std::net::IpAddr>,
+    peer: Option<ClientPeer>,
     hosted_mode: bool,
 ) -> Result<(UserSecretContext, Vec<u8>), (StatusCode, &'static str)> {
     // Hosted mode is the master switch. Off ⇒ no per-user namespaces exist, so
@@ -188,7 +187,7 @@ pub(crate) fn export_user_context_or_reject(
     // empty-is-absent rule (an empty header is treated as no token).
     let has_token = token.as_deref().is_some_and(|t| !t.is_empty());
 
-    match decide_user_token(hosted_mode, has_token, source_ip, xfp_https) {
+    match decide_user_token(hosted_mode, has_token, peer, xfp_https) {
         UserTokenDecision::Honor => {
             // `derive_user_context` returns `Some` here (Honor implies hosted +
             // non-empty token); the token is the bundle-key material.
@@ -232,11 +231,10 @@ pub(crate) fn export_rate_limited(
 /// `GET /v{1,2}/hosted/export` — export this hosted user's per-user delegate
 /// secrets as an encrypted bundle download.
 ///
-/// Takes the whole `Request` (rather than typed `Extension`/`ConnectInfo`
-/// extractors) so it can read `HostedMode` and the `ConnectInfo<SocketAddr>`
-/// source from `extensions()` directly — the same approach `connection_info`
-/// uses, and necessary because this crate builds `axum` without the feature
-/// that provides the `ConnectInfo` extractor.
+/// Takes the whole `Request` (rather than typed extractors) so it can read
+/// `HostedMode` and the [`ClientPeer`] from `extensions()` directly, the same
+/// approach `connection_info` uses: a router composed without them reaches the
+/// gate, which fails closed, instead of rejecting the request earlier.
 ///
 /// PERFORMANCE / DoS (#4381 P5): the export is bounded (per-user secret-count /
 /// byte cap, returned here as 413) AND runs OFF the contract-handling loop on a
@@ -255,33 +253,29 @@ async fn export_handler(req: axum::extract::Request) -> Response {
         .map(|hm| hm.0)
         .unwrap_or(false);
 
-    // Source IP from the `ConnectInfo<SocketAddr>` request extension that
-    // `into_make_service_with_connect_info::<SocketAddr>()` injects for every
-    // connection (kernel-set from the accepted socket; not spoofable off-host).
-    // Read from `extensions()` rather than as a typed extractor — same as
-    // `connection_info` — so a missing ConnectInfo (only in unit tests that omit
-    // it) yields `None` and the gate fails closed (cannot prove loopback).
-    let source_ip = req
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip());
+    // The peer the transport recorded (kernel-set from the accepted socket; not
+    // spoofable off-host). Read from `extensions()` rather than as a typed
+    // extractor — same as `connection_info` — so a missing ConnectInfo (only in
+    // unit tests that omit it) yields `None` and the gate fails closed (cannot
+    // prove loopback).
+    let peer = ClientPeer::from_extensions(req.extensions());
 
     let req_headers = req.headers();
 
-    let (user_context, token) =
-        match export_user_context_or_reject(req_headers, source_ip, hosted_mode) {
-            Ok(v) => v,
-            Err((status, reason)) => {
-                // Do NOT log the token. Log only the non-secret source IP and
-                // the rejection reason.
-                tracing::warn!(
-                    source_ip = ?source_ip,
-                    reason,
-                    "Rejected hosted export request"
-                );
-                return (status, reason).into_response();
-            }
-        };
+    let (user_context, token) = match export_user_context_or_reject(req_headers, peer, hosted_mode)
+    {
+        Ok(v) => v,
+        Err((status, reason)) => {
+            // Do NOT log the token. Log only the non-secret peer and the
+            // rejection reason.
+            tracing::warn!(
+                source_ip = ?peer.and_then(|p| p.ip()),
+                reason,
+                "Rejected hosted export request"
+            );
+            return (status, reason).into_response();
+        }
+    };
 
     // Per-user export rate limit (#4561, P5 of #4381). Export enumerates AND
     // re-encrypts every secret in the user's scope, so it is far more expensive
@@ -426,7 +420,6 @@ pub(crate) async fn run_export(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client_events::websocket::is_loopback_source;
     use axum::http::HeaderValue;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -441,7 +434,14 @@ mod tests {
         h
     }
 
-    const LOOPBACK: Option<IpAddr> = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    const LOOPBACK: Option<ClientPeer> = Some(ClientPeer::tcp(std::net::SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        40000,
+    )));
+
+    fn tcp(ip: IpAddr) -> ClientPeer {
+        ClientPeer::tcp(std::net::SocketAddr::new(ip, 40000))
+    }
 
     #[test]
     fn gate_honors_secure_request_and_returns_token_bytes() {
@@ -490,7 +490,7 @@ mod tests {
         // A token arriving from off-host is never honored, even with XFP:https
         // (the header is client-spoofable from a non-loopback source).
         let headers = headers_with(Some("tok-abc"), Some("https"));
-        let public = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)));
+        let public = Some(tcp(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))));
         let err = export_user_context_or_reject(&headers, public, true).unwrap_err();
         assert_eq!(err.0, StatusCode::FORBIDDEN);
     }
@@ -508,8 +508,8 @@ mod tests {
         // `::ffff:127.0.0.1` from a dual-stack socket normalizes to loopback.
         let headers = headers_with(Some("tok-abc"), Some("https"));
         let addr = IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped());
-        let mapped = Some(addr);
-        assert!(is_loopback_source(addr));
+        let mapped = Some(tcp(addr));
+        assert!(tcp(addr).is_same_host());
         let (_, token) =
             export_user_context_or_reject(&headers, mapped, true).expect("mapped loopback honored");
         assert_eq!(token, b"tok-abc");
@@ -518,7 +518,9 @@ mod tests {
     #[test]
     fn gate_rejects_ipv6_non_loopback() {
         let headers = headers_with(Some("tok-abc"), Some("https"));
-        let public6 = Some(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)));
+        let public6 = Some(tcp(IpAddr::V6(Ipv6Addr::new(
+            0x2001, 0xdb8, 0, 0, 0, 0, 0, 1,
+        ))));
         let err = export_user_context_or_reject(&headers, public6, true).unwrap_err();
         assert_eq!(err.0, StatusCode::FORBIDDEN);
     }

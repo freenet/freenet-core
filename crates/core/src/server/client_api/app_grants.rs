@@ -203,12 +203,11 @@
 //! is listed as an exception in `.claude/rules/code-style.md`.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use axum::extract::{ConnectInfo, Path};
+use axum::extract::Path;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -226,6 +225,7 @@ use super::permission_prompts::{
     peer_is_loopback, refuse_when_hosted,
 };
 use crate::client_events::AuthToken;
+use crate::client_events::client_peer::ClientPeer;
 use crate::contract::delegate_capabilities::{
     AppIdentity, DelegateCapabilities, GrantToken, GrantTokenHash, MAX_NATIVE_GRANTS,
     is_extension_origin, sanitize_client_name,
@@ -844,11 +844,8 @@ fn loopback_authority(headers: &HeaderMap) -> Option<String> {
 /// Gate shared by every route here: the direct peer and the `Host` it asked
 /// for are both this machine, and nothing proxied the request. Returns the
 /// refusal to send, or `None` to proceed.
-fn local_gate(
-    connect_info: Option<&Extension<ConnectInfo<SocketAddr>>>,
-    headers: &HeaderMap,
-) -> Option<Response> {
-    if !peer_is_loopback(connect_info.map(|Extension(ci)| ci)) {
+fn local_gate(peer: Option<ClientPeer>, headers: &HeaderMap) -> Option<Response> {
+    if !peer_is_loopback(peer) {
         return Some(refuse(StatusCode::FORBIDDEN, "loopback only"));
     }
     if has_forwarding_headers(headers) {
@@ -867,11 +864,8 @@ fn local_gate(
 /// call. A browser always sends `Sec-Fetch-*` on these requests and `Origin`
 /// on a cross-origin POST; a native client sends neither. Returns the refusal
 /// to send, or `None` to proceed.
-fn native_client_gate(
-    connect_info: Option<&Extension<ConnectInfo<SocketAddr>>>,
-    headers: &HeaderMap,
-) -> Option<Response> {
-    if let Some(refusal) = local_gate(connect_info, headers) {
+fn native_client_gate(peer: Option<ClientPeer>, headers: &HeaderMap) -> Option<Response> {
+    if let Some(refusal) = local_gate(peer, headers) {
         return Some(refusal);
     }
     if headers.contains_key(axum::http::header::ORIGIN) {
@@ -894,10 +888,10 @@ fn native_client_gate(
 /// Returns that origin, or the refusal to send (without CORS headers, so the
 /// caller's page cannot read it).
 fn extension_client_gate(
-    connect_info: Option<&Extension<ConnectInfo<SocketAddr>>>,
+    peer: Option<ClientPeer>,
     headers: &HeaderMap,
 ) -> Result<String, Box<Response>> {
-    if let Some(refusal) = local_gate(connect_info, headers) {
+    if let Some(refusal) = local_gate(peer, headers) {
         return Err(Box::new(refusal));
     }
     match headers
@@ -930,11 +924,8 @@ fn with_cors(mut response: Response, origin: &str) -> Response {
 /// passes [`extension_client_gate`], and only for the methods and header the
 /// routes use. Answers a Private Network Access preflight too, since the node
 /// is on loopback.
-async fn extension_preflight(
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: HeaderMap,
-) -> Response {
-    let origin = match extension_client_gate(connect_info.as_ref(), &headers) {
+async fn extension_preflight(peer: Option<ClientPeer>, headers: HeaderMap) -> Response {
+    let origin = match extension_client_gate(peer, &headers) {
         Ok(origin) => origin,
         Err(r) => return *r,
     };
@@ -1046,12 +1037,12 @@ fn parse_json_body<T: serde::de::DeserializeOwned>(
 }
 
 async fn create_request(
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    peer: Option<ClientPeer>,
     Extension(state): Extension<AppGrantState>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Some(r) = native_client_gate(connect_info.as_ref(), &headers) {
+    if let Some(r) = native_client_gate(peer, &headers) {
         return r;
     }
     open_request(&state, &headers, &body, None).await
@@ -1060,12 +1051,12 @@ async fn create_request(
 /// `POST /v1/app-grants/extension-request`: [`create_request`] for a browser
 /// extension (#6861), bound to its origin.
 async fn create_extension_request(
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    peer: Option<ClientPeer>,
     Extension(state): Extension<AppGrantState>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let origin = match extension_client_gate(connect_info.as_ref(), &headers) {
+    let origin = match extension_client_gate(peer, &headers) {
         Ok(origin) => origin,
         Err(r) => return *r,
     };
@@ -1299,12 +1290,12 @@ fn store_grant(
 }
 
 async fn poll_request(
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    peer: Option<ClientPeer>,
     Extension(state): Extension<AppGrantState>,
     headers: HeaderMap,
     Path(request_id): Path<String>,
 ) -> Response {
-    if let Some(r) = native_client_gate(connect_info.as_ref(), &headers) {
+    if let Some(r) = native_client_gate(peer, &headers) {
         return r;
     }
     poll(&state, &request_id, None).await
@@ -1314,12 +1305,12 @@ async fn poll_request(
 /// [`poll_request`] for a browser extension (#6861). Sees only requests made
 /// from the same origin. A body is ignored.
 async fn poll_extension_request(
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    peer: Option<ClientPeer>,
     Extension(state): Extension<AppGrantState>,
     headers: HeaderMap,
     Path(request_id): Path<String>,
 ) -> Response {
-    let origin = match extension_client_gate(connect_info.as_ref(), &headers) {
+    let origin = match extension_client_gate(peer, &headers) {
         Ok(origin) => origin,
         Err(r) => return *r,
     };
@@ -1615,12 +1606,12 @@ fn render_approve_page(
 /// one only if it is the prerendered one.
 async fn approve_page(
     method: axum::http::Method,
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    peer: Option<ClientPeer>,
     Extension(state): Extension<AppGrantState>,
     headers: HeaderMap,
     Path(approve_id): Path<String>,
 ) -> Response {
-    if let Some(r) = local_gate(connect_info.as_ref(), &headers) {
+    if let Some(r) = local_gate(peer, &headers) {
         return r;
     }
     // Decided before the grant store is read or a nonce is minted, so that a
@@ -1706,13 +1697,13 @@ struct ApproveSubmit {
 }
 
 async fn approve_submit(
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    peer: Option<ClientPeer>,
     Extension(state): Extension<AppGrantState>,
     headers: HeaderMap,
     Path(approve_id): Path<String>,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Some(r) = local_gate(connect_info.as_ref(), &headers) {
+    if let Some(r) = local_gate(peer, &headers) {
         return r;
     }
     // Exactly the node's own origin. Not the any-localhost-port check: another
@@ -1775,11 +1766,11 @@ async fn approve_submit(
 /// exactly where its Revoke buttons work; a cross-origin caller gets an empty
 /// list.
 async fn list_native_grants(
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    peer: Option<ClientPeer>,
     Extension(state): Extension<AppGrantState>,
     headers: HeaderMap,
 ) -> Response {
-    if local_gate(connect_info.as_ref(), &headers).is_some() {
+    if local_gate(peer, &headers).is_some() {
         return refuse(
             StatusCode::FORBIDDEN,
             "programs allowed to use apps can be managed only from this computer, at http://127.0.0.1",
@@ -1835,12 +1826,12 @@ struct RevokeNativeGrant {
 /// token, and close its live connections. State-changing, so the full local
 /// gate and an Origin exactly equal to the node's.
 async fn revoke_native_grant(
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    peer: Option<ClientPeer>,
     Extension(state): Extension<AppGrantState>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Some(r) = local_gate(connect_info.as_ref(), &headers) {
+    if let Some(r) = local_gate(peer, &headers) {
         return r;
     }
     if !origin_is_this_node(&headers) {

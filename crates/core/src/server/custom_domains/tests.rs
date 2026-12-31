@@ -1,9 +1,11 @@
 use super::*;
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use tower::ServiceExt;
 
 const TARGET: &str = "try.example.org";
