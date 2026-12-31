@@ -3344,12 +3344,15 @@ mod update_by_instance_id_tests {
     /// finds the damaged blob itself.
     #[tokio::test]
     async fn a_put_of_the_held_state_replaces_a_truncated_code_blob() {
-        for after_get in [true, false] {
-            replace_truncated_blob(after_get).await;
+        // Empty, cut short in its 40-byte header (neither loads), and after it.
+        for kept in [0, 20, 45] {
+            for after_get in [true, false] {
+                replace_truncated_blob(kept, after_get).await;
+            }
         }
     }
 
-    async fn replace_truncated_blob(after_get: bool) {
+    async fn replace_truncated_blob(kept: usize, after_get: bool) {
         let name = "repair-truncated-blob";
         let temp_dir = crate::util::tests::get_temp_dir();
         let db = Storage::new(temp_dir.path())
@@ -3368,8 +3371,7 @@ mod update_by_instance_id_tests {
             .join(key.code_hash().encode())
             .with_extension("wasm");
         let whole = std::fs::read(&blob).expect("the seeded blob");
-        // Keep the 40-byte header, or the file would not even load.
-        std::fs::write(&blob, &whole[..45]).expect("truncate the blob");
+        std::fs::write(&blob, &whole[..kept]).expect("truncate the blob");
 
         let shared = SharedStores::new(10_000);
         let mut executor = build_executor_on(&temp_dir, db, name, &shared).await;
@@ -3407,7 +3409,7 @@ mod update_by_instance_id_tests {
         assert_eq!(
             std::fs::read(&blob).expect("the repaired blob"),
             whole,
-            "after_get = {after_get}"
+            "kept = {kept}, after_get = {after_get}"
         );
         let (_, code) = executor
             .fetch_contract(key, true)
