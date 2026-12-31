@@ -6930,6 +6930,10 @@ impl Ring {
         };
         let owned = op_manager.bootstrap_pacer.lock().take_owned_reservations();
         self.connection_manager.clear_owned_reservations(&owned);
+        // One address per gateway, so no gateway is asked twice in a round.
+        let gateways = op_manager.gateway_dials.one_address_each(gateways, |addr| {
+            self.connection_manager.has_connection_or_pending(addr)
+        });
         let eligible: Vec<PeerKeyLocation> = {
             let backoff = op_manager.gateway_backoff.lock();
             self.is_not_connected(gateways.iter())
@@ -7520,9 +7524,13 @@ impl Ring {
                     next_gateway_probe,
                 )
             {
-                let gw_index =
-                    GlobalRng::random_u64() as usize % op_manager.configured_gateways.len();
-                let gateway = &op_manager.configured_gateways[gw_index];
+                let gateways = op_manager
+                    .gateway_dials
+                    .one_address_each(&op_manager.configured_gateways, |addr| {
+                        self.connection_manager.has_connection_or_pending(addr)
+                    });
+                let gw_index = GlobalRng::random_u64() as usize % gateways.len();
+                let gateway = &gateways[gw_index];
                 self.gateway_version_probes
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 

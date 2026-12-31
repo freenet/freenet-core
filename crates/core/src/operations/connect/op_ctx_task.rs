@@ -653,10 +653,14 @@ async fn drive_client_connect(
                             Instant::now(),
                         ))
                 {
-                    op_manager
-                        .gateway_backoff
-                        .lock()
-                        .record_failure(gateway_addr);
+                    // The gateway refused, whichever address it was asked at.
+                    let mut backoff = op_manager.gateway_backoff.lock();
+                    for addr in crate::operations::bootstrap::addresses_of_same_gateway(
+                        &op_manager.configured_gateways,
+                        gateway_addr,
+                    ) {
+                        backoff.record_failure(addr);
+                    }
                 }
                 return Ok(ClientConnectEnd::Finished);
             }
@@ -917,7 +921,12 @@ async fn drive_client_connect(
                         .reset_connect_jitter_failures();
                     {
                         let mut backoff = op_manager.gateway_backoff.lock();
-                        backoff.record_success(gateway_addr);
+                        for addr in crate::operations::bootstrap::addresses_of_same_gateway(
+                            &op_manager.configured_gateways,
+                            gateway_addr,
+                        ) {
+                            backoff.record_success(addr);
+                        }
                     }
                     op_manager.ring.record_connection_success(desired_location);
                     tracing::info!(
@@ -3814,6 +3823,11 @@ mod driver_timing_tests {
 
     const GATEWAY_PORTS: [u16; 7] = [24862, 24864, 24867, 24868, 24869, 24882, 24883];
 
+    /// The second address of the gateway at `port` (one of [`GATEWAY_PORTS`]).
+    fn other_gateway_addr(port: u16) -> SocketAddr {
+        SocketAddr::from(([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1], port))
+    }
+
     async fn op_manager_at(
         id: &str,
         addressed: bool,
@@ -3854,9 +3868,10 @@ mod driver_timing_tests {
         for port in GATEWAY_PORTS {
             let gateway = peer(port);
             let location = Location::from_address(&gateway.socket_addr().unwrap());
-            node_config
-                .gateways
-                .push(crate::node::InitPeerNode::new(gateway, location));
+            node_config.gateways.push(
+                crate::node::InitPeerNode::new(gateway, location)
+                    .with_other_addresses(vec![other_gateway_addr(port)]),
+            );
         }
         let (notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
         let (ops_ch_channel, ch_channel, _wait_for_event) =
@@ -6842,6 +6857,36 @@ mod driver_timing_tests {
             !backed_off,
             "the CONNECT produced a connection: the gateway must not be backed off"
         );
+    }
+
+    /// #3666: a refusal is the gateway's, so it backs off the gateway at each of
+    /// its addresses; its other address is not a way around the backoff.
+    #[tokio::test(start_paused = true)]
+    async fn a_rejection_backs_off_every_address_of_the_gateway() {
+        let (op_manager, _events) = op_manager_with_events("driver-reject-both-addrs").await;
+        let gateway = peer(GATEWAY_PORTS[0]);
+        let gateway_addr = gateway.socket_addr().unwrap();
+        let tx = Transaction::new::<ConnectMsg>();
+        let (replies_tx, replies_rx) = mpsc::channel(8);
+        replies_tx.send(rejected(tx)).await.unwrap();
+        let end = drive_client_connect_inner(
+            tx,
+            gateway,
+            gateway_addr,
+            Location::new(0.5),
+            op_manager.ring.connection_manager.min_connections,
+            false,
+            replies_rx,
+            &op_manager,
+            ClientConnectKind::Standard,
+        )
+        .await
+        .expect("driver result");
+        assert_eq!(end, ClientConnectEnd::Finished);
+        let backoff = op_manager.gateway_backoff.lock();
+        assert!(backoff.is_in_backoff(gateway_addr));
+        assert!(backoff.is_in_backoff(other_gateway_addr(GATEWAY_PORTS[0])));
+        assert!(!backoff.is_in_backoff(peer(GATEWAY_PORTS[1]).socket_addr().unwrap()));
     }
 
     /// A peer that already has a connection is rotated off a rejecting

@@ -98,9 +98,14 @@ pub(crate) fn bootstrap_gateway_target(
     op_manager: &OpManager,
     is_excluded: impl Fn(SocketAddr) -> bool,
 ) -> Option<(PeerKeyLocation, SocketAddr)> {
+    // One address per gateway, the one a CONNECT would dial now: once a dial to
+    // it fails, the gateway's next address stands here instead (#3666).
+    let gateways = op_manager
+        .gateway_dials
+        .one_address_each(&op_manager.configured_gateways, |_| false);
     select_bootstrap_gateway(
         op_manager.ring.connection_manager.connection_count(),
-        &op_manager.configured_gateways,
+        &gateways,
         op_manager.ring.connection_manager.get_own_addr(),
         is_excluded,
     )
@@ -120,15 +125,51 @@ const NOT_CONNECTED_POLL: Duration = Duration::from_millis(500);
 /// still during suspend on Linux. [`GatewayDials::reset`] on resume does that.
 const NOT_CONNECTED_MAX_GAP: Duration = Duration::from_secs(5);
 
-/// When the last dial to each configured gateway failed (#4166).
+/// All addresses of the gateway that has `addr`, `addr` included; only `addr`
+/// if it is no configured gateway's. For state that belongs to the gateway
+/// rather than to one path to it, such as the backoff after it refused a
+/// CONNECT: kept for one address only, the gateway's other address would be a
+/// way around it.
+pub(crate) fn addresses_of_same_gateway(
+    configured_gateways: &[PeerKeyLocation],
+    addr: SocketAddr,
+) -> Vec<SocketAddr> {
+    let Some(gateway) = configured_gateways
+        .iter()
+        .find(|gw| gw.socket_addr() == Some(addr))
+    else {
+        return vec![addr];
+    };
+    configured_gateways
+        .iter()
+        .filter(|gw| gw.pub_key() == gateway.pub_key())
+        .filter_map(|gw| gw.socket_addr())
+        .collect()
+}
+
+/// How dials to the configured gateways went: when the last one to each address
+/// failed (#4166), and which address of a gateway to try next (#3666).
 ///
-/// Written by the event loop, read by client GETs. Holds the configured
-/// gateways other than this node only, so it cannot grow.
+/// Written by the event loop, read by client GETs and the join loops. Holds the
+/// addresses of configured gateways other than this node only, so it cannot
+/// grow.
 #[derive(Debug)]
 pub(crate) struct GatewayDials {
     /// `None` while a dial is running, before the first one, and once any
     /// connection has been made since the failure.
     failed_at: Mutex<HashMap<SocketAddr, Option<Instant>>>,
+    turns: Mutex<AddressTurns>,
+}
+
+/// The order in which to try the addresses of a gateway: lowest turn first, the
+/// configured order among equals. Outlives [`GatewayDials::reset`]: that a
+/// connection was made somewhere does not make a failed address work.
+#[derive(Debug, Default)]
+struct AddressTurns {
+    /// Absent is 0: neither failed nor connected yet.
+    by_addr: HashMap<SocketAddr, i64>,
+    lowest: i64,
+    highest: i64,
 }
 
 impl GatewayDials {
@@ -147,6 +188,68 @@ impl GatewayDials {
                     .map(|addr| (normalize_mapped_addr(addr), None))
                     .collect(),
             ),
+            turns: Mutex::default(),
+        }
+    }
+
+    /// `gateways` (one entry per address) reduced to one entry per gateway: an
+    /// address `in_use` accepts (one with a connection, say) if there is one,
+    /// otherwise the address whose turn it is. Keeps the order of `gateways`.
+    pub(crate) fn one_address_each(
+        &self,
+        gateways: &[PeerKeyLocation],
+        in_use: impl Fn(SocketAddr) -> bool,
+    ) -> Vec<PeerKeyLocation> {
+        // Asked before `turns` is locked: `in_use` may take other locks.
+        let in_use: Vec<bool> = gateways
+            .iter()
+            .map(|gw| gw.socket_addr().is_some_and(&in_use))
+            .collect();
+        let turns = self.turns.lock();
+        let rank = |i: usize| {
+            let turn = gateways[i]
+                .socket_addr()
+                .and_then(|addr| turns.by_addr.get(&normalize_mapped_addr(addr)))
+                .copied()
+                .unwrap_or_default();
+            (!in_use[i], turn)
+        };
+        let mut chosen: Vec<usize> = Vec::new();
+        for (i, gw) in gateways.iter().enumerate() {
+            match chosen
+                .iter_mut()
+                .find(|c| gateways[**c].pub_key() == gw.pub_key())
+            {
+                Some(c) if rank(i) < rank(*c) => *c = i,
+                Some(_) => {}
+                None => chosen.push(i),
+            }
+        }
+        chosen.into_iter().map(|i| gateways[i].clone()).collect()
+    }
+
+    /// A dial to `addr` failed or was refused by its redial backoff: the
+    /// gateway's other addresses, if it has any, come first now. Ignored unless
+    /// `addr` is a configured gateway's.
+    pub(crate) fn try_others_first(&self, addr: SocketAddr) {
+        let addr = normalize_mapped_addr(addr);
+        if self.failed_at.lock().contains_key(&addr) {
+            let mut turns = self.turns.lock();
+            turns.highest += 1;
+            let turn = turns.highest;
+            turns.by_addr.insert(addr, turn);
+        }
+    }
+
+    /// A connection to `addr` was made: stay with that address of the gateway.
+    /// Ignored unless `addr` is a configured gateway's.
+    pub(crate) fn record_connected(&self, addr: SocketAddr) {
+        let addr = normalize_mapped_addr(addr);
+        if self.failed_at.lock().contains_key(&addr) {
+            let mut turns = self.turns.lock();
+            turns.lowest -= 1;
+            let turn = turns.lowest;
+            turns.by_addr.insert(addr, turn);
         }
     }
 
@@ -165,6 +268,7 @@ impl GatewayDials {
     /// A dial to `addr` failed. Ignored unless `addr` is a configured gateway.
     pub(crate) fn record_failure(&self, addr: SocketAddr) {
         self.set(addr, Some(Instant::now()));
+        self.try_others_first(addr);
     }
 
     /// Forget every failure. Called when any connection is established, to a
@@ -179,8 +283,9 @@ impl GatewayDials {
         !self.failed_at.lock().is_empty()
     }
 
-    /// Whether the last dial to every remote gateway (at least one) failed at
-    /// `since` or later, whenever it started, and none is being dialled now.
+    /// Whether the last dial to every address of every remote gateway (at least
+    /// one) failed at `since` or later, whenever it started, and none is being
+    /// dialled now.
     pub(crate) fn all_failed_since(&self, since: Instant) -> bool {
         let failed_at = self.failed_at.lock();
         !failed_at.is_empty()
@@ -206,7 +311,8 @@ pub(crate) fn has_no_connection(op_manager: &OpManager) -> bool {
 
 /// Decides, for one client GET, that this node is not connected (#4166).
 ///
-/// The evidence has to be fresh: a dial to every remote gateway failed after
+/// The evidence has to be fresh: a dial to every remote gateway, at each of its
+/// addresses, failed after
 /// both the start of the GET and the last moment this node was seen with a
 /// connection, and none is being dialled now. A failure from before says
 /// little: redials are 30 to 90 s apart (`PeerConnectionBackoff`), and the
@@ -333,6 +439,84 @@ mod tests {
         assert!(!ends_within(&mut watch, 4).await, "reported in the gap");
         op_manager.gateway_dials.record_failure(addr);
         assert!(ends_within(&mut watch, 1).await, "a fresh failure");
+    }
+
+    /// #3666: a gateway counts once whatever number of addresses it has. The
+    /// address used is the first until it fails, then the next, then round
+    /// again, and one that connected is kept until it fails.
+    #[test]
+    fn one_address_each_moves_on_after_a_failure_and_keeps_what_connected() {
+        let v4: SocketAddr = "192.0.2.1:31337".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:31337".parse().unwrap();
+        let own = gw(4001);
+        for (first, second) in [(v4, v6), (v6, v4)] {
+            let key = gw(4005).pub_key().clone();
+            let other = gw(4006);
+            let gateways = [
+                PeerKeyLocation::new(key.clone(), first),
+                PeerKeyLocation::new(key, second),
+                other.clone(),
+            ];
+            let dials = GatewayDials::new(&gateways, own.pub_key());
+            let now = |in_use: Option<SocketAddr>| {
+                let chosen = dials.one_address_each(&gateways, |addr| Some(addr) == in_use);
+                assert_eq!(chosen.len(), 2, "one entry per gateway: {chosen:?}");
+                assert_eq!(chosen[1], other, "the other gateway is unaffected");
+                chosen[0].socket_addr().unwrap()
+            };
+            assert_eq!(now(None), first);
+            assert_eq!(now(Some(second)), second, "an address in use wins");
+            dials.record_failure(first);
+            assert_eq!(now(None), second);
+            dials.record_failure(second);
+            assert_eq!(now(None), first, "round again");
+            dials.try_others_first(first);
+            assert_eq!(now(None), second);
+            dials.record_connected(second);
+            dials.reset();
+            assert_eq!(now(None), second, "a connection does not revive the first");
+            dials.record_failure(second);
+            assert_eq!(now(None), first);
+            // Not configured: nothing is kept for it.
+            dials.record_failure("192.0.2.99:1".parse().unwrap());
+            assert_eq!(dials.turns.lock().by_addr.len(), 2);
+        }
+    }
+
+    /// #3666: a gateway is only known to be out of reach once each of its
+    /// addresses has failed.
+    #[test]
+    fn all_failed_needs_every_address_of_a_gateway() {
+        let (a, own) = (gw(4007), gw(4001));
+        let second = PeerKeyLocation::new(a.pub_key().clone(), "[2001:db8::1]:1".parse().unwrap());
+        let gateways = [a.clone(), second.clone()];
+        let dials = GatewayDials::new(&gateways, own.pub_key());
+        let start = Instant::now();
+        dials.record_failure(a.socket_addr().unwrap());
+        assert!(!dials.all_failed_since(start));
+        dials.record_failure(second.socket_addr().unwrap());
+        assert!(dials.all_failed_since(start));
+    }
+
+    #[test]
+    fn addresses_of_same_gateway_go_by_key() {
+        let (a, b) = (gw(4008), gw(4009));
+        let second: SocketAddr = "[2001:db8::1]:1".parse().unwrap();
+        let gateways = [
+            a.clone(),
+            b.clone(),
+            PeerKeyLocation::new(a.pub_key().clone(), second),
+        ];
+        let (a, b) = (a.socket_addr().unwrap(), b.socket_addr().unwrap());
+        for (addr, expected) in [
+            (a, vec![a, second]),
+            (second, vec![a, second]),
+            (b, vec![b]),
+        ] {
+            assert_eq!(addresses_of_same_gateway(&gateways, addr), expected);
+        }
+        let unknown = "192.0.2.99:1".parse().unwrap();
+        assert_eq!(addresses_of_same_gateway(&gateways, unknown), vec![unknown]);
     }
 
     fn gw(port: u16) -> PeerKeyLocation {

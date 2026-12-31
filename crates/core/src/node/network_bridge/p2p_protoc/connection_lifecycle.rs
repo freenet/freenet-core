@@ -1382,6 +1382,11 @@ impl P2pConnManager {
                 phase = "connect",
                 "Skipping connection attempt - peer in backoff"
             );
+            // The gateway's other address may not be in backoff (#3666).
+            self.bridge
+                .op_manager
+                .gateway_dials
+                .try_others_first(peer_addr);
             callback
                 .send_result(Err(None))
                 .await
@@ -3020,6 +3025,10 @@ impl P2pConnManager {
             .as_ref()
             .and_then(|p| p.socket_addr())
             .unwrap_or_else(|| connection.remote_addr());
+        self.bridge
+            .op_manager
+            .gateway_dials
+            .record_connected(peer_addr);
         let was_probe_only = state.probe_only_dials.remove(&peer_addr);
         let promoted_by_coalesced = state.awaiting_promote.remove(&peer_addr);
         let is_transient = is_transient && !promoted_by_coalesced;

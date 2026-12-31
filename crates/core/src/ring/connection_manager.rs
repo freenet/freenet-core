@@ -1146,7 +1146,7 @@ impl ConnectionManager {
             config
                 .gateways
                 .iter()
-                .filter_map(crate::node::InitPeerNode::native_addr),
+                .flat_map(crate::node::InitPeerNode::native_addrs),
         );
         cm.native_connect = Arc::new(native_connect);
         let own_pub_key = config.key_pair.public();
@@ -1155,7 +1155,8 @@ impl ConnectionManager {
                 .gateways
                 .iter()
                 .filter(|gw| &gw.peer_key_location().pub_key != own_pub_key)
-                .filter_map(|gw| gw.peer_key_location().socket_addr())
+                .flat_map(crate::node::InitPeerNode::peers)
+                .filter_map(|gw| gw.socket_addr())
                 .map(crate::transport::normalize_mapped_addr)
                 .collect(),
         );

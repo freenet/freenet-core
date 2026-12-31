@@ -830,6 +830,7 @@ mod tests {
             op_stats: OpStatsSnapshot::default(),
             nat_stats: NatStatsSnapshot::default(),
             gateway_only_persisting: false,
+            needs_missing_ipv4: false,
             bytes_uploaded: 0,
             bytes_downloaded: 0,
             transfer_totals: Default::default(),
@@ -6881,6 +6882,29 @@ mod tests {
         ] {
             assert!(!html.contains(port_blame), "{port_blame} shown");
         }
+    }
+
+    /// #3666: without IPv4, opening or forwarding a port cannot help, so no
+    /// part of the page asks for it.
+    #[test]
+    fn page_without_ipv4_says_so_instead_of_blaming_the_firewall() {
+        use crate::node::network_status as ns;
+        let _lock = ns::lock_global_state_for_test();
+        let _scope = ns::ScopedStatus::new();
+        let gateway: std::net::SocketAddr = "10.9.8.7:31337".parse().unwrap();
+        ns::init(CANNOT_CONNECT_PORT, [gateway].into(), "0.2.164".into());
+        // An earlier dial, from when there was a route, is still listed.
+        ns::record_gateway_failure(gateway, ns::FailureReason::NatTraversalFailed);
+        ns::record_gateway_failure(
+            gateway,
+            ns::classify_transport_error("send to 10.9.8.7:31337 failed: network unreachable"),
+        );
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(61);
+        let html = build_status_card(&ns::snapshot_at(later));
+        assert!(html.contains("has no IPv4 connection"), "{html}");
+        assert!(html.contains("has only an IPv4 address"), "{html}");
+        let port = CANNOT_CONNECT_PORT.to_string();
+        assert!(!html.contains(&format!("UDP port <code>{port}")), "{html}");
     }
 
     /// The same with recorded events: another gateway that could not be reached

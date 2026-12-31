@@ -1194,6 +1194,8 @@ pub enum FailureReason {
     NatTraversalFailed,
     /// Connection timed out.
     Timeout,
+    /// This computer has no route to the address, so nothing was sent.
+    NetworkUnreachable(String),
     /// Other transport-level failure.
     Other(String),
 }
@@ -1313,6 +1315,27 @@ pub fn record_gateway_failure(address: SocketAddr, reason: FailureReason) {
 }
 
 impl NetworkStatus {
+    /// No peers, every gateway address is IPv4, and the last dial to each one
+    /// dialled found no route: this computer has no IPv4 connection, so its
+    /// firewall and router ports are beside the point (#3666).
+    fn needs_missing_ipv4(&self) -> bool {
+        let is_ipv4 = |addr: &SocketAddr| crate::transport::normalize_mapped_addr(*addr).is_ipv4();
+        if !self.connected_peers.is_empty() || !self.gateway_addresses.iter().all(is_ipv4) {
+            return false;
+        }
+        // Oldest first, so the last insert for an address is its latest dial.
+        let unreachable: HashMap<SocketAddr, bool> = self
+            .gateway_failures
+            .iter()
+            .filter(|f| self.gateway_addresses.contains(&f.address))
+            .map(|f| {
+                let no_route = matches!(f.reason, FailureReason::NetworkUnreachable(_));
+                (f.address, no_route)
+            })
+            .collect();
+        !unreachable.is_empty() && unreachable.values().all(|no_route| *no_route)
+    }
+
     /// Bring [`Self::gateway_only_since`] in line with `connected_peers`.
     /// Call after every change to that list.
     fn refresh_gateway_only_since(&mut self, now: Instant) {
@@ -2294,6 +2317,9 @@ pub struct NetworkStatusSnapshot {
     /// first connection is always a gateway, and rendering it as a warning
     /// told every new user their firewall was at fault.
     pub gateway_only_persisting: bool,
+    /// No peers because every known gateway has only an IPv4 address and this
+    /// computer has no IPv4 connection.
+    pub needs_missing_ipv4: bool,
     /// Cumulative bytes uploaded (lifetime, never reset).
     pub bytes_uploaded: u64,
     /// Cumulative bytes downloaded (lifetime, never reset).
@@ -2734,6 +2760,7 @@ pub(crate) fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
         .gateway_failures
         .iter()
         .any(|f| matches!(f.reason, FailureReason::VersionMismatch { .. }));
+    let needs_missing_ipv4 = s.needs_missing_ipv4();
     let failures = s
         .gateway_failures
         .iter()
@@ -2759,7 +2786,7 @@ pub(crate) fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
                              port <code>{}</code> is open in your firewall.",
                             s.listening_port
                         )
-                    } else if has_version_mismatch {
+                    } else if has_version_mismatch || needs_missing_ipv4 {
                         // The banner gives the cause and the fix; advice about
                         // the port here would compete with it.
                         "<strong>NAT traversal failed</strong>: Can't reach gateway.".to_string()
@@ -2774,7 +2801,7 @@ pub(crate) fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
                 FailureReason::Timeout => {
                     "<strong>Connection timed out</strong>: Gateway did not respond.".to_string()
                 }
-                FailureReason::Other(msg) => {
+                FailureReason::NetworkUnreachable(msg) | FailureReason::Other(msg) => {
                     format!("<strong>Connection failed</strong>: {}", html_escape(msg))
                 }
             },
@@ -2860,6 +2887,7 @@ pub(crate) fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
         },
         nat_stats,
         gateway_only_persisting,
+        needs_missing_ipv4,
         bytes_uploaded,
         bytes_downloaded,
         transfer_totals: TRANSFER_TOTALS_PROVIDER
@@ -2968,6 +2996,9 @@ pub fn classify_transport_error(error_msg: &str) -> FailureReason {
         }
     } else if error_msg.contains("max connection attempts reached") {
         FailureReason::NatTraversalFailed
+    } else if error_msg.ends_with(&std::io::ErrorKind::NetworkUnreachable.to_string()) {
+        // The kind of a failed handshake send, last in `UdpErrorKind::SendFailed`'s text.
+        FailureReason::NetworkUnreachable(error_msg.to_string())
     } else {
         FailureReason::Other(error_msg.to_string())
     }
@@ -3036,6 +3067,7 @@ mod tests {
             }
             FailureReason::NatTraversalFailed
             | FailureReason::Timeout
+            | FailureReason::NetworkUnreachable(_)
             | FailureReason::Other(_) => panic!("Expected VersionMismatch"),
         }
     }
@@ -3056,6 +3088,7 @@ mod tests {
             }
             FailureReason::NatTraversalFailed
             | FailureReason::Timeout
+            | FailureReason::NetworkUnreachable(_)
             | FailureReason::Other(_) => panic!("expected VersionMismatch from {message:?}"),
         }
     }
@@ -3108,6 +3141,7 @@ mod tests {
             }
             FailureReason::NatTraversalFailed
             | FailureReason::Timeout
+            | FailureReason::NetworkUnreachable(_)
             | FailureReason::Other(_) => panic!("expected VersionMismatch"),
         }
     }
@@ -3126,6 +3160,7 @@ mod tests {
             FailureReason::VersionMismatch { gateway, .. } => assert_eq!(gateway, "1.2.3-rc.1+b5"),
             FailureReason::NatTraversalFailed
             | FailureReason::Timeout
+            | FailureReason::NetworkUnreachable(_)
             | FailureReason::Other(_) => panic!("expected VersionMismatch"),
         }
         let html = version_mismatch_html("0.1.133", "1.2.3-rc.1+b5");
@@ -3590,6 +3625,51 @@ mod tests {
         record_peer_connected(addr, None, None);
     }
 
+    /// #3666: the page blames missing IPv4 only when that is what the dials
+    /// found: no peers, only IPv4 gateways, and no route at the last dial to
+    /// each. The error text is the transport's own.
+    #[test]
+    fn missing_ipv4_is_reported_only_when_every_gateway_needs_it() {
+        let _lock = lock_global_state_for_test();
+        let _scope = ScopedStatus::new();
+        let (a, b) = (status_addr(1), status_addr(2));
+        let v6: SocketAddr = "[2001:db8::1]:31337".parse().unwrap();
+        let no_route = |addr| {
+            let kind = std::io::ErrorKind::NetworkUnreachable;
+            let error = crate::transport::TransportError::send_failed(addr, kind);
+            let reason = classify_transport_error(&error.to_string());
+            assert!(matches!(reason, FailureReason::NetworkUnreachable(_)));
+            record_gateway_failure(addr, reason);
+        };
+        let reported = || get_snapshot().unwrap().needs_missing_ipv4;
+        let start = |gateways: &[SocketAddr]| {
+            init(
+                31337,
+                gateways.iter().copied().collect(),
+                "0.2.164".to_string(),
+            )
+        };
+
+        start(&[a, b]);
+        assert!(!reported(), "nothing dialled yet");
+        no_route(a);
+        assert!(reported());
+        record_gateway_failure(b, FailureReason::NatTraversalFailed);
+        assert!(!reported(), "b was sent packets, so IPv4 works");
+        no_route(b);
+        assert!(reported(), "the last dial to each counts");
+        connect_peer(a);
+        assert!(!reported(), "connected");
+
+        start(&[a, v6]);
+        no_route(a);
+        assert!(!reported(), "a gateway has IPv6, so IPv4 is not needed");
+
+        start(&[a]);
+        no_route(b);
+        assert!(!reported(), "b is not a gateway");
+    }
+
     /// Regression: an older peer refusing a node on the latest release was
     /// recorded as a version mismatch, so the dashboard said "update
     /// required" and offered a downgrade command.
@@ -3610,6 +3690,7 @@ mod tests {
             FailureReason::Other(m) => assert!(m.contains("0.2.117")),
             FailureReason::VersionMismatch { .. }
             | FailureReason::NatTraversalFailed
+            | FailureReason::NetworkUnreachable(_)
             | FailureReason::Timeout => panic!("older peer must not be a VersionMismatch"),
         }
     }
@@ -3628,6 +3709,7 @@ mod tests {
             }
             FailureReason::NatTraversalFailed
             | FailureReason::Timeout
+            | FailureReason::NetworkUnreachable(_)
             | FailureReason::Other(_) => panic!("expected VersionMismatch from {message:?}"),
         }
     }

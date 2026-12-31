@@ -16886,7 +16886,7 @@ shutdown-drain-secs = 42
     }
 
     /// Legacy single-string form without a port still parses (port is resolved
-    /// later by `parse_socket_addr`, which now defaults to 31337). Same
+    /// later by `resolve_gateway_addrs`, which now defaults to 31337). Same
     /// historical-value reasoning as the sibling test above: left as the real
     /// pre-2026-08-29 deployed hostname on purpose.
     #[test]
@@ -17106,7 +17106,9 @@ shutdown-drain-secs = 42
                 32,
                 "Gateway public key should be 32 bytes (X25519)"
             );
-            let socket = NodeConfig::parse_socket_addr(&gw.address).await.unwrap();
+            let socket = NodeConfig::resolve_gateway_addrs(&gw.address)
+                .await
+                .unwrap()[0];
             // Don't test for specific port since it's randomly assigned
             assert!(socket.port() > 1024); // Ensure we're using unprivileged ports
         }

@@ -142,6 +142,18 @@ pub(super) fn trouble_help_html(snap: &network_status::NetworkStatusSnapshot) ->
         return "<span>This node runs in local mode, so it does not connect to other peers.</span>"
             .to_string();
     }
+    if snap.needs_missing_ipv4 {
+        // Being offline looks the same from here, hence the first step.
+        return r#"<div class="connect-help">
+            <strong>Unable to connect to Freenet.</strong> This computer has no IPv4 connection, and every Freenet gateway it knows has only an IPv4 address.
+            <ol>
+                <li>Check that this computer is online.</li>
+                <li>If your network has only IPv6, ask your internet provider for IPv4 access, or use a VPN that provides it. Changing your firewall or forwarding a port will not help.</li>
+            </ol>
+            Freenet keeps trying to connect in the meantime.
+        </div>"#
+            .to_string();
+    }
     // The steps run from the quickest check to the most work.
     format!(
         r#"<div class="connect-help">

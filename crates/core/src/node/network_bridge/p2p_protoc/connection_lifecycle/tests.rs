@@ -5963,6 +5963,71 @@ async fn gateway_dial_outcomes_reach_the_not_connected_check() {
     assert!(!all_failed(&h), "a connection to anyone clears it");
 }
 
+/// #3666: the event loop moves a gateway on to its other address when a dial
+/// fails, and when the redial backoff refuses one, stays with an address that
+/// connected, and never holds two connections to the one gateway.
+#[tokio::test]
+async fn a_failed_gateway_dial_moves_on_to_its_other_address() {
+    use crate::operations::connect::native::DialTransport;
+    let v4 = |port| SocketAddr::from(([203, 0, 113, 235], port));
+    let v6 = |port| SocketAddr::from(([0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x235], port));
+    for (id, first, second) in [
+        ("gw-v4-first", v4(6480), v6(6480)),
+        ("gw-v6-first", v6(6481), v4(6481)),
+    ] {
+        let gateway_key = key();
+        let at = |addr| PeerKeyLocation::new(gateway_key.clone(), addr);
+        let configured = at(first);
+        let mut h = Harness::with_config(id, move |config| {
+            let location = crate::ring::Location::from_address(&first);
+            config.gateways.push(
+                crate::node::InitPeerNode::new(configured, location)
+                    .with_other_addresses(vec![second]),
+            );
+        })
+        .await;
+        let next = |h: &Harness| {
+            let om = &h.mgr.bridge.op_manager;
+            let chosen = om
+                .gateway_dials
+                .one_address_each(&om.configured_gateways, |_| false);
+            assert_eq!(chosen.len(), 1, "one gateway");
+            chosen[0].socket_addr().unwrap()
+        };
+        assert_eq!(next(&h), first);
+        for (dialled, then) in [(first, second), (second, first)] {
+            let _pending = pending_connect_peer_over(&mut h, at(dialled), DialTransport::Udp).await;
+            h.handshake_event(HandshakeEvent::OutboundFailed {
+                transaction: Transaction::new::<ConnectMsg>(),
+                peer: at(dialled),
+                error: ConnectionError::Timeout,
+                transient: false,
+                transport: DialTransport::Udp,
+                native_outcome: None,
+                origin: crate::transport::NatAttemptOrigin::Gateway,
+            })
+            .await;
+            assert_eq!(next(&h), then);
+        }
+        assert!(h.state.peer_backoff.is_in_backoff(first), "premise");
+        let _refused = pending_connect_peer_over(&mut h, at(first), DialTransport::Udp).await;
+        assert_eq!(next(&h), second, "refused by the redial backoff");
+        h.handshake_event(Arrival::OutboundUdp.event(&at(second), false))
+            .await;
+        assert_eq!(next(&h), second, "the address that connected is kept");
+        h.state.peer_backoff.record_success(first);
+        let _reused = pending_connect_peer_over(&mut h, at(first), DialTransport::Udp).await;
+        assert_eq!(
+            h.mgr.connections.keys().copied().collect::<Vec<_>>(),
+            vec![second]
+        );
+        assert!(
+            !h.state.awaiting_connection.contains_key(&first),
+            "the gateway is connected, so its other address is not dialled"
+        );
+    }
+}
+
 /// Gate 16: only a native setup's own end is carried to its requesters. A
 /// native dial that fails locally before any setup runs (here the handshake
 /// channel is closed) and a UDP dial's failure both answer `Err(None)`.
@@ -6410,6 +6475,44 @@ fn join_behind_one_address(
             .filter(|c| c.reached)
             .map(|c| c.waited),
         unconnected,
+    }
+}
+
+/// #3666, end to end on the simulated network: every node still joins when the
+/// first address of each gateway is dead, of either family, joining natively
+/// (with the UDP fallback) or over UDP.
+#[test_log::test]
+fn nodes_join_when_the_first_address_of_every_gateway_is_dead() {
+    use crate::node::testing_impl::SimNetwork;
+    for (name, dead, unmarked) in [
+        ("dead-first-v4", "192.0.2.77", true),
+        ("dead-first-v6", "2001:db8::77", true),
+        ("dead-first-v4-native", "192.0.2.77", false),
+    ] {
+        let allowed = Duration::from_secs(180);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut sim = rt.block_on(SimNetwork::new(name, 2, 4, 7, 3, 10, 2, 0x3666));
+        if unmarked {
+            sim.with_unmarked_gateways();
+        }
+        sim.with_dead_first_gateway_address(dead.parse().unwrap());
+        sim.wait_for_join_convergence_before_ops(1.0, allowed);
+        let result = sim.run_controlled_simulation(
+            0x3666,
+            Vec::new(),
+            allowed + Duration::from_secs(60),
+            Duration::ZERO,
+        );
+        assert!(result.turmoil_result.is_ok(), "[{name}]");
+        let joined = result
+            .join_convergence
+            .as_ref()
+            .expect("convergence report");
+        assert!(joined.reached, "[{name}] nodes did not join in {allowed:?}");
+        println!("[{name}] joined after {:?}", joined.waited);
     }
 }
 
