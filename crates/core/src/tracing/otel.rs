@@ -1554,6 +1554,18 @@ fn register_ring_metrics(meter: &opentelemetry::metrics::Meter, sources: RingSou
         })
         .build();
 
+    let _hosting_alt_skipped = meter
+        .u64_observable_counter("freenet.hosting.alt_retrievability.skipped")
+        .with_description(
+            "!was_hosted forwarded-GET observations not folded into P_alt(d), because the requesting host is over its share or the host table is full",
+        )
+        .with_callback(move |observer| {
+            if let Some(u) = (sources.unified_hosting)() {
+                observer.observe(u.alt_retrievability_skipped, &[]);
+            }
+        })
+        .build();
+
     // Named for what it counts, not for the field it reads.
     // `NetworkStatus::connection_attempts` has exactly one writer in the tree,
     // inside `record_gateway_failure`, so nothing increments it on an
@@ -2211,6 +2223,7 @@ mod tests {
                     hosted: 4,
                 },
                 alt_retrievability_samples: 30,
+                alt_retrievability_skipped: 6,
                 alt_retrievability_skill: Some(0.15),
             })
         }
@@ -3228,6 +3241,7 @@ mod tests {
             "freenet.hosting.refused_growth",
             "freenet.hosting.alt_retrievability.skill",
             "freenet.hosting.alt_retrievability.samples",
+            "freenet.hosting.alt_retrievability.skipped",
             "freenet.connect.gateway_failures",
             "freenet.operation.results",
             "freenet.ring.lattice.neighbor",

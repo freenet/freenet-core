@@ -78,6 +78,7 @@ Registered in `tracing/otel.rs::register_metrics`.
 | `freenet.hosting.refused_growth` | counter | `hosted` | `node::network_status::otel_unified_hosting` (#4868) |
 | `freenet.hosting.alt_retrievability.skill` | gauge | — | `node::network_status::otel_unified_hosting` (#6636) |
 | `freenet.hosting.alt_retrievability.samples` | gauge | — | `node::network_status::otel_unified_hosting` (#6636) |
+| `freenet.hosting.alt_retrievability.skipped` | counter | — | `node::network_status::otel_unified_hosting` |
 
 `freenet.bootstrap.startup_rounds`'s `outcome` label takes
 `connect_issued_gateway`, `connect_issued_routed`, `backoff_blocked` and

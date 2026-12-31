@@ -681,16 +681,16 @@ fn is_invalid_observed_addr(addr: &SocketAddr) -> bool {
 type PendingReservationEntry = (Location, Instant, u64);
 
 /// The source unit of the first-hop fallback per-source bound
-/// ([`UNREACHABLE_JOINER_PER_SOURCE`]): an IPv4 address (IPv4-mapped IPv6
-/// included) or an IPv6 /48.
+/// ([`UNREACHABLE_JOINER_PER_SOURCE`]) and of `hosting::RequestSource`: an IPv4
+/// address (IPv4-mapped IPv6 included) or an IPv6 /48.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum JoinerSource {
+pub(crate) enum JoinerSource {
     V4(u32),
     V6Prefix48(u64),
 }
 
 impl JoinerSource {
-    fn of(addr: SocketAddr) -> Self {
+    pub(crate) fn of(addr: SocketAddr) -> Self {
         match addr.ip() {
             std::net::IpAddr::V4(v4) => JoinerSource::V4(u32::from(v4)),
             std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {

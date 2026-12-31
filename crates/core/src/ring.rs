@@ -168,7 +168,7 @@ pub(crate) use hosting::disk_budget_for_clamped;
 /// build inputs and run the shadow compare (keystone step-2, #4642).
 pub(crate) use hosting::reconcile;
 pub use hosting::{AccessType, RecordAccessResult};
-pub use hosting::{AdmissionPolicy, DemandOrigin};
+pub use hosting::{AdmissionPolicy, DemandOrigin, RequestSource};
 /// Aggregate disk-budget defaults (#4683). `config` resolves the persisted
 /// `hosting-disk-pct` / `max-hosting-disk` defaults from these so the operator-
 /// facing defaults and the in-code sizing math share one source of truth.
@@ -1817,6 +1817,7 @@ impl Ring {
             ring.resync_response_global_limiter.cleanup();
             ring.outstanding_resync_requests.cleanup();
             ring.stranded_recovery_limiter.cleanup();
+            ring.hosting_manager.cleanup_outcome_sample_limiter();
             ring.contract_ban_list.cleanup();
             ring.broken_invariants.cleanup();
             ring.prune_stale_contract_connect_backoff();
@@ -4427,17 +4428,23 @@ impl Ring {
     ///
     /// Computes this node's ring distance to `instance_id` when own location is
     /// known; silently skips when own location is not yet established so we
-    /// never fabricate a distance.
+    /// never fabricate a distance. `upstream_addr` is the peer that sent the
+    /// request.
     pub(crate) fn record_forwarded_get_outcome(
         &self,
+        upstream_addr: SocketAddr,
         instance_id: &ContractInstanceId,
         was_hosted: bool,
         outcome: ForwardedGetOutcome,
     ) {
         if let Some(my_loc) = self.connection_manager.own_location().location() {
             let dist = my_loc.distance(Location::from(instance_id));
-            self.hosting_manager
-                .record_forwarded_get_outcome(dist.as_f64(), was_hosted, outcome);
+            self.hosting_manager.record_forwarded_get_outcome(
+                RequestSource::of(upstream_addr),
+                dist.as_f64(),
+                was_hosted,
+                outcome,
+            );
         }
     }
 
@@ -4603,6 +4610,7 @@ impl Ring {
             offer_declined_total: self.hosting_offer_declined_total(),
             refused_growth: self.hosting_manager.refused_growth_counts(),
             alt_retrievability_samples: diag.alt_retrievability_samples,
+            alt_retrievability_skipped: self.hosting_manager.outcome_samples_skipped(),
             alt_retrievability_skill: diag.alt_retrievability_skill,
         }
     }
