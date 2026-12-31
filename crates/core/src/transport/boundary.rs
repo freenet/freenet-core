@@ -107,10 +107,11 @@ use super::{TransportError, TransportPublicKey};
 /// stays in it for its life (clearing the seed does not end it); an unseeded
 /// thread that has not reset uses the process counter. A simulation's ids are
 /// deterministic when its thread resets the counter after seeding, as
-/// `setup_deterministic_state` does. The process counter starts at 2^30,
-/// above the block every seeded thread uses (seeding pins the thread index to
-/// 0), so a seeded and an unseeded thread in one test process do not hand out
-/// the same ids either.
+/// `setup_deterministic_state` does. The process counter starts at 2^30 or
+/// above, past the block every seeded thread uses (seeding pins the thread
+/// index to 0), so a seeded and an unseeded thread in one test process do not
+/// hand out the same ids either. Its exact start is random
+/// ([`process_counter_start`]).
 ///
 /// [`GlobalRng`]: crate::config::GlobalRng
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -148,11 +149,27 @@ thread_local! {
 }
 
 /// The counter every unseeded thread of this process draws from, read
-/// through [`process_counter_id`]. It starts at 2^30, above every block a
-/// simulation uses (a seeded thread starts at 0 and would need 2^30
-/// allocations to get there).
-static PROCESS_STREAM_COUNTER: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(1 << 30);
+/// through [`process_counter_id`]. Set to a [`process_counter_start`] at the
+/// first draw.
+static PROCESS_STREAM_COUNTER: std::sync::OnceLock<std::sync::atomic::AtomicU32> =
+    std::sync::OnceLock::new();
+
+/// A process counter at a random [`process_counter_start`].
+fn new_process_counter() -> std::sync::atomic::AtomicU32 {
+    process_counter_start(crate::config::GlobalRng::random_u32()).into()
+}
+
+/// The process counter's start for a random draw `r`: 2^30 plus the top 29
+/// bits of `r`.
+///
+/// Random because a node that restarts on the same address would otherwise
+/// repeat its previous run's ids, and a peer that remembers those can take the
+/// new streams for duplicates. At least 2^30, above every block a simulation
+/// uses (a seeded thread starts at 0 and would need 2^30 allocations to get
+/// there), and at least 2^29 allocations short of wrapping to 0.
+fn process_counter_start(r: u32) -> u32 {
+    (1 << 30) + (r >> 3)
+}
 
 /// The id for a raw value of [`PROCESS_STREAM_COUNTER`]: its low 31 bits, so
 /// the counter wraps after 2^31 allocations without reaching the
@@ -170,8 +187,9 @@ fn next_stream_counter() -> u32 {
                 block_start(crate::config::GlobalRng::thread_index())
             }
             None => {
+                let counter = PROCESS_STREAM_COUNTER.get_or_init(new_process_counter);
                 return process_counter_id(
-                    PROCESS_STREAM_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 );
             }
         };
@@ -1117,9 +1135,38 @@ mod stream_id_tests {
         );
     }
 
+    /// Two runs of a node start their ids at different points, so a peer that
+    /// remembers the first run's ids does not mistake the second's for them.
+    #[test]
+    fn each_run_starts_its_process_counter_at_a_random_point() {
+        let starts: std::collections::HashSet<u32> = std::thread::spawn(|| {
+            (0..8)
+                .map(|_| super::new_process_counter().into_inner())
+                .collect()
+        })
+        .join()
+        .unwrap();
+        // Eight draws of 29 random bits: all equal once in 2^203 runs.
+        assert!(starts.len() > 1, "{starts:?}");
+    }
+
+    /// The start stays at or above 2^30 and well short of the wrap at 2^31.
+    #[test]
+    fn the_process_counter_start_follows_the_random_draw() {
+        assert_eq!(super::process_counter_start(0), 1 << 30);
+        assert_eq!(
+            super::process_counter_start(u32::MAX),
+            (1 << 30) + (1 << 29) - 1
+        );
+        assert_ne!(
+            super::process_counter_start(8),
+            super::process_counter_start(16)
+        );
+    }
+
     /// An unseeded thread draws from the process counter, which starts at
-    /// 2^30, and a seeded one from block 0, so the two cannot meet in a test
-    /// process (one never allocates 2^30 ids).
+    /// 2^30 or above, and a seeded one from block 0, so the two cannot meet in
+    /// a test process (one never allocates 2^30 ids).
     #[test]
     fn unseeded_and_seeded_threads_allocate_from_separate_ranges() {
         let unseeded = std::thread::spawn(StreamId::next_transport_internal)

@@ -228,8 +228,9 @@ enum Slot {
 pub struct OrphanStreamRegistry {
     // One slot per key: whichever side arrived first
     slots: DashMap<StreamKey, Slot>,
-    // Dedup of claims (embedded metadata in fragment #1 vs separate message)
-    claimed_streams: DashMap<StreamKey, ()>,
+    // Dedup of claims (embedded metadata in fragment #1 vs separate message),
+    // each with its time and peer conn generation
+    claimed_streams: DashMap<StreamKey, Claim>,
     // Bounded short-lived tombstones for transport-refused/cancelled streams
     failed_streams: DashMap<StreamKey, (OrphanStreamError, Instant)>,
     // Per-peer active connection count + generation counter for disconnect wakeups
@@ -247,6 +248,13 @@ tombstone map when the refusal arrives before metadata), and connection drops
 call `cancel_peer_waiters(addr, conn_gen)` so orphaned waiters fail fast with
 `OrphanStreamError::Disconnected` without cancelling waiters belonging to a
 coexisting or replacement connection on the same `SocketAddr`.
+
+A claim is forgotten when its connection drops, or after
+`ORPHAN_STREAM_TIMEOUT`. A node that restarts on the same address can send
+stream ids from its previous run again, and a claim kept from that run would
+refuse them as duplicates. Tombstones go with the peer's last connection for the
+same reason. Nodes also start their stream ids at a random point
+in each run, so a repeat is unlikely.
 
 **Key Constants:**
 - `ORPHAN_STREAM_TIMEOUT`: 60 seconds - unclaimed streams are garbage collected

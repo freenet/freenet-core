@@ -3269,6 +3269,35 @@ async fn peer_connection_drop_wakes_own_waiter_and_spares_replacement_waiter() {
     assert!(matches!(new_res, Err(OrphanStreamError::Disconnected)));
 }
 
+/// Dropping a `PeerConnection` forgets the claims of its streams, so a peer
+/// that restarted on the same address can use their ids again, also when its
+/// new connection was attached before the old one dropped.
+#[tokio::test]
+async fn a_replacement_connection_can_reuse_an_id_claimed_on_the_dropped_one() {
+    use crate::operations::orphan_streams::OrphanStreamRegistry;
+
+    let registry = Arc::new(OrphanStreamRegistry::new());
+    let id = StreamId::next();
+    let mut old_conn = single(CAPABLE);
+    old_conn.conn.set_inbound_stream_registry(registry.clone());
+    let addr = old_conn.conn.remote_conn.remote_addr;
+    let claim = || async {
+        registry.register_test_orphan(addr, id, crate::transport::StreamHandle::new(id, 1));
+        registry
+            .claim_or_wait(addr, id, Duration::from_secs(1))
+            .await
+    };
+    assert!(claim().await.is_ok());
+
+    let mut new_conn = single(CAPABLE);
+    new_conn.conn.set_inbound_stream_registry(registry.clone());
+    assert_eq!(new_conn.conn.remote_conn.remote_addr, addr);
+    drop(old_conn);
+
+    let reused = claim().await;
+    assert!(reused.is_ok(), "{:?}", reused.err());
+}
+
 /// A stream whose bytes all arrive except fragment #1 (using the extra
 /// fragment number) holds its full length but is not complete, so it is
 /// still evicted, on either path.
