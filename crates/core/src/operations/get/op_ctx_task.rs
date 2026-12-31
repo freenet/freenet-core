@@ -3185,10 +3185,10 @@ async fn build_host_response(
         }
         // The store accepted the contract and no longer has it: a node at its
         // limit of unsubscribed contracts can evict one within a second of
-        // fetching it. Or it has the state but not the code: the reply's code
-        // is not stored when its state is the one already held. A state the
-        // store does hold wins over the copy's, since it may be newer; for the
-        // same reason any other failure is still an error.
+        // fetching it. Or it has the state but not the code, and could not
+        // store the reply's code (refused, or no room to host the contract). A
+        // state the store does hold wins over the copy's, since it may be
+        // newer; for the same reason any other failure is still an error.
         Ok(ContractHandlerEvent::GetResponse {
             response: Ok(StoreResponse { state, .. }),
             ..
@@ -3328,7 +3328,9 @@ fn note_reply_not_for_request() {
 ///    identical-state rejection in `update_state()` aren't invoked
 ///    redundantly. The exception is a node that lost the contract's code
 ///    and gets it with this reply: the `PutQuery` then stores the code, and
-///    the executor returns before `update_state()` for identical bytes.
+///    the executor skips the merge for identical bytes. Only its
+///    rate-limited idempotency probe may call `update_state()`, and it
+///    discards the result.
 /// 2. **Hosting refresh** — `record_get_access` and interest-manager
 ///    eviction cleanup run when the state is held after this call
 ///    (state-matches short-circuit or an accepted write), and also for a
@@ -21801,6 +21803,8 @@ mod route_attempt_driver_tests {
         ] {
             let (op_manager, _peer, subscribes, _guards) =
                 node_missing_the_code(label, reply_has_code).await;
+            // An executor given the state it holds answers "unchanged".
+            set_put_state_changed(label, false);
             let outcome = drive_client_get_inner(
                 &op_manager,
                 Transaction::new::<GetMsg>(),
@@ -22835,6 +22839,33 @@ mod reply_hosting_gate_tests {
             deliver_held_state(&op_manager, &store, &code, crate::ring::HostingCause::Other).await;
         assert!(outcome.accepted_remote && outcome.local_copy);
         assert!(put_origins(label).is_empty(), "no redundant store");
+    }
+
+    /// A hosted contract gets its lost code back even when there would be no
+    /// room to host it anew.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn lost_code_of_a_hosted_contract_is_stored_without_spare_room() {
+        let label = "gate-code-hosted";
+        let (code, key) = contract(26);
+        let (op_manager, _rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store(label, 1).await;
+        set_put_state_changed(label, false);
+        op_manager.ring.host_contract(
+            key,
+            8,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::Other,
+        );
+        op_manager.ring.set_hosting_budget_for_test(1);
+        let outcome = deliver_held_state(
+            &op_manager,
+            &store,
+            &code,
+            crate::ring::HostingCause::TransitGet,
+        )
+        .await;
+        assert_eq!(put_origins(label).len(), 1, "the code is stored");
+        assert!(outcome.accepted_remote && outcome.local_copy);
     }
 
     /// When the executor refuses the lost code, the node still holds the state,
