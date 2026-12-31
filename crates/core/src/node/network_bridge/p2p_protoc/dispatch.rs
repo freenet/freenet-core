@@ -138,6 +138,24 @@ impl P2pConnManager {
             "process_message called - processing network message"
         );
 
+        if let Some(source) = source_addr
+            && let Some(refusal) = inbound_refusal(state, &msg)
+        {
+            tracing::debug!(
+                tx = %msg.id(),
+                tx_type = ?msg.id().transaction_type(),
+                %msg,
+                %source,
+                ?refusal,
+                "Inbound message refused"
+            );
+            match refusal {
+                InboundRefusal::OtherOperation => count_other_operation(&msg, source),
+                InboundRefusal::DriverWaiting => refuse_duplicate_request(&msg, source, op_manager),
+            }
+            return;
+        }
+
         let span = tracing::info_span!(
             "process_network_message",
             transaction = %msg.id(),
@@ -586,22 +604,139 @@ pub(super) fn waiter_for_message(
 
 /// Whether `msg` belongs to the operation its transaction id was made for.
 fn operation_matches_transaction(msg: &NetMessage) -> bool {
+    match operation_of(msg) {
+        Some(operation) => msg.id().transaction_type() == operation,
+        // `Aborted` carries nothing but the transaction; the others belong to
+        // no transaction.
+        None => matches!(msg, NetMessage::V1(NetMessageV1::Aborted(_))),
+    }
+}
+
+/// The operation `msg` is part of, or `None` if it is part of none.
+fn operation_of(msg: &NetMessage) -> Option<TransactionType> {
     let NetMessage::V1(v1) = msg;
-    let operation = match v1 {
-        NetMessageV1::Connect(_) => TransactionType::Connect,
-        NetMessageV1::Put(_) => TransactionType::Put,
-        NetMessageV1::Get(_) => TransactionType::Get,
-        NetMessageV1::Subscribe(_) => TransactionType::Subscribe,
-        NetMessageV1::Update(_) => TransactionType::Update,
-        // Carries nothing but the transaction.
-        NetMessageV1::Aborted(_) => return true,
-        // Belong to no transaction.
-        NetMessageV1::NeighborHosting { .. }
+    match v1 {
+        NetMessageV1::Connect(_) => Some(TransactionType::Connect),
+        NetMessageV1::Put(_) => Some(TransactionType::Put),
+        NetMessageV1::Get(_) => Some(TransactionType::Get),
+        NetMessageV1::Subscribe(_) => Some(TransactionType::Subscribe),
+        NetMessageV1::Update(_) => Some(TransactionType::Update),
+        NetMessageV1::Aborted(_)
+        | NetMessageV1::NeighborHosting { .. }
         | NetMessageV1::InterestSync { .. }
         | NetMessageV1::ReadyState { .. }
-        | NetMessageV1::SubscribeHint(_) => return false,
-    };
-    msg.id().transaction_type() == operation
+        | NetMessageV1::SubscribeHint(_) => None,
+    }
+}
+
+/// Why a message from a remote peer is not handled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InboundRefusal {
+    /// Its transaction id was made for another operation. No release sends
+    /// such a message.
+    OtherOperation,
+    /// It asks this node to start a driver for a transaction that a driver
+    /// here is already waiting on.
+    DriverWaiting,
+}
+
+/// Whether `msg`, received from a remote peer, must not be handled.
+///
+/// A transaction belongs to one operation and has at most one driver at a time.
+/// This is where inbound messages are checked for both.
+fn inbound_refusal(state: &EventListenerState, msg: &NetMessage) -> Option<InboundRefusal> {
+    let tx = msg.id();
+    if operation_of(msg).is_some_and(|operation| operation != tx.transaction_type()) {
+        return Some(InboundRefusal::OtherOperation);
+    }
+    let waiting = state
+        .pending_op_results
+        .get(tx)
+        .is_some_and(|waiter| !waiter.is_closed());
+    (waiting && starts_releasing_driver(msg)).then_some(InboundRefusal::DriverWaiting)
+}
+
+/// Whether handling `msg` starts a driver that manages the transaction's waiter
+/// slot, or (`GetMsg::FetchCode`) one that shares the relay drivers' duplicate
+/// check. `ConnectMsg::Request` is not included: it has its own duplicate check
+/// where it is dispatched (#6512).
+fn starts_releasing_driver(msg: &NetMessage) -> bool {
+    let NetMessage::V1(v1) = msg;
+    match v1 {
+        NetMessageV1::Connect(_) => false,
+        NetMessageV1::Put(crate::operations::put::PutMsg::ProbeReconcile { .. }) => true,
+        NetMessageV1::Put(_)
+        | NetMessageV1::Get(_)
+        | NetMessageV1::Subscribe(_)
+        | NetMessageV1::Update(_)
+        | NetMessageV1::Aborted(_)
+        | NetMessageV1::NeighborHosting { .. }
+        | NetMessageV1::InterestSync { .. }
+        | NetMessageV1::ReadyState { .. }
+        | NetMessageV1::SubscribeHint(_) => is_outbound_request_awaiting_reply(msg),
+    }
+}
+
+/// Counts a message refused as [`InboundRefusal::OtherOperation`]. Logged in
+/// release builds, rate-limited to powers of two, so that a release which sends
+/// such messages by mistake can be diagnosed.
+fn count_other_operation(msg: &NetMessage, source: SocketAddr) {
+    static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let refused_total = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if refused_total.is_power_of_two() {
+        tracing::info!(
+            tx = %msg.id(),
+            tx_type = ?msg.id().transaction_type(),
+            %msg,
+            %source,
+            refused_total,
+            "Dropped a message whose transaction is of another operation"
+        );
+    }
+}
+
+/// Counts a request refused as [`InboundRefusal::DriverWaiting`] and answers it
+/// as the relay drivers' own duplicate check does: SUBSCRIBE gets `NotFound`, so
+/// a peer relaying in a loop can try elsewhere, GET and PUT get nothing.
+fn refuse_duplicate_request(msg: &NetMessage, source: SocketAddr, op_manager: &Arc<OpManager>) {
+    use crate::operations::{get, put, subscribe};
+    use std::sync::atomic::Ordering;
+
+    let NetMessage::V1(v1) = msg;
+    match v1 {
+        NetMessageV1::Get(_) => {
+            get::op_ctx_task::RELAY_DEDUP_REJECTS.fetch_add(1, Ordering::Relaxed);
+        }
+        NetMessageV1::Put(put::PutMsg::RequestStreaming { .. }) => {
+            put::op_ctx_task::RELAY_PUT_STREAMING_DEDUP_REJECTS.fetch_add(1, Ordering::Relaxed);
+        }
+        NetMessageV1::Put(_) => {
+            put::op_ctx_task::RELAY_PUT_DEDUP_REJECTS.fetch_add(1, Ordering::Relaxed);
+        }
+        NetMessageV1::Subscribe(subscribe::SubscribeMsg::Request {
+            id,
+            instance_id,
+            htl,
+            ..
+        }) => {
+            subscribe::op_ctx_task::RELAY_SUBSCRIBE_DEDUP_REJECTS.fetch_add(1, Ordering::Relaxed);
+            GlobalExecutor::spawn(subscribe::op_ctx_task::refuse_subscribe_request(
+                op_manager.clone(),
+                *id,
+                *instance_id,
+                *htl,
+                source,
+            ));
+        }
+        NetMessageV1::Subscribe(_)
+        | NetMessageV1::Connect(_)
+        | NetMessageV1::Update(_)
+        | NetMessageV1::Aborted(_)
+        | NetMessageV1::NeighborHosting { .. }
+        | NetMessageV1::InterestSync { .. }
+        | NetMessageV1::ReadyState { .. }
+        | NetMessageV1::SubscribeHint(_) => {}
+    }
 }
 
 fn is_connect_failed(msg: &NetMessage) -> bool {
@@ -737,13 +872,16 @@ pub(super) fn install_pending_op_callback(
 /// `ConnectMsg::Rejected` is a fire-and-forget upstream refusal that never
 /// awaits a reply from `target_addr`; registering it would let an unrelated
 /// sibling branch or reflecting peer's disconnect orphan a live client CONNECT
-/// or active relay driver (#6512).
+/// or active relay driver (#6512). A SUBSCRIBE answer awaits no reply either.
 fn should_track_live_tx_for_outbound(msg: &NetMessage) -> bool {
     !matches!(
         msg,
-        NetMessage::V1(NetMessageV1::Connect(
-            crate::operations::connect::ConnectMsg::Rejected { .. }
-        ))
+        NetMessage::V1(
+            NetMessageV1::Connect(crate::operations::connect::ConnectMsg::Rejected { .. })
+                | NetMessageV1::Subscribe(
+                    crate::operations::subscribe::SubscribeMsg::Response { .. }
+                )
+        )
     )
 }
 
@@ -770,6 +908,32 @@ mod tests {
             failed_acceptor_addr: "127.0.0.1:9000".parse().unwrap(),
         }));
         assert!(should_track_live_tx_for_outbound(&connect_failed));
+    }
+
+    #[test]
+    fn subscribe_answer_does_not_track_live_tx() {
+        use crate::operations::VisitedPeers;
+        use crate::operations::subscribe::{SubscribeMsg, SubscribeMsgResult};
+
+        let id = Transaction::new::<SubscribeMsg>();
+        let instance_id = freenet_stdlib::prelude::ContractInstanceId::new([0x44; 32]);
+        assert!(!should_track_live_tx_for_outbound(&NetMessage::from(
+            SubscribeMsg::Response {
+                id,
+                instance_id,
+                result: SubscribeMsgResult::NotFound,
+                hop_count: 0,
+            }
+        )));
+        assert!(should_track_live_tx_for_outbound(&NetMessage::from(
+            SubscribeMsg::Request {
+                id,
+                instance_id,
+                htl: 3,
+                visited: VisitedPeers::new(&id),
+                is_renewal: false,
+            }
+        )));
     }
 
     #[test]

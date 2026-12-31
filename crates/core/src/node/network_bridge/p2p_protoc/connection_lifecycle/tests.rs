@@ -13650,3 +13650,357 @@ async fn same_key_relocated_counts_only_genuine_same_key_ghost_relocations() {
         "preseeded simulation entry must not increment same_key_relocated"
     );
 }
+
+/// A transaction belongs to one operation and has one driver: checked through
+/// the event loop's real inbound path.
+mod inbound_for_a_waiting_transaction {
+    use super::super::super::dispatch::{install_pending_op_callback, record_request_target};
+    use super::*;
+    use crate::message::{NetMessage, NetMessageV1, NodeEvent, TransactionType};
+    use crate::operations::connect::ConnectMsg;
+    use crate::operations::get::{GetMsg, GetMsgResult};
+    use crate::operations::put::PutMsg;
+    use crate::operations::subscribe::{SubscribeMsg, SubscribeMsgResult};
+    use crate::operations::test_utils::make_test_contract;
+    use either::Either;
+    use freenet_stdlib::prelude::{
+        CodeHash, Parameters, RelatedContracts, StateDelta, StateSummary, WrappedState,
+    };
+    use std::time::Duration;
+
+    const PEER: &str = "203.0.113.77:5001";
+    const HTL: usize = 5;
+
+    fn peer() -> SocketAddr {
+        PEER.parse().unwrap()
+    }
+
+    fn instance() -> ContractInstanceId {
+        ContractInstanceId::new([0x5a; 32])
+    }
+
+    fn get(id: Transaction) -> NetMessage {
+        NetMessage::from(GetMsg::Request {
+            id,
+            instance_id: instance(),
+            fetch_contract: false,
+            htl: HTL,
+            visited: VisitedPeers::new(&id),
+            subscribe: false,
+        })
+    }
+
+    fn subscribe(id: Transaction) -> NetMessage {
+        NetMessage::from(SubscribeMsg::Request {
+            id,
+            instance_id: instance(),
+            htl: HTL,
+            visited: VisitedPeers::new(&id),
+            is_renewal: false,
+        })
+    }
+
+    fn put(id: Transaction) -> NetMessage {
+        NetMessage::from(PutMsg::Request {
+            id,
+            contract: make_test_contract(b"waiting-transaction"),
+            related_contracts: RelatedContracts::default(),
+            value: WrappedState::new(vec![1u8; 8]),
+            htl: HTL,
+            skip_list: Default::default(),
+        })
+    }
+
+    fn put_key() -> freenet_stdlib::prelude::ContractKey {
+        make_test_contract(b"waiting-transaction").key()
+    }
+
+    fn connect(id: Transaction) -> NetMessage {
+        NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request {
+            id,
+            payload: ConnectRequest {
+                desired_location: Location::from_address(&peer()),
+                joiner: PeerKeyLocation::new(TransportKeypair::new().public().clone(), peer()),
+                ttl: 4,
+                visited: VisitedPeers::new(&id),
+                uphill_budget: 0,
+                native_offer: None,
+            },
+        }))
+    }
+
+    fn answer_to(request: &NetMessage) -> NetMessage {
+        let id = *request.id();
+        match id.transaction_type() {
+            TransactionType::Get => NetMessage::from(GetMsg::Response {
+                id,
+                instance_id: instance(),
+                result: GetMsgResult::NotFound,
+                hop_count: 1,
+            }),
+            TransactionType::Put => NetMessage::from(PutMsg::Response {
+                id,
+                key: put_key(),
+                hop_count: 1,
+            }),
+            TransactionType::Subscribe => NetMessage::from(SubscribeMsg::Response {
+                id,
+                instance_id: instance(),
+                result: SubscribeMsgResult::NotFound,
+                hop_count: 1,
+            }),
+            other @ (TransactionType::Connect | TransactionType::Update) => {
+                panic!("no answer for {other:?}")
+            }
+        }
+    }
+
+    /// What the event loop was asked to do while a message was handled.
+    #[derive(Default)]
+    struct Seen {
+        completed: Vec<Transaction>,
+        sent: Vec<(SocketAddr, NetMessage)>,
+    }
+
+    /// Plays the event loop until the spawned handlers have had time to end,
+    /// treating a completed transaction and an op payload as the loop does.
+    /// The slowest one is a stream claim, which times out after 60 s.
+    async fn run_loop(h: &mut Harness) -> Seen {
+        let mut seen = Seen::default();
+        let end = tokio::time::Instant::now() + Duration::from_secs(90);
+        loop {
+            tokio::select! {
+                event = h.notification_rx.notifications_receiver.recv() => {
+                    if let Either::Right(NodeEvent::TransactionCompleted(tx)) =
+                        event.expect("notification channel open")
+                    {
+                        h.state.pending_op_results.remove(&tx);
+                        seen.completed.push(tx);
+                    }
+                }
+                payload = h.notification_rx.op_execution_receiver.recv() => {
+                    let (callback, msg, target) = payload.expect("op channel open");
+                    install_pending_op_callback(&mut h.state, *msg.id(), callback);
+                    if let Some(target) = target {
+                        seen.sent.push((target, msg));
+                    }
+                }
+                _ = tokio::time::sleep_until(end) => return seen,
+            }
+        }
+    }
+
+    async fn deliver(h: &mut Harness, msg: NetMessage, source: SocketAddr) -> Seen {
+        let op_manager = h.mgr.bridge.op_manager.clone();
+        h.mgr
+            .handle_inbound_message(msg, Some(source), &op_manager, &mut h.state)
+            .await
+            .expect("inbound message handled");
+        run_loop(h).await
+    }
+
+    /// Sends `request` to `peer()`, handles `incoming`, then the answer to
+    /// `request`, which must reach the caller.
+    async fn answer_arrives_after(request: NetMessage, incoming: NetMessage) -> Seen {
+        let tx = *request.id();
+        // A node id of its own: tests build their config from it in parallel.
+        let mut h = Harness::new(&format!("waiting-{}", Transaction::new::<GetMsg>())).await;
+        let label = format!("{incoming} during a {:?}", tx.transaction_type());
+
+        let mut ctx = h.mgr.bridge.op_manager.op_ctx(tx);
+        let asked = request.clone();
+        let waiting =
+            tokio::spawn(async move { ctx.send_to_and_await(peer(), asked).await.map(|_| ()) });
+        let (callback, sent, target) = h
+            .notification_rx
+            .op_execution_receiver
+            .recv()
+            .await
+            .expect("the request is dispatched");
+        assert_eq!(target, Some(peer()));
+        install_pending_op_callback(&mut h.state, tx, callback);
+        record_request_target(&mut h.state, &sent, peer(), Instant::now());
+
+        let seen = deliver(&mut h, incoming, peer()).await;
+        assert!(
+            !seen.completed.contains(&tx),
+            "{label}: the transaction is still open"
+        );
+        assert!(
+            !waiting.is_finished(),
+            "{label}: the answer is still to come"
+        );
+
+        deliver(&mut h, answer_to(&request), peer()).await;
+        assert!(
+            waiting.is_finished(),
+            "{label}: the answer was not delivered"
+        );
+        waiting
+            .await
+            .expect("no panic")
+            .unwrap_or_else(|err| panic!("{label}: {err}"));
+        seen
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn subscribe_has_one_driver_per_transaction() {
+        let tx = Transaction::new::<SubscribeMsg>();
+        let seen = answer_arrives_after(subscribe(tx), subscribe(tx)).await;
+        // The sender may be relaying in a loop: it is told to look elsewhere.
+        assert!(
+            matches!(
+                seen.sent.as_slice(),
+                [(to, NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Response {
+                    id,
+                    result: SubscribeMsgResult::NotFound,
+                    ..
+                })))] if *to == peer() && *id == tx
+            ),
+            "expected one NotFound, got {:?}",
+            seen.sent
+                .iter()
+                .map(|(_, m)| m.to_string())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// As [`answer_arrives_after`], for GET and PUT, whose refused requests get
+    /// no answer.
+    async fn nothing_is_sent_for(request: NetMessage, incoming: NetMessage) {
+        let label = incoming.to_string();
+        let seen = answer_arrives_after(request, incoming).await;
+        assert!(seen.sent.is_empty(), "{label} was handled");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn get_has_one_driver_per_transaction() {
+        let tx = Transaction::new::<GetMsg>();
+        nothing_is_sent_for(get(tx), get(tx)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn code_request_has_one_driver_per_transaction() {
+        let id = Transaction::new::<GetMsg>();
+        let incoming = GetMsg::FetchCode {
+            id,
+            code_hash: CodeHash::new([8u8; 32]),
+        };
+        nothing_is_sent_for(get(id), incoming.into()).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn put_has_one_driver_per_transaction() {
+        let tx = Transaction::new::<PutMsg>();
+        nothing_is_sent_for(put(tx), put(tx)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn streaming_put_has_one_driver_per_transaction() {
+        let id = Transaction::new::<PutMsg>();
+        let incoming = PutMsg::RequestStreaming {
+            id,
+            stream_id: StreamId::next(),
+            contract_key: put_key(),
+            total_size: 1024,
+            htl: HTL,
+            skip_list: Default::default(),
+            subscribe: false,
+        };
+        nothing_is_sent_for(put(id), incoming.into()).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn code_hash_put_has_one_driver_per_transaction() {
+        let id = Transaction::new::<PutMsg>();
+        let incoming = PutMsg::RequestCodeHash {
+            id,
+            key: put_key(),
+            params: Parameters::from(vec![]),
+            related_contracts: RelatedContracts::default(),
+            value: WrappedState::new(vec![1u8; 8]),
+            htl: HTL,
+            skip_list: Default::default(),
+        };
+        nothing_is_sent_for(put(id), incoming.into()).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn probe_has_one_driver_per_transaction() {
+        let id = Transaction::new::<PutMsg>();
+        let incoming = PutMsg::ProbeRequest {
+            id,
+            contract_key: put_key(),
+            summary: StateSummary::from(vec![1u8]),
+            htl: HTL,
+            skip_list: Default::default(),
+        };
+        nothing_is_sent_for(put(id), incoming.into()).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn probe_reconcile_has_one_driver_per_transaction() {
+        let id = Transaction::new::<PutMsg>();
+        let incoming = PutMsg::ProbeReconcile {
+            id,
+            key: put_key(),
+            delta: StateDelta::from(vec![1u8]),
+            htl: HTL,
+            skip_list: Default::default(),
+        };
+        nothing_is_sent_for(put(id), incoming.into()).await;
+    }
+
+    /// A waiter whose driver is gone stays in the map until it is swept, and
+    /// does not stop a request from being served.
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_waiter_refuses_nothing() {
+        let tx = Transaction::new::<GetMsg>();
+        let mut h = Harness::new("waiting-transaction-closed").await;
+        let (waiter, driver) = mpsc::channel(1);
+        install_pending_op_callback(&mut h.state, tx, waiter);
+        drop(driver);
+        assert!(h.state.pending_op_results.contains_key(&tx));
+        let seen = deliver(&mut h, get(tx), peer()).await;
+        assert!(!seen.sent.is_empty(), "the request is answered");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_of_another_operation_is_not_handled() {
+        let get_tx = Transaction::new::<GetMsg>();
+        let put_tx = Transaction::new::<PutMsg>();
+        let subscribe_tx = Transaction::new::<SubscribeMsg>();
+        for (request, incoming) in [
+            (get(get_tx), subscribe(get_tx)),
+            (get(get_tx), put(get_tx)),
+            (get(get_tx), connect(get_tx)),
+            (put(put_tx), get(put_tx)),
+            (put(put_tx), subscribe(put_tx)),
+            (put(put_tx), connect(put_tx)),
+            (subscribe(subscribe_tx), get(subscribe_tx)),
+            (subscribe(subscribe_tx), put(subscribe_tx)),
+            (subscribe(subscribe_tx), connect(subscribe_tx)),
+        ] {
+            let seen = answer_arrives_after(request, incoming).await;
+            assert!(seen.sent.is_empty(), "a mismatched request gets no answer");
+        }
+    }
+
+    /// The operation check applies whether or not a driver is waiting.
+    #[tokio::test(start_paused = true)]
+    async fn the_operation_check_needs_no_waiter() {
+        let get_tx = Transaction::new::<GetMsg>();
+        let mut h = Harness::new("waiting-transaction-none").await;
+        let seen = deliver(&mut h, subscribe(get_tx), peer()).await;
+        assert!(seen.completed.is_empty() && seen.sent.is_empty());
+
+        // The same request under a transaction of its own is served.
+        let seen = deliver(
+            &mut h,
+            subscribe(Transaction::new::<SubscribeMsg>()),
+            peer(),
+        )
+        .await;
+        assert!(!seen.sent.is_empty(), "an ordinary request is answered");
+    }
+}
