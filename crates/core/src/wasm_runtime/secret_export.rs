@@ -1309,12 +1309,10 @@ mod test {
     #[tokio::test]
     async fn export_includes_secret_written_by_a_different_executor() {
         // THE #4 REGRESSION (cross-executor staleness): under the pooled-executor
-        // model two executors share one on-disk `secrets_dir` but each keeps its
-        // OWN in-memory index. A secret stored via executor A is NOT in executor
-        // B's index. The export — which may run on B — must still include A's
-        // secret, because it enumerates from DISK (the shared source of truth),
-        // not from B's stale in-memory index. With the old in-memory enumeration
-        // this export would silently OMIT the secret → incomplete backup.
+        // model two executors share one on-disk `secrets_dir`. When each kept its
+        // OWN in-memory user index and exported from it, a secret stored via
+        // executor A was missing from an export run on B → incomplete backup.
+        // The export must enumerate from DISK (the shared source of truth).
         let tmp = tempfile::tempdir().unwrap();
         let shared_secrets = tmp.path().join("shared-secrets");
         let token = b"cross-executor-user";
