@@ -338,5 +338,6 @@ then exits at every start.
 remove its unit and take the key off it first. On nova, also remove
 `freenet-gateway-stagger.service` and `freenet-gateway-stagger-alert.service`:
 the update of gw1 queues the first, which starts `freenet-gateway-2` even if it is
-disabled. Then `systemctl enable --now freenet-gw2.service
-freenet-gw2-update.timer`, and point `gw2.freenet.org` at the new address.
+disabled. Run `systemctl daemon-reload` there. Then, on the new machine,
+`systemctl enable --now freenet-gw2.service freenet-gw2-update.timer`, and point
+`gw2.freenet.org` at its address.

@@ -10,7 +10,9 @@
 > release-agent. `freenet-gw2-update.timer` there finds a release within about 10
 > minutes and installs it 20 minutes later, so that gw1 and gw2 do not restart
 > together (#6336: that doubled the share of subscribes needing extra hops for
-> 10+ hours). A failed update leaves `freenet-gw2-update.service` `failed`.
+> 10+ hours). A failed update is in
+> `/var/log/freenet-gw2-update.log`; the `failed` state of
+> `freenet-gw2-update.service` lasts only until the next run.
 
 
 The release pipeline is fully automated: one workflow trigger cascades into
@@ -1809,6 +1811,7 @@ sudo systemctl stop freenet-gw2-update.service
 sudo env SERVICE_NAME=freenet-gw2 INSTALL_PATH=/opt/freenet-gw2/freenet \
     /opt/freenet-gw2/gateway-auto-update.sh --force \
     --target-version vX.Y.Z --allow-downgrade
+sudo systemctl enable freenet-gw2
 ```
 
 When a good newer release is out:
