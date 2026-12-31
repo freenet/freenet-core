@@ -617,7 +617,7 @@ The upgrade driver builds a `QuicPath` and sends control frames on it. Data goes
 
 **One budget per peer** (QUIC memory gate M3)
 - `QuicPath::with_budget` charges the peer's UDP `SharedInboundBudget`: ONE allowance for both paths. Node paths MUST use `with_budget`; `new` / `with_limits` are `#[cfg(test)]`.
-- Charges are keyed by `InboundKey` (`Udp`, `Quic`, `QuicShort`): never charge, test or release one path's stream under another's variant.
+- Charges are keyed by `InboundKey` (`Udp`, `Quic`, `QuicShort`): never charge or release one path's stream under another's variant. Test the other path's variant only to refuse an id it holds: UDP admission refuses one held as `Quic` (`HeldOnQuic`, counted and remembered as refused, waiter NOT failed, the QUIC stream left alone), the stream arm one held as `Udp`.
 - A gone UDP charge is released ONLY by UDP code (`Releaser::Udp`), keeping UDP's release timing exactly main's; QUIC releases only QUIC charges; UDP's check and sweep also release gone QUIC ones (`udp_and_quic_paths_share_one_inbound_allowance`).
 - The budget lock is `parking_lot`, never held across `.await`, not reentrant; it may be held while taking `StreamRegistry` locks, never the reverse.
 

@@ -2255,9 +2255,9 @@ async fn a_quic_charge_on_the_shared_budget_refuses_a_udp_stream() {
 
     // A maximum-size QUIC stream leaves less room than another one costs.
     let quic_token = LegacyStreamToken::new();
-    let refused = StreamId::next();
+    let (on_quic, refused) = (StreamId::next(), StreamId::next());
     shared.lock().charge(
-        InboundKey::Quic(refused),
+        InboundKey::Quic(on_quic),
         MAX_STREAM_TOTAL_BYTES,
         0,
         AGE,
@@ -2270,7 +2270,7 @@ async fn a_quic_charge_on_the_shared_budget_refuses_a_udp_stream() {
         1
     );
     assert!(
-        shared.lock().contains(InboundKey::Quic(refused)),
+        shared.lock().contains(InboundKey::Quic(on_quic)),
         "untouched"
     );
 
@@ -2312,6 +2312,49 @@ async fn a_quic_charge_on_the_shared_budget_refuses_a_udp_stream() {
     feed(&mut e, fragment(id, MAX_STREAM_TOTAL_BYTES, 2)).await;
     let (handle, _) = e.conn.streaming_handles.get(&id).unwrap();
     assert_eq!(handle.received_fragments(), 2, "the UDP stream carries on");
+}
+
+/// A UDP stream whose id a QUIC stream of the same peer holds is refused on
+/// either reassembly path, whatever length it declares. It is counted once and
+/// stays refused, and the QUIC charge is left alone.
+#[tokio::test(start_paused = true)]
+async fn a_udp_stream_whose_id_a_quic_stream_holds_is_refused() {
+    use super::inbound_budget::{LegacyStreamToken, Liveness};
+    use crate::transport::metrics::InboundStreamOutcome as O;
+    for id in [StreamId::next(), StreamId::next_transport_internal()] {
+        for declared in [50_000, 0] {
+            let mut e = single(CAPABLE);
+            let shared = e.conn.inbound_budget();
+            let token = LegacyStreamToken::new();
+            shared.lock().charge(
+                InboundKey::Quic(id),
+                1_000,
+                0,
+                Duration::from_secs(3600),
+                Liveness::Task(Arc::downgrade(&token)),
+            );
+            for number in [1, 2] {
+                feed(&mut e, fragment(id, declared, number)).await;
+                assert!(holds_no_state(&e, id), "{id} fragment {number}");
+            }
+            assert_eq!(
+                e.conn.inbound_outcomes[O::StreamIdOnBothPaths as usize],
+                1,
+                "counted once per stream"
+            );
+            assert_eq!(e.conn.inbound_outcomes[O::RefusedInvalidLength as usize], 0);
+            assert!(shared.lock().contains(InboundKey::Quic(id)));
+            assert_eq!(e.conn.inbound_budget.charged_bytes(), cost(1_000));
+
+            // Its first fragments are gone, so it does not start part way
+            // through once the QUIC stream lets go of the id.
+            drop(token);
+            e.conn.sweep_inbound_streams();
+            assert_eq!(e.conn.inbound_budget.stream_count(), 0);
+            feed(&mut e, fragment(id, 50_000, 3)).await;
+            assert!(holds_no_state(&e, id), "stays refused");
+        }
+    }
 }
 
 /// UDP admission under pressure releases the gone charges it needs room
@@ -3118,7 +3161,8 @@ async fn unclaimed_streams_go_with_the_connection() {
 
 /// UDP admission refusal (invalid length / budget) notifies the registry once;
 /// trailing `PreviouslyRefused` fragments and late `AlreadyCompleted`
-/// retransmissions do NOT notify again.
+/// retransmissions do NOT notify again. A refusal because a QUIC stream holds
+/// the id never notifies: the waiter is that stream's.
 #[tokio::test(start_paused = true)]
 async fn udp_admission_refusal_notifies_once_and_skips_previously_refused_and_already_completed() {
     use std::sync::Mutex;
@@ -3198,6 +3242,26 @@ async fn udp_admission_refusal_notifies_once_and_skips_previously_refused_and_al
         recorder.failed.lock().unwrap().len(),
         1,
         "AlreadyCompleted late retransmission must NOT call fail_inbound_stream"
+    );
+
+    // 4. A QUIC stream holds the id: its waiter must not be failed.
+    let quic_id = StreamId::next();
+    let token = super::inbound_budget::LegacyStreamToken::new();
+    e.conn.inbound_budget.lock().charge(
+        InboundKey::Quic(quic_id),
+        1_000,
+        0,
+        Duration::from_secs(3600),
+        super::inbound_budget::Liveness::Task(Arc::downgrade(&token)),
+    );
+    for declared in [50_000, 0] {
+        feed(&mut e, fragment(quic_id, declared, 1)).await;
+    }
+    assert!(holds_no_state_but_others(&e, quic_id));
+    assert_eq!(
+        recorder.failed.lock().unwrap().len(),
+        1,
+        "a UDP fragment must NOT fail the waiter of the QUIC stream with its id"
     );
 }
 

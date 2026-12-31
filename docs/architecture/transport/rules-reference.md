@@ -3225,8 +3225,16 @@ One budget per peer (QUIC memory gate M3): QuicPath::with_budget charges
   QuicPath::new and with_limits are #[cfg(test)]; with_budget ignores
   limits.max_streams/max_bytes. Charges are keyed by InboundKey:
   Udp(StreamId), Quic(StreamId), QuicShort(u32). The same numeric id on
-  both paths is two charges; never charge, test or release one path's
-  stream under another path's variant. UDP's take_expired sees only Udp keys
+  both paths is two charges; never charge or release one path's
+  stream under another path's variant. The other path's variant is tested
+  only to refuse an id it holds: the stream arm refuses one held as Udp, and
+  UDP admission (admit_inbound_stream_locked) one held as Quic. That refusal
+  (HeldOnQuic) is counted once (inbound_stream_stream_id_on_both_paths) and
+  remembered in RefusedStreams, and neither fails the id's waiter nor touches
+  the QUIC stream, whose waiter it is. A legitimate resend on UDP under the
+  same id never meets it: route::next_step sends a stream on UDP only when no
+  QUIC stream was opened or the peer stopped it with NOT_ACCEPTING_DATA, both
+  before the receiver charges anything. UDP's take_expired sees only Udp keys
   (QUIC evicts by its own timers). live_buffer_streams yields Udp and Quic keys,
   so connection drop cancels unclaimed streams of both; the same id can appear
   twice, and StreamIdentity tells them apart.
@@ -3866,7 +3874,9 @@ QUIC receive flow (#5940 e5b-4):
   Stream arm: an id the budget holds as Udp, or in completed_inbound_streams, is
   cancelled and counted (inbound_stream_stream_id_on_both_paths). Otherwise the id
   goes in completed_inbound_streams, so a later UDP fragment is dropped as
-  AlreadyCompleted, and quietly: only the arm counts. A handle already cancelled (it
+  AlreadyCompleted, and quietly: only the arm counts. Before the arm takes the
+  stream, or once the LRU has forgotten the id, the Quic charge refuses the
+  fragment instead (HeldOnQuic), and that is counted. A handle already cancelled (it
   ended while it waited in the channel) is dropped with its charge. Otherwise it goes
   to the InboundStreamRegistry and its embedded metadata through
   is_duplicate_dispatch. The handle is not in streaming_handles: the reader task
@@ -3874,7 +3884,8 @@ QUIC receive flow (#5940 e5b-4):
   completed_inbound_streams at arrival, not at completion: that LRU holds
   COMPLETED_STREAM_MEMORY (MAX_INBOUND_STREAMS_PER_CONNECTION) ids, so an id is
   forgotten after that many newer ones, and an eviction means a late UDP fragment
-  or a reused QUIC id with that id is taken for a new stream instead of refused.
+  or a reused QUIC id with that id is taken for a new stream instead of refused,
+  unless a stream with that id is still held (its charge refuses it).
   Full channels: a Short or Stream whose channel is full waits in its own reader
   future (reserve, raced with the stream's age limit) and is stopped EVICTED past
   it; Control is still dropped and counted. A waiting Stream keeps reading its

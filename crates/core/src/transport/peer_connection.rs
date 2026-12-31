@@ -989,6 +989,9 @@ enum InboundStreamRejection {
     PreviouslyRefused,
     /// The stream already completed and its state was released.
     AlreadyCompleted,
+    /// A QUIC stream of the same peer holds this id. Senders never use an id
+    /// on both paths, so only a faulty peer or a bug causes this.
+    HeldOnQuic,
 }
 
 /// Rate limiter for the refusal log line.
@@ -2961,6 +2964,13 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
         if self.dispatch.completed_inbound_streams.contains(&stream_id) {
             return Err(InboundStreamRejection::AlreadyCompleted);
         }
+        // `completed_inbound_streams` has a QUIC stream's id only once `recv`
+        // has taken the stream, and forgets it after enough newer ones. A UDP
+        // stream admitted outside that window would replace the QUIC one in
+        // the orphan registry, or have it refused when `recv` takes it.
+        if budget.contains(InboundKey::Quic(stream_id)) {
+            return Err(InboundStreamRejection::HeldOnQuic);
+        }
         streaming::check_declared_stream_length(total_length_bytes)
             .map_err(InboundStreamRejection::Length)?;
         budget
@@ -3013,6 +3023,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
             InboundStreamRejection::Length(_) => O::RefusedInvalidLength,
             InboundStreamRejection::Budget(B::Bytes { .. }) => O::RefusedConnectionBytes,
             InboundStreamRejection::Budget(B::Streams { .. }) => O::RefusedConnectionStreams,
+            InboundStreamRejection::HeldOnQuic => O::StreamIdOnBothPaths,
             // A later fragment of a stream already counted when first
             // refused, or a retransmission of a completed one: dropped
             // quietly, and not counted again.
@@ -3166,13 +3177,15 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
             drop(budget);
             // Notify the orphan registry so any companion ShortMessage waiter
             // fails fast instead of waiting out STREAM_CLAIM_TIMEOUT. Skip
-            // `AlreadyCompleted` (late retransmission of a finished stream) and
+            // `AlreadyCompleted` (late retransmission of a finished stream),
             // `PreviouslyRefused` (already notified on first refusal; avoids
-            // redundant registry work on trailing fragments).
+            // redundant registry work on trailing fragments) and `HeldOnQuic`
+            // (the waiter is the QUIC stream's, which goes on).
             if !matches!(
                 rejection,
                 InboundStreamRejection::AlreadyCompleted
                     | InboundStreamRejection::PreviouslyRefused
+                    | InboundStreamRejection::HeldOnQuic
             ) && let Some(registry) = &self.dispatch.inbound_stream_registry
             {
                 registry.fail_inbound_stream(self.remote_conn.remote_addr, stream_id);

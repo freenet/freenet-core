@@ -132,7 +132,8 @@
 //! Not done here, on purpose:
 //! - Dedup. A message goes on UDP only when the outcome proves the receiver
 //!   cannot deliver it ([`route`]), so a Short needs none. A stream id on both
-//!   paths is refused where both transports meet (`completed_inbound_streams`).
+//!   paths is refused where both transports meet (the shared budget and
+//!   `completed_inbound_streams`).
 //!
 //! Counts: per path ([`QuicPath::stats`]), and node-wide in the same step, in
 //! `metrics::quic_data` (exported as `quic_data_*`, `quic_inbound_*` and the
@@ -1045,9 +1046,10 @@ impl QuicPath {
     /// allowance across both paths (the QUIC memory gate). `budget` brings
     /// its own limits; `limits.max_streams` and `limits.max_bytes` are not
     /// used. The path's charges are keyed `InboundKey::Quic` and
-    /// `InboundKey::QuicShort`, so they never meet or release a UDP charge
+    /// `InboundKey::QuicShort`, so they never replace or release a UDP charge
     /// (its admission releases gone QUIC charges only; see
-    /// `inbound_budget::Releaser`).
+    /// `inbound_budget::Releaser`). UDP admission refuses a stream whose id is
+    /// held here as `InboundKey::Quic`.
     ///
     /// The effects of sharing across the two paths' lifetimes:
     /// - Two QUIC paths on one budget at once (a replacement built before
