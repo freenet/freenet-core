@@ -2154,19 +2154,36 @@ pub(crate) fn client_put_payload_size(value: &WrappedState, contract: &ContractC
         .saturating_add(contract.params().size())
 }
 
+/// Longest time a relay waits for its next hop to answer a PUT.
+///
+/// The originator of a streaming PUT stops listening
+/// `STREAM_OP_INACTIVITY_TIMEOUT` after its own last fragment, and a relay's
+/// wait starts at about that moment. A relay that waited longer would answer
+/// nobody, and the originator would blame the relay for a hop further on. The
+/// `OPERATION_TTL` between the two is for this node's store before the wait and
+/// for the answer's way back.
+const RELAY_PUT_REPLY_WAIT_CAP: Duration = Duration::from_secs(
+    crate::operations::stream_progress::STREAM_OP_INACTIVITY_TIMEOUT.as_secs()
+        - OPERATION_TTL.as_secs(),
+);
+
 /// How long a relay waits for its next hop to answer a PUT of `payload_size`
 /// bytes (#5446).
 ///
-/// The send returns once the stream is queued, so the wait covers the transfer
-/// to that hop, its store, and every later hop's transfer. It is the wait the
-/// originator uses for the same payload; a flat `OPERATION_TTL` gave up on
-/// healthy hops behind slow links and marked them as failing. Payloads that do
-/// not stream still get `OPERATION_TTL`.
+/// The send returns once the stream is queued, so the wait has to cover the
+/// transfer to that hop as well as what the hop does with the payload. A flat
+/// `OPERATION_TTL` gave up on healthy hops behind slow links and marked them as
+/// failing. The wait therefore grows with the payload, up to
+/// [`RELAY_PUT_REPLY_WAIT_CAP`]. Payloads that do not stream still get
+/// `OPERATION_TTL`.
 ///
 /// Pass the size of bytes this node holds, not a size a peer announced: a peer
-/// could announce a large one to keep the relay waiting longer.
+/// could announce a large one to keep the relay waiting longer. (A code-hash
+/// request is small but names code this node holds, so it can still get the
+/// longer wait; the cap and the relay admission limits bound that.)
 fn relay_put_reply_wait(op_manager: &OpManager, payload_size: usize) -> Duration {
     crate::operations::streaming_aware_attempt_timeout(op_manager.streaming_threshold, payload_size)
+        .min(RELAY_PUT_REPLY_WAIT_CAP)
 }
 
 // --- Peer advance ---
@@ -5250,10 +5267,11 @@ const RELAY_PUT_TERMINUS_MARGIN: Duration = Duration::from_secs(20);
 /// still fetch related contracts and start a retried store for a PUT it has to
 /// answer.
 ///
-/// Every hop upstream waits at least [`OPERATION_TTL`] from the moment it
-/// forwarded ([`relay_put_reply_wait`]: longer for a payload that streams), and
-/// the originator's attempt waits the same, so the terminus has to answer inside
-/// `OPERATION_TTL` minus the forward latency of the chain. The budget is `OPERATION_TTL` minus [`RELAY_PUT_TERMINUS_MARGIN`]
+/// Every hop upstream, and the originator's attempt, waits at least
+/// [`OPERATION_TTL`] from the moment it forwarded (longer for a payload that
+/// streams, see [`relay_put_reply_wait`]), so the terminus has to answer inside
+/// `OPERATION_TTL` minus the forward latency of the chain. The budget is
+/// `OPERATION_TTL` minus [`RELAY_PUT_TERMINUS_MARGIN`]
 /// (40 s): the 20 s margin covers the forward trip of up to
 /// `MAX_HOPS_TO_LIVE` hops, a retried store that starts at the deadline and
 /// the reply. The deadline is taken once, when the driver is entered, so time
@@ -7371,6 +7389,8 @@ where
         let ctx_for_recv = op_manager.op_ctx(incoming_tx);
         // The assembled length, not the `total_size` the sender announced.
         let reply_wait = relay_put_reply_wait(op_manager, stream_data.len());
+        // Decoded above; do not hold a second copy of the payload for the wait.
+        drop(stream_data);
         let reply = match tokio::time::timeout(reply_wait, ctx_for_recv.recv_waiter_reply(&mut rx))
             .await
         {
@@ -20354,12 +20374,24 @@ mod relay_probe_admission_tests {
     /// the 240 s stream-stall watchdog all the same.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn streaming_client_put_ends_when_the_code_hash_hop_times_out() {
+        client_put_ends_with_the_code_hash_wait("code-hash-put-silent-hop", 128 * 1024).await;
+    }
+
+    /// The same for a contract so large that the uncapped wait (#5446) would
+    /// outlast the watchdog.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn very_large_client_put_ends_when_the_code_hash_hop_times_out() {
+        client_put_ends_with_the_code_hash_wait("code-hash-put-silent-hop-5m", 5 * 1024 * 1024)
+            .await;
+    }
+
+    async fn client_put_ends_with_the_code_hash_wait(label: &str, padding: usize) {
         use crate::node::CODE_HASH_FIRST_MIN_VERSION;
         use crate::operations::route_attempt::driver_test_support::op_manager_with_peers_and_store;
         use crate::operations::test_utils::MockNetworkBridge;
 
         let (op_manager, mut rx, peers, _guards, _store) =
-            op_manager_with_peers_and_store("code-hash-put-silent-hop", 1).await;
+            op_manager_with_peers_and_store(label, 1).await;
         let hop_addr = peers[0].socket_addr().unwrap();
         let own_addr = op_manager.ring.connection_manager.get_own_addr().unwrap();
         op_manager
@@ -20367,17 +20399,13 @@ mod relay_probe_admission_tests {
             .connection_manager
             .record_remote_version(hop_addr, Some(CODE_HASH_FIRST_MIN_VERSION));
         // The code makes this PUT streaming-class, so the hop gets the scaled
-        // wait (#5446), still far short of the stall watchdog.
-        let reply_wait = relay_put_reply_wait(&op_manager, op_manager.streaming_threshold * 2);
-        assert!(
-            reply_wait + Duration::from_secs(5)
-                < crate::operations::stream_progress::STREAM_OP_INACTIVITY_TIMEOUT
-        );
+        // wait (#5446), which must still end before the stall watchdog.
+        assert!(padding > op_manager.streaming_threshold);
+        let reply_wait = relay_put_reply_wait(&op_manager, padding);
 
         // A website- or room-sized contract: the code makes the PUT
         // streaming-class, while the code-hash request (state only) stays
         // inline. The padding is one WASM custom section named "pad".
-        let padding = op_manager.streaming_threshold * 2;
         let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x00];
         let mut section_len = padding + 4;
         while section_len >= 0x80 {
@@ -20484,7 +20512,8 @@ mod relay_probe_admission_tests {
             "the contract is stored here and the outcome at the hop is unknown (#5458)"
         );
         assert!(
-            elapsed < reply_wait + Duration::from_secs(5),
+            elapsed < reply_wait + Duration::from_secs(5)
+                && elapsed < crate::operations::stream_progress::STREAM_OP_INACTIVITY_TIMEOUT,
             "the client waited {elapsed:?} for an attempt nothing could still answer"
         );
     }
@@ -21509,12 +21538,16 @@ mod relay_downstream_wait_tests {
     use crate::operations::route_attempt::driver_test_support::{
         failure_window, op_manager_with_peers_and_store,
     };
+    use crate::operations::stream_progress::STREAM_OP_INACTIVITY_TIMEOUT;
     use crate::operations::test_utils::{MockNetworkBridge, make_test_contract};
     use crate::transport::peer_connection::streaming::StreamHandle;
     use crate::transport::peer_connection::streaming_buffer::FRAGMENT_PAYLOAD_SIZE;
 
     /// Large enough that the scaled wait is far longer than `OPERATION_TTL`.
     const LARGE: usize = 2 * 1024 * 1024;
+
+    /// So large that the originator's formula outlasts its stall watchdog.
+    const VERY_LARGE: usize = 5 * 1024 * 1024;
 
     /// A healthy but slow next hop: later than the flat wait, well inside the
     /// scaled one.
@@ -21588,10 +21621,10 @@ mod relay_downstream_wait_tests {
         sent
     }
 
-    /// A valid module of about `LARGE` bytes: one custom section.
-    fn large_wasm() -> Vec<u8> {
+    /// A valid module of about `size` bytes: one custom section.
+    fn large_wasm(size: usize) -> Vec<u8> {
         let mut section = vec![1, b'x'];
-        section.resize(LARGE, 0);
+        section.resize(size, 0);
         let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x00];
         let mut len = section.len();
         while len >= 0x80 {
@@ -21611,8 +21644,14 @@ mod relay_downstream_wait_tests {
         failed: bool,
     }
 
-    /// Relay one large PUT whose next hop answers after `reply_after`.
-    async fn relay(label: &str, forward: Forward, reply_after: Option<Duration>) -> Run {
+    /// Relay one PUT of about `size` bytes whose next hop answers after
+    /// `reply_after`. Watches for as long as an originator would listen.
+    async fn relay(
+        label: &str,
+        forward: Forward,
+        size: usize,
+        reply_after: Option<Duration>,
+    ) -> Run {
         let (op_manager, rx, peers, _guards, _store) =
             op_manager_with_peers_and_store(label, 3).await;
         let upstream: SocketAddr = UPSTREAM.parse().unwrap();
@@ -21625,12 +21664,12 @@ mod relay_downstream_wait_tests {
             }
             let contract =
                 ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
-                    Arc::new(ContractCode::from(large_wasm())),
+                    Arc::new(ContractCode::from(large_wasm(size))),
                     Parameters::from(label.as_bytes().to_vec()),
                 )));
             (contract, 64)
         } else {
-            (make_test_contract(label.as_bytes()), LARGE)
+            (make_test_contract(label.as_bytes()), size)
         };
         let key = contract.key();
         let state = WrappedState::new(vec![7u8; state_len]);
@@ -21699,7 +21738,7 @@ mod relay_downstream_wait_tests {
                 .collect()
         };
         let mut first = None;
-        while start.elapsed() < scaled_wait(LARGE) + Duration::from_secs(60) {
+        while start.elapsed() < STREAM_OP_INACTIVITY_TIMEOUT {
             tokio::time::sleep(Duration::from_millis(500)).await;
             if first.is_none() && !replies().is_empty() {
                 first = Some(start.elapsed());
@@ -21727,13 +21766,14 @@ mod relay_downstream_wait_tests {
     fn scaled_wait(payload_size: usize) -> Duration {
         // The threshold every test node uses is far below `LARGE`.
         crate::operations::streaming_aware_attempt_timeout(64 * 1024, payload_size)
+            .min(STREAM_OP_INACTIVITY_TIMEOUT - OPERATION_TTL)
     }
 
     /// A next hop that answers after `OPERATION_TTL`, but within the time a
     /// payload of this size may take, is still being listened to: its own answer
     /// goes upstream and it is not marked as failing.
     async fn slow_hop_is_waited_for(label: &str, forward: Forward) {
-        let run = relay(label, forward, Some(SLOW_REPLY)).await;
+        let run = relay(label, forward, LARGE, Some(SLOW_REPLY)).await;
         assert!(
             matches!(
                 run.upstream.as_slice(),
@@ -21750,16 +21790,17 @@ mod relay_downstream_wait_tests {
         );
     }
 
-    /// A next hop that never answers is still given up, at the scaled wait.
-    async fn silent_hop_is_given_up(label: &str, forward: Forward) {
-        let run = relay(label, forward, None).await;
+    /// A next hop that never answers is still given up, at the scaled wait and
+    /// while the originator is still listening.
+    async fn silent_hop_is_given_up(label: &str, forward: Forward, size: usize) {
+        let run = relay(label, forward, size, None).await;
         assert!(
             matches!(run.upstream.as_slice(), [PutMsg::Response { key: _, hop_count, .. }] if *hop_count != 9),
             "{forward:?}: this node stored it and answers once, got {:?}",
             run.upstream
         );
         let first = run.first.expect("reply observed");
-        let wait = scaled_wait(LARGE);
+        let wait = scaled_wait(size);
         assert!(
             first >= wait && first <= wait + Duration::from_secs(5),
             "{forward:?}: gave up after {first:?}, expected about {wait:?}"
@@ -21784,16 +21825,36 @@ mod relay_downstream_wait_tests {
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn piping_relay_gives_up_a_silent_hop_at_the_scaled_wait() {
-        silent_hop_is_given_up("relay-wait-piped-silent", Forward::PipedStream).await;
+        silent_hop_is_given_up("relay-wait-piped-silent", Forward::PipedStream, LARGE).await;
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn upgrading_relay_gives_up_a_silent_hop_at_the_scaled_wait() {
-        silent_hop_is_given_up("relay-wait-upgrade-silent", Forward::UpgradedToStream).await;
+        silent_hop_is_given_up(
+            "relay-wait-upgrade-silent",
+            Forward::UpgradedToStream,
+            LARGE,
+        )
+        .await;
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn code_hash_relay_gives_up_a_silent_hop_at_the_scaled_wait() {
-        silent_hop_is_given_up("relay-wait-code-hash-silent", Forward::CodeHash).await;
+        silent_hop_is_given_up("relay-wait-code-hash-silent", Forward::CodeHash, LARGE).await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn piping_relay_answers_before_the_originator_stalls() {
+        silent_hop_is_given_up("relay-cap-piped", Forward::PipedStream, VERY_LARGE).await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn upgrading_relay_answers_before_the_originator_stalls() {
+        silent_hop_is_given_up("relay-cap-upgrade", Forward::UpgradedToStream, VERY_LARGE).await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn code_hash_relay_answers_before_the_originator_stalls() {
+        silent_hop_is_given_up("relay-cap-code-hash", Forward::CodeHash, VERY_LARGE).await;
     }
 }

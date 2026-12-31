@@ -424,7 +424,8 @@ connected (`reask_live_hop`, once per PUT): a stream failure usually leaves the
 connection up, and on a one-peer node that hop is the only retry. A dispatch
 failure clears the hop, so it is never re-asked.
 A code-hash forward (#5707) waits on a transaction of its own, so once the
-loopback relay's wait for it (`relay_put_reply_wait`) elapses nothing can answer the
+loopback relay's wait for it (`relay_put_reply_wait`: grows with the payload,
+but always ends before the originator's stall watchdog) elapses nothing can answer the
 attempt: the relay reports `PUT_HOP_TIMED_OUT_CAUSE` and the driver treats it
 as an ambiguous timeout (#3465). A relay path that stops listening for an
 attempt's reply should likewise end the attempt, not leave it to the stall
