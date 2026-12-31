@@ -1,0 +1,7 @@
+[Unit]
+Description=Rebuild the CI VM image
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/lib/vega-ci/vega-ci-dispatch image
+TimeoutStartSec=2h

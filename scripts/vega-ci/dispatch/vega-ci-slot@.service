@@ -1,0 +1,11 @@
+[Unit]
+Description=CI VM slot %i on Vega
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/lib/vega-ci/vega-ci-dispatch slot %i
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=default.target

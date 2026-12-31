@@ -1,0 +1,8 @@
+# Public DNS: the CI host's own resolver is out of reach on purpose.
+version: 2
+ethernets:
+  main:
+    match: {name: "en*"}
+    dhcp4: true
+    dhcp4-overrides: {use-dns: false}
+    nameservers: {addresses: [1.1.1.1, 8.8.8.8]}

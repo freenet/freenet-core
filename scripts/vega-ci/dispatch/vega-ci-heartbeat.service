@@ -1,0 +1,11 @@
+[Unit]
+Description=Tell GitHub workflows whether Vega can take CI jobs
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/lib/vega-ci/vega-ci-dispatch heartbeat
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=default.target

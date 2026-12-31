@@ -1,0 +1,9 @@
+[Unit]
+Description=Build main into the CI build cache
+
+[Timer]
+OnCalendar=*-*-* 00/6:20:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
