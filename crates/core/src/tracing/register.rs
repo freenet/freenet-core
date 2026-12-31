@@ -4,7 +4,8 @@ use chrono::{DateTime, Utc};
 use either::Either;
 use futures::{FutureExt, future::BoxFuture};
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::{net::TcpStream, sync::mpsc};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::{
     config::GlobalExecutor,
@@ -1890,10 +1891,8 @@ impl EventRegister {
         mut log_recv: mpsc::Receiver<EventLogCommand>,
         event_log_path: Arc<PathBuf>,
     ) {
-        use futures::StreamExt;
-
         tokio::time::sleep(std::time::Duration::from_millis(200)).await; // wait for the node to start
-        let mut event_log = match aof::LogFile::open(event_log_path.as_path()).await {
+        let event_log = match aof::LogFile::open(event_log_path.as_path()).await {
             Ok(file) => file,
             Err(err) => {
                 tracing::error!("Failed opening event log file {:?}: {err}", event_log_path);
@@ -1907,7 +1906,18 @@ impl EventRegister {
             }
         };
 
-        let mut ws = connect_to_metrics_server().await;
+        let ws = connect_to_metrics_server().await;
+        Self::record_until_closed(log_recv, event_log, ws).await;
+    }
+
+    /// Write every logged event to `event_log`, and to the metrics server while
+    /// `ws` is connected, until the log channel closes.
+    async fn record_until_closed(
+        mut log_recv: mpsc::Receiver<EventLogCommand>,
+        mut event_log: aof::LogFile,
+        mut ws: Option<WebSocketStream<MaybeTlsStream<TcpStream>>>,
+    ) {
+        use futures::StreamExt;
 
         loop {
             let ws_recv = if let Some(ws) = &mut ws {
@@ -1934,9 +1944,18 @@ impl EventRegister {
                         }
                     }
                 },
-                ws_msg = ws_recv => {
-                    if let Some((ws, ws_msg)) = ws.as_mut().zip(ws_msg) {
-                        received_from_metrics_server(ws, ws_msg).await;
+                ws_msg = ws_recv => match ws_msg {
+                    Some(msg @ Ok(_)) => {
+                        if let Some(ws) = ws.as_mut() {
+                            received_from_metrics_server(ws, msg).await;
+                        }
+                    }
+                    // The connection has ended. Drop the socket: an ended
+                    // stream is always ready, so polling it again would make
+                    // this loop spin.
+                    None | Some(Err(_)) => {
+                        tracing::info!("Disconnected from network metrics server");
+                        ws = None;
                     }
                 },
             }
@@ -2177,13 +2196,159 @@ impl NetEventRegister for EventRegister {
 }
 
 #[cfg(test)]
+mod metrics_server_socket_tests {
+    use std::io::Read;
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::time::Duration;
+
+    use tokio_tungstenite::tungstenite::{self, Message, WebSocket};
+
+    use super::*;
+
+    const TIMEOUT: Duration = Duration::from_secs(20);
+
+    /// The real recording loop, connected to a metrics server that the test
+    /// plays. The loop has its own thread and runtime, and the test side is
+    /// blocking std I/O: a spinning loop never yields, so on a shared runtime
+    /// it could stall the timeouts that are meant to catch it.
+    struct Recorder {
+        commands: mpsc::Sender<EventLogCommand>,
+        thread: std::thread::JoinHandle<()>,
+        server: WebSocket<TcpStream>,
+        log_path: PathBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Recorder {
+        fn start() -> Self {
+            NEW_RECORDS_TS.get_or_init(SystemTime::now);
+            let dir = tempfile::tempdir().unwrap();
+            let log_path = dir.path().join("event_log");
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("ws://{}/", listener.local_addr().unwrap());
+            let (commands, log_recv) = mpsc::channel(10);
+            let thread = std::thread::spawn({
+                let log_path = log_path.clone();
+                move || {
+                    runtime().block_on(async move {
+                        let event_log = aof::LogFile::open(&log_path).await.unwrap();
+                        let (ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+                        EventRegister::record_until_closed(log_recv, event_log, Some(ws)).await;
+                    })
+                }
+            });
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+            Self {
+                commands,
+                thread,
+                server: tungstenite::accept(stream).unwrap(),
+                log_path,
+                _dir: dir,
+            }
+        }
+
+        fn log_event(&self) {
+            let event = Either::Left(eventlog_backpressure_tests::dummy_event());
+            for msg in NetLogMessage::to_log_message(event) {
+                self.commands
+                    .blocking_send(EventLogCommand::Log(msg))
+                    .unwrap();
+            }
+        }
+
+        /// End the server's side of the connection, then check that the loop
+        /// lets go of its own side and keeps recording to the event log.
+        ///
+        /// The loop polls the socket for as long as it holds it, and an ended
+        /// socket is always ready, so holding on to it is the busy loop. The
+        /// server sees the release as end of file.
+        fn assert_socket_released_and_recording_continues(mut self) {
+            let stream = self.server.get_mut();
+            stream.shutdown(Shutdown::Write).unwrap();
+            let mut rest = Vec::new();
+            stream
+                .read_to_end(&mut rest)
+                .expect("the recording loop still holds the ended metrics socket");
+
+            self.log_event();
+            let (reply, flushed) = tokio::sync::oneshot::channel();
+            self.commands
+                .blocking_send(EventLogCommand::Flush(reply))
+                .unwrap();
+            flushed.blocking_recv().unwrap();
+            let events = runtime()
+                .block_on(aof::LogFile::read_all_events(&self.log_path))
+                .unwrap();
+            assert_eq!(events.len(), 1);
+
+            drop(self.commands);
+            self.thread.join().unwrap();
+        }
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// Regression: the loop kept polling the socket after the metrics server
+    /// closed it, which used 100% of a CPU core until the node exited.
+    #[test]
+    fn metrics_socket_is_released_after_the_server_closes_it() {
+        let mut recorder = Recorder::start();
+        recorder.server.close(None).unwrap();
+        let end = loop {
+            if let Err(err) = recorder.server.read() {
+                break err;
+            }
+        };
+        assert!(
+            matches!(end, tungstenite::Error::ConnectionClosed),
+            "the close handshake must complete, got {end:?}"
+        );
+        recorder.assert_socket_released_and_recording_continues();
+    }
+
+    /// The same when the server is killed and sends no close frame, so the
+    /// loop reads an error first.
+    #[test]
+    fn metrics_socket_is_released_after_the_server_dies() {
+        Recorder::start().assert_socket_released_and_recording_continues();
+    }
+
+    /// Messages from a live server must not make the loop drop the socket.
+    #[test]
+    fn metrics_socket_is_kept_while_the_server_is_connected() {
+        let mut recorder = Recorder::start();
+        recorder.server.send(Message::text("hello")).unwrap();
+        recorder.server.send(Message::Ping(vec![1].into())).unwrap();
+        assert_eq!(
+            recorder.server.read().unwrap(),
+            Message::Pong(vec![1].into())
+        );
+        recorder.log_event();
+        // tungstenite and the loop both answer a ping, so skip further pongs.
+        let mut event = recorder.server.read().unwrap();
+        while matches!(event, Message::Pong(_)) {
+            event = recorder.server.read().unwrap();
+        }
+        assert!(matches!(event, Message::Binary(_)), "got {event:?}");
+        drop(recorder.commands);
+        recorder.thread.join().unwrap();
+    }
+}
+
+#[cfg(test)]
 mod eventlog_backpressure_tests {
     use super::*;
 
     /// A self-contained `Disconnected` event for backpressure tests. It borrows
     /// nothing: `Transaction::NULL` is a `&'static Transaction` and the other
     /// fields are owned, so the log is `NetEventLog<'static>`.
-    fn dummy_event() -> NetEventLog<'static> {
+    pub(super) fn dummy_event() -> NetEventLog<'static> {
         NetEventLog {
             tx: Transaction::NULL,
             peer_id: PeerId::random(),
