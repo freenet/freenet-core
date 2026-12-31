@@ -813,6 +813,7 @@ where
                             .is_some_and(|inc| state.as_ref() == inc.as_ref());
                     if suppress {
                         if let Some(op_manager) = &self.op_manager {
+                            op_manager.broadcast_coverage.no_fan_out(key.id());
                             crate::operations::update::propagation_stats::record_propagation_event(
                                 op_manager,
                                 key.id(),

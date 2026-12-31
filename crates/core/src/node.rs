@@ -6188,6 +6188,7 @@ async fn handle_interest_sync_message(
 
             // Send to contract handler
             use crate::contract::ContractHandlerEvent;
+            let coverage = op_manager.register_local_write(&key);
             match op_manager
                 .notify_contract_handler(ContractHandlerEvent::UpdateQuery {
                     key,
@@ -6201,6 +6202,7 @@ async fn handle_interest_sync_message(
                     state_changed: true,
                     ..
                 }) => {
+                    coverage.keep();
                     // NOTE (#4861): deliberately do NOT reset the merge-failure
                     // backoff here. A full-state resync apply "succeeds" (even
                     // with changed=true) merely by REPLACING the local state — it
@@ -10352,6 +10354,11 @@ mod tests {
         crate::config::GlobalTestMetrics::reset();
 
         // FIRST delivery: solicited → passes the gate → applied.
+        let coverage = &op_manager.broadcast_coverage;
+        let relayed = crate::ring::broadcast_coverage::test_support::relayed_update_in_flight(
+            coverage,
+            key.id(),
+        );
         let resp1 = handle_interest_sync_message(
             &op_manager,
             source,
@@ -10369,6 +10376,12 @@ mod tests {
         assert!(
             update_query_seen.load(Ordering::SeqCst),
             "a solicited ResyncResponse must be applied (reach the UpdateQuery apply)"
+        );
+        crate::ring::broadcast_coverage::test_support::assert_write_reaches_everyone(
+            coverage,
+            key.id(),
+            relayed,
+            1,
         );
         assert_eq!(
             op_manager.ring.outstanding_resync_requests.len(),

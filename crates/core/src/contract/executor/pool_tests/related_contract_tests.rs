@@ -2187,6 +2187,21 @@ mod related_state_resolution {
         );
     }
 
+    /// An install whose replayed operations already fanned out emits nothing
+    /// itself, so it must settle its caller's broadcast coverage. A pin, because
+    /// nothing can queue an operation while the install holds the executor.
+    #[test]
+    fn an_install_that_skips_its_fan_out_settles_its_coverage() {
+        let upsert = squash(&code_only(fn_body(
+            EXECUTOR_SRC,
+            "pub(in crate::contract::executor) async fn bridged_upsert_contract_state_inner(",
+        )));
+        assert!(upsert.contains(concat!(
+            "ifreplay_committed{ifletSome(op_manager)=&self.op_manager{",
+            "op_manager.broadcast_coverage.no_fan_out(key.id());"
+        )));
+    }
+
     /// Whitespace-free form of `src`, so a rustfmt reflow cannot defeat a match.
     fn squash(src: &str) -> String {
         src.chars().filter(|c| !c.is_whitespace()).collect()

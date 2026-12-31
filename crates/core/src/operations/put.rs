@@ -353,6 +353,7 @@ pub(super) async fn put_contract(
     // driver) are refcounted and harmless.
     let _inflight_put_guard = op_manager.track_inflight_put(*key.id());
 
+    let coverage = op_manager.register_local_write(&key);
     let event = ContractHandlerEvent::PutQuery {
         key,
         state,
@@ -373,6 +374,9 @@ pub(super) async fn put_contract(
             new_value: Ok(new_val),
             state_changed,
         }) => {
+            if state_changed {
+                coverage.keep();
+            }
             op_manager.notify_contract_stored(&key);
             // Invariant: after a successful PUT the stored state must be non-empty.
             // A successful PutResponse with an empty value indicates a contract handler bug.
@@ -2186,5 +2190,42 @@ mod tests {
         let debug_key = ContractKey::from_params_and_code(&params, &*debug_code);
         let err = reconstruct_and_verify_container(&debug_key, params, debug_code).unwrap_err();
         assert!(err.contains("debug"), "got: {err}");
+    }
+
+    /// A PUT must reach every co-host, also while a relayed update of the same
+    /// contract is being applied: that update's list says nothing about the PUT.
+    #[tokio::test]
+    async fn a_put_fans_out_to_everyone_during_a_relayed_update() {
+        use crate::operations::route_attempt::driver_test_support::{
+            op_manager_with_peers_and_store, set_put_state_changed,
+        };
+        use crate::ring::broadcast_coverage::test_support::{
+            assert_write_reaches_everyone, relayed_update_in_flight,
+        };
+        let label = "put-coverage";
+        let (op_manager, _rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store(label, 0).await;
+        let contract = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+            std::sync::Arc::new(ContractCode::from(vec![7u8; 16])),
+            Parameters::from(vec![]),
+        )));
+        let key = contract.key();
+        let coverage = &op_manager.broadcast_coverage;
+        for state_changed in [true, false] {
+            set_put_state_changed(label, state_changed);
+            let relayed = relayed_update_in_flight(coverage, key.id());
+            put_contract(
+                &op_manager,
+                key,
+                WrappedState::new(vec![1]),
+                RelatedContracts::default(),
+                &contract,
+                crate::contract::Priority::NetworkRelay,
+                crate::contract::PutOrigin::RelayedPutStore,
+            )
+            .await
+            .expect("the stub handler accepts the PUT");
+            assert_write_reaches_everyone(coverage, key.id(), relayed, i32::from(state_changed));
+        }
     }
 }
