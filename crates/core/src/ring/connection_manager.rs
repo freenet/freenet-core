@@ -4431,7 +4431,8 @@ impl ConnectionManager {
         Some(select(&candidates))
     }
 
-    /// Gather routing candidates after applying skip/transient filters.
+    /// Gather routing candidates after applying skip/transient filters: at most one
+    /// per location, picked at random from the eligible peers there.
     /// When `check_readiness` is true, peers that haven't advertised readiness are filtered out.
     /// CONNECT operations pass `false` to allow routing to not-yet-ready peers.
     pub fn routing_candidates(
@@ -4458,32 +4459,41 @@ impl ConnectionManager {
             // (Vec ordering may vary based on async connection establishment order)
             let mut sorted_conns: Vec<_> = conns.iter().collect();
             sorted_conns.sort_by_key(|c| c.location.clone());
-            let conn = match GlobalRng::choose(&sorted_conns) {
-                Some(c) => c,
-                None => continue,
-            };
-            let addr = match conn.location.socket_addr() {
-                Some(a) => a,
-                None => continue,
-            };
-            if self.is_transient(addr) {
-                continue;
-            }
-            if let Some(requester) = requesting {
-                if requester == addr {
+            let first_pick = GlobalRng::choose(&sorted_conns).map(|c| &c.location);
+            // Peers in one IPv4 /24 or IPv6 /48 share a location, so check them all: an
+            // ineligible first pick must not hide the others.
+            let mut ready = Vec::new();
+            let mut not_ready = Vec::new();
+            for conn in &sorted_conns {
+                let Some(addr) = conn.location.socket_addr() else {
+                    continue;
+                };
+                if self.is_transient(addr)
+                    || requesting == Some(addr)
+                    || skip_list.has_element(addr)
+                {
                     continue;
                 }
+                if check_readiness && !self.is_peer_ready(addr) {
+                    not_ready.push(&conn.location);
+                } else {
+                    ready.push(&conn.location);
+                }
             }
-            if skip_list.has_element(addr) {
-                continue;
-            }
-            // Skip peers that haven't advertised readiness (unless bypassed for CONNECT),
-            // but collect them as fallback in case all peers fail the readiness check.
-            if check_readiness && !self.is_peer_ready(addr) {
-                not_ready_fallback.push(conn.location.clone());
-                continue;
-            }
-            candidates.push(conn.location.clone());
+            // Peers that haven't advertised readiness are only a fallback, for when no
+            // location has a ready peer (CONNECT bypasses the readiness check).
+            let (pool, picks) = if ready.is_empty() {
+                (&not_ready, &mut not_ready_fallback)
+            } else {
+                (&ready, &mut candidates)
+            };
+            // Draw again only if the first pick is unusable and another peer can replace
+            // it. Every peer in the pool is equally likely, and which peers are eligible
+            // does not otherwise shift the random sequence of a seeded simulation.
+            let pick = first_pick
+                .filter(|peer| pool.contains(peer))
+                .or_else(|| GlobalRng::choose(pool).copied());
+            picks.extend(pick.cloned());
         }
 
         // If all connected peers failed the readiness check, fall back to using them anyway.
@@ -10602,6 +10612,139 @@ mod tests {
         cm.mark_peer_ready(addr2);
         let candidates = cm.routing_candidates(target, Some(own_addr), &skip, true);
         assert_eq!(candidates.len(), 2);
+    }
+
+    /// Two connected peers in one IPv4 /24, so in one `Location` bucket.
+    fn two_peers_sharing_a_location() -> (ConnectionManager, SocketAddr, SocketAddr) {
+        let own_addr: SocketAddr = "198.51.100.1:31337".parse().unwrap();
+        let cm = make_connection_manager_with_readiness(Some(own_addr), 1, 10, false, 2);
+        let [a, b] = ["203.0.113.10:31337", "203.0.113.20:31337"].map(|addr| {
+            let addr: SocketAddr = addr.parse().unwrap();
+            cm.add_connection(
+                Location::from_address(&addr),
+                addr,
+                TransportKeypair::new().public().clone(),
+                false,
+            );
+            addr
+        });
+        assert_eq!(
+            cm.get_connections_by_location().len(),
+            1,
+            "premise: both peers are in one location bucket"
+        );
+        assert_eq!(cm.num_connections(), 2, "premise: both are connected");
+        (cm, a, b)
+    }
+
+    /// The addresses `routing_candidates` returns, sorted by `SocketAddr`.
+    fn candidate_addrs(
+        cm: &ConnectionManager,
+        requesting: Option<SocketAddr>,
+        skip: &HashSet<SocketAddr>,
+        check_readiness: bool,
+    ) -> Vec<SocketAddr> {
+        let mut addrs: Vec<_> = cm
+            .routing_candidates(Location::new(0.5), requesting, skip, check_readiness)
+            .iter()
+            .map(|c| c.socket_addr().unwrap())
+            .collect();
+        addrs.sort();
+        addrs
+    }
+
+    /// An ineligible peer must not hide an eligible one that shares its
+    /// location. The pick within a bucket is random, so each case repeats: when
+    /// the pick came before the filters, about half the rounds returned nothing
+    /// (or, for readiness, the peer that was not ready).
+    #[test]
+    fn routing_candidates_filters_before_picking_from_shared_location() {
+        const ROUNDS: usize = 64;
+        let none = HashSet::new();
+
+        // Either peer may be the ineligible one: sort order must not matter.
+        for swap in [false, true] {
+            let setup = || {
+                let (cm, a, b) = two_peers_sharing_a_location();
+                let (bad, good) = if swap { (b, a) } else { (a, b) };
+                (cm, bad, good)
+            };
+
+            let (cm, bad, good) = setup();
+            let skip = HashSet::from([bad]);
+            for _ in 0..ROUNDS {
+                assert_eq!(candidate_addrs(&cm, None, &skip, false), [good], "skipped");
+                // Neither is ready: the not-ready fallback is filtered too.
+                assert_eq!(
+                    candidate_addrs(&cm, None, &skip, true),
+                    [good],
+                    "skipped, not-ready fallback"
+                );
+                assert_eq!(
+                    candidate_addrs(&cm, Some(bad), &none, false),
+                    [good],
+                    "requester"
+                );
+            }
+
+            cm.mark_peer_ready(good);
+            for _ in 0..ROUNDS {
+                assert_eq!(candidate_addrs(&cm, None, &none, true), [good], "not ready");
+            }
+
+            let (cm, bad, good) = setup();
+            assert!(cm.try_register_transient(bad, None));
+            for _ in 0..ROUNDS {
+                assert_eq!(
+                    candidate_addrs(&cm, None, &none, false),
+                    [good],
+                    "transient"
+                );
+            }
+        }
+    }
+
+    /// A bucket still yields at most one candidate, drawn at random from its
+    /// eligible peers, and none when every peer in it is ineligible.
+    #[test]
+    fn routing_candidates_keeps_one_random_candidate_per_shared_location() {
+        let (cm, a, b) = two_peers_sharing_a_location();
+        let none = HashSet::new();
+
+        // Not ready (fallback pool), then ready.
+        for ready in [false, true] {
+            if ready {
+                cm.mark_peer_ready(a);
+                cm.mark_peer_ready(b);
+            }
+            let mut seen = HashSet::new();
+            for _ in 0..64 {
+                let picked = candidate_addrs(&cm, None, &none, true);
+                assert_eq!(picked.len(), 1, "one candidate per location");
+                seen.extend(picked);
+            }
+            assert_eq!(seen, HashSet::from([a, b]), "both peers get picked");
+        }
+
+        let both = HashSet::from([a, b]);
+        assert!(candidate_addrs(&cm, None, &both, true).is_empty());
+    }
+
+    /// A location costs one `GlobalRng` draw even when no peer there is eligible.
+    /// Skipping that draw shifted the random sequence of every seeded simulation
+    /// and broke eight of them that pin a seed.
+    #[test]
+    fn routing_candidates_draws_once_for_a_location_without_eligible_peers() {
+        let (cm, a, b) = two_peers_sharing_a_location();
+        let next_draw_after = |skip: &HashSet<SocketAddr>| {
+            let _guard = GlobalRng::seed_guard(42);
+            candidate_addrs(&cm, None, skip, false);
+            GlobalRng::random_range(0..u64::MAX)
+        };
+        assert_eq!(
+            next_draw_after(&HashSet::from([a, b])),
+            next_draw_after(&HashSet::new())
+        );
     }
 
     #[test]
