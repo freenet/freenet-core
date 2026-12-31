@@ -1768,23 +1768,34 @@ fn established_packets_are_stamped_when_queued() {
     assert!(first.queued_nanos > 0 && second.queued_nanos > first.queued_nanos);
 }
 
-/// Packets a gateway handshake buffered are forwarded in order, each
-/// stamped with the clock at the moment they are forwarded.
+/// Packets a handshake buffered are forwarded in order, each stamped with the
+/// clock at the moment they are forwarded. Intros are left out: a session
+/// never receives one.
 #[test]
 fn handshake_buffered_packets_are_stamped_when_forwarded() {
     use crate::simulation::{TimeSource, VirtualTime};
+    use crate::transport::crypto::{PACKET_TYPE_INTRO, PACKET_TYPE_SYMMETRIC};
     use crate::transport::packet_data::{PacketData, UnknownEncryption};
     use std::net::SocketAddr;
     use std::time::Duration;
     use tokio::sync::mpsc;
 
+    // A packet of the given type, told apart by its second byte.
+    let packet = |packet_type: u8, id: u8| {
+        let mut buf = [id; 32];
+        buf[0] = packet_type;
+        PacketData::from_buf(buf)
+    };
+
     let time = VirtualTime::new();
     let addr: SocketAddr = "127.0.0.1:8004".parse().unwrap();
     let (buffer_tx, mut buffer_rx) = mpsc::channel::<PacketData<UnknownEncryption>>(4);
-    for byte in [1u8, 2] {
-        buffer_tx
-            .try_send(PacketData::from_buf([byte; 32]))
-            .expect("buffer");
+    for (packet_type, id) in [
+        (PACKET_TYPE_SYMMETRIC, 1u8),
+        (PACKET_TYPE_INTRO, 9),
+        (PACKET_TYPE_SYMMETRIC, 2),
+    ] {
+        buffer_tx.try_send(packet(packet_type, id)).expect("buffer");
     }
     let (tx, mut rx) = mpsc::channel(4);
     time.advance(Duration::from_millis(5));
@@ -1793,18 +1804,18 @@ fn handshake_buffered_packets_are_stamped_when_forwarded() {
         super::forward_handshake_buffered(&mut buffer_rx, &tx, &time, addr),
         2
     );
-    for byte in [1u8, 2] {
+    for id in [1u8, 2] {
         let packet = rx.try_recv().expect("forwarded packet");
-        assert_eq!(packet.packet.data()[0], byte, "forwarded in order");
+        assert_eq!(packet.packet.data()[1], id, "forwarded in order");
         assert_eq!(packet.queued_nanos, forwarded_at);
     }
     assert!(forwarded_at > 0);
 
     // A full connection channel stops the drain: only what fit is counted,
     // and the packet that did not fit is dropped, not left in the buffer.
-    for byte in [3u8, 4, 5] {
+    for id in [3u8, 4, 5] {
         buffer_tx
-            .try_send(PacketData::from_buf([byte; 32]))
+            .try_send(packet(PACKET_TYPE_SYMMETRIC, id))
             .expect("buffer");
     }
     let (small_tx, mut small_rx) = mpsc::channel(1);
@@ -1812,10 +1823,10 @@ fn handshake_buffered_packets_are_stamped_when_forwarded() {
         super::forward_handshake_buffered(&mut buffer_rx, &small_tx, &time, addr),
         1
     );
-    assert_eq!(small_rx.try_recv().expect("forwarded").packet.data()[0], 3);
+    assert_eq!(small_rx.try_recv().expect("forwarded").packet.data()[1], 3);
     assert!(small_rx.try_recv().is_err());
     assert_eq!(
-        buffer_rx.try_recv().expect("left in the buffer").data()[0],
+        buffer_rx.try_recv().expect("left in the buffer").data()[1],
         5,
         "the packet that did not fit is dropped"
     );

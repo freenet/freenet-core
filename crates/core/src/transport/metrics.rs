@@ -4993,9 +4993,9 @@ pub struct TransportSnapshot {
     /// `inbound_concurrency_max` is diagnostic only: one peer can drive it
     /// to the cap with a burst or an inflated RTT. `conns_sampled` counts
     /// only connections that received a short message or had a stream
-    /// admitted in the window, not every open connection. Packets a gateway
+    /// admitted in the window, not every open connection. Packets a
     /// handshake buffered share one arrival stamp, which raises the
-    /// estimate for a new gateway connection.
+    /// estimate for a new connection.
     pub inbound_concurrency_conns_sampled: u32,
     pub inbound_concurrency_conns_ge_8: u32,
     pub inbound_concurrency_conns_ge_16: u32,

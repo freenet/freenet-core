@@ -517,9 +517,9 @@ connection would hold: open inbound streams plus packets still queued for it
 plus short messages that arrived within SRTT + 25 ms. Arrival is when the
 listener queued the packet (`InboundPacket::queued_nanos`, on the listener's
 clock, which its connections share), stamped at two sites:
-`try_send_established`, and `forward_handshake_buffered` for packets a gateway
+`try_send_established`, and `forward_handshake_buffered` for packets a
 handshake buffered (those share one stamp, which raises the estimate for a new
-gateway connection). Arrivals are remembered for a fixed 2 s horizon (at most
+connection). Arrivals are remembered for a fixed 2 s horizon (at most
 1024), so a growing SRTT can count earlier ones again. Per snapshot window
 (`transport_snapshot_interval_secs`, default 30 s) it reports the connections
 sampled (only those that received a short message or had a stream admitted in
@@ -708,6 +708,19 @@ answered the remote's intro):
   → Its logs, like every traverse_nat log, carry direction = "outbound"
     even though this side is answering; the drop log adds
     arm = "remote_inbound".
+
+Packets behind the completing one (every handshake: both traverse_nat arms
+and gateway_connection):
+  → The remote may send as soon as its side completes, and the listener
+    queues those packets on the handshake's channel until it takes the
+    handshake's result. The task returns that channel, still open, in
+    `InboundRemoteConnection`, and the listener empties it into the new
+    session's channel (`into_session_sender`) right before registering the
+    session.
+  → Never empty it in the handshake task instead: packets that arrive after
+    the task ends and before the listener takes its result would be lost,
+    and the remote would have to retransmit them.
+  → Intros queued there are dropped, since a session never receives one.
 
 Ack wait after answering an intro (gateway_connection: a gateway admitting
 a joiner, or any peer accepting a restarted peer via accept_restarted_peer):
