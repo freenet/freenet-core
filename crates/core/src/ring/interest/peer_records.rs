@@ -22,14 +22,14 @@
 //! [`PeerInterest::summary`] returns the shared bytes.
 
 use std::borrow::Borrow;
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
-use freenet_stdlib::prelude::StateSummary;
+use freenet_stdlib::prelude::{ContractKey, StateSummary};
 use parking_lot::Mutex;
 use tokio::time::Instant;
 
@@ -57,10 +57,9 @@ pub struct PeerInterest {
     pub(super) never_populated_since: Instant,
     pub(super) never_populated_send_starts: u32,
 
-    /// Bytes of [`Self::summary`] charged to this peer in the node-wide
-    /// [`SummaryLedger`]: its length, or 0 when absent, our own summary, or
-    /// [`Self::was_ours`]. Written only by [`ContractPeers`].
-    charged: u64,
+    /// What [`Self::summary`] currently adds to this peer's totals in the
+    /// node-wide [`SummaryLedger`]. Written only by [`ContractPeers`].
+    holding: Holding,
 
     /// Whether [`Self::summary`] has been this node's own summary while it was
     /// stored: we delivered it, the peer was in sync, or we caught up with it.
@@ -85,7 +84,7 @@ impl std::fmt::Debug for PeerInterest {
             never_populated_origin,
             never_populated_since,
             never_populated_send_starts,
-            charged,
+            holding,
             was_ours,
             last_refreshed,
             is_upstream,
@@ -101,7 +100,7 @@ impl std::fmt::Debug for PeerInterest {
             .field("never_populated_origin", never_populated_origin)
             .field("never_populated_since", never_populated_since)
             .field("never_populated_send_starts", never_populated_send_starts)
-            .field("charged", charged)
+            .field("holding", holding)
             .field("was_ours", was_ours)
             .field("last_refreshed", last_refreshed)
             .field("is_upstream", is_upstream)
@@ -120,7 +119,7 @@ impl PeerInterest {
             never_populated_origin: NeverPopulatedOrigin::New { recreated: false },
             never_populated_since: now,
             never_populated_send_starts: 0,
-            charged: 0,
+            holding: Holding::default(),
             was_ours: false,
             last_refreshed: now,
             is_upstream,
@@ -207,18 +206,91 @@ impl Eq for InternedBytes {}
 pub(super) struct SummaryLedger {
     /// Distinct summary bytes other than our own summaries (#5781).
     total: AtomicU64,
-    /// For each peer, the length of every summary it reported that was not our
-    /// own, across all contracts. Each holder of the same bytes is charged for
-    /// them in full, so a peer's total depends only on what it sent, never on
-    /// what other peers hold or drop. Peers with nothing charged have no entry,
-    /// so this never outgrows the records.
+    /// What each peer holds, across all contracts. Peers holding nothing that
+    /// counts have no entry, so this never outgrows the records.
     ///
-    /// The sweep's charge is wider (it splits shared bytes and includes old
-    /// versions of ours), so it still trims what this leaves out.
-    ///
-    /// A leaf lock: taken under an `interested_peers` shard guard, and nothing
-    /// else is locked while it is held.
-    by_peer: Mutex<HashMap<PeerKey, u64>>,
+    /// A leaf lock: it may be taken under an `interested_peers` shard guard,
+    /// and nothing else is locked while it is held.
+    by_peer: Mutex<HashMap<PeerKey, PeerHoldings>>,
+}
+
+/// What one record adds to its peer's [`PeerHoldings`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Holding {
+    /// Summary bytes charged against the peer's share: zero when the summary
+    /// is, or once was, our own.
+    charged: u64,
+    /// Summary bytes that count toward the node-wide total: zero only when the
+    /// summary is our own now. An old version of ours counts.
+    counted: u64,
+}
+
+/// One peer's summaries across all contracts. Every holder of the same bytes
+/// has them in full here, so a peer's totals depend only on what it holds,
+/// never on what other peers hold or drop.
+#[derive(Debug, Default)]
+struct PeerHoldings {
+    /// Sum of [`Holding::charged`]. The sweep's charge is wider (it splits
+    /// shared bytes and includes old versions of ours), so it still trims what
+    /// this leaves out.
+    charged: u64,
+    /// Sum of [`Holding::counted`].
+    counted: u64,
+    /// The records behind `counted`, shortest first.
+    records: BTreeSet<RecordRank>,
+}
+
+/// Orders one peer's records by summary length, then contract id. A peer has
+/// one record per contract, so no two of its records rank equal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RecordRank {
+    len: u64,
+    pub(super) contract: ContractKey,
+}
+
+impl Ord for RecordRank {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.len.cmp(&other.len).then_with(|| {
+            let (a, b) = (self.contract.id(), other.contract.id());
+            a.as_bytes().cmp(b.as_bytes())
+        })
+    }
+}
+
+impl PartialOrd for RecordRank {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Bytes the ledger keeps for one record whose summary counts toward the
+/// node-wide total.
+pub(super) const LEDGER_RECORD_BYTES: u64 = std::mem::size_of::<RecordRank>() as u64;
+
+/// Who may be asked to give up a summary so that another fits.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RoomRequest<'a> {
+    /// The peer whose summary needs the room and the contract it is for. The
+    /// peer's own records are left alone.
+    pub(super) writer: &'a PeerKey,
+    pub(super) contract: ContractKey,
+    /// Only peers holding more counted bytes than this give anything up. It is
+    /// what the writer would hold afterwards, so a peer can never displace one
+    /// that holds no more than itself, and two peers can never keep displacing
+    /// each other.
+    pub(super) floor: u64,
+    /// Bytes to free.
+    pub(super) need: u64,
+}
+
+/// A stored summary that can be cleared to make room.
+pub(super) struct RoomFound {
+    /// Address of the shared allocation, to recognise copies of the same bytes.
+    /// Compared, never dereferenced.
+    pub(super) alloc: usize,
+    pub(super) len: u64,
+    /// Everyone who would lose a copy.
+    pub(super) holders: Vec<PeerKey>,
 }
 
 impl SummaryLedger {
@@ -228,31 +300,111 @@ impl SummaryLedger {
 
     /// Summary bytes charged to `peer` across all contracts.
     pub(super) fn peer_bytes(&self, peer: &PeerKey) -> u64 {
-        self.by_peer.lock().get(peer).copied().unwrap_or(0)
+        self.by_peer.lock().get(peer).map_or(0, |held| held.charged)
     }
 
-    /// Replace one contract's charge to `peer` (`old`) with `new`.
-    fn recharge(&self, peer: &PeerKey, old: u64, new: u64) {
+    /// Summary bytes `peer` holds across all contracts that count toward the
+    /// node-wide total.
+    pub(super) fn peer_counted_bytes(&self, peer: &PeerKey) -> u64 {
+        self.by_peer.lock().get(peer).map_or(0, |held| held.counted)
+    }
+
+    /// Replace what one record adds to `peer`'s totals (`old`) with `new`.
+    /// `contract` is `None` only for records built without a ledger.
+    fn recharge(&self, contract: Option<ContractKey>, peer: &PeerKey, old: Holding, new: Holding) {
         if old == new {
             return;
         }
         let mut by_peer = self.by_peer.lock();
-        let held = by_peer.get(peer).copied().unwrap_or(0);
-        debug_assert!(held >= old, "peer charged less than it is releasing");
-        let now = held.saturating_sub(old).saturating_add(new);
-        if now == 0 {
-            by_peer.remove(peer);
-        } else if let Some(entry) = by_peer.get_mut(peer) {
-            *entry = now;
-        } else {
-            by_peer.insert(peer.clone(), now);
+        if !by_peer.contains_key(peer) {
+            by_peer.insert(peer.clone(), PeerHoldings::default());
         }
+        let Some(held) = by_peer.get_mut(peer) else {
+            return;
+        };
+        debug_assert!(
+            held.charged >= old.charged && held.counted >= old.counted,
+            "peer holds less than it is releasing"
+        );
+        held.charged = held
+            .charged
+            .saturating_sub(old.charged)
+            .saturating_add(new.charged);
+        held.counted = held
+            .counted
+            .saturating_sub(old.counted)
+            .saturating_add(new.counted);
+        if let Some(contract) = contract {
+            let rank = |len| RecordRank { len, contract };
+            if old.counted > 0 {
+                held.records.remove(&rank(old.counted));
+            }
+            if new.counted > 0 {
+                held.records.insert(rank(new.counted));
+            }
+        }
+        if held.charged == 0 && held.counted == 0 {
+            by_peer.remove(peer);
+        }
+    }
+
+    /// The peers `room` may be taken from, with the counted bytes each holds, in
+    /// peer-key order.
+    pub(super) fn peers_over(&self, room: RoomRequest<'_>) -> Vec<(PeerKey, u64)> {
+        let mut over: Vec<_> = self
+            .by_peer
+            .lock()
+            .iter()
+            .filter(|(peer, held)| held.counted > room.floor && *peer != room.writer)
+            .map(|(peer, held)| (peer.clone(), held.counted))
+            .collect();
+        over.sort_by(|(a, _), (b, _)| a.0.as_bytes().cmp(b.0.as_bytes()));
+        over
+    }
+
+    /// `peer`'s longest counted record, or the next one ranked under `below`.
+    pub(super) fn next_record(
+        &self,
+        peer: &PeerKey,
+        below: Option<RecordRank>,
+    ) -> Option<RecordRank> {
+        let by_peer = self.by_peer.lock();
+        let records = &by_peer.get(peer)?.records;
+        match below {
+            Some(below) => records.range(..below).next_back(),
+            None => records.last(),
+        }
+        .copied()
     }
 
     /// Every peer with a charge.
     #[cfg(test)]
     pub(super) fn by_peer(&self) -> HashMap<PeerKey, u64> {
-        self.by_peer.lock().clone()
+        self.by_peer
+            .lock()
+            .iter()
+            .filter(|(_, held)| held.charged > 0)
+            .map(|(peer, held)| (peer.clone(), held.charged))
+            .collect()
+    }
+
+    /// The records and lengths indexed for every peer, after checking that
+    /// each peer's counted total is their sum.
+    #[cfg(test)]
+    pub(super) fn indexed_records(&self) -> std::collections::HashSet<(PeerKey, ContractKey, u64)> {
+        let by_peer = self.by_peer.lock();
+        let mut all = std::collections::HashSet::new();
+        for (peer, held) in by_peer.iter() {
+            assert_eq!(
+                held.counted,
+                held.records.iter().map(|rank| rank.len).sum::<u64>(),
+                "a peer's counted total is not the sum of its records"
+            );
+            for rank in &held.records {
+                all.insert((peer.clone(), rank.contract, rank.len));
+            }
+        }
+        all
     }
 }
 
@@ -260,6 +412,9 @@ impl SummaryLedger {
 /// summary among them once. See the module docs.
 #[derive(Debug, Default)]
 pub(super) struct ContractPeers {
+    /// The contract these records are for. `None` only for records built
+    /// without a node-wide ledger.
+    contract: Option<ContractKey>,
     peers: crate::util::DecisionHashMap<PeerKey, PeerInterest>,
     /// Distinct summary bytes held by `peers`, each with the number of records
     /// holding it. Never contains a zero count.
@@ -320,7 +475,8 @@ impl Drop for ContractPeers {
     fn drop(&mut self) {
         self.ledger.total.fetch_sub(self.counted, Ordering::Relaxed);
         for (peer, record) in &self.peers {
-            self.ledger.recharge(peer, record.charged, 0);
+            self.ledger
+                .recharge(self.contract, peer, record.holding, Holding::default());
         }
     }
 }
@@ -328,10 +484,17 @@ impl Drop for ContractPeers {
 impl ContractPeers {
     /// Empty records for a contract, contributing to the node-wide
     /// neighbour-summary totals in `ledger` (#5781).
-    pub(super) fn with_ledger(ledger: Arc<SummaryLedger>) -> Self {
+    pub(super) fn with_ledger(contract: ContractKey, ledger: Arc<SummaryLedger>) -> Self {
         let mut peers = Self::default();
+        peers.contract = Some(contract);
         peers.ledger = ledger;
         peers
+    }
+
+    /// Bytes the ledger keeps for this contract's records.
+    pub(super) fn ledger_bytes(&self) -> u64 {
+        let counted = self.peers.values().filter(|r| r.holding.counted > 0);
+        (counted.count() as u64).saturating_mul(LEDGER_RECORD_BYTES)
     }
 
     /// This contract's current contribution to the node-wide counter.
@@ -368,13 +531,18 @@ impl ContractPeers {
 
         let own = Weak::as_ptr(&self.own_shared);
         for (peer, record) in &mut self.peers {
-            let charge = record
-                .summary
-                .as_ref()
-                .filter(|shared| !record.was_ours && !std::ptr::eq(own, Arc::as_ptr(shared)))
-                .map_or(0, |shared| shared.as_ref().as_ref().len() as u64);
-            self.ledger.recharge(peer, record.charged, charge);
-            record.charged = charge;
+            let mut holding = Holding::default();
+            if let Some(shared) = &record.summary
+                && !std::ptr::eq(own, Arc::as_ptr(shared))
+            {
+                holding.counted = shared.as_ref().as_ref().len() as u64;
+                if !record.was_ours {
+                    holding.charged = holding.counted;
+                }
+            }
+            self.ledger
+                .recharge(self.contract, peer, record.holding, holding);
+            record.holding = holding;
         }
     }
 
@@ -386,7 +554,7 @@ impl ContractPeers {
     /// still refresh or shrink what it holds, and the sweep trims it.
     pub(super) fn exceeds_peer_share(&self, peer: &PeerKey, bytes: &[u8], share: u64) -> bool {
         let record = self.peers.get(peer);
-        let current = record.map_or(0, |r| r.charged);
+        let current = record.map_or(0, |r| r.holding.charged);
         let new = bytes.len() as u64;
         if new <= current || Self::holds_same_bytes(record, bytes) || self.is_own_bytes(bytes) {
             return false;
@@ -530,12 +698,12 @@ impl ContractPeers {
         if !reuse && let Some(old) = previous.as_ref().and_then(|p| p.summary.as_deref()) {
             self.release(old);
         }
-        // The new record takes over the old one's charge, which the resync then
+        // The new record takes over what the old one added, which the resync then
         // corrects.
         if let Some(previous) = &previous
             && let Some(record) = self.peers.get_mut(&peer)
         {
-            record.charged = previous.charged;
+            record.holding = previous.holding;
             record.was_ours = reuse && previous.was_ours;
         }
         self.mark_holders_of_own();
@@ -549,8 +717,9 @@ impl ContractPeers {
     /// still carries its summary so callers can read why it was missing.
     pub(super) fn remove(&mut self, peer: &PeerKey) -> Option<PeerInterest> {
         let mut removed = self.peers.remove(peer)?;
-        self.ledger.recharge(peer, removed.charged, 0);
-        removed.charged = 0;
+        self.ledger
+            .recharge(self.contract, peer, removed.holding, Holding::default());
+        removed.holding = Holding::default();
         if let Some(summary) = removed.summary.as_deref() {
             self.release(summary);
         }
@@ -671,20 +840,113 @@ impl ContractPeers {
         if self.is_own(victim) {
             return 0;
         }
+        let holders = self.holders_of(victim);
+        self.clear_summaries(&holders, now)
+    }
+
+    /// The peers whose records hold exactly `summary` (by allocation), in
+    /// peer-key order.
+    fn holders_of(&self, summary: &Arc<StateSummary<'static>>) -> Vec<PeerKey> {
         let mut holders: Vec<PeerKey> = self
             .peers
             .iter()
-            .filter(|(_, r)| r.summary.as_ref().is_some_and(|s| Arc::ptr_eq(s, victim)))
+            .filter(|(_, r)| r.summary.as_ref().is_some_and(|s| Arc::ptr_eq(s, summary)))
             .map(|(peer, _)| peer.clone())
             .collect();
         holders.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        holders
+    }
+
+    /// Clear the summaries of `peers` as over a size bound, keeping the
+    /// records, and bring the totals up to date once at the end. Returns the
+    /// records cleared.
+    fn clear_summaries(&mut self, peers: &[PeerKey], now: Instant) -> u64 {
         let mut cleared = 0;
-        for peer in &holders {
-            if self.clear_summary(peer, SummaryMissingReason::ClearedOverSizeBound, now) {
-                cleared += 1;
+        for peer in peers {
+            let Some(record) = self.peers.get_mut(peer) else {
+                continue;
+            };
+            let previous = record.summary.take();
+            record.mark_cleared(SummaryMissingReason::ClearedOverSizeBound, now);
+            if let Some(old) = previous.as_deref() {
+                self.release(old);
             }
+            cleared += 1;
         }
+        self.resync_neighbour_bytes();
         cleared
+    }
+
+    /// Whether clearing `peer`'s summary here helps `room`, and what it frees.
+    /// Bytes are only freed when every copy goes, so this is `None` when any
+    /// copy has to stay: it is our own summary, a holder would not be over
+    /// `room.floor`, or the writer holds a copy that its write does not replace.
+    ///
+    /// `losing` is what each peer is already set to lose to the same request.
+    pub(super) fn room_in(
+        &self,
+        peer: &PeerKey,
+        room: RoomRequest<'_>,
+        losing: &HashMap<PeerKey, u64>,
+    ) -> Option<RoomFound> {
+        let summary = self.peers.get(peer)?.summary.as_ref()?;
+        if self.is_own(summary) {
+            return None;
+        }
+        // The write waiting for room replaces the writer's copy in its contract.
+        let replaced =
+            |holder: &PeerKey| holder == room.writer && self.contract == Some(room.contract);
+        let may_lose = |holder: &PeerKey| {
+            let left = self
+                .ledger
+                .peer_counted_bytes(holder)
+                .saturating_sub(losing.get(holder).copied().unwrap_or(0));
+            left > room.floor && holder != room.writer
+        };
+        // Usually decided by the first few holders, so before collecting them.
+        let must_stay = self.peers.iter().any(|(holder, record)| {
+            record
+                .summary
+                .as_ref()
+                .is_some_and(|s| Arc::ptr_eq(s, summary))
+                && !replaced(holder)
+                && !may_lose(holder)
+        });
+        if must_stay {
+            return None;
+        }
+        let mut holders = self.holders_of(summary);
+        holders.retain(|holder| !replaced(holder));
+        Some(RoomFound {
+            alloc: Arc::as_ptr(summary) as usize,
+            len: summary.as_ref().as_ref().len() as u64,
+            holders,
+        })
+    }
+
+    /// Clear `peer`'s summary and every other copy of the same bytes if
+    /// [`Self::room_in`] still allows it. Returns the records cleared and the
+    /// bytes freed.
+    pub(super) fn clear_for_room(
+        &mut self,
+        peer: &PeerKey,
+        room: RoomRequest<'_>,
+        now: Instant,
+    ) -> (u64, u64) {
+        match self.room_in(peer, room, &HashMap::new()) {
+            Some(found) => (self.clear_summaries(&found.holders, now), found.len),
+            None => (0, 0),
+        }
+    }
+
+    /// Counted bytes `peer` would hold across all contracts if its summary
+    /// here became `len` bytes.
+    pub(super) fn projected_peer_counted_bytes(&self, peer: &PeerKey, len: usize) -> u64 {
+        let current = self.peers.get(peer).map_or(0, |r| r.holding.counted);
+        self.ledger
+            .peer_counted_bytes(peer)
+            .saturating_sub(current)
+            .saturating_add(len as u64)
     }
 
     /// Whether `bytes` are this node's own summary as currently marked.
@@ -841,6 +1103,17 @@ impl ContractPeers {
         (records_cleared, bytes_freed)
     }
 
+    /// The records whose summary counts toward the node-wide total, with its
+    /// length.
+    #[cfg(test)]
+    pub(super) fn counted_records(&self) -> impl Iterator<Item = (PeerKey, u64)> + '_ {
+        self.peers.iter().filter_map(|(peer, record)| {
+            let shared = record.summary.as_ref().filter(|s| !self.is_own(s))?;
+            let len = shared.as_ref().as_ref().len() as u64;
+            (len > 0).then(|| (peer.clone(), len))
+        })
+    }
+
     /// Number of distinct summaries stored for this contract.
     #[cfg(test)]
     pub(super) fn distinct_summaries(&self) -> usize {
@@ -859,7 +1132,7 @@ impl ContractPeers {
     /// Each record's peer and the bytes charged to it for this contract.
     #[cfg(test)]
     pub(super) fn charges(&self) -> impl Iterator<Item = (&PeerKey, u64)> {
-        self.peers.iter().map(|(peer, r)| (peer, r.charged))
+        self.peers.iter().map(|(peer, r)| (peer, r.holding.charged))
     }
 
     /// Panics unless the intern table matches the records exactly: every
@@ -893,12 +1166,17 @@ impl ContractPeers {
             );
         }
         for record in self.peers.values() {
-            let charge = record
+            let counted = record
                 .summary
                 .as_ref()
-                .filter(|shared| !record.was_ours && !self.is_own(shared))
+                .filter(|shared| !self.is_own(shared))
                 .map_or(0, |shared| shared.as_ref().as_ref().len() as u64);
-            assert_eq!(record.charged, charge, "a record's charge is out of date");
+            let charged = if record.was_ours { 0 } else { counted };
+            assert_eq!(
+                (record.holding.charged, record.holding.counted),
+                (charged, counted),
+                "a record's holding is out of date"
+            );
         }
     }
 }

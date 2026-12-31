@@ -734,6 +734,26 @@ pub(crate) struct RouterSnapshotInfo {
     /// `hosting_resident_overhead_budget_bytes` by write-time refusal.
     pub interest_neighbour_summary_bytes: Option<u64>,
     pub interest_summary_bound_trimmed_bytes_total: Option<u64>,
+    /// Neighbour summaries not stored since startup, by the bound that refused
+    /// them. A refusal means our next send to that peer is the whole state, and
+    /// each bound has a different remedy: one peer sending too much, one
+    /// contract with too many versions, or a budget too small for the node.
+    pub interest_summary_refused_too_long_total: Option<u64>,
+    pub interest_summary_refused_peer_share_total: Option<u64>,
+    pub interest_summary_refused_contract_cap_total: Option<u64>,
+    pub interest_summary_refused_node_budget_total: Option<u64>,
+    /// Stored neighbour summaries dropped so that one from a peer holding less
+    /// fits the node budget. Not included in
+    /// `interest_summary_bound_trims_total`, which counts the sweep's.
+    pub interest_summaries_cleared_for_room_total: Option<u64>,
+    /// Node-budget refusals where the node did not look for room, because the
+    /// peer had used up its searches. Included in
+    /// `interest_summary_refused_node_budget_total`. A search might have found
+    /// nothing either, so this is the most that a higher limit could save.
+    pub interest_summary_room_searches_skipped_total: Option<u64>,
+    /// Summaries left out of replies to `ChangeInterests` because the peer had
+    /// used up its allowance.
+    pub interest_change_summaries_omitted_total: Option<u64>,
     /// Local `UpdateNotification` deliveries dropped because the subscriber's
     /// channel was FULL (#4681). The subscriber's cached summary is invalidated
     /// at the same time, so the next update resyncs it with full state; a
@@ -4337,6 +4357,13 @@ impl Router {
             interest_summary_bound_trims_total: None,
             interest_neighbour_summary_bytes: None,
             interest_summary_bound_trimmed_bytes_total: None,
+            interest_summary_refused_too_long_total: None,
+            interest_summary_refused_peer_share_total: None,
+            interest_summary_refused_contract_cap_total: None,
+            interest_summary_refused_node_budget_total: None,
+            interest_summaries_cleared_for_room_total: None,
+            interest_summary_room_searches_skipped_total: None,
+            interest_change_summaries_omitted_total: None,
             notifications_dropped_channel_full: None,
             notifications_dropped_channel_closed: None,
             notifications_no_local_subscriber: None,

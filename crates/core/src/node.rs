@@ -5807,11 +5807,9 @@ async fn handle_interest_sync_message(
                 // repeat #5155's mistake one level up — bound the paths you
                 // measured and leave the equivalent one you did not.
                 //
-                // Note this bounds work by DISTINCT hash, not by message size.
-                // A peer naming many genuinely-distinct new interests still
-                // costs one round trip each, by design: those are real
-                // additions and dropping them is the failure mode the missing
-                // window is avoiding.
+                // Dedup works by DISTINCT hash within one message.
+                // `take_change_summary_token` below limits summaries per
+                // peer. It leaves out summaries, never interests.
                 let mut seen_added: HashSet<u32> = HashSet::new();
                 for hash in added {
                     if !seen_added.insert(hash) {
@@ -5883,18 +5881,19 @@ async fn handle_interest_sync_message(
                         // host or actively serve (see `summary_if_hosted_or_in_use`,
                         // #4473).
                         //
-                        // #5238 bounded every OTHER summarize loop in this
-                        // handler and deliberately left this one alone, for
-                        // #5155's reason: this arm is driven by interest CHURN,
-                        // not by a clock, so there is no guaranteed next round
-                        // to rotate into and a window here could defer a
-                        // newly-added interest indefinitely rather than by a
-                        // bounded number of heartbeats. Production emits
-                        // `ChangeInterests` on a 0->1 transition, so `added` is
-                        // normally one hash. A peer CAN name many at once, and
-                        // that is the residual of this family; bounding it
-                        // needs a mechanism that cannot drop a new interest,
-                        // not the rotation the periodic arms use.
+                        // The interest above is always recorded; only this
+                        // summary is limited. This arm is driven by interest
+                        // CHURN, not by a clock, so a window like the periodic
+                        // arms use (#5238) has no next round to rotate into.
+                        // Leaving the summary out is safe because the periodic
+                        // exchange covers every shared contract, including this
+                        // one now that it is registered. Omitted, not `None`:
+                        // `None` says we hold no state. A contract we turn out
+                        // not to hold uses a token too, since finding that out
+                        // reads the state store.
+                        if !op_manager.interest_manager.take_change_summary_token(pk) {
+                            continue;
+                        }
                         match summary_if_hosted_or_in_use(op_manager, &contract).await {
                             SummaryProbeOutcome::NotHeld => {
                                 entries.push(SummaryEntry::from_summary(hash, None));
@@ -14654,6 +14653,51 @@ mod tests {
                 }
             }
             assert_eq!(replies, crate::ring::interest::INTERESTS_BURST);
+        }
+
+        /// Repeated `ChangeInterests` for one contract get summaries up to the
+        /// allowance, and the interest is recorded every time.
+        #[tokio::test]
+        async fn repeated_change_interests_stop_costing_summaries_after_the_burst() {
+            use crate::ring::interest::{CHANGE_SUMMARIES_BURST, CHANGE_SUMMARIES_REFILL_INTERVAL};
+            let h = build_harness("hf-change-burst", 17960, vec![9u8; 64]).await;
+            let hash = contract_hash(&h.key);
+            let pk = h.peer_key_of(h.new_peer);
+            let sent = CHANGE_SUMMARIES_BURST * 2;
+            let start = tokio::time::Instant::now();
+            let mut summaries = 0;
+            for _ in 0..sent {
+                let message = InterestMessage::ChangeInterests {
+                    added: vec![hash],
+                    removed: vec![hash],
+                };
+                match receive_interest_sync_message(&h.op_manager, h.new_peer, message).await {
+                    Some(InterestMessage::Summaries { entries, .. }) => {
+                        summaries += entries.len() as u128
+                    }
+                    Some(InterestMessage::SummaryDigests { entries, .. }) => {
+                        summaries += entries.len() as u128
+                    }
+                    Some(other) => panic!("unexpected reply {other:?}"),
+                    None => {}
+                }
+                assert!(
+                    h.op_manager
+                        .interest_manager
+                        .get_peer_interest(&h.key, &pk)
+                        .is_some(),
+                    "interest is recorded whether or not a summary is sent"
+                );
+            }
+            // The clock is real here, so allow for what it earned meanwhile.
+            let earned =
+                start.elapsed().as_millis() / CHANGE_SUMMARIES_REFILL_INTERVAL.as_millis() + 1;
+            let burst = u128::from(CHANGE_SUMMARIES_BURST);
+            assert!(summaries >= burst, "{summaries}");
+            assert!(
+                summaries <= burst + earned,
+                "{summaries} > {burst} + {earned}"
+            );
         }
 
         /// End-to-end #5157 digest-first `Interests` exchange:

@@ -4641,6 +4641,34 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     "interest_summary_bound_trimmed_bytes_total".to_string(),
                     serde_json::json!(snapshot.interest_summary_bound_trimmed_bytes_total),
                 );
+                obj.insert(
+                    "interest_summary_refused_too_long_total".to_string(),
+                    serde_json::json!(snapshot.interest_summary_refused_too_long_total),
+                );
+                obj.insert(
+                    "interest_summary_refused_peer_share_total".to_string(),
+                    serde_json::json!(snapshot.interest_summary_refused_peer_share_total),
+                );
+                obj.insert(
+                    "interest_summary_refused_contract_cap_total".to_string(),
+                    serde_json::json!(snapshot.interest_summary_refused_contract_cap_total),
+                );
+                obj.insert(
+                    "interest_summary_refused_node_budget_total".to_string(),
+                    serde_json::json!(snapshot.interest_summary_refused_node_budget_total),
+                );
+                obj.insert(
+                    "interest_summaries_cleared_for_room_total".to_string(),
+                    serde_json::json!(snapshot.interest_summaries_cleared_for_room_total),
+                );
+                obj.insert(
+                    "interest_summary_room_searches_skipped_total".to_string(),
+                    serde_json::json!(snapshot.interest_summary_room_searches_skipped_total),
+                );
+                obj.insert(
+                    "interest_change_summaries_omitted_total".to_string(),
+                    serde_json::json!(snapshot.interest_change_summaries_omitted_total),
+                );
                 // Demand-ordered eviction gauges (#4642 A3). Same
                 // hand-mirrored footgun as the A2 gauges above: a new
                 // `RouterSnapshotInfo` field is invisible to the collector unless
@@ -5995,6 +6023,13 @@ mod tests {
         info.interest_summary_bound_trims_total = Some(313);
         info.interest_neighbour_summary_bytes = Some(331);
         info.interest_summary_bound_trimmed_bytes_total = Some(317);
+        info.interest_summary_refused_too_long_total = Some(347);
+        info.interest_summary_refused_peer_share_total = Some(349);
+        info.interest_summary_refused_contract_cap_total = Some(353);
+        info.interest_summary_refused_node_budget_total = Some(359);
+        info.interest_summaries_cleared_for_room_total = Some(367);
+        info.interest_summary_room_searches_skipped_total = Some(379);
+        info.interest_change_summaries_omitted_total = Some(373);
         let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info)));
         for (key, want) in [
             ("hosting_resident_overhead_budget_bytes", 277),
@@ -6006,6 +6041,13 @@ mod tests {
             ("interest_summary_bound_trims_total", 313),
             ("interest_neighbour_summary_bytes", 331),
             ("interest_summary_bound_trimmed_bytes_total", 317),
+            ("interest_summary_refused_too_long_total", 347),
+            ("interest_summary_refused_peer_share_total", 349),
+            ("interest_summary_refused_contract_cap_total", 353),
+            ("interest_summary_refused_node_budget_total", 359),
+            ("interest_summaries_cleared_for_room_total", 367),
+            ("interest_summary_room_searches_skipped_total", 379),
+            ("interest_change_summaries_omitted_total", 373),
         ] {
             assert_eq!(json[key], want, "{key} must reach the OTLP body");
         }

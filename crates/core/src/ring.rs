@@ -2405,6 +2405,19 @@ impl Ring {
                 let (trims, bytes) = op.interest_manager.summary_bound_trim_totals();
                 snapshot.interest_summary_bound_trims_total = Some(trims);
                 snapshot.interest_summary_bound_trimmed_bytes_total = Some(bytes);
+                let limits = op.interest_manager.summary_limit_totals();
+                snapshot.interest_summary_refused_too_long_total = Some(limits.refused_too_long);
+                snapshot.interest_summary_refused_peer_share_total =
+                    Some(limits.refused_peer_share);
+                snapshot.interest_summary_refused_contract_cap_total =
+                    Some(limits.refused_contract_cap);
+                snapshot.interest_summary_refused_node_budget_total =
+                    Some(limits.refused_node_budget);
+                snapshot.interest_summaries_cleared_for_room_total = Some(limits.cleared_for_room);
+                snapshot.interest_summary_room_searches_skipped_total =
+                    Some(limits.room_searches_skipped);
+                snapshot.interest_change_summaries_omitted_total =
+                    Some(limits.change_replies_omitted);
             }
             // Local notification-delivery outcomes (#4681). PER-NODE counters
             // (see HostingManager), read once per snapshot — no per-event
@@ -14723,6 +14736,27 @@ mod hosting_stats_mirror_source_tests {
     /// Every field on `HostingCacheStats` (21 fields after #6636 unified solver
     /// + Tier-0 count bound & victim-tier telemetry).
     const EXPECTED_HOSTING_CACHE_STATS_FIELDS: usize = 21;
+
+    /// Each neighbour-summary limit counter goes into its own snapshot field.
+    #[test]
+    fn summary_limit_totals_are_mirrored_field_by_field() {
+        let code: String = production_source()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        for (field, total) in [
+            ("summary_refused_too_long", "refused_too_long"),
+            ("summary_refused_peer_share", "refused_peer_share"),
+            ("summary_refused_contract_cap", "refused_contract_cap"),
+            ("summary_refused_node_budget", "refused_node_budget"),
+            ("summaries_cleared_for_room", "cleared_for_room"),
+            ("summary_room_searches_skipped", "room_searches_skipped"),
+            ("change_summaries_omitted", "change_replies_omitted"),
+        ] {
+            let want = format!("snapshot.interest_{field}_total=Some(limits.{total});");
+            assert!(code.contains(&want), "missing `{want}`");
+        }
+    }
 
     fn production_source() -> &'static str {
         const FULL: &str = include_str!("ring.rs");

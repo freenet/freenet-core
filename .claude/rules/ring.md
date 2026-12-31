@@ -581,6 +581,11 @@ shared handle_peer_interests_hashes helper):
     digest match) has its own check in `upsert_peer_summary_bounded`. The
     totals are kept by `ContractPeers`, so change a record's summary only
     through it.
+  → When only the node-wide budget refuses a summary, `make_room_for` clears
+    summaries of peers that hold more than the writer would. A new path that
+    stores a summary calls it first, with no `interested_peers` guard held.
+  → `ChangeInterests` always records the interest, but sends a summary back
+    only while `take_change_summary_token` allows it.
   → #4612 (root fix for the phantoms the #4610 gate only filters): the 30s
     recovery loop reconciles the downstream-driven in-use set against the
     state store (HostingManager::reconcile_phantom_in_use). A contract in_use
