@@ -598,8 +598,9 @@ impl P2pConnManager {
     /// already closed (caller cancelled), this node is a gateway, `gateway` has
     /// no socket address, the gateway is already in the ring or has a pending
     /// ring reservation, an open transport already exists (by address or public
-    /// key), a native upgrade is held (`held_native`), or a dial is already in
-    /// flight (the existing dial will run the transport handshake on its own).
+    /// key, except as [`Self::may_dial_beside_leaf_link`] allows), a native
+    /// upgrade is held (`held_native`), or a dial is already in flight (the
+    /// existing dial will run the transport handshake on its own).
     pub(super) async fn probe_gateway_version(
         &mut self,
         gateway: PeerKeyLocation,
@@ -625,7 +626,7 @@ impl P2pConnManager {
             || self.connections.contains_key(&addr)
             || self
                 .connection_entry_by_pub_key(gateway.pub_key())
-                .is_some()
+                .is_some_and(|(held, _)| !self.may_dial_beside_leaf_link(held, addr))
             || self.held_native.contains_key(&addr)
             || has_in_flight_dial(state, &addr)
             || state.awaiting_connection_txs.contains_key(&addr)
@@ -1186,6 +1187,20 @@ impl P2pConnManager {
             && !self.is_in_ring_for_this_conn(peer_addr)
     }
 
+    /// Whether a transient dial may go to `addr` although the gateway there
+    /// already has a connection, at `held`. Only when that connection serves
+    /// this node as a leaf, over IPv6, and `addr` is the gateway's address in
+    /// the ring: reusing the connection would not show whether IPv4 works
+    /// again (#7074). The new connection stays without an identity, since the
+    /// other one holds the key.
+    fn may_dial_beside_leaf_link(&self, held: SocketAddr, addr: SocketAddr) -> bool {
+        let cm = &self.bridge.op_manager.ring.connection_manager;
+        cm.is_leaf_gateway_addr(held)
+            && !addr.ip().is_unspecified()
+            && !cm.is_leaf_gateway_addr(addr)
+            && !self.connections.contains_key(&addr)
+    }
+
     // `origin` is telemetry carried alongside the dial; bundling it with the
     // other arguments would only move them into a one-use struct.
     #[allow(clippy::too_many_arguments)]
@@ -1236,7 +1251,11 @@ impl P2pConnManager {
         // - self.connections is keyed by the actual TCP source port (ephemeral port)
         // By looking up via pub_key (populated when we receive the first message from this
         // peer), we can find the correct connection entry regardless of address mismatch.
-        if let Some((existing_addr, _)) = self.connection_entry_by_pub_key(peer.pub_key()) {
+        let existing = self
+            .connection_entry_by_pub_key(peer.pub_key())
+            .map(|(addr, _)| addr)
+            .filter(|held| !(transient && self.may_dial_beside_leaf_link(*held, peer_addr)));
+        if let Some(existing_addr) = existing {
             if existing_addr != peer_addr {
                 tracing::debug!(
                     tx = %tx,

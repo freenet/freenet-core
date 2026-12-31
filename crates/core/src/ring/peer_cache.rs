@@ -92,7 +92,12 @@ impl PeerCache {
             .flatten()
             .filter_map(|conn| {
                 let pkl = &conn.location;
-                pkl.socket_addr().map(|addr| CachedPeer {
+                // Not a gateway that serves this node as a leaf: after a restart
+                // it must try IPv4 first again (#7074).
+                let addr = pkl
+                    .socket_addr()
+                    .filter(|addr| !conn_manager.is_leaf_gateway_addr(*addr))?;
+                Some(CachedPeer {
                     pub_key: pkl.pub_key.clone(),
                     addr,
                     saved_at: now,

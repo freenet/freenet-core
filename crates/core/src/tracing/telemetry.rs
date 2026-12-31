@@ -4979,6 +4979,8 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     ),
                     ("ring_connections", snapshot.ring_connections),
                     ("transient_connections", snapshot.transient_connections),
+                    ("leaves_served", snapshot.leaves_served),
+                    ("is_leaf", snapshot.is_leaf),
                     (
                         "transient_largest_source",
                         snapshot.transient_largest_source,
@@ -6605,6 +6607,8 @@ mod tests {
             .expect("construct RouterSnapshotInfo for test");
         info.ring_connections = Some(21);
         info.transient_connections = Some(22);
+        info.leaves_served = Some(7074);
+        info.is_leaf = Some(1);
         info.transient_largest_source = Some(28);
         info.connections_to_gateways = Some(23);
         info.relayed_gets_total = Some(24);
@@ -6637,6 +6641,8 @@ mod tests {
         for (key, want) in [
             ("ring_connections", 21),
             ("transient_connections", 22),
+            ("leaves_served", 7074),
+            ("is_leaf", 1),
             ("transient_largest_source", 28),
             ("connections_to_gateways", 23),
             ("relayed_gets_total", 24),

@@ -1623,6 +1623,7 @@ impl ConfigArgs {
                         public_key_path: cfg.public_key_path,
                         location: cfg.location,
                         native: false,
+                        ipv6: None,
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -4733,6 +4734,7 @@ fn compiled_fallback_gateways(entries: &[(&str, &str)], secrets_dir: &Path) -> G
             public_key_path: key_path,
             location: None,
             native: false,
+            ipv6: None,
         });
     }
     Gateways { gateways }
@@ -4789,6 +4791,7 @@ fn parse_gateway(input: &str, secrets_dir: &Path) -> anyhow::Result<GatewayConfi
         public_key_path: key_path,
         location: None,
         native: false,
+        ipv6: None,
     })
 }
 
@@ -7673,6 +7676,15 @@ pub struct GatewayConfig {
     /// the key (serde skips unknown keys here).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub native: bool,
+
+    /// The gateway's IPv6 address, if `address` gives only its IPv4 one; the
+    /// port is the same. The gateway serves IPv6-only nodes there as leaves
+    /// (`ring::leaves`, #7074). It has a field of its own, not an AAAA record,
+    /// because releases without this field would use that record for nodes that
+    /// have IPv4 as well; they ignore the key. Set it in the published index
+    /// only for a gateway that runs a release with this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6: Option<std::net::Ipv6Addr>,
 }
 
 impl PartialEq for GatewayConfig {
@@ -9913,6 +9925,32 @@ mod tests {
             .filter(|e| test_temp_root::is_tombstone_name(&e.file_name().to_string_lossy()))
             .collect();
         assert!(leftovers.is_empty(), "reap left a tombstone: {leftovers:?}");
+    }
+
+    /// #7074: a gateway's IPv6 address is read from the index and kept in the
+    /// cache; an entry without one is written as before.
+    #[test]
+    fn a_gateways_ipv6_address_is_optional_in_gateways_toml() {
+        let entry = |extra: &str| {
+            format!(
+                "[[gateways]]\npublic_key = \"gw.pub\"\n{extra}[gateways.address]\n\
+                 host_address = \"192.0.2.1:31337\"\n"
+            )
+        };
+        for (extra, expected) in [
+            ("", None),
+            (
+                "ipv6 = \"2001:db8::1\"\n",
+                Some("2001:db8::1".parse().unwrap()),
+            ),
+        ] {
+            let read = parse_gateways_toml(&entry(extra), "test").unwrap();
+            assert_eq!(read.gateways[0].ipv6, expected);
+            let written = toml::to_string(&read).unwrap();
+            assert_eq!(written.contains("ipv6"), expected.is_some(), "{written}");
+            let again = parse_gateways_toml(&written, "test").unwrap();
+            assert_eq!(again.gateways[0].ipv6, expected);
+        }
     }
 
     /// The type and owner checks the sweep relies on: a symlink to a dir
@@ -15031,6 +15069,7 @@ shutdown-drain-secs = 42
                 public_key_path: PathBuf::from("/dev/null"),
                 location: None,
                 native: false,
+                ipv6: None,
             }
         }
 
@@ -16780,6 +16819,7 @@ shutdown-drain-secs = 42
             public_key_path: PathBuf::from(key),
             location: None,
             native: false,
+            ipv6: None,
         };
         let loaded = Gateways {
             gateways: vec![gw("a", "/local/a.pub")],
@@ -16847,12 +16887,14 @@ shutdown-drain-secs = 42
                     public_key_path: PathBuf::from("path/to/key"),
                     location: None,
                     native: false,
+                    ipv6: None,
                 },
                 GatewayConfig {
                     address: Address::Hostname("gw1.freenet.org".to_string()),
                     public_key_path: PathBuf::from("path/to/key"),
                     location: None,
                     native: false,
+                    ipv6: None,
                 },
             ],
         };
@@ -17029,6 +17071,7 @@ shutdown-drain-secs = 42
                 public_key_path: PathBuf::from("keys/k.pem"),
                 location: None,
                 native: false,
+                ipv6: None,
             }],
         };
         let serialized = toml::to_string(&gateways).unwrap();
@@ -17062,6 +17105,7 @@ shutdown-drain-secs = 42
                 public_key_path: PathBuf::from("keys/k.pem"),
                 location: None,
                 native: false,
+                ipv6: None,
             }],
         };
         let s = toml::to_string(&hostname).unwrap();
@@ -17076,6 +17120,7 @@ shutdown-drain-secs = 42
                 public_key_path: PathBuf::from("keys/k.pem"),
                 location: None,
                 native: false,
+                ipv6: None,
             }],
         };
         let s = toml::to_string(&host_addr).unwrap();
@@ -17415,6 +17460,7 @@ shutdown-drain-secs = 42
                 public_key_path: PathBuf::from(format!("/keys/{name}")),
                 location: None,
                 native: false,
+                ipv6: None,
             };
             assert_eq!(
                 cached_gateway_key(&gateway, dir.path()),
@@ -17492,6 +17538,7 @@ shutdown-drain-secs = 42
                 public_key_path: PathBuf::from("old/key/path"),
                 location: None,
                 native: false,
+                ipv6: None,
             }],
         };
 
@@ -17596,6 +17643,7 @@ shutdown-drain-secs = 42
                 public_key_path: PathBuf::from("old/stale/key.pub"),
                 location: None,
                 native: false,
+                ipv6: None,
             }],
         };
 
@@ -18204,6 +18252,7 @@ shutdown-drain-secs = 42
                 public_key_path: dir.join(key_file),
                 location: None,
                 native: false,
+                ipv6: None,
             })
             .collect();
         fs::write(
@@ -18481,6 +18530,7 @@ shutdown-drain-secs = 42
                 public_key_path: PathBuf::from("public_gateway.pub"),
                 location: None,
                 native: false,
+                ipv6: None,
             }],
         })
         .unwrap();
@@ -18543,6 +18593,7 @@ shutdown-drain-secs = 42
                 public_key_path: PathBuf::from("test_gateway.pub"),
                 location: None,
                 native: false,
+                ipv6: None,
             }],
         })
         .unwrap();
@@ -18596,6 +18647,7 @@ shutdown-drain-secs = 42
                 public_key_path: PathBuf::from("leaked.pub"),
                 location: None,
                 native: false,
+                ipv6: None,
             }],
         })
         .unwrap();
@@ -18645,6 +18697,7 @@ shutdown-drain-secs = 42
                 public_key_path: PathBuf::from("leaked.pub"),
                 location: None,
                 native: false,
+                ipv6: None,
             }],
         })
         .unwrap();
@@ -18726,6 +18779,7 @@ shutdown-drain-secs = 42
                 public_key_path: PathBuf::from("leaked.pub"),
                 location: None,
                 native: false,
+                ipv6: None,
             }],
         })
         .unwrap();

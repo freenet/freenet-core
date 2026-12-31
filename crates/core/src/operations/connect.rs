@@ -3108,14 +3108,14 @@ async fn drop_probe_gateway_link(
 pub(crate) async fn gateway_version_probe(
     gateway: &PeerKeyLocation,
     op_manager: &OpManager,
-) -> Result<(), OpError> {
+) -> Result<bool, OpError> {
     let gateway_addr = resolve_probe_gateway_addr(gateway)?;
     if op_manager
         .ring
         .connection_manager
         .has_connection_or_pending(gateway_addr)
     {
-        return Ok(());
+        return Ok(false);
     }
 
     // Declare `cleanup` BEFORE `rx` so Rust's reverse-declaration drop order
@@ -3138,9 +3138,13 @@ pub(crate) async fn gateway_version_probe(
         .await?;
     cleanup.armed = true;
 
+    let mut answered = false;
     let connected_addr = match tokio::time::timeout(GATEWAY_VERSION_PROBE_TIMEOUT, rx.recv()).await
     {
-        Ok(Some(Ok((addr, _)))) => Some(addr),
+        Ok(Some(Ok((addr, _)))) => {
+            answered = true;
+            Some(addr)
+        }
         Ok(Some(Err(_))) | Ok(None) => None,
         Err(_) => {
             tracing::debug!(
@@ -3162,7 +3166,7 @@ pub(crate) async fn gateway_version_probe(
     if let Some(addr) = connected_addr {
         drop_probe_gateway_link(op_manager, tx, addr).await;
     }
-    Ok(())
+    Ok(answered)
 }
 
 /// When a gateway is in backoff but the node already has ring connections,
@@ -3426,14 +3430,16 @@ pub(crate) async fn initial_join_procedure(
             // One address per gateway from here on, so that a gateway counts
             // once: the address already connected or being connected, else the
             // one whose turn it is.
-            let gateways = op_manager
-                .gateway_dials
-                .one_address_each(&gateway_entries, |addr| {
+            let gateways = op_manager.gateway_dials.to_dial(
+                &op_manager.ring.connection_manager,
+                &gateway_entries,
+                |addr| {
                     op_manager
                         .ring
                         .connection_manager
                         .has_connection_or_pending(addr)
-                });
+                },
+            );
             let mut unconnected_gateways: Vec<_> =
                 op_manager.ring.is_not_connected(gateways.iter()).collect();
 
@@ -3483,7 +3489,9 @@ pub(crate) async fn initial_join_procedure(
                 );
             }
 
+            // Not for a leaf: its gateways have nobody to connect it to (#7074).
             let use_connected_as_routers = open_conns < bootstrap_threshold
+                && !op_manager.ring.connection_manager.is_leaf_node()
                 && unconnected_count == 0
                 && bootstrap_threshold.saturating_sub(open_conns) > gateways.len();
 

@@ -812,6 +812,7 @@ impl NodeConfig {
                 public_key_path,
                 location,
                 native,
+                ipv6,
             } = gw;
 
             // Wait for the public key file to hold an X25519 key (hex or base58).
@@ -913,7 +914,7 @@ impl NodeConfig {
             // retired, and the remaining gateways can still bootstrap us. The
             // skip lasts for this process: a gateway that failed to resolve
             // only transiently is not retried until the next start.
-            let addresses = match resolve(address.clone()).await {
+            let mut addresses = match resolve(address.clone()).await {
                 Ok(addresses) => addresses,
                 Err(error) => {
                     tracing::warn!(
@@ -925,6 +926,15 @@ impl NodeConfig {
                     continue;
                 }
             };
+            if let (Some(ipv6), Some(first)) = (ipv6, addresses.first()) {
+                let ipv6 = SocketAddr::from((*ipv6, first.port()));
+                if !addresses.contains(&ipv6) {
+                    addresses.push(ipv6);
+                }
+            }
+            // The ring knows a gateway by its IPv4 address if it has one
+            // (#7074), and the first address gives its location.
+            addresses.sort_by_key(SocketAddr::is_ipv6);
             // The gateway's identity is its key: every address it resolves to
             // belongs to this one entry, the first being the one tried first.
             let Some((&address, other_addresses)) = addresses.split_first() else {
@@ -8354,6 +8364,7 @@ mod tests {
             public_key_path: key_path.clone(),
             location: None,
             native: false,
+            ipv6: None,
         };
         let resolvable_addr: SocketAddr = "127.0.0.1:31337".parse().unwrap();
         let resolvable = GatewayConfig {
@@ -8361,6 +8372,7 @@ mod tests {
             public_key_path: key_path,
             location: None,
             native: false,
+            ipv6: None,
         };
         let build = |gateways: Vec<GatewayConfig>, id: &str, is_gateway: bool| {
             let id = id.to_string();
@@ -8467,6 +8479,7 @@ mod tests {
             public_key_path: key.clone(),
             location: None,
             native: false,
+            ipv6: None,
         };
         let good_addr: SocketAddr = "127.0.0.1:31337".parse().unwrap();
         let bad = vec![
@@ -8554,6 +8567,7 @@ mod tests {
             public_key_path: key.clone(),
             location: None,
             native: false,
+            ipv6: None,
         };
         let mut config = crate::config::ConfigArgs {
             id: Some("base58-or-hex-gateway-key".to_string()),
@@ -8619,6 +8633,7 @@ mod tests {
                     public_key_path: pem_key,
                     location: None,
                     native: false,
+                    ipv6: None,
                 }];
                 config.is_gateway = is_gateway;
                 NodeConfig::new(config).await
@@ -8691,8 +8706,8 @@ mod tests {
     }
 
     /// #3666: the node keeps every address its gateway's hostname resolves to,
-    /// under the gateway's one key and in the order given. It used to keep only
-    /// the first.
+    /// under the gateway's one key. It used to keep only the first. IPv4 comes
+    /// first (#7074), whatever the order given.
     #[tokio::test]
     async fn node_config_keeps_every_address_of_a_gateway() {
         let v4: SocketAddr = "192.0.2.1:31337".parse().unwrap();
@@ -8701,7 +8716,16 @@ mod tests {
         let public_key_path = dir.path().join("gw.pub");
         let key = TransportKeypair::new().public().clone();
         std::fs::write(&public_key_path, hex::encode(key.as_bytes())).unwrap();
-        for (id, resolved) in [("gw-addrs-v6", vec![v6, v4]), ("gw-addrs-v4", vec![v4, v6])] {
+        let std::net::IpAddr::V6(ipv6) = v6.ip() else {
+            unreachable!()
+        };
+        for (id, resolved, ipv6) in [
+            ("gw-addrs-v6", vec![v6, v4], None),
+            ("gw-addrs-v4", vec![v4, v6], None),
+            // #7074: from the entry's own field, whether or not DNS has it too.
+            ("gw-addrs-field", vec![v4], Some(ipv6)),
+            ("gw-addrs-both", vec![v4, v6], Some(ipv6)),
+        ] {
             let mut config = crate::config::ConfigArgs {
                 id: Some(id.to_string()),
                 mode: Some(crate::contract::OperationMode::Local),
@@ -8718,6 +8742,7 @@ mod tests {
                 public_key_path: public_key_path.clone(),
                 location: None,
                 native: true,
+                ipv6,
             }];
             let node_config = NodeConfig::new_resolving(config, |_| {
                 let resolved = resolved.clone();
@@ -8726,11 +8751,8 @@ mod tests {
             .await
             .expect("build NodeConfig");
             assert_eq!(node_config.gateways.len(), 1, "one gateway");
-            assert_eq!(node_config.gateways[0].native_addrs(), resolved);
-            let expected: Vec<_> = resolved
-                .iter()
-                .map(|addr| PeerKeyLocation::new(key.clone(), *addr))
-                .collect();
+            assert_eq!(node_config.gateways[0].native_addrs(), [v4, v6]);
+            let expected = [v4, v6].map(|addr| PeerKeyLocation::new(key.clone(), addr));
             assert_eq!(node_config.get_gateways().unwrap(), expected);
         }
     }
@@ -19859,6 +19881,7 @@ mod tests {
                 public_key_path: key_path,
                 location: None,
                 native: false,
+                ipv6: None,
             }];
             config.network_api.address = listener;
 
@@ -20017,6 +20040,7 @@ mod tests {
                 public_key_path: key_path,
                 location: Some(1.5),
                 native: false,
+                ipv6: None,
             }];
 
             let err = NodeConfig::new(config)
@@ -20044,12 +20068,14 @@ mod tests {
                     public_key_path: dir.join("bad_loc_gw.pub"),
                     location: Some(1.5),
                     native: false,
+                    ipv6: None,
                 },
                 GatewayConfig {
                     address: Address::HostAddress("5.9.111.216:31337".parse().expect("addr")),
                     public_key_path: good_key_path,
                     location: Some(0.42),
                     native: false,
+                    ipv6: None,
                 },
             ];
             let node_config = NodeConfig::new(mixed_config)

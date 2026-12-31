@@ -21,6 +21,24 @@ WHEN calculating contract location:
   → Result MUST be in [0.0, 1.0] range
 ```
 
+### Leaves: IPv6-only nodes (#7074)
+
+```
+The ring knows a peer by one address, IPv4 if it has one. A node without
+working IPv4 is served by dual-stack gateways as a LEAF (ring/leaves.rs).
+
+WHEN choosing a peer to send a request to (next hop, upstream, host):
+  → NEVER a leaf. Read connections_by_location, or look a key up with
+    get_ring_peer_by_pub_key. get_peer_by_pub_key and get_peer_by_addr also
+    find leaves: use them only to deliver something to a peer.
+WHEN comparing a peer's distance to a key with this node's:
+  → A leaf always counts as farther (is_leaf / is_leaf_key).
+WHEN dialling a configured gateway:
+  → Take the addresses from GatewayDials::to_dial. It allows a gateway's IPv6
+    address only when IPv4 has failed, so nobody becomes a leaf needlessly.
+A leaf (is_leaf_node) is never root, and seeks no neighbours in the ring.
+```
+
 ### Connection Management
 
 ```

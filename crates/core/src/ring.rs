@@ -96,6 +96,10 @@ pub(crate) mod delta_incompat;
 /// Shadow-mode detector for repairs that never converge (see the module docs).
 pub(crate) mod futile_repair;
 
+/// How often a node that is a leaf looks whether a gateway now answers over
+/// IPv4, so that it can join the ring (#7074). Each look is one handshake.
+const LEAF_IPV4_RETRY: Duration = Duration::from_secs(10 * 60);
+
 /// How often a peer probes a gateway for its version (#3677), unless its
 /// `NodeConfig` sets another interval.
 ///
@@ -1405,6 +1409,10 @@ impl Ring {
         if !self.is_hosting_contract(contract_key) {
             return false;
         }
+        // A leaf is not in the ring, wherever its address hashes to (#7074).
+        if self.connection_manager.is_leaf_node() {
+            return false;
+        }
         let contract_location = Location::from(contract_key);
         let my_location = match self.connection_manager.own_location().location() {
             Some(loc) => loc,
@@ -1488,8 +1496,14 @@ impl Ring {
         hosting_neighbors: &[TransportPublicKey],
     ) -> Option<PeerKeyLocation> {
         let contract_location = Location::from(instance_id);
-        let my_location = self.connection_manager.own_location().location()?;
-        let my_distance = my_location.distance(contract_location);
+        // For a leaf every host is closer: nobody has a leaf as upstream, so
+        // this cannot close a cycle (#7074).
+        let my_distance = if self.connection_manager.is_leaf_node() {
+            Distance::new(0.5)
+        } else {
+            let my_location = self.connection_manager.own_location().location()?;
+            my_location.distance(contract_location)
+        };
 
         // Resolve each advertised pub key to a live connection with a known
         // location, then delegate the strict-closer + deterministic-tiebreak
@@ -2555,6 +2569,8 @@ impl Ring {
             // `router_snapshot_json_includes_routing_attribution_counters`.
             snapshot.ring_connections = Some(cm.connection_count() as u64);
             snapshot.transient_connections = Some(cm.transient_count() as u64);
+            snapshot.leaves_served = Some(cm.leaf_count() as u64);
+            snapshot.is_leaf = Some(u64::from(cm.is_leaf_node()));
             snapshot.transient_largest_source = Some(cm.transient_largest_source() as u64);
             snapshot.connections_to_gateways =
                 crate::node::network_status::connections_to_gateways();
@@ -6932,9 +6948,12 @@ impl Ring {
         let owned = op_manager.bootstrap_pacer.lock().take_owned_reservations();
         self.connection_manager.clear_owned_reservations(&owned);
         // One address per gateway, so no gateway is asked twice in a round.
-        let gateways = op_manager.gateway_dials.one_address_each(gateways, |addr| {
-            self.connection_manager.has_connection_or_pending(addr)
-        });
+        let gateways =
+            op_manager
+                .gateway_dials
+                .to_dial(&self.connection_manager, gateways, |addr| {
+                    self.connection_manager.has_connection_or_pending(addr)
+                });
         let eligible: Vec<PeerKeyLocation> = {
             let backoff = op_manager.gateway_backoff.lock();
             self.is_not_connected(gateways.iter())
@@ -7001,6 +7020,56 @@ impl Ring {
             drop(round);
         });
         true
+    }
+
+    /// The connections to gateways that serve this node as a leaf and that it
+    /// should close now (#7074): all of them once it is in the ring too, or once
+    /// a gateway answers over IPv4, so that it joins the ring instead. A leaf
+    /// looks for such a gateway every [`LEAF_IPV4_RETRY`]; `next_retry` keeps
+    /// the time.
+    async fn leaf_links_to_drop(
+        &self,
+        op_manager: &OpManager,
+        next_retry: &mut Option<Instant>,
+    ) -> Vec<SocketAddr> {
+        let connections = &self.connection_manager;
+        match connections.ring_links() {
+            leaves::RingLinks::Ring => {
+                *next_retry = None;
+                connections.leaf_gateway_connections()
+            }
+            leaves::RingLinks::None => {
+                *next_retry = None;
+                Vec::new()
+            }
+            leaves::RingLinks::Leaf => {
+                let now = self.time_source.now();
+                let due = *next_retry.get_or_insert(now + LEAF_IPV4_RETRY);
+                if now < due {
+                    return Vec::new();
+                }
+                *next_retry = Some(now + LEAF_IPV4_RETRY);
+                let others: Vec<_> = op_manager
+                    .configured_gateways
+                    .iter()
+                    .filter(|gw| {
+                        gw.socket_addr()
+                            .is_some_and(|addr| !connections.is_leaf_gateway_addr(addr))
+                    })
+                    .collect();
+                if others.is_empty() {
+                    return Vec::new();
+                }
+                let gateway = others[GlobalRng::random_range(0..others.len())];
+                match crate::operations::connect::gateway_version_probe(gateway, op_manager).await {
+                    Ok(true) => {
+                        tracing::info!(%gateway, "IPv4 works again; leaving leaf mode to join the ring");
+                        connections.leaf_gateway_connections()
+                    }
+                    Ok(false) | Err(_) => Vec::new(),
+                }
+            }
+        }
     }
 
     async fn connection_maintenance(
@@ -7173,6 +7242,7 @@ impl Ring {
         // Adaptive fast-tick backoff: increase the fast-tick interval when
         // connection count stops growing, to avoid hammering the network
         // with CONNECTs indefinitely (#3578).
+        let mut next_ipv4_retry: Option<Instant> = None;
         let mut last_conn_count: usize = 0;
         let mut no_progress_ticks: u32 = 0;
         // After this many consecutive no-progress ticks, start doubling
@@ -7525,24 +7595,28 @@ impl Ring {
                     next_gateway_probe,
                 )
             {
-                let gateways = op_manager
-                    .gateway_dials
-                    .one_address_each(&op_manager.configured_gateways, |addr| {
-                        self.connection_manager.has_connection_or_pending(addr)
-                    });
-                let gw_index = GlobalRng::random_u64() as usize % gateways.len();
-                let gateway = &gateways[gw_index];
-                self.gateway_version_probes
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let gateways = op_manager.gateway_dials.to_dial(
+                    &self.connection_manager,
+                    &op_manager.configured_gateways,
+                    |addr| self.connection_manager.has_connection_or_pending(addr),
+                );
+                // `to_dial` may leave none to probe now (#7074).
+                if !gateways.is_empty() {
+                    let gw_index = GlobalRng::random_u64() as usize % gateways.len();
+                    let gateway = &gateways[gw_index];
+                    self.gateway_version_probes
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-                if let Err(e) =
-                    crate::operations::connect::gateway_version_probe(gateway, &op_manager).await
-                {
-                    tracing::debug!(
-                        error = %e,
-                        gateway = %gateway,
-                        "Gateway version probe failed, will retry next cycle"
-                    );
+                    if let Err(e) =
+                        crate::operations::connect::gateway_version_probe(gateway, &op_manager)
+                            .await
+                    {
+                        tracing::debug!(
+                            error = %e,
+                            gateway = %gateway,
+                            "Gateway version probe failed, will retry next cycle"
+                        );
+                    }
                 }
 
                 let base_secs = probe_interval.as_secs() as f64;
@@ -7552,6 +7626,21 @@ impl Ring {
                 next_gateway_probe =
                     self.time_source.now() + Duration::from_secs_f64(jittered_secs.max(1.0));
             }
+
+            for addr in self
+                .leaf_links_to_drop(&op_manager, &mut next_ipv4_retry)
+                .await
+            {
+                notifier
+                    .notifications_sender
+                    .send(Either::Right(crate::message::NodeEvent::DropConnection(
+                        addr,
+                        crate::tracing::DisconnectReason::Explicit("ipv4_available".into()),
+                    )))
+                    .await?;
+            }
+            // A leaf has no place in the ring to find neighbours for (#7074).
+            let is_leaf = self.connection_manager.is_leaf_node();
 
             // Gateway bootstrap fallback: at zero connections, acquire_new always
             // fails (no routing candidates). Connect to gateways directly (#3219),
@@ -7593,7 +7682,7 @@ impl Ring {
             // each acceptor (`record_lattice_probe_result`); a non-lattice one is
             // the scheduler's evidence that a side is tight (see the discovery
             // comment above).
-            if self.connection_manager.nn_lattice_active() {
+            if self.connection_manager.nn_lattice_active() && !is_leaf {
                 if let Some(me) = self.connection_manager.get_stored_location() {
                     let outcome = lattice_probe.tick_for(
                         &self.connection_manager,
@@ -7632,6 +7721,9 @@ impl Ring {
                 .connection_manager
                 .get_stored_location()
                 .filter(|_| self.connection_manager.nn_lattice_active());
+            if is_leaf {
+                pending_conn_adds.clear();
+            }
             while let Some(ideal_location) = pending_conn_adds.pop_first() {
                 if respect_backoff && self.is_in_connection_backoff(ideal_location) {
                     tracing::debug!(

@@ -939,6 +939,58 @@ fn nat_inbound(network_name: &str, target: SocketAddr, from: SocketAddr) -> Opti
     None
 }
 
+/// Networks in which IPv4 and IPv6 are separate, with the second address of
+/// each host that has both (#7074). See [`set_network_address_families`].
+#[cfg(any(test, feature = "testing"))]
+static FAMILY_NETWORKS: LazyLock<DashMap<String, Arc<HashMap<SocketAddr, SocketAddr>>>> =
+    LazyLock::new(crate::util::compact_dashmap);
+
+/// Makes a datagram between an IPv4 and an IPv6 address get lost in this
+/// network, as on the internet. `second` gives hosts that have both families
+/// their other address, by the one their socket is bound to: they receive at
+/// both, and send from the one of the target's family. Fault rules see the
+/// address in use, so a rule can cut one family of a host.
+#[cfg(any(test, feature = "testing"))]
+pub fn set_network_address_families(
+    network_name: &str,
+    second: impl IntoIterator<Item = (SocketAddr, SocketAddr)>,
+) {
+    let second: HashMap<_, _> = second.into_iter().collect();
+    for addr in second.values() {
+        register_address_network(*addr, network_name);
+    }
+    FAMILY_NETWORKS.insert(network_name.to_string(), Arc::new(second));
+}
+
+/// Undoes [`set_network_address_families`].
+#[cfg(any(test, feature = "testing"))]
+pub fn clear_network_address_families(network_name: &str) {
+    FAMILY_NETWORKS.remove(network_name);
+}
+
+/// The address a host bound to `bound` sends to `to` from, or `None` if it has
+/// none of that family.
+#[cfg(any(test, feature = "testing"))]
+fn source_for(network_name: &str, bound: SocketAddr, to: SocketAddr) -> Option<SocketAddr> {
+    match FAMILY_NETWORKS.get(network_name) {
+        Some(second) if bound.is_ipv4() != to.is_ipv4() => second.get(&bound).copied(),
+        _ => Some(bound),
+    }
+}
+
+/// The address that the socket receiving at `addr` is bound to.
+#[cfg(any(test, feature = "testing"))]
+fn bound_address(network_name: &str, addr: SocketAddr) -> SocketAddr {
+    FAMILY_NETWORKS
+        .get(network_name)
+        .and_then(|second| {
+            second
+                .iter()
+                .find_map(|(bound, other)| (*other == addr).then_some(*bound))
+        })
+        .unwrap_or(addr)
+}
+
 /// Delivers a packet to a target socket within a network.
 ///
 /// This is called by `FaultInjectorState::advance_time()` to deliver
@@ -958,6 +1010,8 @@ pub fn deliver_packet_to_network(
             return false;
         }
     };
+    #[cfg(any(test, feature = "testing"))]
+    let target = bound_address(network_name, target);
     if let Some(registry) = get_registry(network_name) {
         registry.read().unwrap().deliver_packet(target, data, from)
     } else {
@@ -1111,14 +1165,20 @@ impl<T: TimeSource> InMemorySocket<T> {
 
         let data = buf.to_vec();
 
-        // The datagram left this host, so its NAT opens the binding whether
-        // or not the network then loses it.
         #[cfg(any(test, feature = "testing"))]
-        let Some(from) = nat_on_send(&self.network_name, self.addr, target) else {
+        let Some(own) = source_for(&self.network_name, self.addr, target) else {
             return Ok(buf.len());
         };
         #[cfg(not(any(test, feature = "testing")))]
-        let from = self.addr;
+        let own = self.addr;
+        // The datagram left this host, so its NAT opens the binding whether
+        // or not the network then loses it.
+        #[cfg(any(test, feature = "testing"))]
+        let Some(from) = nat_on_send(&self.network_name, own, target) else {
+            return Ok(buf.len());
+        };
+        #[cfg(not(any(test, feature = "testing")))]
+        let from = own;
         // Fault rules name nodes by their own addresses, so a target behind a
         // symmetric NAT is matched as its node; delivery uses `target`.
         #[cfg(any(test, feature = "testing"))]
@@ -1126,7 +1186,7 @@ impl<T: TimeSource> InMemorySocket<T> {
         #[cfg(not(any(test, feature = "testing")))]
         let fault_target = target;
 
-        match check_packet_delivery(&self.network_name, self.addr, fault_target, buf) {
+        match check_packet_delivery(&self.network_name, own, fault_target, buf) {
             PacketDeliveryDecision::Drop => {
                 // Silently drop - from sender's perspective, packet was sent
                 Ok(buf.len())
@@ -1165,14 +1225,20 @@ impl<T: TimeSource> InMemorySocket<T> {
 
         let data = buf.to_vec();
 
-        // The datagram left this host, so its NAT opens the binding whether
-        // or not the network then loses it.
         #[cfg(any(test, feature = "testing"))]
-        let Some(from) = nat_on_send(&self.network_name, self.addr, target) else {
+        let Some(own) = source_for(&self.network_name, self.addr, target) else {
             return Ok(buf.len());
         };
         #[cfg(not(any(test, feature = "testing")))]
-        let from = self.addr;
+        let own = self.addr;
+        // The datagram left this host, so its NAT opens the binding whether
+        // or not the network then loses it.
+        #[cfg(any(test, feature = "testing"))]
+        let Some(from) = nat_on_send(&self.network_name, own, target) else {
+            return Ok(buf.len());
+        };
+        #[cfg(not(any(test, feature = "testing")))]
+        let from = own;
         // Fault rules name nodes by their own addresses, so a target behind a
         // symmetric NAT is matched as its node; delivery uses `target`.
         #[cfg(any(test, feature = "testing"))]
@@ -1180,7 +1246,7 @@ impl<T: TimeSource> InMemorySocket<T> {
         #[cfg(not(any(test, feature = "testing")))]
         let fault_target = target;
 
-        match check_packet_delivery(&self.network_name, self.addr, fault_target, buf) {
+        match check_packet_delivery(&self.network_name, own, fault_target, buf) {
             PacketDeliveryDecision::Drop => Ok(buf.len()),
             PacketDeliveryDecision::DelayedDelivery(delay) => {
                 // A wall-clock sleep, even on VirtualTime. No simulated node

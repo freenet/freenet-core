@@ -10,7 +10,7 @@
 //! `connections_by_location`: code that selects a peer reads the ring's
 //! connections and does not see leaves unless it asks for them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 
 use parking_lot::RwLock;
@@ -40,6 +40,35 @@ pub(crate) fn is_leaf_pair(own: SocketAddr, peer: SocketAddr) -> bool {
         && peer.is_ipv6()
         && !is_non_global_observed_ip(&own)
         && !is_non_global_observed_ip(&peer)
+}
+
+/// How a node takes part in the network, by its ring connections (#7074).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RingLinks {
+    /// It has none.
+    None,
+    /// All of them go to IPv6 addresses of gateways that the ring knows by an
+    /// IPv4 address, so each of those gateways serves this node as a leaf.
+    Leaf,
+    /// It is a member of the ring.
+    Ring,
+}
+
+/// The addresses at which a gateway would serve this node as a leaf: the IPv6
+/// ones of each gateway that has an IPv4 one too. `gateways` gives the
+/// addresses of one gateway at a time.
+pub(super) fn leaf_addresses(
+    gateways: impl IntoIterator<Item = Vec<SocketAddr>>,
+) -> HashSet<SocketAddr> {
+    let mut found = HashSet::new();
+    for addrs in gateways {
+        for addr in &addrs {
+            if addrs.iter().any(|ipv4| is_leaf_pair(*ipv4, *addr)) {
+                found.insert(*addr);
+            }
+        }
+    }
+    found
 }
 
 /// Why a leaf was refused.
@@ -135,6 +164,9 @@ impl LeafTable {
 }
 
 #[cfg(test)]
+mod sim_e2e_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::transport::TransportKeypair;
@@ -146,6 +178,22 @@ mod tests {
     /// A public address in the `net`th /48.
     fn v6(net: u16, host: u16) -> SocketAddr {
         SocketAddr::from(([0x2001, 0xdb8, net, 0, 0, 0, 0, host], 31337))
+    }
+
+    /// Only a gateway known by a public IPv4 address serves leaves, at its
+    /// public IPv6 addresses.
+    #[test]
+    fn leaf_addresses_are_the_ipv6_ones_of_dual_stack_gateways() {
+        let gateways = [
+            vec!["203.0.113.1:31337", "[2001:db8:1::1]:31337"],
+            vec!["[2001:db8:2::1]:31337"],
+            vec!["203.0.113.3:31337"],
+            vec!["192.168.1.4:31337", "[2001:db8:4::1]:31337"],
+            vec!["127.0.0.1:31337", "[::1]:31337"],
+        ]
+        .map(|addrs| addrs.iter().map(|a| a.parse().unwrap()).collect());
+        let expected: SocketAddr = "[2001:db8:1::1]:31337".parse().unwrap();
+        assert_eq!(leaf_addresses(gateways), HashSet::from([expected]));
     }
 
     #[test]

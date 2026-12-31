@@ -659,9 +659,30 @@ pub fn build_counters_card(snap: &Option<network_status::NetworkStatusSnapshot>)
         .unwrap();
     }
 
+    if ring.leaves_served > 0 {
+        body.push_str(&counter_group(
+            "IPv6-only nodes",
+            &[counter_row(
+                "Served now",
+                &ring.leaves_served.to_string(),
+                "Nodes without IPv4 that reach the network through this gateway. They come on top of its other connections.",
+            )],
+        ));
+    }
+
     // A peer with BOTH a nearest higher and a nearest lower neighbor has the
-    // base lattice greedy routing needs. Shown once it has any connections.
-    if snap.open_connections > 0 {
+    // base lattice greedy routing needs. Shown once it has any connections. A
+    // leaf has no place in the ring, so it has no neighbors to show.
+    if ring.is_leaf {
+        body.push_str(&counter_group(
+            "Place in the network",
+            &[counter_row(
+                "Connected through",
+                "gateways only",
+                "IPv4 does not work here, so this node uses the network through gateways that have IPv6. It checks regularly whether IPv4 works again.",
+            )],
+        ));
+    } else if snap.open_connections > 0 {
         let held = |held: bool, dist: Option<f64>| match (held, dist) {
             (true, Some(d)) => format!("yes ({d:.4})"),
             (true, None) => "yes".to_string(),
