@@ -313,9 +313,10 @@ impl ExecutorFactory {
     /// take a share of the contract executors' RAM-scaled arena envelope, and
     /// its own delegate backend engine (`delegate_backend_engine`, #6690).
     ///
-    /// Its store is the only one that deletes temporary `.reg` records: it is
-    /// built at start-up before the lane exists, or as a replacement while
-    /// the delegate executor's lock is held, so no repair is in flight.
+    /// Its store is the only one that deletes temporary `.reg` records and
+    /// delegate `.wasm` blobs: it is built at start-up before the lane exists,
+    /// or as a replacement while the delegate executor's lock is held, so no
+    /// registration or repair is in flight.
     async fn create_delegate_executor(&self) -> anyhow::Result<Executor<Runtime>> {
         let stores = SharedStores {
             clean_delegate_tmp_records: true,

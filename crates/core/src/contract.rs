@@ -10134,9 +10134,10 @@ mod tests {
         }
     }
 
-    /// Only the delegate executor's store deletes temporary `.reg` records:
-    /// a contract executor's store can be built (a replacement, on the loop)
-    /// while the delegate executor is repairing a record on the lane.
+    /// Only the delegate executor's store deletes temporary `.reg` records and
+    /// delegate `.wasm` blobs: a contract executor's store can be built (a
+    /// replacement, on the loop) while the delegate executor is writing one on
+    /// the lane.
     ///
     /// FALSIFY: set `clean_delegate_tmp_records: true` in
     /// `SharedStores::new`; drop it from `create_delegate_executor`; or pass

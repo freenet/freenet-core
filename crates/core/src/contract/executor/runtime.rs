@@ -3144,6 +3144,17 @@ mod update_by_instance_id_tests {
         let db = Storage::new(temp_dir.path())
             .await
             .expect("create storage db");
+        let executor = build_executor_on(&temp_dir, db, name).await;
+        (executor, temp_dir)
+    }
+
+    /// [`build_executor`] on an existing directory and database, with empty
+    /// in-memory caches, as after a restart.
+    async fn build_executor_on(
+        temp_dir: &tempfile::TempDir,
+        db: Storage,
+        name: &str,
+    ) -> Executor<Runtime> {
         let contract_store = ContractStore::new(
             temp_dir.path().join(format!("contracts-{name}")),
             10_000,
@@ -3162,7 +3173,7 @@ mod update_by_instance_id_tests {
         let state_store = StateStore::new(db, 10_000_000).expect("create state store");
         let runtime = Runtime::build(contract_store, delegate_store, secrets_store, false)
             .expect("build runtime");
-        let executor = Executor::new(
+        Executor::new(
             state_store,
             || Ok(()),
             crate::contract::executor::OperationMode::Local,
@@ -3170,8 +3181,7 @@ mod update_by_instance_id_tests {
             None,
         )
         .await
-        .expect("create executor");
-        (executor, temp_dir)
+        .expect("create executor")
     }
 
     /// A synthetic contract container. The WASM bytes are deliberately garbage:
@@ -3320,6 +3330,57 @@ mod update_by_instance_id_tests {
             format!("{full_key_err:?}").contains(&key_witness),
             "the full-key control must witness the same key: {full_key_err:?}"
         );
+    }
+
+    /// A held contract whose code was cut short on disk gets its code back from
+    /// a PUT of the state it already has, even one the merge refuses (here the
+    /// synthetic code cannot run). The dedup probe reports the damaged blob as
+    /// stored, so this also pins that its "already stored" branch still goes
+    /// through `store_contract`.
+    #[tokio::test]
+    async fn a_put_of_the_held_state_replaces_a_truncated_code_blob() {
+        let name = "repair-truncated-blob";
+        let temp_dir = crate::util::tests::get_temp_dir();
+        let db = Storage::new(temp_dir.path())
+            .await
+            .expect("create storage db");
+        let (container, key) = make_contract(9, 9);
+        let state = WrappedState::new(vec![1u8; 8]);
+        let mut executor = build_executor_on(&temp_dir, db.clone(), name).await;
+        seed_held_contract(&mut executor, container.clone(), key, state.clone()).await;
+        drop(executor);
+
+        let blob = temp_dir
+            .path()
+            .join(format!("contracts-{name}"))
+            .join(key.code_hash().encode())
+            .with_extension("wasm");
+        let whole = std::fs::read(&blob).expect("the seeded blob");
+        // Keep the 40-byte header, or the file would not even load.
+        std::fs::write(&blob, &whole[..45]).expect("truncate the blob");
+
+        let mut executor = build_executor_on(&temp_dir, db, name).await;
+        let (held, code) = executor
+            .fetch_contract(key, true)
+            .await
+            .expect("the state is still readable");
+        assert_eq!(held, Some(state.clone()));
+        assert!(code.is_none(), "damaged code must not be served");
+
+        let _refused = executor
+            .upsert_contract_state(
+                key,
+                Either::Left(state),
+                RelatedContracts::default(),
+                Some(container),
+            )
+            .await;
+        assert_eq!(std::fs::read(&blob).expect("the repaired blob"), whole);
+        let (_, code) = executor
+            .fetch_contract(key, true)
+            .await
+            .expect("the state is still readable");
+        assert!(code.is_some(), "the repaired code must be served again");
     }
 
     /// The resolution must not paper over a genuinely absent contract: with no

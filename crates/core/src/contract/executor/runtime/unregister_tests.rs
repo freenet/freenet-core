@@ -804,7 +804,7 @@ async fn register_delegate_deduplicates_delegate_origin_ids() {
     assert!(origins.contains(&origin_b));
 
     // A failed runtime.register_delegate must not insert into delegate_origin_ids.
-    // Creating a directory at the target .wasm file path causes File::create in
+    // Creating a directory at the target .wasm file path causes the rename in
     // DelegateStore::store_delegate to fail deterministically on all platforms.
     let failing = Delegate::from((&vec![0x42].into(), &vec![].into()));
     let failing_key = failing.key().clone();

@@ -1,4 +1,4 @@
-use std::{fs::File, io::Write, path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 
 use dashmap::DashMap;
 use freenet_stdlib::prelude::*;
@@ -174,6 +174,8 @@ impl ContractStore {
                     "wasm",
                 );
             }
+
+            Self::delete_temporary_blobs(&contracts_dir, &db);
         }
 
         Ok(Self {
@@ -184,6 +186,24 @@ impl ContractStore {
             #[cfg(test)]
             after_blob_write_hook: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Delete temporary blobs left by a crash inside `store_contract`.
+    ///
+    /// Holds the lock `store_contract` holds while it writes, so a temporary
+    /// blob seen here belongs to no write in progress.
+    fn delete_temporary_blobs(contracts_dir: &std::path::Path, db: &Storage) {
+        let blob_lock = db.contract_blob_lock();
+        let _blob_guard = blob_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(dir) = std::fs::read_dir(contracts_dir) else {
+            return;
+        };
+        for entry in dir.flatten() {
+            let path = entry.path();
+            if super::is_temporary_code_file(&path) {
+                drop(std::fs::remove_file(&path));
+            }
+        }
     }
 
     /// Install the test-only post-blob-write hook (issue #4216 regression test).
@@ -248,6 +268,20 @@ impl ContractStore {
                 err
             })
             .ok()?;
+        // Loading hashes the bytes but does not compare the result with
+        // anything, so a damaged blob loads without error. Caching it would
+        // hand the damaged bytes to every executor. `None` sends a GET to the
+        // network, and storing the code it brings back replaces the blob.
+        if code.hash() != &code_hash {
+            tracing::warn!(
+                contract = %key,
+                expected = %code_hash,
+                actual = %code.hash(),
+                path = %key_path.display(),
+                "Contract .wasm blob on disk is damaged; not serving it"
+            );
+            return None;
+        }
         let params = params.clone().into_owned();
         // add back the contract part to the mem store
         self.contract_cache
@@ -531,12 +565,23 @@ impl ContractStore {
             self.ensure_key_indexed_locked(&key)?;
             return Ok(());
         }
-        if let Ok((code, _ver)) = ContractCode::load_versioned_from_path(&key_path) {
-            // WASM file exists on disk. Add to cache AND ensure the index is updated.
-            // See issue #2344 for why this is critical after crash recovery.
-            self.ensure_key_indexed_locked(&key)?;
-            self.contract_cache.insert(*code_hash, Arc::new(code));
-            return Ok(());
+        if let Ok((on_disk, _ver)) = ContractCode::load_versioned_from_path(&key_path) {
+            if on_disk.hash() == code_hash {
+                // WASM file exists on disk. Add to cache AND ensure the index is updated.
+                // See issue #2344 for why this is critical after crash recovery.
+                self.ensure_key_indexed_locked(&key)?;
+                self.contract_cache.insert(*code_hash, Arc::new(on_disk));
+                return Ok(());
+            }
+            // Damaged, for example cut short by a crash or a full disk while a
+            // release that wrote blobs in place was saving it.
+            tracing::warn!(
+                contract = %key,
+                expected = %code_hash,
+                actual = %on_disk.hash(),
+                path = %key_path.display(),
+                "Replacing a damaged contract .wasm blob"
+            );
         }
 
         // CRITICAL ORDER: Write disk first, then index, then cache.
@@ -547,9 +592,9 @@ impl ContractStore {
         let output: Vec<u8> = code
             .to_bytes_versioned(version)
             .map_err(|e| anyhow::anyhow!(e))?;
-        let mut file = File::create(&key_path)?;
-        file.write_all(output.as_slice())?;
-        file.sync_all()?; // Ensure durability before updating index
+        // Synced when it returns (where the platform can), so that a power cut
+        // does not leave an index row without its blob.
+        super::write_file_atomically(&key_path, &output)?;
 
         // Test-only injection point for the issue #4216 race: the blob is now
         // observable on disk but the index entry below is not yet committed.
@@ -836,6 +881,9 @@ impl ContractStore {
     /// an index entry without a blob), and trusting it would skip the
     /// blob-rewrite safety in `store_contract`. Disk is authoritative for "are
     /// the bytes on disk right now".
+    ///
+    /// A damaged blob counts as stored. `store_contract` still replaces it, and
+    /// the next `refresh_wasm` picks up the difference in size.
     pub fn code_blob_stored(&self, code_hash: &CodeHash) -> bool {
         self.contracts_dir
             .join(code_hash.encode())
@@ -3086,6 +3134,134 @@ mod test {
             store.fetch_code_by_hash(&code_hash).is_none(),
             "corrupted .wasm blob on disk must be rejected by BLAKE3 check"
         );
+        Ok(())
+    }
+
+    /// A 64-byte contract, its versioned blob bytes and its blob path in `dir`.
+    fn blob_fixture(
+        dir: &std::path::Path,
+    ) -> (WrappedContract, ContractContainer, Vec<u8>, PathBuf) {
+        let contract = WrappedContract::new(
+            Arc::new(ContractCode::from((0u8..64).collect::<Vec<_>>())),
+            [7u8].as_ref().into(),
+        );
+        let container = ContractContainer::Wasm(ContractWasmAPIVersion::V1(contract.clone()));
+        let blob = contract
+            .code()
+            .to_bytes_versioned(APIVersion::Version0_0_1)
+            .expect("versioned bytes");
+        let path = dir
+            .join(contract.key().code_hash().encode())
+            .with_extension("wasm");
+        (contract, container, blob, path)
+    }
+
+    fn temporary_blobs(dir: &std::path::Path) -> Vec<std::ffi::OsString> {
+        std::fs::read_dir(dir)
+            .expect("read contracts dir")
+            .flatten()
+            .map(|e| e.file_name())
+            .filter(|n| n.to_string_lossy().contains(".wasm.tmp-"))
+            .collect()
+    }
+
+    /// A crash or a full disk mid-write used to leave a blob that was cut
+    /// short but still had its 40-byte header. It loads without error, so
+    /// storing the same code again kept it. Storing must replace it, and must
+    /// do so by renaming a complete file into place: a reader that already has
+    /// the old file open never sees the new bytes appear in it.
+    #[tokio::test]
+    async fn store_contract_replaces_a_truncated_blob() -> Result<(), Box<dyn std::error::Error>> {
+        let contract_dir = crate::util::tests::get_temp_dir();
+        std::fs::create_dir_all(contract_dir.path())?;
+        let db = create_test_db(contract_dir.path()).await;
+        let mut store = ContractStore::new(contract_dir.path().into(), 10_000, db)?;
+        let (contract, container, blob, path) = blob_fixture(contract_dir.path());
+
+        // Keep the header plus five bytes, or loading fails and the old code
+        // would have rewritten the file anyway.
+        std::fs::write(&path, &blob[..45])?;
+        assert!(ContractCode::load_versioned_from_path(&path).is_ok());
+        #[cfg(unix)]
+        let mut old_file = std::fs::File::open(&path)?;
+
+        store.store_contract(container)?;
+
+        assert_eq!(std::fs::read(&path)?, blob, "the blob must be rewritten");
+        assert!(temporary_blobs(contract_dir.path()).is_empty());
+        #[cfg(unix)]
+        {
+            let mut old = Vec::new();
+            std::io::Read::read_to_end(&mut old_file, &mut old)?;
+            assert_eq!(
+                old,
+                &blob[..45],
+                "the old file must not be written in place"
+            );
+        }
+        // From disk, not from the cache the store filled.
+        store.contract_cache.invalidate(contract.key().code_hash());
+        let fetched = store
+            .fetch_contract(contract.key(), contract.params())
+            .expect("the repaired contract must be served");
+        assert_eq!(fetched.data(), contract.code().data());
+        Ok(())
+    }
+
+    /// A damaged blob is neither served nor cached, and storing the contract
+    /// again brings it back.
+    #[tokio::test]
+    async fn fetch_contract_rejects_a_corrupt_blob() -> Result<(), Box<dyn std::error::Error>> {
+        let contract_dir = crate::util::tests::get_temp_dir();
+        std::fs::create_dir_all(contract_dir.path())?;
+        let db = create_test_db(contract_dir.path()).await;
+        let mut store = ContractStore::new(contract_dir.path().into(), 10_000, db)?;
+        let (contract, container, mut blob, path) = blob_fixture(contract_dir.path());
+        let code_hash = *contract.key().code_hash();
+        store.store_contract(container.clone())?;
+
+        *blob.last_mut().unwrap() ^= 0xFF;
+        std::fs::write(&path, &blob)?;
+        store.contract_cache.invalidate(&code_hash);
+
+        assert!(
+            store
+                .fetch_contract(contract.key(), contract.params())
+                .is_none(),
+            "bytes that do not hash to the indexed code hash must not be served"
+        );
+        assert!(
+            store.contract_cache.get(&code_hash).is_none(),
+            "the damaged bytes must not enter the shared cache"
+        );
+
+        store.store_contract(container)?;
+        assert!(
+            store
+                .fetch_contract(contract.key(), contract.params())
+                .is_some()
+        );
+        Ok(())
+    }
+
+    /// Temporary blobs left by a crash mid-write are deleted at start-up, and
+    /// real blobs are kept.
+    #[tokio::test]
+    async fn startup_deletes_temporary_blobs() -> Result<(), Box<dyn std::error::Error>> {
+        let contract_dir = crate::util::tests::get_temp_dir();
+        std::fs::create_dir_all(contract_dir.path())?;
+        let db = create_test_db(contract_dir.path()).await;
+        let (_, _, blob, path) = blob_fixture(contract_dir.path());
+        std::fs::write(&path, &blob)?;
+        let mut tmp = path.clone().into_os_string();
+        tmp.push(".tmp-1-0");
+        std::fs::write(&tmp, &blob[..45])?;
+        assert_eq!(temporary_blobs(contract_dir.path()).len(), 1);
+
+        let _store = ContractStore::new(contract_dir.path().into(), 10_000, db)?;
+
+        assert!(temporary_blobs(contract_dir.path()).is_empty());
+        assert_eq!(std::fs::read(&path)?, blob);
         Ok(())
     }
 
