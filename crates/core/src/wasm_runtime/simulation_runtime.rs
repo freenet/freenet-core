@@ -52,6 +52,12 @@ impl InMemoryContractStore {
         Self::default()
     }
 
+    /// Lose the code blob but keep every instance's index entry.
+    #[cfg(test)]
+    pub(crate) fn lose_code(&self, code_hash: &CodeHash) {
+        self.inner.lock().unwrap().code_by_hash.remove(code_hash);
+    }
+
     /// Fetch a contract by key and parameters.
     pub fn fetch_contract(
         &self,
