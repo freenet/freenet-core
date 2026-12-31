@@ -189,7 +189,7 @@ pub struct ConfigArgs {
     /// default 5 GiB on a desktop peer, 32 GiB on a gateway or hosted server).
     ///
     /// When omitted, state storage tracks available disk headroom directly
-    /// (`disk_budget - wasm_bytes - compile_cache_bytes`, up to `--max-hosting-disk`,
+    /// (the disk budget less contract code and compile cache, up to `--max-hosting-disk`,
     /// eliminating the `#5652` dead-band). Set this explicitly to cap contract
     /// state below the disk budget. A value above the profile's default disk
     /// cap leaves an unset `--max-hosting-disk` at 32 GiB, as on releases
@@ -2659,13 +2659,13 @@ pub struct Config {
     pub max_blocking_threads: usize,
     /// Optional cap in bytes for hosted contract *state*. Once exceeded, the
     /// unified hosting solver sheds the lowest-value unsubscribed contracts
-    /// and reclaims their on-disk state. WASM code blobs and database overhead
-    /// are tracked separately.
+    /// and reclaims their on-disk state. WASM code blobs count towards
+    /// `max_hosting_disk` instead; database overhead is tracked separately.
     ///
     /// Defaults to `max_hosting_disk` (5 GiB on a desktop peer, 32 GiB on a
     /// gateway or hosted server, `#6636`), and
-    /// `recompute_effective_budget` tracks `disk_budget - wasm_bytes -
-    /// compile_cache_bytes` up to this cap. It is written to `config.toml`
+    /// `recompute_effective_budget` tracks what contract code and compile cache
+    /// leave of the disk budget, up to this cap. It is written to `config.toml`
     /// only when chosen (config format 3), so restarts follow
     /// `--max-hosting-disk` unless the operator sets an explicit cap.
     #[serde(
@@ -2675,9 +2675,9 @@ pub struct Config {
     pub max_hosting_storage: u64,
     /// Fraction (0.0-1.0) of the data-dir mount's Freenet-reachable capacity
     /// (`used + free`) used to size the aggregate disk budget (#4683, #6636).
-    /// `recompute_effective_budget` subtracts non-state disk usage
-    /// (`wasm_bytes + compile_cache_bytes`) from this disk budget to set the
-    /// live state eviction ceiling. Default 0.5.
+    /// `recompute_effective_budget` subtracts the compile cache and code that no
+    /// hosted contract uses from this disk budget to set the live eviction
+    /// ceiling for hosted state and code. Default 0.5.
     #[serde(default = "default_hosting_disk_pct", rename = "hosting-disk-pct")]
     pub hosting_disk_pct: f64,
     /// Hard upper clamp in bytes for the aggregate disk budget (#4683, #6636).

@@ -3459,16 +3459,21 @@ async fn cache_contract_locally(
             .as_ref()
             .map_or(0, crate::operations::put::container_params_size),
     );
+    let reply_code_size = contract
+        .as_ref()
+        .map_or(0, crate::operations::put::container_code_size);
     if !state_matches
         && contract.is_some()
         && !op_manager.ring.is_hosting_contract(&key)
         && !op_manager
             .ring
-            .would_admit(&key, reply_size, admission_policy)
+            .would_admit(&key, reply_size, reply_code_size, admission_policy)
     {
         op_manager.ring.record_offer_declined();
         if admission_policy == crate::ring::AdmissionPolicy::RemoteDemand {
-            op_manager.ring.note_remote_host_declined(&key, reply_size);
+            op_manager
+                .ring
+                .note_remote_host_declined(&key, reply_size, reply_code_size);
         }
         tracing::debug!(
             %key,
@@ -3514,6 +3519,10 @@ async fn cache_contract_locally(
                 if state_changed {
                     coverage.keep();
                 }
+                // Wakes a SUBSCRIBE waiting for this body. Before the admission
+                // below, as in `put_contract`: its announce can wait up to 30 s,
+                // and a woken SUBSCRIBE runs its own admission.
+                op_manager.notify_contract_stored(&key);
                 if is_client_requester {
                     let held = match &local_state {
                         Ok(ContractHandlerEvent::GetResponse {
@@ -3639,7 +3648,9 @@ async fn cache_contract_locally(
     .await;
     if !admit.admitted {
         if admission_policy == crate::ring::AdmissionPolicy::RemoteDemand {
-            op_manager.ring.note_remote_host_declined(&key, reply_size);
+            op_manager
+                .ring
+                .note_remote_host_declined(&key, reply_size, reply_code_size);
         }
         // Concurrent race after `would_admit_offer`: only reclaim when this
         // PutQuery actually mutated state (`put_state_changed`), targeting
@@ -26668,7 +26679,7 @@ mod code_hash_first_get_tests {
         let (contract, key, _code) = clean_contract(98);
         for related_declined in [false, true] {
             if related_declined {
-                op_manager.ring.note_remote_host_declined(&related, 1001);
+                op_manager.ring.note_remote_host_declined(&related, 1001, 0);
             }
             let outcome = cache_contract_locally(
                 &op_manager,

@@ -40,11 +40,11 @@ const ESTIMATED_USAGE_RATE_CACHE_TIME: Duration = Duration::from_secs(60);
 /// lifecycle, so both bounded maps use one ceiling.
 pub(crate) const MAX_ATTRIBUTION_SOURCES: usize = 4096;
 
-/// Absolute age after which an attribution entry is eligible for eviction
-/// regardless of the live-peer prune.
+/// Time since its last report after which an attribution entry is eligible for
+/// eviction, regardless of the live-peer prune.
 ///
 /// Per the AGENTS.md GC rule ("cleanup exemptions MUST be time-bounded"),
-/// every entry carries an absolute-age threshold: an entry that has not
+/// every entry carries an idle-time threshold: an entry that has not
 /// been reported against for longer than this is stale and can be dropped
 /// on the next insertion that needs room. This is the TTL that keeps
 /// Contract/Delegate sources — which `retain_peer_sources` intentionally

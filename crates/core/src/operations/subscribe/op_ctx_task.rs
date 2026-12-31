@@ -1999,6 +1999,40 @@ async fn drive_relay_subscribe(
         "SUBSCRIBE relay: processing Request"
     );
 
+    // A renewal comes from a node with ring connections, so a renewer that we
+    // hold only as a transient link counts us as its neighbour while we do not
+    // count it as ours. We cannot register it (`resolve_downstream_peer` knows
+    // ring peers only), so `Subscribed` would renew a lease that brings no
+    // updates: say `NotFound`, and it tries another peer (#2524). First-time
+    // subscribes are still served: an empty-ring node sends those over its
+    // transient bootstrap link and marks the lease provisional itself (#4361).
+    if is_renewal
+        && !originator_loopback
+        && op_manager
+            .ring
+            .connection_manager
+            .is_transient(upstream_addr)
+        && super::resolve_downstream_peer(op_manager, upstream_addr, None).is_none()
+    {
+        tracing::debug!(
+            tx = %incoming_tx,
+            %instance_id,
+            %upstream_addr,
+            phase = "relay_subscribe_transient_renewal",
+            "SUBSCRIBE relay: renewal from a transient link, replying NotFound"
+        );
+        let hop_count = op_manager.ring.max_hops_to_live.saturating_sub(htl);
+        return relay_subscribe_send_response(
+            op_manager,
+            incoming_tx,
+            instance_id,
+            SubscribeMsgResult::NotFound,
+            upstream_addr,
+            hop_count,
+        )
+        .await;
+    }
+
     // Step 1: Local-hit fast path (only waits up to CONTRACT_WAIT_TIMEOUT_MS
     // when a PUT for `instance_id` is actually in flight on this node, #6513).
     match super::wait_for_inflight_put_for_relay(
@@ -5888,7 +5922,8 @@ mod route_attempt_driver_tests {
 /// provisional (the gateway cannot register a requester that is not its ring
 /// connection, so it sends us no UPDATE) and is renewed through the ring as
 /// soon as the node has a ring connection. The hop side keeps answering such a
-/// requester `Subscribed`: refusing it breaks the bootstrap path (#4361).
+/// requester's first-time subscribe `Subscribed`: refusing it breaks the
+/// bootstrap path (#4361). It answers a renewal `NotFound`.
 #[cfg(test)]
 mod bootstrap_subscription_tests {
     use super::*;
@@ -6770,6 +6805,7 @@ mod bootstrap_subscription_tests {
         store: LocalStore,
         key: freenet_stdlib::prelude::ContractKey,
         requester: std::net::SocketAddr,
+        is_renewal: bool,
         originator_loopback: bool,
     ) -> Vec<(std::net::SocketAddr, SubscribeMsgResult)> {
         let seen = serve(op_manager, rx, store, key);
@@ -6781,7 +6817,7 @@ mod bootstrap_subscription_tests {
             *key.id(),
             3,
             VisitedPeers::new(&Transaction::new::<SubscribeMsg>()),
-            false,
+            is_renewal,
             requester,
             permit.as_ref(),
         )
@@ -6814,7 +6850,7 @@ mod bootstrap_subscription_tests {
                     .connection_manager
                     .try_register_transient(requester, None)
             );
-            let responses = run_hop(&op_manager, rx, store, key, requester, false).await;
+            let responses = run_hop(&op_manager, rx, store, key, requester, false, false).await;
             assert!(
                 matches!(
                     responses.as_slice(),
@@ -6823,6 +6859,111 @@ mod bootstrap_subscription_tests {
                 "{label}: {responses:?}"
             );
         }
+    }
+
+    /// (c2) A RENEWAL from a requester held only as a transient link is
+    /// answered `NotFound`, on a local hit and when it would be forwarded. Only
+    /// a node with ring connections renews, so this one counts us as a ring
+    /// neighbour while we do not count it as one: we cannot register it, and
+    /// `Subscribed` would give it a lease that brings no updates (#2524).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn renewal_from_a_transient_requester_is_answered_not_found() {
+        for (label, locally_stored) in [
+            ("sub-transient-renewal-local-hit", true),
+            ("sub-transient-renewal-forward", false),
+        ] {
+            let (op_manager, rx, _peers, _guards, store) =
+                op_manager_with_peers_and_store(label, 3).await;
+            let key = contract(ContractInstanceId::new([75u8; 32]));
+            if locally_stored {
+                store_contract(&store, key);
+            }
+            let requester: std::net::SocketAddr = "127.0.0.1:40000".parse().unwrap();
+            assert!(
+                op_manager
+                    .ring
+                    .connection_manager
+                    .try_register_transient(requester, None)
+            );
+            let responses = run_hop(&op_manager, rx, store, key, requester, true, false).await;
+            assert!(
+                matches!(
+                    responses.as_slice(),
+                    [(to, SubscribeMsgResult::NotFound)] if *to == requester
+                ),
+                "{label}: {responses:?}"
+            );
+            assert!(!op_manager.ring.has_downstream_subscribers(&key), "{label}");
+        }
+    }
+
+    /// (c3) A renewal from a ring neighbour is still answered `Subscribed`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn renewal_from_a_ring_requester_is_answered_subscribed() {
+        let (op_manager, rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store("sub-ring-renewal", 3).await;
+        let key = contract(ContractInstanceId::new([76u8; 32]));
+        let requester = add_ring_peer(&op_manager, 40000);
+        let responses = run_hop(&op_manager, rx, store, key, requester, true, false).await;
+        assert!(
+            matches!(
+                responses.as_slice(),
+                [(to, SubscribeMsgResult::Subscribed { .. })] if *to == requester
+            ),
+            "{responses:?}"
+        );
+    }
+
+    /// (c4) The requester's side of (c2): a renewal answered `NotFound` by one
+    /// neighbour goes to another, and that one's answer is what renews it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn renewal_answered_not_found_moves_to_another_peer() {
+        let (op_manager, rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store("sub-renewal-moves-on", 3).await;
+        let instance_id = ContractInstanceId::new([77u8; 32]);
+        let key = contract(instance_id);
+        let targets = Arc::new(Mutex::new(Vec::new()));
+        let record = targets.clone();
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Subscribe,
+            move |_, msg, target| {
+                let NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request { .. })) = msg
+                else {
+                    return Step {
+                        hop: None,
+                        answer: Answer::DropWaiter,
+                    };
+                };
+                let mut targets = record.lock();
+                targets.push(target.expect("requests carry a target"));
+                let reply = if targets.len() == 1 {
+                    NetMessage::from(SubscribeMsg::Response {
+                        id: *msg.id(),
+                        instance_id,
+                        result: SubscribeMsgResult::NotFound,
+                        hop_count: 0,
+                    })
+                } else {
+                    store_contract(&store, key);
+                    subscribed(msg, key)
+                };
+                Step {
+                    hop: None,
+                    answer: Answer::Reply(reply),
+                }
+            },
+        );
+        op_manager
+            .ring
+            .add_client_subscription(&instance_id, crate::client_events::ClientId::next());
+        subscribe(&op_manager, instance_id, true).await;
+        let targets = targets.lock().clone();
+        assert_eq!(targets.len(), 2, "{targets:?}");
+        assert_ne!(targets[0], targets[1]);
+        assert!(op_manager.ring.is_subscribed(&key));
+        assert!(!op_manager.ring.is_subscription_provisional(&key));
     }
 
     /// (d) Originator loopback: a SUBSCRIBE the node routes to itself
@@ -6834,7 +6975,7 @@ mod bootstrap_subscription_tests {
         let key = contract(ContractInstanceId::new([65u8; 32]));
         store_contract(&store, key);
         let own = op_manager.ring.connection_manager.get_own_addr().unwrap();
-        let responses = run_hop(&op_manager, rx, store, key, own, true).await;
+        let responses = run_hop(&op_manager, rx, store, key, own, false, true).await;
         assert!(
             matches!(
                 responses.as_slice(),

@@ -120,6 +120,24 @@ use crate::topology::rate::{Rate, RateProportion};
 use constants::*;
 use request_density_tracker::DensityMapError;
 
+/// When an attribution source was first and last heard from.
+#[derive(Debug, Clone, Copy)]
+struct SourceTimes {
+    /// Earliest report. Decides whether the source is still ramping up.
+    created: Instant,
+    /// Latest report. Decides whether the source is idle and can be evicted.
+    last_reported: Instant,
+}
+
+impl SourceTimes {
+    fn new(at_time: Instant) -> Self {
+        Self {
+            created: at_time,
+            last_reported: at_time,
+        }
+    }
+}
+
 /// Manages peer connection topology: adding, removing, and evaluating connections.
 ///
 /// New connection targets come from [`Self::adjust_topology`]: during bootstrap, the
@@ -136,7 +154,7 @@ pub(crate) struct TopologyManager {
     limits: Limits,
     default_max_upstream_bandwidth: Rate,
     meter: Meter,
-    source_creation_times: BTreeMap<AttributionSource, Instant>,
+    source_creation_times: BTreeMap<AttributionSource, SourceTimes>,
     slow_connection_evaluator: ConnectionEvaluator,
     fast_connection_evaluator: ConnectionEvaluator,
     request_density_tracker: RequestDensityTracker,
@@ -382,31 +400,33 @@ impl TopologyManager {
     /// it must be size-bounded at insertion time, and per the AGENTS.md GC
     /// rule the exemption from the live-peer prune must be time-bounded.
     ///
-    /// Two phases, both bounded by an absolute-age threshold so no entry is
-    /// exempt from eviction indefinitely, sharing the meter's constants
-    /// since the two maps share a keyspace and lifecycle:
+    /// Two phases, both keyed on the last report and sharing the meter's
+    /// constants, so the two maps expire a source on the same schedule (at the
+    /// cap they may pick different victims among equally old last reports):
     ///
-    /// 1. Drop every entry whose creation time is older than
-    ///    [`ATTRIBUTION_SOURCE_TTL`]. (`creation_time` only ever moves
-    ///    *earlier*, so age here is a strict lower bound on the entry's true
-    ///    age — never under-evicting.)
-    /// 2. If still at [`MAX_ATTRIBUTION_SOURCES`], evict the single oldest
-    ///    (lowest creation time) entry so the new source can be inserted.
+    /// 1. Drop every entry whose last report is older than
+    ///    [`ATTRIBUTION_SOURCE_TTL`].
+    /// 2. If still at [`MAX_ATTRIBUTION_SOURCES`], evict the single
+    ///    least-recently-reported entry so the new source can be inserted.
+    ///
+    /// Never evict by creation time: a long-connected peer would be dropped
+    /// while still reporting, then re-created as brand new by its next report,
+    /// which exempts it from load shedding for [`SOURCE_RAMP_UP_DURATION`].
     fn bound_source_creation_times(&mut self, now: Instant) {
         // Phase 1: TTL prune.
-        self.source_creation_times.retain(|_, creation_time| {
-            now.saturating_duration_since(*creation_time) < ATTRIBUTION_SOURCE_TTL
+        self.source_creation_times.retain(|_, times| {
+            now.saturating_duration_since(times.last_reported) < ATTRIBUTION_SOURCE_TTL
         });
 
         if self.source_creation_times.len() < MAX_ATTRIBUTION_SOURCES {
             return;
         }
 
-        // Phase 2: age-based eviction of the single oldest entry.
+        // Phase 2: evict the single least-recently-reported entry.
         if let Some(oldest) = self
             .source_creation_times
             .iter()
-            .min_by_key(|(_, creation_time)| **creation_time)
+            .min_by_key(|(_, times)| times.last_reported)
             .map(|(source, _)| source.clone())
         {
             self.source_creation_times.remove(&oldest);
@@ -420,11 +440,9 @@ impl TopologyManager {
         amount: f64,
         at_time: Instant,
     ) {
-        if let Some(creation_time) = self.source_creation_times.get(attribution) {
-            if at_time < *creation_time {
-                self.source_creation_times
-                    .insert(attribution.clone(), at_time);
-            }
+        if let Some(times) = self.source_creation_times.get_mut(attribution) {
+            times.created = times.created.min(at_time);
+            times.last_reported = times.last_reported.max(at_time);
         } else {
             // Bound the map BEFORE inserting a brand-new source so the cap is
             // enforced at insertion time. Reporting against an existing
@@ -432,7 +450,7 @@ impl TopologyManager {
             // path (matching `Meter::report`).
             self.bound_source_creation_times(at_time);
             self.source_creation_times
-                .insert(attribution.clone(), at_time);
+                .insert(attribution.clone(), SourceTimes::new(at_time));
         }
 
         self.meter.report(attribution, resource, amount, at_time);
@@ -444,7 +462,9 @@ impl TopologyManager {
         &self,
         source: &AttributionSource,
     ) -> Option<Instant> {
-        self.source_creation_times.get(source).copied()
+        self.source_creation_times
+            .get(source)
+            .map(|times| times.created)
     }
 
     /// Outbound requests recorded for `peer` in the counter's window. Test-only.
@@ -473,7 +493,7 @@ impl TopologyManager {
         let _collect_data_guard = collect_data_span.enter();
         debug!("Collecting data from source_creation_times");
         let mut usage_data = Vec::new();
-        for (source, creation_time) in self.source_creation_times.iter() {
+        for (source, times) in self.source_creation_times.iter() {
             // Skip sources that cannot contribute to this resource type —
             // e.g. Contract sources never produce bandwidth samples. Without
             // this filter, the ramping-up branch below synthesizes a
@@ -484,10 +504,10 @@ impl TopologyManager {
             if !source.contributes_to(resource_type) {
                 continue;
             }
-            let ramping_up = now.duration_since(*creation_time) <= SOURCE_RAMP_UP_DURATION;
+            let ramping_up = now.duration_since(times.created) <= SOURCE_RAMP_UP_DURATION;
             debug!(
                 "Source: {:?}, Creation time: {:?}, Ramping up: {}",
-                source, creation_time, ramping_up
+                source, times.created, ramping_up
             );
             usage_data.push((source.clone(), ramping_up));
         }
@@ -889,8 +909,8 @@ impl TopologyManager {
             .meter
             .get_usage_rates(exceeded_usage_for_resource_type, at_time)
         {
-            if let Some(creation_time) = self.source_creation_times.get(&source) {
-                if at_time.duration_since(*creation_time) <= SOURCE_RAMP_UP_DURATION {
+            if let Some(times) = self.source_creation_times.get(&source) {
+                if at_time.duration_since(times.created) <= SOURCE_RAMP_UP_DURATION {
                     continue;
                 }
             } else {
@@ -1675,6 +1695,81 @@ mod tests {
         assert!(!topo.source_creation_times.contains_key(&stale));
         assert!(topo.source_creation_times.contains_key(&fresh));
         assert_eq!(topo.source_creation_times.len(), 1);
+    }
+
+    /// A source that keeps reporting must outlive the TTL with its original
+    /// creation time, however old it is. Evicting it by creation time made the
+    /// next report re-create it as brand new, back inside the ramp-up window.
+    #[test_log::test]
+    fn ttl_eviction_spares_an_old_but_active_source() {
+        let mut topo = TopologyManager::new(test_limits());
+        let t0 = Instant::now();
+        let active = contract_source_n(1);
+        let idle = contract_source_n(2);
+        let report = |topo: &mut TopologyManager, source: &AttributionSource, at| {
+            topo.report_resource_usage(source, ResourceType::StateBytesWritten, 1.0, at);
+        };
+        report(&mut topo, &active, t0);
+        report(&mut topo, &idle, t0);
+
+        let last_report = t0 + ATTRIBUTION_SOURCE_TTL;
+        report(&mut topo, &active, last_report);
+        // A late sample with an older timestamp must not make it look idle.
+        // (Another resource: each one's own samples must arrive in order.)
+        topo.report_resource_usage(
+            &active,
+            ResourceType::InboundBandwidthBytes,
+            1.0,
+            t0 + Duration::from_secs(1),
+        );
+        // One second short of the TTL after its last report: still active.
+        let now = last_report + ATTRIBUTION_SOURCE_TTL - Duration::from_secs(1);
+        report(&mut topo, &contract_source_n(3), now);
+
+        assert_eq!(topo.source_creation_time_for_test(&active), Some(t0));
+        assert_eq!(topo.source_creation_time_for_test(&idle), None);
+
+        // Exactly the TTL after its last report it has gone idle and goes too.
+        report(
+            &mut topo,
+            &contract_source_n(4),
+            last_report + ATTRIBUTION_SOURCE_TTL,
+        );
+        assert_eq!(topo.source_creation_time_for_test(&active), None);
+    }
+
+    /// At the cap, the victim is the source that has been silent longest, not
+    /// the one that was created first.
+    #[test_log::test]
+    fn cap_eviction_spares_an_old_but_active_source() {
+        let mut topo = TopologyManager::new(test_limits());
+        let base = Instant::now();
+        let at = |ms: usize| base + Duration::from_millis(ms as u64);
+        let mut report = |i: usize, at: Instant| {
+            topo.report_resource_usage(
+                &contract_source_n(i as u32),
+                ResourceType::StateBytesWritten,
+                1.0,
+                at,
+            );
+        };
+
+        for i in 0..MAX_ATTRIBUTION_SOURCES {
+            report(i, at(i));
+        }
+        // The first source is the oldest, but it is still reporting.
+        report(0, at(MAX_ATTRIBUTION_SOURCES));
+        report(MAX_ATTRIBUTION_SOURCES, at(MAX_ATTRIBUTION_SOURCES + 1));
+
+        assert_eq!(topo.source_creation_times.len(), MAX_ATTRIBUTION_SOURCES);
+        assert_eq!(
+            topo.source_creation_time_for_test(&contract_source_n(0)),
+            Some(base)
+        );
+        assert_eq!(
+            topo.source_creation_time_for_test(&contract_source_n(1)),
+            None
+        );
     }
 
     /// Regression test for the contract-hardening review (PR #4260):
@@ -3167,7 +3262,8 @@ mod tests {
                     .report(&src, ResourceType::InboundBandwidthBytes, amount, t);
             }
             // Backdate the source creation time out of the ramp-up window.
-            tm.source_creation_times.insert(src, report_time);
+            tm.source_creation_times
+                .insert(src, SourceTimes::new(report_time));
         }
         // Give the protected peers essentially no routing usefulness and the
         // far peers plenty, so the composite score ranks the protected edges as
@@ -3502,7 +3598,8 @@ mod tests {
                     tm.meter
                         .report(&src, ResourceType::InboundBandwidthBytes, amount, t);
                 }
-                tm.source_creation_times.insert(src, report_time);
+                tm.source_creation_times
+                    .insert(src, SourceTimes::new(report_time));
             }
             let adj = tm.select_connections_to_remove(
                 &ResourceType::InboundBandwidthBytes,
