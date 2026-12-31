@@ -252,7 +252,8 @@ coexisting or replacement connection on the same `SocketAddr`.
 A claim is forgotten when its connection drops, or after
 `ORPHAN_STREAM_TIMEOUT`. A node that restarts on the same address can send
 stream ids from its previous run again, and a claim kept from that run would
-refuse them as duplicates. Nodes also start their stream ids at a random point
+refuse them as duplicates. Tombstones go with the peer's last connection for the
+same reason. Nodes also start their stream ids at a random point
 in each run, so a repeat is unlikely.
 
 **Key Constants:**

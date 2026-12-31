@@ -154,6 +154,11 @@ thread_local! {
 static PROCESS_STREAM_COUNTER: std::sync::OnceLock<std::sync::atomic::AtomicU32> =
     std::sync::OnceLock::new();
 
+/// A process counter at a random [`process_counter_start`].
+fn new_process_counter() -> std::sync::atomic::AtomicU32 {
+    process_counter_start(crate::config::GlobalRng::random_u32()).into()
+}
+
 /// The process counter's start for a random draw `r`: 2^30 plus the top 29
 /// bits of `r`.
 ///
@@ -182,9 +187,7 @@ fn next_stream_counter() -> u32 {
                 block_start(crate::config::GlobalRng::thread_index())
             }
             None => {
-                let counter = PROCESS_STREAM_COUNTER.get_or_init(|| {
-                    process_counter_start(crate::config::GlobalRng::random_u32()).into()
-                });
+                let counter = PROCESS_STREAM_COUNTER.get_or_init(new_process_counter);
                 return process_counter_id(
                     counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 );
@@ -1134,6 +1137,19 @@ mod stream_id_tests {
 
     /// Two runs of a node start their ids at different points, so a peer that
     /// remembers the first run's ids does not mistake the second's for them.
+    #[test]
+    fn each_run_starts_its_process_counter_at_a_random_point() {
+        let starts: std::collections::HashSet<u32> = std::thread::spawn(|| {
+            (0..8)
+                .map(|_| super::new_process_counter().into_inner())
+                .collect()
+        })
+        .join()
+        .unwrap();
+        // Eight draws of 29 random bits: all equal once in 2^203 runs.
+        assert!(starts.len() > 1, "{starts:?}");
+    }
+
     /// The start stays at or above 2^30 and well short of the wrap at 2^31.
     #[test]
     fn the_process_counter_start_follows_the_random_draw() {

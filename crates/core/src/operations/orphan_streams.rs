@@ -63,7 +63,7 @@ pub const STREAM_CLAIM_TIMEOUT: Duration = Duration::from_secs(60);
 /// stream fragments) and the operations layer (which receives metadata messages).
 /// Key combining peer address and stream ID for collision-free lookups.
 ///
-/// StreamIds are generated from thread-local counters per sender node, so
+/// Each node numbers the streams it sends from its own counter, so
 /// different peers can independently generate the same StreamId. Scoping
 /// by `(SocketAddr, StreamId)` prevents collisions when two peers send
 /// streams with identical IDs to the same receiver.
@@ -87,8 +87,8 @@ enum Slot {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Claim {
     claimed_at: Instant,
-    /// The peer's connection generation when it was made, as in
-    /// [`Slot::Waiter`].
+    /// The peer's latest connection generation when it was made, as in
+    /// [`Slot::Waiter`]: not always that of the connection carrying the stream.
     conn_gen: u64,
 }
 
@@ -141,7 +141,8 @@ pub struct OrphanStreamRegistry {
     /// `ShortMessage` calling `claim_or_wait` observes the tombstone and fails
     /// fast instead of parking for `STREAM_CLAIM_TIMEOUT`. Bounded by
     /// [`MAX_FAILED_STREAMS`] (tracked via `failed_streams_size` to avoid
-    /// scanning all shards under a `slots` lock) and expired by `gc_expired`.
+    /// scanning all shards under a `slots` lock), expired by `gc_expired`, and
+    /// forgotten when the peer's last connection drops.
     failed_streams: DashMap<StreamKey, (OrphanStreamError, Instant)>,
     failed_streams_size: AtomicUsize,
 
@@ -211,6 +212,23 @@ impl OrphanStreamRegistry {
             self.failed_streams_size.fetch_sub(1, Ordering::Relaxed);
         }
         removed
+    }
+
+    /// Forget the fail-fast tombstones for which `keep` is false, updating
+    /// `failed_streams_size`.
+    fn retain_failed_tombstones(&self, keep: impl Fn(&StreamKey, Instant) -> bool) {
+        let mut removed = 0usize;
+        self.failed_streams.retain(|key, (_, at)| {
+            let keep = keep(key, *at);
+            if !keep {
+                removed += 1;
+            }
+            keep
+        });
+        if removed > 0 {
+            self.failed_streams_size
+                .fetch_sub(removed, Ordering::Relaxed);
+        }
     }
 
     /// Record a live connection attached to this registry for `peer_addr` and
@@ -286,7 +304,9 @@ impl OrphanStreamRegistry {
     ///
     /// Claims are tagged as waiters are, and those the same rule selects are
     /// forgotten: a peer that restarted sends its next streams on a new
-    /// connection, perhaps under ids it used before.
+    /// connection, perhaps under ids it used before. Abandoned marks and
+    /// fail-fast tombstones carry no generation, so they go only with the last
+    /// connection.
     pub fn cancel_peer_waiters(&self, peer_addr: SocketAddr, conn_gen: u64) {
         let (remaining_active, last_gen) = {
             use dashmap::mapref::entry::Entry;
@@ -317,8 +337,9 @@ impl OrphanStreamRegistry {
         self.claimed_streams
             .retain(|(addr, _), claim| *addr != peer_addr || !should_wake(claim.conn_gen));
         if remaining_active == 0 {
-            // The streams these marks were waiting to cancel are not coming.
+            // Both are about streams of a connection that is gone.
             self.abandoned.retain(|(addr, _), _| *addr != peer_addr);
+            self.retain_failed_tombstones(|(addr, _), _| *addr != peer_addr);
         }
 
         // Snapshot matching keys first so we never send while holding a shard
@@ -358,9 +379,10 @@ impl OrphanStreamRegistry {
     /// stream is cancelled when it arrives. A live waiter at the key belongs to
     /// another claimant and is left alone, unmarked.
     ///
-    /// A mark only ever applies while nobody else wants the stream: every
-    /// read and write of `abandoned` happens under the key's `slots` entry
-    /// lock (lock order: `slots`, then `abandoned`), a new claim of the key
+    /// A mark only ever applies while nobody else wants the stream: marks are
+    /// made, read and used up under the key's `slots` entry lock (lock order:
+    /// `slots`, then `abandoned`; `gc_expired` and `cancel_peer_waiters` only
+    /// delete marks, without it), a new claim of the key
     /// clears the mark, and `register_orphan` honours a mark only when no
     /// live waiter is parked. The new claim matters because `claimed_streams`
     /// forgets old claims, after which the same key can be announced and
@@ -800,18 +822,7 @@ impl OrphanStreamRegistry {
             .retain(|_, at| now.duration_since(*at) <= ORPHAN_STREAM_TIMEOUT);
 
         // Expire old fail-fast tombstones so the map stays bounded in age.
-        let mut removed_failed = 0usize;
-        self.failed_streams.retain(|_, (_, at)| {
-            let keep = now.duration_since(*at) <= ORPHAN_STREAM_TIMEOUT;
-            if !keep {
-                removed_failed += 1;
-            }
-            keep
-        });
-        if removed_failed > 0 {
-            self.failed_streams_size
-                .fetch_sub(removed_failed, Ordering::Relaxed);
-        }
+        self.retain_failed_tombstones(|_, at| now.duration_since(at) <= ORPHAN_STREAM_TIMEOUT);
 
         if expired_count > 0 {
             tracing::info!(
@@ -1913,6 +1924,53 @@ mod tests {
         let other = make_test_handle(stream_id);
         registry.register_test_orphan(other_addr, stream_id, other.clone());
         assert!(other.is_cancelled(), "another peer's mark stays");
+    }
+
+    /// While another connection to the peer is up, a mark stays: the stream it
+    /// is for may be on that connection.
+    #[tokio::test]
+    async fn an_abandoned_mark_outlives_one_of_two_connections() {
+        let registry = OrphanStreamRegistry::new();
+        let addr = dummy_addr();
+        let stream_id = StreamId::next();
+
+        let old = registry.register_connection(addr);
+        registry.register_connection(addr);
+        registry.abandon_claim(addr, stream_id);
+        registry.cancel_peer_waiters(addr, old);
+
+        let stream = make_test_handle(stream_id);
+        registry.register_test_orphan(addr, stream_id, stream.clone());
+        assert!(stream.is_cancelled());
+    }
+
+    /// The record of a refused stream goes with the peer's last connection, so
+    /// a restarted peer's stream with the same id is waited for, not refused.
+    #[tokio::test]
+    async fn a_dropped_connections_refusal_does_not_fail_a_reused_id() {
+        let registry = OrphanStreamRegistry::new();
+        let addr = dummy_addr();
+        let other_addr = dummy_addr_2();
+        let stream_id = StreamId::next();
+
+        let old = registry.register_connection(addr);
+        let newer = registry.register_connection(addr);
+        registry.fail_stream(addr, stream_id, OrphanStreamError::Refused);
+        registry.fail_stream(other_addr, stream_id, OrphanStreamError::Refused);
+        registry.cancel_peer_waiters(addr, old);
+        assert_eq!(registry.failed_streams_size.load(Ordering::Relaxed), 2);
+        registry.cancel_peer_waiters(addr, newer);
+        assert_eq!(registry.failed_streams_size.load(Ordering::Relaxed), 1);
+
+        registry.register_connection(addr);
+        let reused = registry
+            .claim_or_wait(addr, stream_id, WAITER_REGISTRATION_DELAY)
+            .await;
+        assert!(matches!(reused, Err(OrphanStreamError::Timeout)));
+        let other = registry
+            .claim_or_wait(other_addr, stream_id, WAITER_REGISTRATION_DELAY)
+            .await;
+        assert!(matches!(other, Err(OrphanStreamError::Refused)));
     }
 
     /// A claim is remembered for `ORPHAN_STREAM_TIMEOUT` and no longer, whether
