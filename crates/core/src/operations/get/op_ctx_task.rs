@@ -4323,8 +4323,8 @@ pub(crate) fn start_delegate_sub_op_get(
 /// broadcast fails because the recipient lacks the contract's
 /// parameters: the directed target is the UPDATE sender, who is
 /// known to host the contract. Also used by `subscribe::fetch_contract_if_missing`
-/// with a directed holder (a relay subscribe fetching from the peer that
-/// answered `Subscribed`). The target is pinned as the first attempt's first
+/// with a directed holder (this node's own migration subscribe fetching from the
+/// peer that answered `Subscribed`). The target is pinned as the first attempt's first
 /// hop (#5846; before that the loopback relay ranked its own first hop and the
 /// target was never asked). If the directed peer responds
 /// `NotFound`, the retry loop falls back to `k_closest_potentially_hosting`
@@ -4358,6 +4358,47 @@ pub(crate) fn start_targeted_sub_op_get(
         demand_origin,
         put_origin,
     ));
+
+    tx
+}
+
+/// Spawn the GET that fetches a contract's body for a relayed SUBSCRIBE, with
+/// `target` (the peer that answered `Subscribed`) as its first hop when given.
+/// Fire-and-forget, and a peer's demand (`RemoteSubOp`).
+///
+/// The subscribe driver waits only `CONTRACT_WAIT_TIMEOUT_MS` for the body, and
+/// the GET can run for minutes after that. It shares the driver's `permit`, so
+/// the request stays counted against its source until both have ended.
+pub(crate) fn start_relay_subscribe_get(
+    op_manager: &OpManager,
+    instance_id: ContractInstanceId,
+    target: Option<PeerKeyLocation>,
+    permit: Arc<crate::operations::relay_admission::RelayDriverPermit>,
+) -> Transaction {
+    let op_manager = Arc::new(op_manager.clone());
+    let tx = Transaction::new::<GetMsg>();
+
+    tracing::debug!(
+        %tx,
+        contract = %instance_id,
+        ?target,
+        "get: spawning sub-op task (relayed SUBSCRIBE body fetch)"
+    );
+
+    GlobalExecutor::spawn(async move {
+        let _permit = permit;
+        run_sub_op_get(
+            op_manager,
+            tx,
+            instance_id,
+            true,
+            target,
+            None,
+            crate::ring::DemandOrigin::RemoteSubOp,
+            crate::contract::PutOrigin::GetCacheWrite,
+        )
+        .await;
+    });
 
     tx
 }

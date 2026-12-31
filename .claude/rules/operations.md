@@ -35,7 +35,7 @@ Driver entry points:
 | Op | Entry points |
 |----|--------------|
 | CONNECT | `connect/op_ctx_task.rs::start_client_connect` (`ClientConnectKind::{Standard, LatticeProbe, Bootstrap}`), `start_client_connect_counted`, `start_relay_connect`; `connect.rs::gateway_version_probe` uses `NodeEvent::ProbeGatewayVersion` (handshake-only transient dial) |
-| GET | `get/op_ctx_task.rs::start_client_get`, `start_relay_get`, `start_sub_op_get`, `start_delegate_sub_op_get`, `start_targeted_sub_op_get`, `start_targeted_sub_op_get_with_outcome`, `start_pinned_sub_op_get` |
+| GET | `get/op_ctx_task.rs::start_client_get`, `start_relay_get`, `start_sub_op_get`, `start_delegate_sub_op_get`, `start_targeted_sub_op_get`, `start_relay_subscribe_get`, `start_targeted_sub_op_get_with_outcome`, `start_pinned_sub_op_get` |
 | PUT | `put/op_ctx_task.rs::start_client_put`, `start_relay_put`, `start_relay_put_streaming`; `put/delegate_put.rs::start_delegate_put` (bounded queue in front of the client driver, #6409) |
 | UPDATE | `update/op_ctx_task.rs::start_client_update`, `start_relay_request_update`, `start_relay_broadcast_to`, `start_relay_request_update_streaming`, `start_relay_broadcast_to_streaming` |
 | SUBSCRIBE | `subscribe/op_ctx_task.rs::start_client_subscribe`, `run_executor_subscribe`, `run_renewal_subscribe`, `start_relay_subscribe`; `subscribe.rs::handle_unsubscribe_inbound` for `Unsubscribe` |
@@ -371,7 +371,10 @@ Relay drivers bound the relay lane per peer. `start_relay_get`,
 `relay_admission::RelayDriverPermit` (256 per source, an IPv4 address or IPv6
 /64; 4096 per node) after their dedup gate (where applicable) and hold it until
 the driver exits; the node's own operations (originator loopback) are not
-counted. `start_relay_put_streaming` takes the relay driver permit before the
+counted. Work a driver starts and does not wait out must keep the permit until
+it ends: a relay SUBSCRIBE waits 2 s for the contract's body, and the GET that
+fetches it (`start_relay_subscribe_get`) shares the driver's permit.
+`start_relay_put_streaming` takes the relay driver permit before the
 unclaimed-stream permit so a driver-capped source cannot evict an honest peer's
 unclaimed stream. A refusal is answered upstream at once: GET and SUBSCRIBE
 `NotFound`, PUT `PutMsg::Error` with `PUT_RELAY_OVERLOADED_CAUSE` (the
