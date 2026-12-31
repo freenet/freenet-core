@@ -210,13 +210,18 @@ mod tests {
     /// allowed sites must still be found, so the scan cannot pass by seeing
     /// nothing.
     ///
-    /// Scans every `.rs` file under `src/` up to its `#[cfg(test)] mod`, with
-    /// comments removed, and skips test-only files by name.
+    /// Scans every `.rs` file under `src/` with its inline
+    /// `#[cfg(test)] mod name { .. }` blocks and comments removed, and skips
+    /// test-only files by name. An out-of-line `#[cfg(test)] mod name;` does
+    /// not end the scan (`client_events.rs` declares three near its top), and
+    /// production code between test modules is still scanned
+    /// (`client_events.rs` has several).
     ///
     /// FALSIFY: in `custom_domain_middleware`, read
     /// `req.extensions().get::<ConnectInfo<SocketAddr>>()` again (this test
-    /// names the file); or rename `private_network_filter` (the exception is
-    /// no longer found).
+    /// names the file); add such a read near the end of `client_events.rs`,
+    /// or between two of its test modules; or rename
+    /// `private_network_filter` (the exception is no longer found).
     #[test]
     fn production_code_reads_the_peer_only_through_client_peer() {
         use std::path::{Path, PathBuf};
@@ -237,6 +242,37 @@ mod tests {
                 .any(|part| part == "tests" || part.ends_with("_tests"))
                 || matches!(name, "tests.rs" | "test.rs" | "test_utils.rs")
                 || name.ends_with("_tests.rs")
+        }
+        /// `text` without its inline test modules: each `#[cfg(test)]` line
+        /// followed, after any other attributes, by `mod name {`, through the
+        /// `}` that closes it in column 0 (the code is rustfmt-formatted, so
+        /// only a top-level item ends there). A `mod name;` declaration is kept,
+        /// since its body is another file, and so is production code between
+        /// or after test modules.
+        fn without_inline_test_mods(text: &str) -> String {
+            let mut kept = String::with_capacity(text.len());
+            let mut lines = text.split_inclusive('\n').peekable();
+            while let Some(line) = lines.next() {
+                if line.trim_end() == "#[cfg(test)]" {
+                    let mut attrs = vec![line];
+                    while let Some(next) = lines.next_if(|l| l.trim_start().starts_with("#[")) {
+                        attrs.push(next);
+                    }
+                    let item = lines.peek().map_or("", |l| l.trim());
+                    let is_mod = item
+                        .split_once("mod ")
+                        .is_some_and(|(vis, _)| vis.is_empty() || vis.starts_with("pub"));
+                    if is_mod && item.ends_with('{') {
+                        let closed = lines.by_ref().any(|l| l.trim_end() == "}");
+                        assert!(closed, "a test module never closes in column 0");
+                        continue;
+                    }
+                    kept.extend(attrs);
+                    continue;
+                }
+                kept.push_str(line);
+            }
+            kept
         }
 
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -260,11 +296,8 @@ mod tests {
                 continue;
             }
             let text = std::fs::read_to_string(file).expect("readable source file");
-            let production = match text.find("\n#[cfg(test)]\nmod ") {
-                Some(at) => &text[..at],
-                None => &text[..],
-            };
-            let code = crate::contract::source_pin_util::strip_comments(production);
+            let production = without_inline_test_mods(&text);
+            let code = crate::contract::source_pin_util::strip_comments(&production);
             let reads: Vec<usize> = code.match_indices("ConnectInfo").map(|(i, _)| i).collect();
             if reads.is_empty() || rel == "client_events/client_peer.rs" {
                 continue;
