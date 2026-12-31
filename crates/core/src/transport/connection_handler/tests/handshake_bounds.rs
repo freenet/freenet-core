@@ -1103,6 +1103,116 @@ mod listener {
         dial.abort();
     }
 
+    /// A gateway that refused `addr` for its version and, over a second later,
+    /// is dialling the node now there.
+    struct OutdatedDial {
+        dial: tokio::task::JoinHandle<
+            Result<PeerConnection<MockSocket, VirtualTime>, TransportError>,
+        >,
+        remote: Joiner,
+        /// The gateway's session key, read from its intro.
+        gateway_key: [u8; 16],
+    }
+
+    async fn dial_an_outdated_address(gw: &mut Gw, addr: SocketAddr) -> OutdatedDial {
+        let mut remote = Joiner::new(gw, addr);
+        let mut key = [0u8; 16];
+        GlobalRng::fill_bytes(&mut key);
+        gw.send(addr, &incompatible_intro(&gw.public, key));
+        gw.settle().await;
+        assert!(remote.gateway_key().is_none(), "refused for its version");
+        gw.advance(Duration::from_millis(1100)).await;
+
+        let keypair = TransportKeypair::new();
+        let dial = gw.handler.connect(keypair.public.clone(), addr).await;
+        let dial = GlobalExecutor::spawn(dial);
+        gw.settle().await;
+        let mut gateway_key = None;
+        while let Ok(datagram) = remote.rx.try_recv() {
+            if let Some(plain) = decrypt_intro(&keypair.secret, datagram.data()) {
+                gateway_key = intro_outbound_key(&plain);
+            }
+        }
+        OutdatedDial {
+            dial,
+            remote,
+            gateway_key: gateway_key.expect("premise: the gateway is dialling"),
+        }
+    }
+
+    /// Whether the gateway still holds `remote`'s address as outdated: there,
+    /// an intro-typed datagram too short to be an intro uses up the address's
+    /// one intro per second, so the intro after it is not answered. For any
+    /// other address the short one costs nothing.
+    async fn is_marked_outdated(gw: &mut Gw, remote: &mut Joiner) -> bool {
+        gw.advance(Duration::from_millis(1100)).await;
+        // The ack that ended the gateway's own dial would read as an answer.
+        while remote.rx.try_recv().is_ok() {}
+        gw.send(remote.addr, &[PACKET_TYPE_INTRO]);
+        remote.send_intro(gw);
+        gw.settle().await;
+        remote.gateway_key().is_none()
+    }
+
+    /// The gateway dials an address it recently refused for its version, and
+    /// the node now there only answers (it sends no intro of its own, as a
+    /// gateway does not). Its ack reaches the dial, the data after it reaches
+    /// the session, and the address no longer counts as outdated.
+    #[tokio::test]
+    async fn an_outdated_address_that_only_answers_a_dial_connects() {
+        let mut gw = Gw::past_ramp().await;
+        let OutdatedDial {
+            dial,
+            mut remote,
+            gateway_key,
+        } = dial_an_outdated_address(&mut gw, addr("198.51.100.62:4000")).await;
+
+        remote.complete(&mut gw, gateway_key);
+        gw.settle().await;
+        assert!(dial.is_finished(), "the ack completes the dial");
+        let mut session = dial.await.unwrap().expect("the dial succeeds");
+
+        let sent = b"data after the ack".to_vec();
+        let data = SymmetricMessage::serialize_msg_to_packet_data(
+            FIRST_DATA_PACKET_ID,
+            sent.clone(),
+            &cipher(gateway_key),
+            vec![],
+        )
+        .expect("serializable");
+        gw.send(remote.addr, data.data());
+        gw.settle().await;
+        let received = tokio::time::timeout(Duration::from_secs(10), session.recv())
+            .await
+            .expect("the data reaches the session")
+            .expect("the session is open");
+        assert_eq!(received, sent);
+
+        assert!(!is_marked_outdated(&mut gw, &mut remote).await);
+    }
+
+    /// A node that is still outdated answers the dial with a version refusal.
+    /// The dial fails on it at once rather than at its deadline, and the
+    /// address still counts as outdated.
+    #[tokio::test]
+    async fn an_outdated_address_that_refuses_a_dial_fails_it_and_stays_outdated() {
+        let mut gw = Gw::past_ramp().await;
+        let OutdatedDial {
+            dial,
+            mut remote,
+            gateway_key,
+        } = dial_an_outdated_address(&mut gw, addr("198.51.100.63:4000")).await;
+
+        let refusal =
+            SymmetricMessage::ack_error(&cipher(gateway_key)).expect("serializable refusal");
+        gw.send(remote.addr, refusal.data());
+        gw.settle().await;
+        assert!(dial.is_finished(), "the refusal ends the dial");
+        assert!(dial.await.unwrap().is_err());
+
+        assert!(is_marked_outdated(&mut gw, &mut remote).await);
+    }
+
     async fn establish_key(gw: &mut Gw, joiner: &mut Joiner) -> [u8; 16] {
         joiner.send_intro(gw);
         gw.settle().await;

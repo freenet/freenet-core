@@ -3834,30 +3834,42 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                 let now_nanos = self.time_source.now_nanos();
                                 if now_nanos.saturating_sub(*time_nanos) < OUTDATED_PEER_EXPIRY.as_nanos() as u64 {
                                     let packet_data = PacketData::<_, RECV_BUF_SIZE>::from_buf(&buf[..size]);
-                                    if !packet_data.is_intro_packet() || self.connections.is_rate_limited(&remote_addr) {
-                                        continue;
-                                    }
-                                    self.connections.record_asym_attempt(remote_addr);
-                                    let to_gateway_path = self.is_gateway
-                                        && matches!(
+                                    if !packet_data.is_intro_packet() {
+                                        // A remote that only answers this node's dial sends
+                                        // no intro, so its packets go to the traversal, and
+                                        // then to the session, as from any other address.
+                                        if !matches!(
                                             self.connections.get_state(&remote_addr),
-                                            None | Some(ConnectionState::RecentlyClosed { .. })
-                                        );
-                                    if to_gateway_path {
-                                        outdated_intro = true;
+                                            Some(ConnectionState::NatTraversal { .. } | ConnectionState::Established { .. })
+                                        ) {
+                                            continue;
+                                        }
                                     } else {
-                                        if !self.gw_decrypt_bucket.try_take() {
-                                            self.count_gw_intro(GwIntroEvent::BucketDrop);
+                                        if self.connections.is_rate_limited(&remote_addr) {
                                             continue;
                                         }
-                                        let compatible = decrypt_intro(&self.this_peer_keypair.secret, packet_data.data())
-                                            .is_some_and(|plain| intro_is_compatible(&plain));
-                                        if !compatible {
-                                            continue;
+                                        self.connections.record_asym_attempt(remote_addr);
+                                        let to_gateway_path = self.is_gateway
+                                            && matches!(
+                                                self.connections.get_state(&remote_addr),
+                                                None | Some(ConnectionState::RecentlyClosed { .. })
+                                            );
+                                        if to_gateway_path {
+                                            outdated_intro = true;
+                                        } else {
+                                            if !self.gw_decrypt_bucket.try_take() {
+                                                self.count_gw_intro(GwIntroEvent::BucketDrop);
+                                                continue;
+                                            }
+                                            let compatible = decrypt_intro(&self.this_peer_keypair.secret, packet_data.data())
+                                                .is_some_and(|plain| intro_is_compatible(&plain));
+                                            if !compatible {
+                                                continue;
+                                            }
+                                            tracing::info!(peer_addr = %remote_addr, "Outdated peer upgraded. Allowing reconnection.");
+                                            outdated_peer.pop(&remote_addr);
+                                            self.connections.clear_rate_limit(&remote_addr);
                                         }
-                                        tracing::info!(peer_addr = %remote_addr, "Outdated peer upgraded. Allowing reconnection.");
-                                        outdated_peer.pop(&remote_addr);
-                                        self.connections.clear_rate_limit(&remote_addr);
                                     }
                                 } else {
                                     outdated_peer.pop(&remote_addr);
@@ -4426,6 +4438,9 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                     self.connections.remove_established(&remote_addr);
                                     tracing::debug!(peer_addr = %remote_addr, "NAT traversal result receiver already dropped; removed unclaimed connection");
                                 } else {
+                                    // The remote completed a handshake with this node,
+                                    // so it no longer counts as outdated.
+                                    outdated_peer.pop(&remote_addr);
                                     tracing::info!(peer_addr = %remote_addr, "NAT traversal connection established");
                                     crate::transport::TRANSPORT_METRICS
                                         .record_nat_traversal_established(remote_addr, origin);
