@@ -10793,6 +10793,108 @@ mod tests {
         for (i, r) in results.into_iter().enumerate() {
             r.unwrap_or_else(|e| panic!("task {i} panicked: {e}"));
         }
+
+        // Whatever the interleaving, no established peer may lose its mapping.
+        let locations = cm.location_for_peer.read();
+        for (loc, conns) in cm.connections_by_location.read().iter() {
+            for conn in conns {
+                let addr = conn.location.socket_addr().unwrap();
+                assert_eq!(locations.get(&addr), Some(loc), "mapping of live {addr}");
+            }
+        }
+    }
+
+    /// Wait until `ready` holds, so a test can park another thread at a known lock.
+    fn wait_until(what: &str, ready: impl Fn() -> bool) {
+        for _ in 0..30_000 {
+            if ready() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("timed out waiting until {what}");
+    }
+
+    /// A reservation made after `cleanup_stale_reservations` has dropped the
+    /// expired ones, but before it looks for orphaned mappings, is live: its
+    /// `location_for_peer` entry must survive. Covers an address that is new and
+    /// one whose previous reservation has just expired.
+    #[test]
+    fn cleanup_keeps_mapping_for_reservation_made_between_phases() {
+        let cm = make_connection_manager(Some(make_addr(8000)), 5, 20, false);
+        let (renewed, fresh, orphan) = (make_addr(8001), make_addr(8002), make_addr(8003));
+        let loc = Location::new(0.1);
+        let expired_at = Instant::now() - PENDING_RESERVATION_TTL * 2;
+        cm.pending_reservations
+            .write()
+            .insert(renewed, (loc, expired_at, 1));
+
+        std::thread::scope(|scope| {
+            // Holding this lock parks the cleanup between its two phases.
+            let mut locations = cm.location_for_peer.write();
+            let cleanup = scope.spawn(|| cm.cleanup_stale_reservations());
+            wait_until("the expired reservation is dropped", || {
+                cm.pending_reservations.read().is_empty()
+            });
+            for (token, addr) in [(2, renewed), (3, fresh)] {
+                cm.pending_reservations
+                    .write()
+                    .insert(addr, (loc, Instant::now(), token));
+                locations.insert(addr, loc);
+            }
+            locations.insert(orphan, loc);
+            drop(locations);
+            assert_eq!(
+                cleanup.join().unwrap(),
+                2,
+                "only the expired reservation and the orphaned mapping are stale"
+            );
+        });
+
+        let locations = cm.location_for_peer.read();
+        assert!(
+            locations.contains_key(&renewed),
+            "re-reserved peer forgotten"
+        );
+        assert!(
+            locations.contains_key(&fresh),
+            "newly reserved peer forgotten"
+        );
+        assert!(!locations.contains_key(&orphan), "orphan must still go");
+    }
+
+    /// `add_connection` must not let anyone see (and a cleanup remove) the
+    /// peer's mapping while the reservation is gone and the ring entry is not
+    /// there yet.
+    #[test]
+    fn add_connection_publishes_mapping_and_ring_entry_atomically() {
+        let cm = make_connection_manager(Some(make_addr(8000)), 5, 20, false);
+        let addr = make_addr(8001);
+        let loc = Location::new(0.1);
+        assert!(cm.should_accept(loc, addr));
+
+        std::thread::scope(|scope| {
+            let ring = cm.connections_by_location.read();
+            let add = scope.spawn(|| {
+                cm.add_connection(loc, addr, TransportKeypair::new().public().clone(), true)
+            });
+            // A queued writer refuses new readers, so this is false only once
+            // the add is waiting for the ring map.
+            wait_until("the add waits for connections_by_location", || {
+                cm.connections_by_location.try_read().is_none()
+            });
+            assert!(!cm.pending_reservations.read().contains_key(&addr));
+            assert!(
+                cm.location_for_peer.try_read().is_none(),
+                "mapping exposed before its ring entry exists"
+            );
+            drop(ring);
+            assert!(add.join().unwrap());
+        });
+
+        assert_eq!(cm.cleanup_stale_reservations(), 0);
+        assert!(cm.location_for_peer.read().contains_key(&addr));
+        assert!(cm.is_in_ring(addr));
     }
 
     /// F4 regression (targeted): the over-cap lattice ceiling
