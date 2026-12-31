@@ -3728,12 +3728,14 @@ impl ConnectionManager {
             }
             return RingAddOutcome::Rejected;
         }
+        // Held from before the reservation goes until the ring entry is in
+        // place: a `cleanup_stale_reservations` that got in between would take
+        // the mapping for an orphan and remove it.
+        let mut lop = self.location_for_peer.write();
         if was_reserved {
             self.pending_reservations.write().remove(&addr);
         }
-        let mut lop = self.location_for_peer.write();
         let previous_location = lop.insert(addr, loc);
-        drop(lop);
 
         // Enforce the global cap when adding a new peer (relocations reuse the existing slot).
         // EXCEPTION (mechanism 3): admit a strictly-closer per-side
@@ -3759,10 +3761,10 @@ impl ConnectionManager {
         // a ceiling of 52). In production every add runs on the single p2p
         // event-loop task so the race never fired, but holding the guard across
         // the whole decision makes the bound hold regardless. Lock ordering is
-        // preserved: `location_for_peer` (lock #1) is inserted above and rolled
-        // back below OUTSIDE this guard (never acquired while it is held); the
-        // over-cap admission check reads the already-held `connections_by_location`
-        // map (#2) and BRIEFLY acquires `pending_reservations` (#3) for its
+        // preserved: `location_for_peer` (lock #1) is acquired above and held
+        // throughout, so the rollback below reuses that guard (locking it again
+        // would deadlock); the over-cap admission check reads the already-held
+        // `connections_by_location` map (#2) and BRIEFLY acquires `pending_reservations` (#3) for its
         // speculative-count term — in the documented order (#2 before #3), never
         // the reverse, so no ABBA (prune_connection nests #1→#2→#3 identically).
         // The candidate's own reservation was already removed above (`was_reserved`
@@ -3853,22 +3855,16 @@ impl ConnectionManager {
                         "add_connection: admitting nearest-neighbor lattice edge over cap (a long link will be pruned)"
                     );
                 } else {
-                    // Release the ring write lock BEFORE touching lock #1
-                    // (`location_for_peer`): acquiring it while holding
-                    // `connections_by_location` would reverse the documented lock
-                    // ordering.
+                    // Roll back bookkeeping since we're refusing the connection.
                     drop(cbl);
+                    lop.remove(&addr);
+                    drop(lop);
                     tracing::warn!(
                         addr = %addr,
                         peer_location = %loc,
                         max = self.max_connections,
                         "add_connection: rejecting new connection to enforce cap"
                     );
-                    // Roll back bookkeeping since we're refusing the connection.
-                    self.location_for_peer.write().remove(&addr);
-                    if was_reserved {
-                        self.pending_reservations.write().remove(&addr);
-                    }
                     return RingAddOutcome::Rejected;
                 }
             }
@@ -3920,6 +3916,7 @@ impl ConnectionManager {
             );
             (count_after, outcome)
         };
+        drop(lop);
 
         // Verify the insertion actually persisted — detect silent state corruption.
         let in_location_map = self.location_for_peer.read().contains_key(&addr);
@@ -3980,10 +3977,10 @@ impl ConnectionManager {
 
         let Some(loc) = locations_for_peer.remove(&addr) else {
             if is_alive {
-                // No mapping, but an established entry may still exist (its
-                // mapping lost to a concurrent reservation cleanup between an
-                // add's two locks). Remove it rather than leave a ghost
-                // connection that blocks zero-connection recovery.
+                // No mapping. Adds and cleanups keep the two maps in step, but
+                // should an established entry exist anyway, remove it rather
+                // than leave a ghost connection that blocks zero-connection
+                // recovery.
                 let cbl = &mut *self.connections_by_location.write();
                 let ghost = cbl.iter().find_map(|(loc, conns)| {
                     conns
@@ -4169,11 +4166,11 @@ impl ConnectionManager {
     ///
     /// Returns the number of stale entries removed (reservations + orphaned locations).
     pub(crate) fn cleanup_stale_reservations(&self) -> usize {
-        // Phase 1: Clean expired pending reservations and snapshot surviving addresses.
+        // Phase 1: Clean expired pending reservations.
         // We release the pending_reservations lock before phase 2 to avoid deadlock:
         // prune_connection acquires location_for_peer(W) → pending_reservations(W),
         // so we must not hold pending_reservations while acquiring location_for_peer.
-        let (stale_reservations, valid_pending_addrs, expired_addrs) = {
+        let (stale_reservations, expired_addrs) = {
             let now = Instant::now();
             let mut pending = self.pending_reservations.write();
             let before = pending.len();
@@ -4193,19 +4190,22 @@ impl ConnectionManager {
                 }
             });
             let stale = before - pending.len();
-            let valid: Vec<SocketAddr> = pending.keys().copied().collect();
-            (stale, valid, expired)
+            (stale, expired)
         }; // pending_reservations lock released
 
         // Phase 2: Clean orphaned location_for_peer entries — addresses with no
         // established connection and no valid pending reservation. These phantoms
         // cause has_connection_or_pending() to permanently return true (#3088).
         //
-        // Lock ordering matches prune_connection: location_for_peer(W) first,
-        // then connections_by_location(R). No pending_reservations lock held.
+        // Check the live reservations, not a copy from phase 1: one made since
+        // then would look like an orphan.
+        //
+        // Lock ordering matches prune_connection: location_for_peer(W), then
+        // connections_by_location(R), then pending_reservations(R).
         let orphaned_locations = {
             let mut locations = self.location_for_peer.write();
             let conns = self.connections_by_location.read();
+            let pending = self.pending_reservations.read();
             let before = locations.len();
             locations.retain(|addr, loc| {
                 // Keep if there's an established connection at this location for this address
@@ -4216,8 +4216,8 @@ impl ConnectionManager {
                 }) {
                     return true;
                 }
-                // Keep if there's a valid pending reservation (using phase 1 snapshot)
-                if valid_pending_addrs.contains(addr) {
+                // Keep if there's a pending reservation
+                if pending.contains_key(addr) {
                     return true;
                 }
                 if expired_addrs.contains(addr) {
@@ -5945,8 +5945,7 @@ mod tests {
         assert_eq!(cm.connection_count(), 0, "no ghost connection left behind");
     }
 
-    /// An established connection that lost its mapping anyway (an add
-    /// interleaved between its two locks) is still pruned.
+    /// An established connection that somehow lost its mapping is still pruned.
     #[test]
     fn pruning_removes_an_established_connection_without_a_mapping() {
         let cm = make_connection_manager(Some(make_addr(7300)), 2, 50, false);
@@ -10738,8 +10737,8 @@ mod tests {
                         0 => {
                             let _ = cm.should_accept(loc, addr);
                         }
-                        // add_connection: acquires pending_reservations(W), location_for_peer(W),
-                        // connections_by_location(W)
+                        // add_connection: acquires location_for_peer(W), pending_reservations(W)
+                        // (released at once), then connections_by_location(W)
                         1 => {
                             let keypair = TransportKeypair::new();
                             cm.add_connection(loc, addr, keypair.public().clone(), rng.random());
@@ -10755,7 +10754,8 @@ mod tests {
                             let _ = cm.prune_in_transit_connection(addr);
                         }
                         // cleanup_stale_reservations: acquires pending_reservations(W),
-                        // then location_for_peer(W), connections_by_location(R)
+                        // then location_for_peer(W), connections_by_location(R),
+                        // pending_reservations(R)
                         4 => {
                             let _ = cm.cleanup_stale_reservations();
                         }
@@ -10799,6 +10799,108 @@ mod tests {
         for (i, r) in results.into_iter().enumerate() {
             r.unwrap_or_else(|e| panic!("task {i} panicked: {e}"));
         }
+
+        // Whatever the interleaving, no established peer may lose its mapping.
+        let locations = cm.location_for_peer.read();
+        for (loc, conns) in cm.connections_by_location.read().iter() {
+            for conn in conns {
+                let addr = conn.location.socket_addr().unwrap();
+                assert_eq!(locations.get(&addr), Some(loc), "mapping of live {addr}");
+            }
+        }
+    }
+
+    /// Wait until `ready` holds, so a test can park another thread at a known lock.
+    fn wait_until(what: &str, ready: impl Fn() -> bool) {
+        for _ in 0..30_000 {
+            if ready() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("timed out waiting until {what}");
+    }
+
+    /// A reservation made after `cleanup_stale_reservations` has dropped the
+    /// expired ones, but before it looks for orphaned mappings, is live: its
+    /// `location_for_peer` entry must survive. Covers an address that is new and
+    /// one whose previous reservation has just expired.
+    #[test]
+    fn cleanup_keeps_mapping_for_reservation_made_between_phases() {
+        let cm = make_connection_manager(Some(make_addr(8000)), 5, 20, false);
+        let (renewed, fresh, orphan) = (make_addr(8001), make_addr(8002), make_addr(8003));
+        let loc = Location::new(0.1);
+        let expired_at = Instant::now() - PENDING_RESERVATION_TTL * 2;
+        cm.pending_reservations
+            .write()
+            .insert(renewed, (loc, expired_at, 1));
+
+        std::thread::scope(|scope| {
+            // Holding this lock parks the cleanup between its two phases.
+            let mut locations = cm.location_for_peer.write();
+            let cleanup = scope.spawn(|| cm.cleanup_stale_reservations());
+            wait_until("the expired reservation is dropped", || {
+                cm.pending_reservations.read().is_empty()
+            });
+            for (token, addr) in [(2, renewed), (3, fresh)] {
+                cm.pending_reservations
+                    .write()
+                    .insert(addr, (loc, Instant::now(), token));
+                locations.insert(addr, loc);
+            }
+            locations.insert(orphan, loc);
+            drop(locations);
+            assert_eq!(
+                cleanup.join().unwrap(),
+                2,
+                "only the expired reservation and the orphaned mapping are stale"
+            );
+        });
+
+        let locations = cm.location_for_peer.read();
+        assert!(
+            locations.contains_key(&renewed),
+            "re-reserved peer forgotten"
+        );
+        assert!(
+            locations.contains_key(&fresh),
+            "newly reserved peer forgotten"
+        );
+        assert!(!locations.contains_key(&orphan), "orphan must still go");
+    }
+
+    /// `add_connection` must not let anyone see (and a cleanup remove) the
+    /// peer's mapping while the reservation is gone and the ring entry is not
+    /// there yet.
+    #[test]
+    fn add_connection_publishes_mapping_and_ring_entry_atomically() {
+        let cm = make_connection_manager(Some(make_addr(8000)), 5, 20, false);
+        let addr = make_addr(8001);
+        let loc = Location::new(0.1);
+        assert!(cm.should_accept(loc, addr));
+
+        std::thread::scope(|scope| {
+            let ring = cm.connections_by_location.read();
+            let add = scope.spawn(|| {
+                cm.add_connection(loc, addr, TransportKeypair::new().public().clone(), true)
+            });
+            // A queued writer refuses new readers, so this is false only once
+            // the add is waiting for the ring map.
+            wait_until("the add waits for connections_by_location", || {
+                cm.connections_by_location.try_read().is_none()
+            });
+            assert!(!cm.pending_reservations.read().contains_key(&addr));
+            assert!(
+                cm.location_for_peer.try_read().is_none(),
+                "mapping exposed before its ring entry exists"
+            );
+            drop(ring);
+            assert!(add.join().unwrap());
+        });
+
+        assert_eq!(cm.cleanup_stale_reservations(), 0);
+        assert!(cm.location_for_peer.read().contains_key(&addr));
+        assert!(cm.is_in_ring(addr));
     }
 
     /// F4 regression (targeted): the over-cap lattice ceiling
