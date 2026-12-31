@@ -441,6 +441,8 @@ impl Drop for ConnectAdmissionGuard {
 pub(crate) struct PeerHealthStats {
     pub successes: u64,
     pub failures: u64,
+    /// Failures recorded after `last_success` (all of them if there is none).
+    pub failures_since_success: u64,
     pub last_success: Option<Instant>,
     pub added_at: Instant,
 }
@@ -485,6 +487,7 @@ impl PeerHealthTracker {
             PeerHealthStats {
                 successes: 0,
                 failures: 0,
+                failures_since_success: 0,
                 last_success: None,
                 added_at: Instant::now(),
             },
@@ -500,6 +503,7 @@ impl PeerHealthTracker {
     pub fn record_success(&mut self, addr: SocketAddr) {
         if let Some(stats) = self.stats.get_mut(&addr) {
             stats.successes += 1;
+            stats.failures_since_success = 0;
             stats.last_success = Some(Instant::now());
         }
     }
@@ -508,6 +512,7 @@ impl PeerHealthTracker {
     pub fn record_failure(&mut self, addr: SocketAddr) {
         if let Some(stats) = self.stats.get_mut(&addr) {
             stats.failures += 1;
+            stats.failures_since_success += 1;
         }
     }
 
@@ -540,10 +545,11 @@ impl PeerHealthTracker {
                     return true;
                 }
 
-                // Criterion 3: Last success was long ago and total failures exceed burst threshold.
+                // Criterion 3: Last success was long ago and the failures since then exceed
+                // the burst threshold. Lifetime failures would condemn any long-lived peer.
                 if let Some(last_ok) = stats.last_success {
                     if now.duration_since(last_ok) > HEALTH_LAST_SUCCESS_TIMEOUT
-                        && stats.failures > HEALTH_BURST_MIN_FAILURES
+                        && stats.failures_since_success > HEALTH_BURST_MIN_FAILURES
                     {
                         return true;
                     }
@@ -11181,6 +11187,52 @@ mod tests {
         assert!(
             unhealthy.contains(&addr),
             "Peer with last success >10 min ago and 15 failures should be evicted"
+        );
+    }
+
+    /// Failures that a later success has answered must not count towards the
+    /// burst criterion: a long-lived peer collects more than
+    /// HEALTH_BURST_MIN_FAILURES of them over days, and was then evicted the
+    /// first time it went 10 minutes without a request from this node.
+    #[tokio::test(start_paused = true)]
+    async fn test_peer_health_tracker_burst_ignores_failures_before_last_success() {
+        let mut tracker = PeerHealthTracker::new();
+        let addr = make_addr(9015);
+        tracker.init_peer(addr);
+
+        for _ in 0..100 {
+            tracker.record_success(addr);
+        }
+        for _ in 0..=HEALTH_BURST_MIN_FAILURES {
+            tracker.record_failure(addr);
+        }
+        tracker.record_success(addr);
+
+        tokio::time::advance(HEALTH_LAST_SUCCESS_TIMEOUT + Duration::from_secs(60)).await;
+        assert!(
+            tracker.unhealthy_peers(1, 5).is_empty(),
+            "A quiet peer whose failures all precede its last success is healthy"
+        );
+
+        // At the threshold it is still spared; one more failure is a burst.
+        for _ in 0..HEALTH_BURST_MIN_FAILURES {
+            tracker.record_failure(addr);
+        }
+        assert!(
+            tracker.unhealthy_peers(1, 5).is_empty(),
+            "HEALTH_BURST_MIN_FAILURES failures since the last success are not yet a burst"
+        );
+        tracker.record_failure(addr);
+        assert_eq!(
+            tracker.unhealthy_peers(1, 5),
+            vec![addr],
+            "More than HEALTH_BURST_MIN_FAILURES failures since the last success are a burst"
+        );
+
+        // The lifetime totals keep every event.
+        assert_eq!(
+            tracker.counts(&addr),
+            Some((101, 2 * (HEALTH_BURST_MIN_FAILURES + 1)))
         );
     }
 
