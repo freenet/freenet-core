@@ -590,6 +590,7 @@ impl NodeP2P {
             gateway_addrs,
             crate::config::PCK_VERSION.to_string(),
         );
+        super::network_status::record_listening_ip(self.conn_manager.listening_ip());
         // Wire the dashboard's subscription view directly to canonical
         // ring state so the panel doesn't drift the way the legacy
         // `record_subscription` mirror did.

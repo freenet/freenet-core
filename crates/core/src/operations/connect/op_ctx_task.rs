@@ -640,6 +640,11 @@ async fn drive_client_connect(
                 // spared only if a dial still in flight at the Rejected
                 // connected.
                 let spared = bootstrapping && *connected_dials > connected_at_reject;
+                // The gateway refused, whichever address it was asked at.
+                let gateway_addrs = crate::operations::bootstrap::addresses_of_same_gateway(
+                    &op_manager.configured_gateways,
+                    gateway_addr,
+                );
                 // Overlapping bootstrap CONNECTs already in flight when the
                 // gateway was backed off add nothing: the backoff escalates
                 // once per rejection of a CONNECT sent after it, as with
@@ -648,17 +653,13 @@ async fn drive_client_connect(
                     && !spared
                     && (!bootstrapping
                         || op_manager.bootstrap_pacer.lock().gateway_rejected(
-                            gateway_addr,
+                            gateway_addrs[0],
                             started,
                             Instant::now(),
                         ))
                 {
-                    // The gateway refused, whichever address it was asked at.
                     let mut backoff = op_manager.gateway_backoff.lock();
-                    for addr in crate::operations::bootstrap::addresses_of_same_gateway(
-                        &op_manager.configured_gateways,
-                        gateway_addr,
-                    ) {
+                    for addr in gateway_addrs {
                         backoff.record_failure(addr);
                     }
                 }
@@ -5934,11 +5935,13 @@ mod driver_timing_tests {
             existing.pub_key().clone(),
             false,
         ));
-        let gateway = peer(24871);
+        let gateway = peer(GATEWAY_PORTS[0]);
         let gateway_addr = gateway.socket_addr().unwrap();
         let (bad, good, other) = (peer(24872), peer(24873), peer(24874));
         let desired = Location::new(0.5);
         record_prior_failures(&op_manager, gateway_addr, desired);
+        let other_addr = other_gateway_addr(GATEWAY_PORTS[0]);
+        op_manager.gateway_backoff.lock().record_failure(other_addr);
         let log = scripted_event_loop(events, vec![bad.socket_addr().unwrap()]);
         let tx = Transaction::new::<ConnectMsg>();
         let (replies_tx, replies_rx) = mpsc::channel(8);
@@ -5994,6 +5997,10 @@ mod driver_timing_tests {
             assert_eq!(waits(&other), vec![DialQueueWait::Ge3S]);
         }
         assert_success_recorded(&op_manager, gateway_addr, desired);
+        assert!(
+            !op_manager.gateway_backoff.lock().is_in_backoff(other_addr),
+            "cleared at the gateway's other address too (#3666)"
+        );
         drop(replies_tx);
     }
 

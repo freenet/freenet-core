@@ -5995,6 +5995,16 @@ async fn a_failed_gateway_dial_moves_on_to_its_other_address() {
             chosen[0].socket_addr().unwrap()
         };
         assert_eq!(next(&h), first);
+        h.mgr.blocked_addresses = Some(std::collections::HashSet::from([first]));
+        let _blocked = pending_connect_peer_over(&mut h, at(first), DialTransport::Udp).await;
+        assert_eq!(next(&h), second, "only the first address is blocked");
+        h.mgr.blocked_addresses = None;
+        h.mgr
+            .bridge
+            .op_manager
+            .gateway_dials
+            .try_others_first(second);
+        assert_eq!(next(&h), first);
         for (dialled, then) in [(first, second), (second, first)] {
             let _pending = pending_connect_peer_over(&mut h, at(dialled), DialTransport::Udp).await;
             h.handshake_event(HandshakeEvent::OutboundFailed {

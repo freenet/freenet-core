@@ -737,6 +737,22 @@ impl NodeConfig {
     }
 
     pub async fn new(config: Config) -> anyhow::Result<NodeConfig> {
+        Self::new_resolving(config, |address| async move {
+            Self::resolve_gateway_addrs(&address).await
+        })
+        .await
+    }
+
+    /// [`Self::new`] with `resolve` in place of the DNS lookup of a gateway's
+    /// address, so that a test can give a gateway several addresses whatever
+    /// the host resolves.
+    async fn new_resolving<F>(
+        config: Config,
+        resolve: impl Fn(Address) -> F,
+    ) -> anyhow::Result<NodeConfig>
+    where
+        F: Future<Output = anyhow::Result<Vec<SocketAddr>>>,
+    {
         tracing::info!("Loading node configuration for mode {}", config.mode);
 
         // Reclaim `_EVENT_LOG` segments written by an earlier release, now that
@@ -897,7 +913,7 @@ impl NodeConfig {
             // retired, and the remaining gateways can still bootstrap us. The
             // skip lasts for this process: a gateway that failed to resolve
             // only transiently is not retried until the next start.
-            let addresses = match Self::resolve_gateway_addrs(address).await {
+            let addresses = match resolve(address.clone()).await {
                 Ok(addresses) => addresses,
                 Err(error) => {
                     tracing::warn!(
@@ -8672,6 +8688,51 @@ mod tests {
         );
         assert!(node.native_addrs().is_empty());
         assert_eq!(node.with_native(true).native_addrs(), vec![v6, v4]);
+    }
+
+    /// #3666: the node keeps every address its gateway's hostname resolves to,
+    /// under the gateway's one key and in the order given. It used to keep only
+    /// the first.
+    #[tokio::test]
+    async fn node_config_keeps_every_address_of_a_gateway() {
+        let v4: SocketAddr = "192.0.2.1:31337".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:31337".parse().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let public_key_path = dir.path().join("gw.pub");
+        let key = TransportKeypair::new().public().clone();
+        std::fs::write(&public_key_path, hex::encode(key.as_bytes())).unwrap();
+        for (id, resolved) in [("gw-addrs-v6", vec![v6, v4]), ("gw-addrs-v4", vec![v4, v6])] {
+            let mut config = crate::config::ConfigArgs {
+                id: Some(id.to_string()),
+                mode: Some(crate::contract::OperationMode::Local),
+                ..Default::default()
+            }
+            .build()
+            .await
+            .expect("build Config");
+            config.gateways = vec![GatewayConfig {
+                address: Address::Host {
+                    host: "gateway.invalid".to_string(),
+                    port: 31337,
+                },
+                public_key_path: public_key_path.clone(),
+                location: None,
+                native: true,
+            }];
+            let node_config = NodeConfig::new_resolving(config, |_| {
+                let resolved = resolved.clone();
+                async move { Ok(resolved) }
+            })
+            .await
+            .expect("build NodeConfig");
+            assert_eq!(node_config.gateways.len(), 1, "one gateway");
+            assert_eq!(node_config.gateways[0].native_addrs(), resolved);
+            let expected: Vec<_> = resolved
+                .iter()
+                .map(|addr| PeerKeyLocation::new(key.clone(), *addr))
+                .collect();
+            assert_eq!(node_config.get_gateways().unwrap(), expected);
+        }
     }
 
     /// #3666: a hostname gives all its addresses, not only the first.

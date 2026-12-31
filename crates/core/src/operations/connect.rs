@@ -4019,7 +4019,12 @@ mod tests {
                 } = notification_rx;
                 std::mem::forget((ch_channel, result_router_rx, notifications_receiver));
 
-                let gateways = vec![bootstrap_gateway(25870), bootstrap_gateway(25871)];
+                let mut gateways = vec![bootstrap_gateway(25870), bootstrap_gateway(25871)];
+                // The second gateway's other address: it still gets one CONNECT.
+                gateways.push(PeerKeyLocation::new(
+                    gateways[1].pub_key().clone(),
+                    "[2001:db8::1]:25871".parse().unwrap(),
+                ));
                 let live = gateways[0].socket_addr().unwrap();
                 let owned = gateways[1].socket_addr().unwrap();
                 let pacer = &op_manager.bootstrap_pacer;

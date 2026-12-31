@@ -6893,8 +6893,11 @@ mod tests {
         let _scope = ns::ScopedStatus::new();
         let gateway: std::net::SocketAddr = "10.9.8.7:31337".parse().unwrap();
         ns::init(CANNOT_CONNECT_PORT, [gateway].into(), "0.2.164".into());
-        // An earlier dial, from when there was a route, is still listed.
-        ns::record_gateway_failure(gateway, ns::FailureReason::NatTraversalFailed);
+        // Earlier dials, from when there was a route, are still listed, and are
+        // enough for the "port may be blocked" verdict.
+        for _ in 0..ns::NAT_MIN_ATTEMPTS_FOR_VERDICT {
+            ns::record_gateway_failure(gateway, ns::FailureReason::NatTraversalFailed);
+        }
         ns::record_gateway_failure(
             gateway,
             ns::classify_transport_error("send to 10.9.8.7:31337 failed: network unreachable"),
@@ -6905,6 +6908,7 @@ mod tests {
         assert!(html.contains("has only an IPv4 address"), "{html}");
         let port = CANNOT_CONNECT_PORT.to_string();
         assert!(!html.contains(&format!("UDP port <code>{port}")), "{html}");
+        assert!(!html.contains("Port may be blocked"), "{html}");
     }
 
     /// The same with recorded events: another gateway that could not be reached

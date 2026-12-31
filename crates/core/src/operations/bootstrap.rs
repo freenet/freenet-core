@@ -35,7 +35,9 @@ use crate::transport::{TransportPublicKey, normalize_mapped_addr};
 /// (e.g. a client driver and the per-attempt loopback relay) must converge
 /// on the same gateway given the same exclusion set — stream claims and
 /// route telemetry are attributed via the chosen target, so divergence
-/// would mis-key both. Failover diversity comes from the exclusion
+/// would mis-key both. The one exception is a gateway with several addresses
+/// (#3666): if a dial to it fails between two selections, the later one names
+/// its next address. Failover diversity comes from the exclusion
 /// predicate (tried/visited), not from randomization.
 ///
 /// Split out from [`bootstrap_gateway_target`] so unit tests can
@@ -231,6 +233,10 @@ impl GatewayDials {
     /// A dial to `addr` failed or was refused by its redial backoff: the
     /// gateway's other addresses, if it has any, come first now. Ignored unless
     /// `addr` is a configured gateway's.
+    ///
+    /// The redial backoff itself stays per address, unlike the backoff after a
+    /// refusal: a dead path says nothing about the other. A gateway that is down
+    /// is thus dialled at each address in turn, still once per round.
     pub(crate) fn try_others_first(&self, addr: SocketAddr) {
         let addr = normalize_mapped_addr(addr);
         if self.failed_at.lock().contains_key(&addr) {
@@ -312,15 +318,14 @@ pub(crate) fn has_no_connection(op_manager: &OpManager) -> bool {
 /// Decides, for one client GET, that this node is not connected (#4166).
 ///
 /// The evidence has to be fresh: a dial to every remote gateway, at each of its
-/// addresses, failed after
-/// both the start of the GET and the last moment this node was seen with a
-/// connection, and none is being dialled now. A failure from before says
+/// addresses, failed after both the start of the GET and the last moment this
+/// node was seen with a connection, and none is being dialled now. A failure from before says
 /// little: redials are 30 to 90 s apart (`PeerConnectionBackoff`), and the
 /// network may have come back since. So a node that is only slow to connect
 /// keeps retrying until one fresh round of dials has failed. The cost is that
 /// a GET on a cut-off node may have to wait for the next redial of each
 /// gateway: typically up to about 90 s plus the dial, longer with many
-/// gateways. If the evidence never completes (a gateway blocked by local
+/// gateways or with several addresses each, which are dialled in turn. If the evidence never completes (a gateway blocked by local
 /// policy is never dialled), the GET runs out its retries and still ends as
 /// not connected, by [`has_no_connection`].
 ///
@@ -481,6 +486,33 @@ mod tests {
             dials.record_failure("192.0.2.99:1".parse().unwrap());
             assert_eq!(dials.turns.lock().by_addr.len(), 2);
         }
+    }
+
+    /// #3666: a client operation on a node with no connections goes to one
+    /// address of a gateway, to the other once a dial to the first has failed,
+    /// and never to the same gateway a second time through its other address.
+    #[tokio::test]
+    async fn bootstrap_target_moves_to_a_gateways_other_address() {
+        let first = gw(4010);
+        let second = PeerKeyLocation::new(
+            first.pub_key().clone(),
+            "[2001:db8::1]:4010".parse().unwrap(),
+        );
+        let (op_manager, _rx, _, _guards) =
+            crate::operations::route_attempt::driver_test_support::op_manager_with_peers_and_gateways(
+                "bootstrap-target-3666",
+                0,
+                &[first.clone(), second.clone()],
+            )
+            .await;
+        let addr = |p: &PeerKeyLocation| p.socket_addr().unwrap();
+        let target = |tried: &[SocketAddr]| {
+            bootstrap_gateway_target(&op_manager, |a| tried.contains(&a)).map(|(_, a)| a)
+        };
+        assert_eq!(target(&[]), Some(addr(&first)));
+        assert_eq!(target(&[addr(&first)]), None, "asked already");
+        op_manager.gateway_dials.record_failure(addr(&first));
+        assert_eq!(target(&[addr(&first)]), Some(addr(&second)));
     }
 
     /// #3666: a gateway is only known to be out of reach once each of its

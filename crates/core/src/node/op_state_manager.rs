@@ -374,6 +374,7 @@ pub(crate) struct OpManager {
     pub configured_gateways: Arc<Vec<PeerKeyLocation>>,
     /// When the last dial to each configured gateway failed; lets a client
     /// GET say "not connected" instead of waiting out its retries (#4166).
+    /// Also chooses which address of a gateway to dial next (#3666).
     pub(crate) gateway_dials: Arc<crate::operations::bootstrap::GatewayDials>,
     /// Tracks contracts for which a self-healing GET has been triggered
     /// (e.g., when an UPDATE broadcast fails due to missing contract parameters).

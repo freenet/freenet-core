@@ -1216,6 +1216,12 @@ impl P2pConnManager {
                     remote = %peer_addr,
                     "Outgoing connection to peer blocked by local policy"
                 );
+                // The policy names addresses, so the gateway's other address is
+                // still allowed (#3666).
+                self.bridge
+                    .op_manager
+                    .gateway_dials
+                    .try_others_first(peer_addr);
                 callback
                     .send_result(Err(None))
                     .await

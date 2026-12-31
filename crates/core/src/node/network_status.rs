@@ -553,6 +553,8 @@ pub struct NetworkStatus {
     pub gateway_failures: Vec<GatewayFailure>,
     pub connection_attempts: u32,
     pub listening_port: u16,
+    /// The node listens on one specific IPv6 address ([`record_listening_ip`]).
+    pub listens_on_ipv6_only: bool,
     pub started_at: Instant,
     /// Known gateway addresses for detecting gateway-only connections.
     pub gateway_addresses: HashSet<SocketAddr>,
@@ -1235,6 +1237,7 @@ pub fn init(listening_port: u16, gateway_addrs: HashSet<SocketAddr>, version: St
         gateway_failures: Vec::new(),
         connection_attempts: 0,
         listening_port,
+        listens_on_ipv6_only: false,
         started_at: Instant::now(),
         gateway_addresses: gateway_addrs,
         connected_peers: Vec::new(),
@@ -1286,6 +1289,17 @@ pub fn init(listening_port: u16, gateway_addrs: HashSet<SocketAddr>, version: St
     }
 }
 
+/// Record the address the node listens on. A socket on a specific IPv6 address
+/// cannot send to IPv4 whatever the computer can do, so "no route" to a gateway
+/// is then no sign that the computer lacks IPv4.
+pub(crate) fn record_listening_ip(ip: std::net::IpAddr) {
+    if let Some(status) = status_cell() {
+        if let Ok(mut s) = status.write() {
+            s.listens_on_ipv6_only = ip.is_ipv6() && !ip.is_unspecified();
+        }
+    }
+}
+
 /// Check if an address is a known gateway.
 pub fn is_known_gateway(addr: &SocketAddr) -> bool {
     status_cell().is_some_and(|s| {
@@ -1320,7 +1334,10 @@ impl NetworkStatus {
     /// firewall and router ports are beside the point (#3666).
     fn needs_missing_ipv4(&self) -> bool {
         let is_ipv4 = |addr: &SocketAddr| crate::transport::normalize_mapped_addr(*addr).is_ipv4();
-        if !self.connected_peers.is_empty() || !self.gateway_addresses.iter().all(is_ipv4) {
+        if self.listens_on_ipv6_only
+            || !self.connected_peers.is_empty()
+            || !self.gateway_addresses.iter().all(is_ipv4)
+        {
             return false;
         }
         // Oldest first, so the last insert for an address is its latest dial.
@@ -3668,6 +3685,13 @@ mod tests {
         start(&[a]);
         no_route(b);
         assert!(!reported(), "b is not a gateway");
+
+        for (ip, expected) in [("::1", false), ("::", true), ("0.0.0.0", true)] {
+            start(&[a]);
+            record_listening_ip(ip.parse().unwrap());
+            no_route(a);
+            assert_eq!(reported(), expected, "listening on {ip}");
+        }
     }
 
     /// Regression: an older peer refusing a node on the latest release was
