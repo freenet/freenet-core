@@ -1055,10 +1055,11 @@ pub(crate) async fn take_subscribe_interest(
 /// `None` for a requester we reach only over a transient link: the transient
 /// table records no public key, and UPDATE fan-out resolves its targets among
 /// ring connections only, so such a requester can be neither registered nor
-/// sent an UPDATE. The hop still answers it `Subscribed`: that is the
-/// bootstrap path of an empty-ring node (#4361), and the requester repairs it
-/// by re-subscribing through the ring once it has a ring connection (#2524,
-/// `SubscriptionLease::provisional`).
+/// sent an UPDATE. The hop still answers its first-time subscribe
+/// `Subscribed`: that is the bootstrap path of an empty-ring node (#4361), and
+/// the requester repairs it by re-subscribing through the ring once it has a
+/// ring connection (#2524, `SubscriptionLease::provisional`). Its renewals are
+/// answered `NotFound` (`drive_relay_subscribe`).
 pub(super) fn resolve_downstream_peer(
     op_manager: &OpManager,
     requester_addr: std::net::SocketAddr,

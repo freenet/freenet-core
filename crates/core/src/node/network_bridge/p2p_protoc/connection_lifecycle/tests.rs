@@ -149,9 +149,9 @@ impl Harness {
         Self::build(id, adjust, true).await
     }
 
-    /// As [`Self::new`], with a ring that is not a gateway's, so a transient
-    /// connection is not promoted. The bridge is still built as a gateway's,
-    /// since it needs no configured remote gateway that way.
+    /// As [`Self::new`], with a ring that is not a gateway's. The bridge is
+    /// still built as a gateway's, since it needs no configured remote gateway
+    /// that way.
     async fn with_non_gateway_ring(id: &str) -> Self {
         Self::build(id, |_| {}, false).await
     }
@@ -3393,7 +3393,6 @@ async fn a_dial_replacing_a_quiet_holder_leaves_no_reservation() {
 /// connection holding its key, keeps its reservation.
 #[tokio::test]
 async fn a_transient_dial_keeps_its_reservation() {
-    // Not a gateway: a gateway promotes a transient connection anyway.
     let mut h = Harness::with_non_gateway_ring("conn-identity-transient-reservation").await;
     let dialled: SocketAddr = "198.51.100.44:6001".parse().unwrap();
     let peer = key();
@@ -3636,8 +3635,8 @@ async fn a_dial_gives_its_transport_the_key_once_at_promotion() {
 }
 
 /// A connection bound to a key but not promoted gives its transport no key.
-/// Here a transient dial on a node that is not a gateway, which stays out of
-/// the ring until the connect op promotes it.
+/// Here a transient dial, which stays out of the ring until the connect op
+/// promotes it.
 #[tokio::test]
 async fn an_unpromoted_connection_gives_its_transport_no_key_until_promoted() {
     let mut h = Harness::with_non_gateway_ring("transport-key-transient").await;
@@ -5023,7 +5022,6 @@ async fn survivor_rule_keeps_native_in_each_order_and_direction() {
             port += 1;
             let case = format!("{first:?} then {second:?}, transient {transient}");
             let id = format!("survivor-{port}");
-            // A non-gateway ring keeps a transient connection out of the ring.
             let mut h = if transient {
                 Harness::with_non_gateway_ring(&id).await
             } else {
@@ -6285,8 +6283,8 @@ async fn a_refused_promotion_without_a_slot_closes_the_connection() {
     h.assert_open_transports_match();
 }
 
-/// A transient connection kept outside the ring on a node that is not a
-/// gateway (a dial marked transient) holds its slot past the TTL too.
+/// A connection kept outside the ring because its dial was marked transient
+/// holds its slot past the TTL too.
 #[tokio::test(start_paused = true)]
 async fn an_unpromoted_transient_dial_holds_its_slot_past_the_ttl() {
     let mut h = Harness::with_non_gateway_ring("transient-budget-dial-held").await;
@@ -6491,8 +6489,7 @@ joiners_behind_one_address_test! {
     joiners_behind_one_address_get_past_transient_eviction_seed_3: 3,
 }
 
-/// A non-gateway node (so a transient dial stays out of the ring) with
-/// transient budget `budget`.
+/// A non-gateway node with transient budget `budget`.
 async fn non_gateway_with_budget(id: &str, budget: usize) -> Harness {
     Harness::build(id, |config| config.transient_budget = budget, false).await
 }
@@ -8025,6 +8022,32 @@ async fn gateway_mode_dial_joins_the_ring_only_once_accepted() {
         .expect("handle_connect_peer");
     assert!(cm.is_in_ring(addr), "accepted");
     assert!(!cm.is_transient(addr));
+}
+
+/// The same for a gateway-mode dial whose key another connection still held
+/// when it connected: it is bound when the holder closes, but not promoted.
+#[tokio::test]
+async fn gateway_mode_dial_bound_after_waiting_is_not_promoted() {
+    let mut h = Harness::new("gw-dial-held-waits-for-accept").await;
+    let holder: SocketAddr = "203.0.113.202:6001".parse().unwrap();
+    let dialled: SocketAddr = "203.0.113.203:31337".parse().unwrap();
+    let peer = key();
+    let cm = h.mgr.bridge.op_manager.ring.connection_manager.clone();
+    assert!(cm.is_gateway(), "test setup: harness ring must be gateway");
+
+    h.accept_expected(holder, &peer).await;
+    h.establish(
+        dialled,
+        Some(PeerKeyLocation::new(peer.clone(), dialled)),
+        true,
+    )
+    .await;
+    assert_eq!(h.mgr.connections[&dialled].pub_key(), None, "held back");
+
+    h.transport_closed(holder).await;
+    assert_eq!(h.mgr.connections[&dialled].pub_key(), Some(&peer), "bound");
+    assert!(!cm.is_in_ring(dialled), "not accepted yet");
+    assert!(cm.is_transient(dialled));
 }
 
 #[tokio::test]

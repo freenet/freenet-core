@@ -3640,10 +3640,6 @@ impl P2pConnManager {
                 // Note: In the simplified 2026-01 architecture, subscriptions are lease-based
                 // and renewed periodically by the subscription renewal background task.
                 // We no longer attempt to establish subscriptions opportunistically on peer connect.
-
-                if is_transient {
-                    connection_manager.drop_transient(peer_addr);
-                }
             } else {
                 // Not promoting to ring - either unknown identity or transient.
                 //

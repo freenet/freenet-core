@@ -5886,7 +5886,8 @@ mod route_attempt_driver_tests {
 /// provisional (the gateway cannot register a requester that is not its ring
 /// connection, so it sends us no UPDATE) and is renewed through the ring as
 /// soon as the node has a ring connection. The hop side keeps answering such a
-/// requester `Subscribed`: refusing it breaks the bootstrap path (#4361).
+/// requester's first-time subscribe `Subscribed`: refusing it breaks the
+/// bootstrap path (#4361). It answers a renewal `NotFound`.
 #[cfg(test)]
 mod bootstrap_subscription_tests {
     use super::*;
