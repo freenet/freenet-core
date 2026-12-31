@@ -192,10 +192,10 @@ stateDiagram-v2
 
 **Race condition handling:**
 ```
-SUBSCRIBE arrives → contract not found
-  → wait_for_contract_with_timeout(2s)
-  → if still missing: trigger GET
-  → then complete subscription
+SUBSCRIBE accepted, contract not held here
+  → start a GET for the contract
+  → wait until a GET or PUT stores it, at most 2s
+  → if stored: complete subscription
 ```
 
 **Code reference:** `crates/core/src/operations/subscribe.rs`

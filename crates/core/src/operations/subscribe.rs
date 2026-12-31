@@ -64,7 +64,8 @@ pub(super) const MAX_RETRIES: usize = 10;
 pub(super) const RETRY_BASE_DELAY: Duration = Duration::from_millis(50);
 
 /// Timeout for waiting on contract storage notification.
-/// Used when a subscription arrives before the contract has been propagated via PUT.
+/// Used when a subscription arrives before the contract has been propagated via PUT,
+/// and while a subscription fetches the contract with a GET.
 pub(super) const CONTRACT_WAIT_TIMEOUT_MS: u64 = 2_000;
 
 /// Why a relayed SUBSCRIBE ended with no downstream subscriber registered
@@ -2220,6 +2221,114 @@ mod pr6636_subscribe_admission_tests {
         assert!(!op_manager.ring.has_downstream_subscribers(&key));
         assert!(op_manager.ring.is_hosting_contract(&incumbent));
         assert!(!op_manager.ring.has_room_for_remote_host(key.id()));
+    }
+
+    /// How long the holder in the two tests below takes to answer the body
+    /// fetch. The subscribe is waiting for the store by then.
+    const BODY_DELAY: Duration = Duration::from_millis(100);
+
+    /// A node without `contract`, whose GETs are answered with it after
+    /// [`BODY_DELAY`].
+    async fn node_fetching_the_body(
+        node_id: &'static str,
+    ) -> (
+        std::sync::Arc<OpManager>,
+        ContractKey,
+        std::net::SocketAddr,
+        impl Sized,
+    ) {
+        use crate::message::{NetMessage, NetMessageV1};
+        use crate::operations::get::{GetMsg, GetMsgResult};
+        use crate::operations::route_attempt::driver_test_support::{Answer, Step, serve_attempts};
+        let (op_manager, rx, peers, guards, _store) =
+            op_manager_with_peers_and_store(node_id, 2).await;
+        let contract = crate::operations::test_utils::make_test_contract(node_id.as_bytes());
+        let key = contract.key();
+        let hop = peers[1].clone();
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Get,
+            move |_, msg, _| {
+                let NetMessage::V1(NetMessageV1::Get(GetMsg::Request { id, .. })) = msg else {
+                    return Step {
+                        hop: None,
+                        answer: Answer::DropWaiter,
+                    };
+                };
+                Step {
+                    hop: Some(hop.clone()),
+                    answer: Answer::ReplyAfter(
+                        BODY_DELAY,
+                        NetMessage::from(GetMsg::Response {
+                            id: *id,
+                            instance_id: *key.id(),
+                            result: GetMsgResult::Found {
+                                key,
+                                value: crate::contract::StoreResponse {
+                                    state: Some(WrappedState::new(vec![1u8; 64])),
+                                    contract: Some(contract.clone()),
+                                },
+                            },
+                            hop_count: 1,
+                        }),
+                    ),
+                }
+            },
+        );
+        let peer = peers[0].socket_addr().expect("peer address");
+        (op_manager, key, peer, guards)
+    }
+
+    /// A relayed SUBSCRIBE for a contract this node lacks registers the
+    /// requester when the body arrives, not when the wait for it runs out:
+    /// UPDATEs in between would not reach the requester.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relayed_subscribe_registers_the_requester_when_the_body_arrives() {
+        let (op_manager, key, requester, _guards) =
+            node_fetching_the_body("sub-body-wakes-relay").await;
+        let started = tokio::time::Instant::now();
+
+        let (has_downstream, _) = finalize_and_report(&op_manager, key, requester).await;
+
+        assert!(
+            has_downstream,
+            "the body arrived, so the requester registers"
+        );
+        let took = started.elapsed();
+        assert!(took >= BODY_DELAY, "scenario: the subscribe had to wait");
+        assert!(
+            took < BODY_DELAY * 2,
+            "the body arrived after {BODY_DELAY:?} but the requester was registered after {took:?}"
+        );
+    }
+
+    /// The same for this node's own subscribe, whose client is answered only
+    /// after the body fetch.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn own_subscribe_completes_when_the_body_arrives() {
+        let (op_manager, key, upstream, _guards) =
+            node_fetching_the_body("sub-body-wakes-originator").await;
+        let started = tokio::time::Instant::now();
+
+        finalize_originator_subscribe(
+            &op_manager,
+            key,
+            upstream,
+            false,
+            InterestOwner::Clients,
+            None,
+            false,
+        )
+        .await;
+
+        assert!(op_manager.ring.is_hosting_contract(&key));
+        let took = started.elapsed();
+        assert!(took >= BODY_DELAY, "scenario: the subscribe had to wait");
+        assert!(
+            took < BODY_DELAY * 2,
+            "the body arrived after {BODY_DELAY:?} but the subscribe completed after {took:?}"
+        );
     }
 
     /// The body fetch of a relayed SUBSCRIBE is attributed to the peer, and this

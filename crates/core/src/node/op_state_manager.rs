@@ -199,6 +199,8 @@ pub(crate) struct OpManager {
     /// Monotonic counter incremented on every `notify_contract_stored` call
     /// (#6513) so `wait_for_inflight_put_for_relay` detects a PUT that both
     /// started and finished storing during poll 1 at two atomic loads cost.
+    /// Stores of other contracts, and those made by GETs, count too; one during
+    /// a poll only costs that caller another poll.
     contract_store_seq: Arc<std::sync::atomic::AtomicU64>,
     /// Neighbor hosting manager for tracking neighbor contract hosting
     pub neighbor_hosting: Arc<NeighborHostingManager>,
@@ -2521,8 +2523,8 @@ impl OpManager {
 
     /// Register to be notified when a contract is stored.
     /// Returns a receiver that will be signaled when the contract is stored.
-    /// This is used to handle race conditions where a subscription arrives before
-    /// the contract has been propagated via PUT.
+    /// Used by a subscription that arrives before the contract has been
+    /// propagated via PUT, or that is fetching the contract with a GET.
     pub fn wait_for_contract(&self, instance_id: ContractInstanceId) -> oneshot::Receiver<()> {
         let (tx, rx) = oneshot::channel();
         let mut waiters = self.contract_waiters.lock();
@@ -2531,7 +2533,9 @@ impl OpManager {
     }
 
     /// Notify all waiters that a contract has been stored.
-    /// Called after successful contract storage in PUT operations.
+    /// Every operation that stores a contract must call this once the store
+    /// accepted it: a PUT (`put_contract`) and a GET that keeps its reply
+    /// (`cache_contract_locally`). Otherwise a waiter sleeps out its timeout.
     ///
     /// Note: Stale waiters (from timed-out operations) are automatically cleaned up
     /// here when we remove all senders for the key. The send() will fail silently
