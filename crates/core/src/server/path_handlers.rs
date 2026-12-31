@@ -11000,8 +11000,8 @@ mod tests {
             "bridge JS must read base URL from data-src attribute"
         );
         assert!(
-            SHELL_BRIDGE_JS.contains("iframe.src = iframeSrc"),
-            "bridge JS must set iframe src from data-src (single load, no race)"
+            SHELL_BRIDGE_JS.contains("navigateFrame(iframeSrc);"),
+            "bridge JS must load the iframe from data-src (single load, no race)"
         );
         assert!(
             !SHELL_BRIDGE_JS.contains("iframe.addEventListener('load'"),
@@ -12475,8 +12475,8 @@ mod tests {
         // bfcache restore can fire popstate while the iframe is already on
         // the target path. Re-assigning iframe.src would tear down live
         // WebSockets for no reason. The frame's current URL is `iframeUrl`
-        // (hops navigate with `location.replace`, which leaves `iframe.src`
-        // at the first load, #6550).
+        // (the shell navigates with `location.replace`, which does not set
+        // `iframe.src`, #6550).
         let flat: String = SHELL_BRIDGE_JS.split_whitespace().collect();
         assert!(
             flat.contains("(iframeUrl||iframe.src)!==newURL(state.iframePath,location.href).href"),

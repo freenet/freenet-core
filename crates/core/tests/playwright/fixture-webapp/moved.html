@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Freenet shell fixture - moved</title>
+</head>
+<body>
+<!--
+  The page an app leaves at its old address when its signing key, and so its
+  contract id, changes (freenet/freenet-core#6568). It sends the visitor to the
+  same query and fragment at the new address.
+
+  To use it for a real app:
+
+  - Write the new contract id into the script. Reading it from `?to=`, as this
+    fixture does, would let anyone use the old address to send people to any
+    other app.
+  - The path is not carried over: a link to `<old>/page2.html` needs a page of
+    its own.
+
+  Reasons that only a browser shows (tests/moved-app.spec.ts):
+
+  - Going Back can land here, and a page that forwards again traps the visitor.
+    So it first adds a marker to the fragment, and does not forward when it
+    finds one. The marker goes into this frame's own URL AND the address bar
+    (the shell's `hash` message): on Back, Chromium loads the frame sometimes
+    from one and sometimes from the other.
+  - It waits until shortly after `load`. Chromium replaces the history entry of
+    a page that navigates while it loads; the other browsers keep it.
+  - Opening another old link that differs only in its fragment does not reload
+    the page. The shell sends the new fragment as a `hash` message.
+  - The shell ignores a `navigate` whose address is over 4096 characters. The
+    link is `target="_blank"` because the browser then opens it without the
+    shell; a plain link becomes the same `navigate` and would be dead too.
+-->
+<h1 id="moved-title">This app has moved</h1>
+<p id="status"></p>
+<p><a id="moved-link" target="_blank">Open it at its new address</a></p>
+<script>
+(function () {
+  'use strict';
+  // TEST ONLY: a real page has its new contract id here.
+  var NEW_ID = new URLSearchParams(location.search).get('to') || '';
+  var MARK = 'fn-moved';
+  var MARK_AT_END = new RegExp('[#&]' + MARK + '$');
+  var MAX_NAVIGATE = 4096;
+  var status = document.getElementById('status');
+  if (!/^[1-9A-HJ-NP-Za-km-z]+$/.test(NEW_ID)) {
+    status.textContent = 'no address';
+    return;
+  }
+  // Everything but the node's own `__sandbox` flag, byte for byte:
+  // URLSearchParams would re-encode it.
+  var query = location.search
+    .slice(1)
+    .split('&')
+    .filter(function (p) {
+      return p && p.indexOf('__sandbox=') !== 0;
+    })
+    .join('&');
+  var fragment = location.hash;
+  var loaded = false;
+  var timer = null;
+
+  function shell(message) {
+    message.__freenet_shell__ = true;
+    window.parent.postMessage(message, '*');
+  }
+
+  // Points the link at the new address for the current fragment, and forwards
+  // there if the page has loaded and has not forwarded before.
+  function follow() {
+    clearTimeout(timer);
+    var hash = fragment.replace(MARK_AT_END, '');
+    var target =
+      '/v1/contract/web/' + NEW_ID + '/' + (query ? '?' + query : '') + hash;
+    document.getElementById('moved-link').href = target;
+    if (MARK_AT_END.test(fragment)) {
+      status.textContent = 'stopped';
+    } else if (target.length > MAX_NAVIGATE) {
+      status.textContent = 'too long';
+    } else {
+      status.textContent = 'forwarding';
+      if (!loaded) return;
+      timer = setTimeout(function () {
+        status.textContent = 'stopped';
+        var marked = (hash ? hash + '&' : '#') + MARK;
+        history.replaceState(null, '', marked);
+        shell({ type: 'hash', hash: marked });
+        shell({ type: 'navigate', href: target });
+      }, 500);
+    }
+  }
+
+  follow();
+  window.addEventListener('load', function () {
+    loaded = true;
+    follow();
+  });
+  window.addEventListener('message', function (event) {
+    var m = event.data;
+    if (
+      event.source === window.parent &&
+      m &&
+      m.__freenet_shell__ === true &&
+      m.type === 'hash' &&
+      typeof m.hash === 'string' &&
+      m.hash.charAt(0) === '#'
+    ) {
+      fragment = m.hash;
+      follow();
+    }
+  });
+})();
+</script>
+</body>
+</html>

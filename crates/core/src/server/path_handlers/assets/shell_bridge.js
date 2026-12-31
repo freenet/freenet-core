@@ -15,10 +15,9 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       : null;
   var MAX_CONNECTIONS = 32;
   var iframe = document.getElementById('app');
-  // The URL the shell last sent the app's frame to. `iframe.src` is set only
-  // for the first load: later hops navigate the frame with
-  // `location.replace` (see navigateFrame), which leaves the attribute as it
-  // was, so this is what relative links resolve against.
+  // The URL the shell last sent the app's frame to. The frame is navigated
+  // with `location.replace` (see navigateFrame), which does not set
+  // `iframe.src`, so this is what relative links resolve against.
   var iframeUrl = null;
   var connections = new Map();
   var lastClipboard = 0;
@@ -233,20 +232,20 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     }
     panel.appendChild(inner);
     // Remove the (not-yet-loaded, data-src) iframe and show the message. The
-    // iframe never had its .src set, so the app never started.
+    // iframe was never navigated, so the app never started.
     if (iframe && iframe.parentNode) {
       iframe.parentNode.removeChild(iframe);
     }
     document.body.appendChild(panel);
     document.title = 'Freenet: app not loaded here';
     // Keep listening for iframe messages purely so the WS-open handler can
-    // return an 'error' to any app that somehow loaded; but we never set
-    // iframe.src, so in practice nothing runs. Fall through to install the
+    // return an 'error' to any app that somehow loaded; but we never navigate
+    // the iframe, so in practice nothing runs. Fall through to install the
     // message listener (whose 'open' case refuses while hostedNoToken).
   } else {
     // Build iframe src from data-src, appending any URL hash for deep
     // linking. Using data-src (not src) in the HTML means the iframe
-    // doesn't start loading until we set .src here, so there is exactly
+    // doesn't start loading until we navigate it here, so there is exactly
     // one load -- with the hash already in the URL.
     var iframeDataSrc = iframe.getAttribute('data-src');
     // Cache the contract web prefix; used by nav/popstate path validation.
@@ -260,8 +259,10 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     if (location.hash) {
       iframeSrc += location.hash.slice(0, 8192);
     }
-    iframe.src = iframeSrc;
-    iframeUrl = iframe.src;
+    // Not `iframe.src = ...`: when Back or Forward reloads the shell, Chromium
+    // and WebKit sometimes count that as a push. The user then has to press
+    // Back twice to leave the page, and Forward is gone.
+    navigateFrame(iframeSrc);
     // Seed history state so that back-navigating to the initial entry still
     // has an identifiable __freenet_nav__ record. Using replaceState avoids
     // adding a new entry — we just tag the existing one.
