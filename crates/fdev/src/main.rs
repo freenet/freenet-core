@@ -16,6 +16,7 @@ mod testing;
 mod util;
 mod verify_state;
 mod wasm_runtime;
+mod web_container;
 mod website;
 
 use crate::{
@@ -182,27 +183,7 @@ fn main() -> anyhow::Result<()> {
             SubCommand::VerifyMerge(conformance_config) => {
                 conformance::conformance(conformance_config).await
             }
-            SubCommand::Website { command } => match command {
-                website::WebsiteCommand::Init { name } => website::init(name),
-                website::WebsiteCommand::Publish {
-                    directory,
-                    key,
-                    contract_wasm,
-                    timeout,
-                } => {
-                    website::publish(directory, key, contract_wasm, timeout, config.additional)
-                        .await
-                }
-                website::WebsiteCommand::Update {
-                    directory,
-                    key,
-                    contract_wasm,
-                    timeout,
-                } => {
-                    website::update(directory, key, contract_wasm, timeout, config.additional).await
-                }
-                website::WebsiteCommand::List => website::list(),
-            },
+            SubCommand::Website { command } => website::run(command, config.additional).await,
         };
         // todo: make all commands return concrete `thiserror` compatible errors so we can use anyhow
         // Preserve the concrete `ResponseTimeout` type so main() can map it to a

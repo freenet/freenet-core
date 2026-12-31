@@ -16,7 +16,7 @@ path = "src/main.rs"
 anyhow = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 # Must stay the exact version (and features) crates/core verifies with.
-freenet-crypto = "=0.1.0"
+freenet-crypto = "=0.1.1"
 getrandom = "0.3"
 hex = { workspace = true }
 sha2 = { workspace = true }

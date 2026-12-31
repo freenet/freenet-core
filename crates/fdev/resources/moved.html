@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>This page has moved</title>
+</head>
+<body>
+<!-- Why each part is there: moved.html in freenet-core's crates/core/tests/playwright/fixture-webapp -->
+<h1>This page has moved</h1>
+<p id="status" hidden></p>
+<p><a id="moved-link" target="_blank" href="/v1/contract/web/{{NEW_ID}}/{{PAGE}}">Open it at its new address</a></p>
+<script>
+(function () {
+  'use strict';
+  var NEW_ID = '{{NEW_ID}}';
+  var PAGE = '{{PAGE}}';
+  var MARK = 'fn-moved';
+  var MARK_AT_END = new RegExp('[#&]' + MARK + '$');
+  var MAX_NAVIGATE = 4096;
+  var status = document.getElementById('status');
+  if (!/^[1-9A-HJ-NP-Za-km-z]+$/.test(NEW_ID)) {
+    status.textContent = 'no address';
+    return;
+  }
+  // Everything but the node's own `__sandbox` flag, byte for byte:
+  // URLSearchParams would re-encode it.
+  var query = location.search
+    .slice(1)
+    .split('&')
+    .filter(function (p) {
+      return p && p.indexOf('__sandbox=') !== 0;
+    })
+    .join('&');
+  var fragment = location.hash;
+  var loaded = false;
+  var timer = null;
+
+  function shell(message) {
+    message.__freenet_shell__ = true;
+    window.parent.postMessage(message, '*');
+  }
+
+  // Points the link at the new address for the current fragment, and forwards
+  // there if the page has loaded and has not forwarded before.
+  function follow() {
+    clearTimeout(timer);
+    var hash = fragment.replace(MARK_AT_END, '');
+    var target =
+      '/v1/contract/web/' +
+      NEW_ID +
+      '/' +
+      PAGE +
+      (query ? '?' + query : '') +
+      hash;
+    document.getElementById('moved-link').href = target;
+    if (MARK_AT_END.test(fragment)) {
+      status.textContent = 'stopped';
+    } else if (target.length > MAX_NAVIGATE) {
+      status.textContent = 'too long';
+    } else {
+      status.textContent = 'forwarding';
+      if (!loaded) return;
+      timer = setTimeout(function () {
+        status.textContent = 'stopped';
+        var marked = (hash ? hash + '&' : '#') + MARK;
+        history.replaceState(null, '', marked);
+        shell({ type: 'hash', hash: marked });
+        shell({ type: 'navigate', href: target });
+      }, 500);
+    }
+  }
+
+  follow();
+  window.addEventListener('load', function () {
+    loaded = true;
+    follow();
+  });
+  window.addEventListener('message', function (event) {
+    var m = event.data;
+    if (
+      event.source === window.parent &&
+      m &&
+      m.__freenet_shell__ === true &&
+      m.type === 'hash' &&
+      typeof m.hash === 'string' &&
+      m.hash.charAt(0) === '#'
+    ) {
+      fragment = m.hash;
+      follow();
+    }
+  });
+})();
+</script>
+</body>
+</html>

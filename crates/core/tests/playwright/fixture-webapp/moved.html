@@ -11,13 +11,13 @@
   contract id, changes (freenet/freenet-core#6568). It sends the visitor to the
   same query and fragment at the new address.
 
-  To use it for a real app:
+  `fdev website forward` publishes this page. Its copy,
+  crates/fdev/resources/moved.html, has the same script (an fdev test compares
+  them) except for the first two variables:
 
-  - Write the new contract id into the script. Reading it from `?to=`, as this
-    fixture does, would let anyone use the old address to send people to any
-    other app.
-  - The path is not carried over: a link to `<old>/page2.html` needs a page of
-    its own.
+  - NEW_ID is written into the page. Reading it from `?to=`, as this fixture
+    does, would let anyone use the old address to send people to any other app.
+  - PAGE is the page's own path, since the old site needs one for each page.
 
   Reasons that only a browser shows (tests/moved-app.spec.ts):
 
@@ -42,6 +42,7 @@
   'use strict';
   // TEST ONLY: a real page has its new contract id here.
   var NEW_ID = new URLSearchParams(location.search).get('to') || '';
+  var PAGE = '';
   var MARK = 'fn-moved';
   var MARK_AT_END = new RegExp('[#&]' + MARK + '$');
   var MAX_NAVIGATE = 4096;
@@ -74,7 +75,12 @@
     clearTimeout(timer);
     var hash = fragment.replace(MARK_AT_END, '');
     var target =
-      '/v1/contract/web/' + NEW_ID + '/' + (query ? '?' + query : '') + hash;
+      '/v1/contract/web/' +
+      NEW_ID +
+      '/' +
+      PAGE +
+      (query ? '?' + query : '') +
+      hash;
     document.getElementById('moved-link').href = target;
     if (MARK_AT_END.test(fragment)) {
       status.textContent = 'stopped';

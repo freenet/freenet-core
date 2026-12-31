@@ -6232,9 +6232,11 @@ mod tests {
         use crate::wasm_runtime::engine::compile_limits::check_module;
         let mut engine = WasmtimeEngine::new(&RuntimeConfig::default(), false).unwrap();
         let website: &[u8] = include_bytes!("../../../../fdev/resources/website_contract.wasm");
+        let container: &[u8] = include_bytes!("../../../../fdev/resources/web_container.wasm");
         let test_contract = crate::wasm_runtime::tests::get_test_module("test_contract_1").unwrap();
         for (name, code) in [
             ("website_contract", website),
+            ("web_container", container),
             ("test_contract_1", &test_contract[..]),
         ] {
             check_module(code).unwrap_or_else(|e| panic!("{name}: {e}"));

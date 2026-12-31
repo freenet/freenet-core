@@ -21,10 +21,11 @@
 //!     live peer node and lands in its local DB
 //!   * raw contract still round-trips after the fix — no regression
 //!     on the previously-working path
+//!   * a website from an older fdev moves to the shared web container, and
+//!     its old address forwards
 //!
 //! Optional follow-ups (not yet covered):
 //!   * `fdev publish delegate` with a packaged delegate file
-//!   * webapp wrapper round-trip via `fdev website publish`
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -518,5 +519,141 @@ async fn publish_raw_wasm_round_trip(ctx: &mut TestContext) -> TestResult {
          (regression on the previously-working raw-input path)",
         expected_key,
     );
+    Ok(())
+}
+
+/// A `freenet local` process: no network, so every request is answered at once.
+struct LocalNode {
+    process: std::process::Child,
+    url: String,
+    _dir: tempfile::TempDir,
+}
+
+impl LocalNode {
+    fn start() -> anyhow::Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path();
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))?
+            .local_addr()?
+            .port();
+        let log = path.join("stderr.log");
+        let process = Command::new(env!("CARGO_BIN_EXE_freenet"))
+            .args(["local", "--ws-api-address", "127.0.0.1"])
+            .args(["--ws-api-port", &port.to_string()])
+            .arg("--config-dir")
+            .arg(path)
+            .arg("--data-dir")
+            .arg(path)
+            .arg("--log-dir")
+            .arg(path)
+            .env("HOME", path)
+            .env("XDG_CONFIG_HOME", path)
+            .env("XDG_DATA_HOME", path)
+            .env_remove("STATE_DIRECTORY")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(&log)?)
+            .spawn()?;
+        let node = Self {
+            process,
+            url: format!("ws://127.0.0.1:{port}/v1/contract/command?encodingProtocol=native"),
+            _dir: dir,
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "the node did not start: {}",
+                std::fs::read_to_string(&log).unwrap_or_default()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Ok(node)
+    }
+}
+
+impl Drop for LocalNode {
+    fn drop(&mut self) {
+        drop(self.process.kill());
+        drop(self.process.wait());
+    }
+}
+
+/// The whole life of a website, as its owner does it: published by an older
+/// fdev, moved to the shared web container, its old address forwarded, its keys
+/// changed. Every step runs the real CLI against a node.
+#[test]
+fn website_moves_forwards_and_changes_keys() -> TestResult {
+    let node = LocalNode::start()?;
+    let url = node.url.clone();
+    let tmp = tempfile::tempdir()?;
+    let at = |name: &str| tmp.path().join(name).to_str().unwrap().to_string();
+    let site = at("site");
+    std::fs::create_dir_all(tmp.path().join("site/docs"))?;
+    std::fs::write(tmp.path().join("site/index.html"), "<p>start</p>")?;
+    std::fs::write(tmp.path().join("site/docs/a.html"), "<p>docs</p>")?;
+    // The key file of an older fdev.
+    let key = at("site.toml");
+    std::fs::write(
+        &key,
+        format!("[keys]\nsigning_key = \"{}\"\n", "2a".repeat(32)),
+    )?;
+
+    let website = |args: &[&str]| {
+        fdev_run(&[&["--node-url", &url, "website"], args, &["--key", &key]].concat())
+    };
+    let refused = |args: &[&str], key: &str| {
+        fdev_run_expect_failure(&[&["--node-url", &url, "website"], args, &["--key", key]].concat())
+            .1
+    };
+    let address = || website(&["address"]).trim().to_string();
+    let get = |address: &str| -> anyhow::Result<Vec<u8>> {
+        let out = at("state");
+        fdev_run(&[
+            "--node-url",
+            &url,
+            "execute",
+            "get",
+            address,
+            "--output",
+            &out,
+        ]);
+        Ok(std::fs::read(out)?)
+    };
+
+    let old = address();
+    website(&["publish", &site]);
+    let old_site = get(&old)?;
+    refused(&["forward"], &key);
+
+    website(&["migrate"]);
+    let new = address();
+    assert_ne!(old, new);
+    // Nothing is there yet, so visitors must not be sent to it.
+    let err = refused(&["forward", "--timeout", "60"], &key);
+    assert!(err.contains("Publish it there first"), "{err}");
+    assert_eq!(get(&old)?, old_site);
+
+    website(&["publish", &site]);
+    let first_release = get(&new)?;
+    assert!(website(&["forward"]).contains("2 forwarding page(s)"));
+    let forwarding = get(&old)?;
+    assert_ne!(forwarding, old_site);
+    website(&["forward", "--final"]);
+    assert_ne!(get(&old)?, forwarding);
+    // Nothing replaces the final version.
+    refused(&["forward"], &key);
+    assert_eq!(get(&new)?, first_release);
+
+    let stale_key = at("stale.toml");
+    std::fs::copy(&key, &stale_key)?;
+    website(&["change-keys"]);
+    assert_eq!(address(), new);
+    website(&["update", &site]);
+    let after_change = get(&new)?;
+    assert_ne!(after_change, first_release);
+    // The replaced keys no longer publish, and the owner is told.
+    let err = refused(&["publish", &site], &stale_key);
+    assert!(err.contains("Use the newest key file"), "{err}");
+    assert_eq!(get(&new)?, after_change);
     Ok(())
 }

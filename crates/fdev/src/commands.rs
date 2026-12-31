@@ -178,7 +178,10 @@ fn load_contract_for_publish(
 /// integrity, entry count, unpacked byte limits, path depth/bytes, path safety,
 /// duplicate/conflicting entries, and entry types. Returns `Ok(true)` if an
 /// `index.html` entry is present.
-fn validate_webapp_archive(archive: &[u8], source: &std::path::Path) -> anyhow::Result<bool> {
+pub(crate) fn validate_webapp_archive(
+    archive: &[u8],
+    source: &std::path::Path,
+) -> anyhow::Result<bool> {
     validate_webapp_archive_with_stream_limit(
         archive,
         source,

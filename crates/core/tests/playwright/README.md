@@ -45,9 +45,9 @@ job installs the browsers and sets the flag.
 ### Fixture WASM
 
 The fixture is published with the **prebuilt** website-container WASM embedded
-in `fdev` (`crates/fdev/resources/website_contract.wasm`). That keeps the test
+in `fdev` (`crates/fdev/resources/web_container.wasm`). That keeps the test
 free of a `wasm32-unknown-unknown` build step and makes the contract key
-deterministic per fdev version. See `crates/website-contract/README.md` for the
+deterministic per fdev version. See `contracts/web-container/README.md` for the
 (rare) procedure to rebuild that committed binary.
 
 ## Running locally

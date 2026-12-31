@@ -238,3 +238,6 @@ updates:
 # workspace members, so the cargo entry above does reach them through the shared
 # Cargo.lock. Likewise crates/website-contract and apps/freenet-ping/contracts/ping.
 # That predates this config and is not changed by it.
+#
+# contracts/web-container has its own lock file and must stay unlisted: a changed
+# dependency changes its WASM, and that moves every website to a new address.

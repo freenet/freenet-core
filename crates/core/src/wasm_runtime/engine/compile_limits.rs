@@ -2831,6 +2831,10 @@ mod tests {
                 include_bytes!("../../../../fdev/resources/website_contract.wasm").to_vec(),
             ),
             (
+                "web_container",
+                include_bytes!("../../../../fdev/resources/web_container.wasm").to_vec(),
+            ),
+            (
                 "test_contract_1",
                 crate::wasm_runtime::tests::get_test_module("test_contract_1").unwrap(),
             ),
