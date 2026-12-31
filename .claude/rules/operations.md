@@ -454,6 +454,12 @@ relay hits a transient downstream forward fault, it answers with the retryable
 the chain ends may evict unsubscribed contracts of any value to store the PUT
 (`AdmissionPolicy::RemoteDemand`) but no subscribed one; with no room it fails
 with `OpError::HostingFull`, answered as `PUT_RELAY_OVERLOADED_CAUSE`.
+A relay that refuses a streaming PUT's announcement, or evicts the driver
+waiting for its stream (`put::stream_admission`), answers
+`STREAM_ADMISSION_REFUSED_CAUSE`, which `is_retryable_put_cause` also matches.
+That does not raise the advancement cap, so a PUT the originator itself counts
+as streaming still gets one attempt.
+A new "this peer cannot take it now" cause belongs in that predicate too.
 The node's own PUT whose client-lane store is refused fails at once with
 `ContractQueueFull`. No path reports success without a stored copy.
 

@@ -87,14 +87,23 @@ pub(crate) const PUT_RELATED_UNAVAILABLE_CAUSE: &str =
 pub(crate) const PUT_FORWARD_FAILED_NO_LOCAL_COPY_CAUSE: &str =
     "PUT relay: forward failed without local copy, try another";
 
+/// The `PutMsg::Error` cause a relay sends when `put::stream_admission` refuses
+/// a streaming PUT's announcement, or evicts the driver waiting for its stream:
+/// too many announced streams have not arrived yet. Handled like
+/// [`PUT_RELAY_OVERLOADED_CAUSE`]. Never change the text: peers on other
+/// versions compare it.
+pub(crate) const STREAM_ADMISSION_REFUSED_CAUSE: &str =
+    "streaming PUT relay: too many streams awaited at this peer";
+
 /// Whether a relayed PUT's error cause means "this peer could not take the PUT
 /// now; another peer may" ([`PUT_RELAY_OVERLOADED_CAUSE`],
-/// [`PUT_RELATED_UNAVAILABLE_CAUSE`], [`PUT_FORWARD_FAILED_NO_LOCAL_COPY_CAUSE`]),
-/// as opposed to a definite rejection.
+/// [`PUT_RELATED_UNAVAILABLE_CAUSE`], [`PUT_FORWARD_FAILED_NO_LOCAL_COPY_CAUSE`],
+/// [`STREAM_ADMISSION_REFUSED_CAUSE`]), as opposed to a definite rejection.
 pub(crate) fn is_retryable_put_cause(cause: &str) -> bool {
     cause == PUT_RELAY_OVERLOADED_CAUSE
         || cause == PUT_RELATED_UNAVAILABLE_CAUSE
         || cause == PUT_FORWARD_FAILED_NO_LOCAL_COPY_CAUSE
+        || cause == STREAM_ADMISSION_REFUSED_CAUSE
 }
 
 /// Relay requests refused by any [`RelayDriverAdmission`], for telemetry.
@@ -352,6 +361,29 @@ mod tests {
 
     fn addr(s: &str) -> SocketAddr {
         s.parse().unwrap()
+    }
+
+    /// Every "another peer may take it" cause is retryable; a definite rejection
+    /// and a near miss are not.
+    /// FALSIFY: drop any cause from `is_retryable_put_cause`.
+    #[test]
+    fn only_the_try_another_peer_causes_are_retryable() {
+        for cause in [
+            PUT_RELAY_OVERLOADED_CAUSE,
+            PUT_RELATED_UNAVAILABLE_CAUSE,
+            PUT_FORWARD_FAILED_NO_LOCAL_COPY_CAUSE,
+            STREAM_ADMISSION_REFUSED_CAUSE,
+        ] {
+            assert!(is_retryable_put_cause(cause), "{cause}");
+            assert!(!is_retryable_put_cause(&format!("{cause}.")), "{cause}");
+        }
+        assert!(!is_retryable_put_cause(""));
+        assert!(!is_retryable_put_cause("invalid put"));
+        // Peers on other versions compare this text.
+        assert_eq!(
+            STREAM_ADMISSION_REFUSED_CAUSE,
+            "streaming PUT relay: too many streams awaited at this peer"
+        );
     }
 
     /// One source at its cap is refused; a second source is still admitted.

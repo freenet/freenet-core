@@ -41,6 +41,7 @@ use crate::operations::op_ctx::{
     reply_full_key_matches_request,
 };
 use crate::operations::orphan_streams::{OrphanStreamError, STREAM_CLAIM_TIMEOUT};
+use crate::operations::relay_admission::STREAM_ADMISSION_REFUSED_CAUSE;
 use crate::ring::{HopSelection, Location, PeerKeyLocation, is_strictly_closer};
 use crate::router::{RouteEvent, RouteOutcome};
 use crate::tracing::{NetEventLog, OperationFailure, state_hash_full};
@@ -2002,10 +2003,9 @@ enum ReplyClass {
     TerminalError {
         cause: PutTerminalError,
     },
-    /// A peer on the path could not take the PUT for now: overloaded
-    /// (`PUT_RELAY_OVERLOADED_CAUSE`), or the chain's end could not fetch the
-    /// related state the contract needs (`PUT_RELATED_UNAVAILABLE_CAUSE`). Not
-    /// terminal: the driver tries its next peer.
+    /// A peer on the path could not take the PUT for now (a cause that
+    /// `is_retryable_put_cause` accepts, such as `PUT_RELAY_OVERLOADED_CAUSE`).
+    /// Not terminal: the driver tries its next peer.
     Overloaded,
     /// The originator-loopback relay could not dispatch the forward at all
     /// (`PUT_FORWARD_UNDELIVERED_CAUSE`): the PUT is known not to have left
@@ -6519,11 +6519,6 @@ struct RelayPutStreamingInflightGuard {
     /// storage finishes or skips (or the driver exits early).
     inflight_put_guard: Option<crate::node::InflightPutGuard>,
 }
-
-/// Cause sent upstream when a streaming PUT announcement is refused, or its
-/// driver evicted, by `relay_put_stream_admission`.
-const STREAM_ADMISSION_REFUSED_CAUSE: &str =
-    "streaming PUT relay: too many streams awaited at this peer";
 
 impl Drop for RelayPutStreamingInflightGuard {
     fn drop(&mut self) {
@@ -14682,20 +14677,38 @@ mod streaming_relay_failure_tests {
     /// FALSIFY: record the route failure for an overload reply too.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn downstream_overload_bubbles_best_effort_response_and_labels_nothing() {
-        let label = "put-stream-downstream-overloaded";
+        assert_downstream_refusal_labels_nothing("put-stream-downstream-overloaded", |tx| {
+            NetMessage::from(PutMsg::Error {
+                id: tx,
+                cause: crate::operations::relay_admission::PUT_RELAY_OVERLOADED_CAUSE.to_string(),
+            })
+        })
+        .await;
+    }
+
+    /// The same for a downstream that awaits too many streams already.
+    ///
+    /// FALSIFY: drop `STREAM_ADMISSION_REFUSED_CAUSE` from
+    /// `is_retryable_put_cause` (the busy hop is labelled a failure).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn downstream_stream_refusal_bubbles_best_effort_response_and_labels_nothing() {
+        assert_downstream_refusal_labels_nothing("put-stream-downstream-stream-refused", |tx| {
+            NetMessage::from(PutMsg::Error {
+                id: tx,
+                cause: STREAM_ADMISSION_REFUSED_CAUSE.to_string(),
+            })
+        })
+        .await;
+    }
+
+    async fn assert_downstream_refusal_labels_nothing(
+        label: &str,
+        refusal: fn(Transaction) -> NetMessage,
+    ) {
         let (op_manager, rx, peers, _guards, _store) =
             op_manager_with_peers_and_store(label, 3).await;
         let upstream = peers[0].socket_addr().expect("peer address");
-        let sent = record_sends(
-            rx,
-            Some(|tx| {
-                NetMessage::from(PutMsg::Error {
-                    id: tx,
-                    cause: crate::operations::relay_admission::PUT_RELAY_OVERLOADED_CAUSE
-                        .to_string(),
-                })
-            }),
-        );
+        let sent = record_sends(rx, Some(refusal));
         let stream_id = StreamId::next();
         // The sibling test's contract, so the relay's routing (and so its
         // pipe to one downstream hop) is the same.
@@ -16105,6 +16118,60 @@ mod relay_sender_bound_tests {
         let (second_tx, second_from, _) = admitted[1];
         assert!(op_manager.active_relay_put_txs.contains(&second_tx));
         assert_eq!(errors_to(&sent, second_tx, second_from), 0);
+    }
+
+    /// What a relay really answers for a refused announcement, and for an
+    /// evicted driver, makes the originator try its next peer.
+    ///
+    /// FALSIFY: send any other cause at either site, or drop
+    /// `STREAM_ADMISSION_REFUSED_CAUSE` from `is_retryable_put_cause`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_refused_or_evicted_stream_tells_the_originator_to_try_another_peer() {
+        use super::super::stream_admission::{NODE_WIDE_CAP, PER_SOURCE_CAP};
+
+        let label = "relay-put-streaming-refusal-retryable";
+        let (op_manager, rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store(label, 3).await;
+        let sent = record_sends(rx);
+        let key = crate::operations::test_utils::make_test_contract(label.as_bytes()).key();
+        let admission = &op_manager.relay_put_stream_admission;
+
+        // The oldest waiting driver, then permits from other sources up to one
+        // over the node-wide cap, which evicts it.
+        let evicted_tx = Transaction::new::<PutMsg>();
+        announce(&op_manager, evicted_tx, StreamId::next(), key, upstream()).await;
+        let _held: Vec<_> = (0..NODE_WIDE_CAP)
+            .map(|i| {
+                let source = u8::try_from(i / PER_SOURCE_CAP).expect("few sources");
+                admission
+                    .try_admit(SocketAddr::new([198, 51, 100, source].into(), 1000))
+                    .expect("under the source cap")
+            })
+            .collect();
+        assert_eq!(admission.evicted_total(), 1);
+
+        // The first source is now at its own cap.
+        let refused_from = SocketAddr::new([198, 51, 100, 0].into(), 1001);
+        let refused_tx = Transaction::new::<PutMsg>();
+        announce(&op_manager, refused_tx, StreamId::next(), key, refused_from).await;
+        assert_eq!(admission.refused_total(), 1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        for (what, tx, from) in [
+            ("evicted", evicted_tx, upstream()),
+            ("refused", refused_tx, refused_from),
+        ] {
+            assert_eq!(errors_to(&sent, tx, from), 1, "{what}: one answer");
+            let sent = sent.lock();
+            let (reply, _) = sent
+                .iter()
+                .find(|(msg, target)| *target == Some(from) && *msg.id() == tx)
+                .expect("just counted");
+            assert!(
+                matches!(classify_reply(&key, reply), ReplyClass::Overloaded),
+                "{what}: the originator must try its next peer, got {reply:?}"
+            );
+        }
     }
 
     /// When a driver's stream and its eviction become ready together, the
@@ -17534,6 +17601,32 @@ mod relay_sender_bound_tests {
         assert!(upstream_errors(&sent, tx).is_empty());
     }
 
+    /// The same for a next hop that awaits too many streams already.
+    ///
+    /// FALSIFY: drop `STREAM_ADMISSION_REFUSED_CAUSE` from
+    /// `is_retryable_put_cause` (the refusal is bubbled upstream).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_stored_relay_answers_success_when_its_next_hop_refuses_the_stream() {
+        let label = "relay-put-downstream-stream-refused";
+        let (op_manager, rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store(label, 3).await;
+        let sent = record_sends_answering(rx, |id| {
+            NetMessage::from(PutMsg::Error {
+                id,
+                cause: STREAM_ADMISSION_REFUSED_CAUSE.to_string(),
+            })
+        });
+        let tx = Transaction::new::<PutMsg>();
+        start(&op_manager, label, tx).await;
+        assert!(store.lock().is_some(), "stored here");
+        assert!(
+            upstream_got_response(&sent, tx),
+            "success goes upstream, got errors {:?}",
+            upstream_errors(&sent, tx)
+        );
+        assert!(upstream_errors(&sent, tx).is_empty());
+    }
+
     /// M1: a relay that stored the PUT and then hears from its next hop that
     /// the chain's end could not fetch the related state reports success
     /// upstream: it holds a copy, so the client's PUT does not fail.
@@ -18020,6 +18113,8 @@ mod overloaded_first_hop_failover_tests {
     #[derive(Clone, Copy)]
     enum Answer {
         Overloaded,
+        /// The hop awaits too many streams already.
+        StreamRefused,
         Stored,
         /// The loopback relay's own report that its forward could not be
         /// dispatched (what its three dispatch-failure arms emit).
@@ -18101,6 +18196,10 @@ mod overloaded_first_hop_failover_tests {
                                 cause:
                                     crate::operations::relay_admission::PUT_RELAY_OVERLOADED_CAUSE
                                         .to_string(),
+                            }),
+                            Answer::StreamRefused => NetMessage::from(PutMsg::Error {
+                                id: *id,
+                                cause: STREAM_ADMISSION_REFUSED_CAUSE.to_string(),
                             }),
                             Answer::Stored => NetMessage::from(PutMsg::Response {
                                 id: *id,
@@ -18206,6 +18305,37 @@ mod overloaded_first_hop_failover_tests {
             forwards[1].1
         );
         assert!(store.lock().is_some(), "the loopback stored the local copy");
+    }
+
+    /// A client PUT whose first hop answers the stream-refusal cause is
+    /// retried on a different first hop. A client PUT can get that answer when
+    /// its own size estimate is under the streaming threshold but the relay's
+    /// forward is over it. Here the script only injects the cause: the forward
+    /// is a small plain `PutMsg::Request`. A PUT the originator itself counts
+    /// as streaming still gets one attempt (`MAX_PEER_ADVANCEMENTS_STREAMING`).
+    ///
+    /// FALSIFY: drop `STREAM_ADMISSION_REFUSED_CAUSE` from
+    /// `is_retryable_put_cause` (the PUT fails after one attempt).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_first_hop_that_refuses_the_stream_is_skipped_on_the_next_attempt() {
+        let label = "put-stream-refused-failover";
+        let (op_manager, rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store(label, 4).await;
+        let first_hops = serve_through_loopback(op_manager.clone(), rx, |attempt| {
+            if attempt == 0 {
+                Answer::StreamRefused
+            } else {
+                Answer::Stored
+            }
+        });
+        let outcome = client_put(&op_manager, label).await;
+        let hops: Vec<SocketAddr> = first_hops.lock().iter().map(|(hop, _)| *hop).collect();
+        assert!(
+            matches!(outcome, DriverOutcome::Publish(Ok(_))),
+            "the second first hop's success is the outcome; first hops {hops:?}"
+        );
+        assert_eq!(hops.len(), 2, "one retry: {hops:?}");
+        assert_ne!(hops[0], hops[1], "the retry must not re-pick the busy peer");
     }
 
     /// A first hop that answers for another contract is skipped on the next
