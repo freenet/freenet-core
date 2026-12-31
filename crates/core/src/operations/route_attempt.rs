@@ -1218,12 +1218,18 @@ pub(crate) mod driver_test_support {
             .collect();
         addrs.sort();
         addrs.dedup();
-        loop {
-            let tx = Transaction::new::<T>();
-            if !bloom_confuses(&tx, &addrs) {
-                return tx;
-            }
-        }
+        first_without_bloom_false_positive(&addrs, std::iter::repeat_with(Transaction::new::<T>))
+    }
+
+    /// The first of `draws` whose visited bloom cannot confuse `addrs`.
+    pub(crate) fn first_without_bloom_false_positive(
+        addrs: &[SocketAddr],
+        draws: impl IntoIterator<Item = Transaction>,
+    ) -> Transaction {
+        draws
+            .into_iter()
+            .find(|tx| !bloom_confuses(tx, addrs))
+            .expect("a transaction whose bloom keeps the addresses apart")
     }
 
     // The stub contract handler answers a few events and leaves every other

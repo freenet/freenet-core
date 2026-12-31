@@ -5930,8 +5930,9 @@ mod bootstrap_subscription_tests {
     use super::*;
     use crate::message::MessageStats;
     use crate::operations::route_attempt::driver_test_support::{
-        Answer, LocalStore, Step, bloom_confuses, op_manager_with_gateway,
-        op_manager_with_peers_and_store, serve_attempts, tx_without_bloom_false_positive,
+        Answer, LocalStore, Step, bloom_confuses, first_without_bloom_false_positive,
+        op_manager_with_gateway, op_manager_with_peers_and_store, serve_attempts,
+        tx_without_bloom_false_positive,
     };
     use parking_lot::Mutex;
 
@@ -6114,10 +6115,17 @@ mod bootstrap_subscription_tests {
         assert_eq!(seen.lock().request_targets, vec![gateway_addr]);
 
         let connected_at = tokio::time::Instant::now();
-        let ring_peer = add_ring_peer(&op_manager, 31001);
+        // The loop draws its own transaction id, so a visited-bloom false
+        // positive can hide one ring peer. Two make that harmless.
+        let ring_peers = [31001, 31002].map(|port| add_ring_peer(&op_manager, port));
         // The 8-minute subscription lease.
         let limit = std::time::Duration::from_secs(8 * 60);
-        while !seen.lock().request_targets.contains(&ring_peer) {
+        while !seen
+            .lock()
+            .request_targets
+            .iter()
+            .any(|target| ring_peers.contains(target))
+        {
             assert!(
                 connected_at.elapsed() < limit,
                 "the bootstrap subscription never reached a ring peer within the lease"
@@ -6304,11 +6312,16 @@ mod bootstrap_subscription_tests {
             .map(|_| Transaction::new::<SubscribeMsg>())
             .find(hides_ring_peer)
             .expect("an id whose bloom hides the ring peer");
-        assert!(bloom_confuses(&bad, &[own, gateway_addr, ring_peer]));
+        let addrs = [own, gateway_addr, ring_peer];
+        assert!(bloom_confuses(&bad, &addrs));
 
         let good = tx_without_bloom_false_positive::<SubscribeMsg>(&op_manager, &scripted_addrs());
-        assert!(!bloom_confuses(&good, &[own, gateway_addr, ring_peer]));
         assert!(!hides_ring_peer(&good));
+        assert_eq!(
+            first_without_bloom_false_positive(&addrs, [bad, good]),
+            good,
+            "the id that hides the ring peer is skipped"
+        );
     }
 
     /// Sample, once per virtual second for `total`, when the renewal loop last
