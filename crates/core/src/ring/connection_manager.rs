@@ -3722,13 +3722,13 @@ impl ConnectionManager {
             }
             return RingAddOutcome::Rejected;
         }
+        // Held from before the reservation goes until the ring entry is in
+        // place: a `cleanup_stale_reservations` that got in between would take
+        // the mapping for an orphan and remove it.
+        let mut lop = self.location_for_peer.write();
         if was_reserved {
             self.pending_reservations.write().remove(&addr);
         }
-        let mut lop = self.location_for_peer.write();
-        // Held until the ring entry is in place: the reservation is already
-        // gone, so a `cleanup_stale_reservations` that got in between would take
-        // the new mapping for an orphan and remove it.
         let previous_location = lop.insert(addr, loc);
 
         // Enforce the global cap when adding a new peer (relocations reuse the existing slot).
@@ -3859,9 +3859,6 @@ impl ConnectionManager {
                         max = self.max_connections,
                         "add_connection: rejecting new connection to enforce cap"
                     );
-                    if was_reserved {
-                        self.pending_reservations.write().remove(&addr);
-                    }
                     return RingAddOutcome::Rejected;
                 }
             }
@@ -3974,10 +3971,10 @@ impl ConnectionManager {
 
         let Some(loc) = locations_for_peer.remove(&addr) else {
             if is_alive {
-                // No mapping, but an established entry may still exist (its
-                // mapping lost to a concurrent reservation cleanup between an
-                // add's two locks). Remove it rather than leave a ghost
-                // connection that blocks zero-connection recovery.
+                // No mapping. Adds and cleanups keep the two maps in step, but
+                // should an established entry exist anyway, remove it rather
+                // than leave a ghost connection that blocks zero-connection
+                // recovery.
                 let cbl = &mut *self.connections_by_location.write();
                 let ghost = cbl.iter().find_map(|(loc, conns)| {
                     conns
@@ -5942,8 +5939,7 @@ mod tests {
         assert_eq!(cm.connection_count(), 0, "no ghost connection left behind");
     }
 
-    /// An established connection that lost its mapping anyway (an add
-    /// interleaved between its two locks) is still pruned.
+    /// An established connection that somehow lost its mapping is still pruned.
     #[test]
     fn pruning_removes_an_established_connection_without_a_mapping() {
         let cm = make_connection_manager(Some(make_addr(7300)), 2, 50, false);
@@ -10752,7 +10748,8 @@ mod tests {
                             let _ = cm.prune_in_transit_connection(addr);
                         }
                         // cleanup_stale_reservations: acquires pending_reservations(W),
-                        // then location_for_peer(W), connections_by_location(R)
+                        // then location_for_peer(W), connections_by_location(R),
+                        // pending_reservations(R)
                         4 => {
                             let _ = cm.cleanup_stale_reservations();
                         }
