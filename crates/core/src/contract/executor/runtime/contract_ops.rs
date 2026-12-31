@@ -507,9 +507,11 @@ impl Executor<Runtime> {
             .contract_store
             .code_blob_stored(key.code_hash());
         let blob_len = contract.data().len();
+        let compiled =
+            crate::wasm_runtime::ContractStoreBridge::code_compiled(&self.runtime, key.code_hash());
         if !code_already_stored {
             if let Some(op_manager) = &self.op_manager {
-                if let Err(over) = op_manager.ring.admit_wasm_write(blob_len) {
+                if let Err(over) = op_manager.ring.admit_wasm_write(blob_len, compiled) {
                     tracing::warn!(
                         contract = %key,
                         %over,
@@ -549,7 +551,7 @@ impl Executor<Runtime> {
         // newly stored (deduped away above).
         let charged_wasm: Option<usize> = if !code_already_stored {
             if let Some(op_manager) = &self.op_manager {
-                op_manager.ring.record_wasm_write(blob_len);
+                op_manager.ring.record_wasm_write(blob_len, compiled);
                 Some(blob_len)
             } else {
                 None

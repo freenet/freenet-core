@@ -118,6 +118,22 @@ pub(crate) const COMPILE_CACHE_FUTURE_DRIFT_TOLERANCE: Duration = Duration::from
 /// at a time.
 pub(crate) const COMPILE_CACHE_PRUNE_HEADROOM_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Compiled size assumed for new contract code, as a multiple of its WASM size,
+/// until a walk of the compile cache measures it. On three production nodes
+/// (December 2026, 750 to 875 cached modules each) the average cached module was
+/// 1.2 to 1.5 times the average blob; rounded up.
+const ASSUMED_COMPILED_SIZE_RATIO: u64 = 2;
+
+/// The disk use a new WASM blob of `blob_len` bytes is charged for: the blob and
+/// the compiled module that validating the contract adds to the compile cache.
+pub(crate) fn new_code_charge(blob_len: u64) -> u64 {
+    blob_len.saturating_add(assumed_compiled_bytes(blob_len))
+}
+
+fn assumed_compiled_bytes(blob_len: u64) -> u64 {
+    blob_len.saturating_mul(ASSUMED_COMPILED_SIZE_RATIO)
+}
+
 /// Summary of one runtime compile-cache reclamation pass.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CompileCachePruneOutcome {
@@ -307,8 +323,8 @@ impl StateSizeIndex {
 ///
 /// Cheap to read (three `AtomicU64` loads for [`Self::total_bytes`]); the only
 /// expensive operations are [`Self::seed`] and the four `refresh_*` `du`-walks,
-/// which run off the hot path (lazy seed on the first sweep tick, refresh on the
-/// 60s telemetry cadence).
+/// which run off the hot path (seed at startup, refresh on the 60s telemetry
+/// cadence).
 pub(crate) struct DiskUsageTracker {
     /// Persisted contract-state bytes. Maintained by signed deltas.
     state_bytes: AtomicU64,
@@ -319,6 +335,10 @@ pub(crate) struct DiskUsageTracker {
     wasm_bytes: AtomicU64,
     /// Wasmtime compile-cache bytes. Refreshed by `du`-walk.
     compile_cache_bytes: AtomicU64,
+    /// Assumed compiled size of the code stored since the last compile-cache
+    /// walk, which measures it. Deleting the code does not release it, since
+    /// the compiled module stays in the cache, unless it never compiled.
+    unmeasured_compiled_bytes: AtomicU64,
     /// One-time seed guard (like the secrets `seeded_user_total` flag).
     seeded: AtomicBool,
     /// Per-contract last-known state size, so a state-write delta is exact
@@ -360,6 +380,7 @@ impl DiskUsageTracker {
             params_bytes: AtomicU64::new(0),
             wasm_bytes: AtomicU64::new(0),
             compile_cache_bytes: AtomicU64::new(0),
+            unmeasured_compiled_bytes: AtomicU64::new(0),
             seeded: AtomicBool::new(false),
             state_sizes: Mutex::new(StateSizeIndex::default()),
             db_file_bytes: AtomicU64::new(UNMEASURED),
@@ -375,8 +396,10 @@ impl DiskUsageTracker {
         self.seeded.load(Ordering::Acquire)
     }
 
-    /// Aggregate on-disk bytes = state + params + wasm + compile-cache. The
-    /// value the disk budget bounds. Cheap (four atomic loads).
+    /// Aggregate on-disk bytes = state + params + wasm + compile-cache, with an
+    /// assumed size for modules compiled since the last walk (which
+    /// [`Self::stats`] leaves out). The value the disk budget bounds. Cheap
+    /// (five atomic loads).
     ///
     /// Read live by the eviction floor
     /// ([`super::HostingManager::recompute_effective_budget`]) and the pre-write
@@ -388,6 +411,7 @@ impl DiskUsageTracker {
             .saturating_add(self.params_bytes.load(Ordering::Relaxed))
             .saturating_add(self.wasm_bytes.load(Ordering::Relaxed))
             .saturating_add(self.compile_cache_bytes.load(Ordering::Relaxed))
+            .saturating_add(self.unmeasured_compiled_bytes.load(Ordering::Relaxed))
     }
 
     /// Snapshot all gauges for telemetry.
@@ -662,6 +686,8 @@ impl DiskUsageTracker {
             return;
         }
         self.wasm_bytes.fetch_add(blob_len, Ordering::Relaxed);
+        self.unmeasured_compiled_bytes
+            .fetch_add(assumed_compiled_bytes(blob_len), Ordering::Relaxed);
     }
 
     /// Remove a WASM code blob's contribution on contract removal: subtract
@@ -804,18 +830,35 @@ impl DiskUsageTracker {
     }
 
     /// Pre-write admission check for a WASM code-blob write (#4683, live since #4702).
-    /// Charges `blob_len` on top of current aggregate usage
-    /// (`projected = total + blob_len`) and rejects if it exceeds
+    /// Charges the blob and its assumed compiled size ([`new_code_charge`]) on
+    /// top of current aggregate usage and rejects if that exceeds
     /// `budget_bytes`. Used only for a NEWLY-stored (deduped) code blob — a
     /// re-PUT of already-stored code adds nothing on disk and the caller skips
     /// the check for that case. Read-only, same inclusive-admit boundary as
     /// [`Self::admit_state_write`].
+    #[cfg(test)]
     pub(crate) fn admit_wasm_write(
         &self,
         blob_len: u64,
         budget_bytes: u64,
     ) -> Result<(), DiskBudgetExceeded> {
-        let projected = self.total_bytes().saturating_add(blob_len);
+        self.admit_new_code(blob_len, false, budget_bytes)
+    }
+
+    /// [`Self::admit_wasm_write`], without the compiled size if the code is
+    /// `compiled` already.
+    pub(crate) fn admit_new_code(
+        &self,
+        blob_len: u64,
+        compiled: bool,
+        budget_bytes: u64,
+    ) -> Result<(), DiskBudgetExceeded> {
+        let charge = if compiled {
+            blob_len
+        } else {
+            new_code_charge(blob_len)
+        };
+        let projected = self.total_bytes().saturating_add(charge);
         if projected > budget_bytes {
             Err(DiskBudgetExceeded {
                 projected_bytes: projected,
@@ -848,8 +891,26 @@ impl DiskUsageTracker {
     /// Wasmtime writes the cache opaquely, so this re-walk (not a delta) is the
     /// only way to account for it.
     pub(crate) fn refresh_compile_cache(&self) {
+        // Release only what was charged before the walk. A module still being
+        // compiled when the walk starts is not counted until the next one.
+        let measured = self.unmeasured_compiled_bytes.load(Ordering::Relaxed);
         self.compile_cache_bytes
             .store(du_walk(&self.paths.wasmtime_cache_dir), Ordering::Relaxed);
+        self.release_unmeasured(measured);
+    }
+
+    /// See [`super::HostingManager::release_uncompiled_code`].
+    pub(crate) fn release_uncompiled_code(&self, blob_len: u64) {
+        self.release_unmeasured(assumed_compiled_bytes(blob_len));
+    }
+
+    /// Floored at 0: a walk may have released the same charge already.
+    fn release_unmeasured(&self, released: u64) {
+        let _previous = self.unmeasured_compiled_bytes.try_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |bytes| Some(bytes.saturating_sub(released)),
+        );
     }
 
     /// Reclaim oldest-used wasmtime compile-cache artifacts under
@@ -1844,13 +1905,14 @@ mod tests {
     fn admit_wasm_write_boundary() {
         let t = tracker();
         t.seed([(test_key(1), 100)]);
-        // Charging a 100-byte blob: projected = 100 + 100 = 200.
-        assert!(t.admit_wasm_write(100, 200).is_ok()); // == budget admits
+        // Charging a 100-byte blob and its assumed 200 compiled bytes:
+        // projected = 100 + 300 = 400.
+        assert!(t.admit_wasm_write(100, 400).is_ok()); // == budget admits
         let err = t
-            .admit_wasm_write(100, 199)
+            .admit_wasm_write(100, 399)
             .expect_err("over budget rejects");
-        assert_eq!(err.projected_bytes, 200);
-        assert_eq!(err.budget_bytes, 199);
+        assert_eq!(err.projected_bytes, 400);
+        assert_eq!(err.budget_bytes, 399);
     }
 
     #[test]
@@ -1938,15 +2000,16 @@ mod tests {
         // to the next admission check.
         let t = tracker();
         t.seed(std::iter::empty()); // 0 bytes on disk, seeded.
-        let budget = 250u64;
-        // First 100-byte blob: projected 0 + 100 = 100 <= 250 → admit, then charge.
+        let budget = 750u64;
+        // First 100-byte blob, 300 with its assumed compiled size:
+        // projected 0 + 300 <= 750 → admit, then charge.
         assert!(t.admit_wasm_write(100, budget).is_ok());
         t.record_wasm_write(100);
-        // Second blob now sees 100 already charged: projected 100 + 100 = 200 → admit.
+        // Second blob now sees 300 already charged: projected 600 → admit.
         assert!(t.admit_wasm_write(100, budget).is_ok());
         t.record_wasm_write(100);
         assert_eq!(t.stats().wasm_bytes, 200);
-        // Third blob would overrun (200 + 100 = 300 > 250) → correctly rejected,
+        // Third blob would overrun (600 + 300 > 750) → correctly rejected,
         // whereas stale accounting would have let it through.
         assert!(t.admit_wasm_write(100, budget).is_err());
     }
@@ -1956,14 +2019,14 @@ mod tests {
         // On one PUT the wasm gate and the state gate each check independently
         // against the aggregate. Charging the wasm blob before the state gate
         // makes the state gate see it, so a PUT whose blob AND state individually
-        // fit but jointly overshoot is caught. total=0, budget=250, blob=150,
-        // state=150: each fits alone (150<=250) but 150+150=300 overshoots.
+        // fit but jointly overshoot is caught. total=0, budget=250, blob=50,
+        // state=150: each fits alone (3*50<=250) but 150+150=300 overshoots.
         let t = tracker();
         t.seed(std::iter::empty());
         let budget = 250u64;
-        assert!(t.admit_wasm_write(150, budget).is_ok());
-        t.record_wasm_write(150); // charge before the state gate, like the PUT path.
-        // Now the state gate sees wasm=150: projected = 150 − 0 + 150 = 300 > 250.
+        assert!(t.admit_wasm_write(50, budget).is_ok());
+        t.record_wasm_write(50); // charge before the state gate, like the PUT path.
+        // Now the state gate sees 150 for the code: projected = 150 − 0 + 150 = 300 > 250.
         assert!(t.admit_state_write(&test_key(1), 150, budget).is_err());
     }
 
@@ -1989,6 +2052,29 @@ mod tests {
         t.record_wasm_write(100);
         assert!(!t.is_seeded());
         assert_eq!(t.stats().wasm_bytes, 0);
+    }
+
+    /// New code counts with its compiled module, which only a walk of the
+    /// compile cache measures. Until that walk its assumed size is charged, even
+    /// if the code is deleted again, since the module stays.
+    #[test]
+    fn compiled_size_of_new_code_is_charged_until_the_next_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let t = DiskUsageTracker::new(HostingDiskPaths {
+            wasmtime_cache_dir: cache.clone(),
+            ..nonexistent_paths()
+        });
+        t.seed(std::iter::empty());
+        t.record_wasm_write(100);
+        assert_eq!(t.total_bytes(), new_code_charge(100));
+        t.record_wasm_removed(100);
+        assert_eq!(t.total_bytes(), new_code_charge(100) - 100);
+        assert_eq!(t.stats().total_bytes, 0, "reported sizes are measured");
+
+        write_file(&cache.join("module"), 130);
+        t.refresh_compile_cache();
+        assert_eq!(t.total_bytes(), 130);
     }
 
     #[test]
@@ -2095,7 +2181,7 @@ mod tests {
                 .is_err()
         );
 
-        let wasm_budget = 1000 + 50;
+        let wasm_budget = 1000 + new_code_charge(50);
         assert!(blind.admit_wasm_write(50, wasm_budget).is_ok());
         assert!(measured.admit_wasm_write(50, wasm_budget).is_ok());
         assert!(measured.admit_wasm_write(51, wasm_budget).is_err());

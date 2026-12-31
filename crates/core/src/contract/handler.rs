@@ -226,8 +226,7 @@ impl ContractHandler for NetworkContractHandler {
         // contracts dir (WASM blobs) and the relocated wasmtime compile-cache
         // dir, which the disk budget counts, plus the database dir and the
         // webapp cache, which are measured and reported only. This is the only
-        // place the tracker learns these paths. Seeded lazily on the first
-        // sweep tick. Pinned by
+        // place the tracker learns these paths. Pinned by
         // `hosting_disk_paths_are_installed_from_the_node_config`.
         op_manager.ring.set_hosting_disk_paths(
             crate::ring::HostingDiskPaths {
@@ -271,6 +270,10 @@ impl ContractHandler for NetworkContractHandler {
                 tracing::warn!(error = %e, "Failed to load hosting cache from storage");
             }
         }
+
+        // After the cache load, which writes the metadata of legacy contracts
+        // that the disk measurement reads.
+        op_manager.ring.bound_disk_writes_at_startup().await;
 
         // Populate neighbor hosting from hosted contracts so HostingStateResponse
         // reports our full contract set when ring connections establish.

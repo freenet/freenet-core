@@ -24,6 +24,8 @@ use freenet_stdlib::prelude::{ContractInstanceId, ContractKey};
 use parking_lot::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
+#[cfg(test)]
+pub(crate) use hosting::new_code_charge;
 pub use hosting::{
     AddClientSubscriptionResult, AddSubscriberOutcome, ClientDisconnectResult,
     ClientUnsubscribeResult, HostingReason, HostingReasonStats, SubscribeResult,
@@ -4153,8 +4155,8 @@ impl Ring {
 
             // Disk-usage accounting maintenance (#4683). Runs OUTSIDE any
             // hosting-cache write lock (the du-walks would stall cache readers).
-            // First tick lazily seeds the tracker from the true on-disk state
-            // total; every tick re-walks the four `du`-measured totals (WASM
+            // Seeds the tracker if that failed at startup
+            // (`bound_disk_writes_at_startup`); every tick re-walks the four `du`-measured totals (WASM
             // blobs, compile cache, the storage backend's database directory and
             // the webapp cache, #5007) so telemetry stays fresh. The WASM and
             // compile-cache totals feed live decisions since #4702 (the eviction
@@ -4642,7 +4644,7 @@ impl Ring {
     /// once at startup with every directory the node's footprint lands in: the
     /// mode-resolved contracts dir, the relocated wasmtime compile-cache dir,
     /// the storage backend's database dir, and the unpacked-webapp cache. The
-    /// tracker is seeded lazily on the first sweep tick.
+    /// tracker is seeded by [`Self::bound_disk_writes_at_startup`].
     pub(crate) fn set_hosting_disk_paths(
         &self,
         paths: HostingDiskPaths,
@@ -4654,6 +4656,26 @@ impl Ring {
         // config is only reachable here). The 60s sweep's recompute reads them.
         self.hosting_manager
             .configure_disk_budget(hosting_disk_pct, max_hosting_disk);
+    }
+
+    /// Measure disk use and bound disk writes by it before the node takes
+    /// requests, since the sweep that repeats it every minute starts later. Call
+    /// it once the disk paths and the storage are installed.
+    pub(crate) async fn bound_disk_writes_at_startup(self: &Arc<Self>) {
+        // Read here, as in the sweep: on a blocking thread a simulated node
+        // would not know that it is one.
+        let available =
+            Self::sweep_free_space_bytes(|| self.hosting_manager.disk_available_bytes());
+        let ring = self.clone();
+        let outcome = crate::util::blocking::offload_blocking(move || {
+            #[cfg(feature = "redb")]
+            ring.hosting_manager.seed_disk_tracker_if_absent();
+            ring.hosting_manager.install_startup_write_gate(available);
+        })
+        .await;
+        if let Err(err) = outcome {
+            tracing::warn!(%err, "measuring disk use at startup failed, the sweep will retry");
+        }
     }
 
     /// Install the operator-configurable share of the node's memory limit
@@ -5630,8 +5652,16 @@ impl Ring {
     /// (#4683, PR 3). Call this BEFORE `runtime.store_contract` for a blob that
     /// is not already on disk. See [`Self::admit_state_write`] for the
     /// deferred-delta / rollback discipline.
-    pub(crate) fn admit_wasm_write(&self, blob_len: usize) -> Result<(), DiskBudgetExceeded> {
-        self.hosting_manager.admit_wasm_write(blob_len as u64)
+    ///
+    /// `compiled`: whether the code was compiled here before, so that its module
+    /// is in the compile cache already.
+    pub(crate) fn admit_wasm_write(
+        &self,
+        blob_len: usize,
+        compiled: bool,
+    ) -> Result<(), DiskBudgetExceeded> {
+        self.hosting_manager
+            .admit_new_code(blob_len as u64, compiled)
     }
 
     /// Charge a newly-stored (deduped) WASM code blob to the disk tracker on the
@@ -5639,14 +5669,26 @@ impl Ring {
     /// `runtime.store_contract` for a blob that was not already on disk, so the
     /// aggregate reflects it immediately (burst protection + so the state gate on
     /// the same PUT sees it). See [`super::hosting::HostingManager::record_wasm_write`].
-    pub(crate) fn record_wasm_write(&self, blob_len: usize) {
+    ///
+    /// `compiled`: whether the code was compiled here before, so that its module
+    /// is in the compile cache already.
+    pub(crate) fn record_wasm_write(&self, blob_len: usize, compiled: bool) {
         self.hosting_manager.record_wasm_write(blob_len as u64);
+        if compiled {
+            self.release_uncompiled_code(blob_len);
+        }
     }
 
     /// Subtract a WASM code blob's contribution from the disk tracker on contract
     /// removal (#4683). Mirror of [`Self::record_wasm_write`].
     pub(crate) fn record_wasm_removed(&self, blob_len: usize) {
         self.hosting_manager.record_wasm_removed(blob_len as u64);
+    }
+
+    /// See `HostingManager::release_uncompiled_code`.
+    pub(crate) fn release_uncompiled_code(&self, blob_len: usize) {
+        self.hosting_manager
+            .release_uncompiled_code(blob_len as u64);
     }
 
     /// Test-only passthroughs to the `HostingManager` disk-budget seams (#4683).

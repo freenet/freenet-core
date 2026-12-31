@@ -95,6 +95,12 @@ pub(crate) trait ContractStoreBridge {
     /// disk budget. See [`super::ContractStore::code_blob_stored`] (#4218).
     fn code_blob_stored(&self, code_hash: &CodeHash) -> bool;
 
+    /// Whether `code_hash` was compiled here lately, so that its module is in
+    /// the on-disk compile cache too. Never so for a runtime without a compiler.
+    fn code_compiled(&self, _code_hash: &CodeHash) -> bool {
+        false
+    }
+
     /// Look up verified WASM bytes by `CodeHash` across any stored instance (#5707).
     fn fetch_code_by_hash(
         &self,

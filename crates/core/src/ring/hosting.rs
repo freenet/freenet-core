@@ -86,6 +86,8 @@ pub(crate) use subscriber_hold::SubscriberHold;
 // math.
 pub(crate) use cache::disk_budget_for_clamped;
 use dashmap::DashMap;
+#[cfg(test)]
+pub(crate) use disk_usage::new_code_charge;
 use disk_usage::{
     COMPILE_CACHE_PRUNE_HEADROOM_BYTES, COMPILE_CACHE_PRUNE_MIN_AGE, DiskUsageTracker,
     MIN_RUNTIME_COMPILE_CACHE_FLOOR_BYTES,
@@ -213,6 +215,16 @@ pub(crate) fn short_disk_state_budget(target: u64, current_bytes: u64, available
         .max(SHRINK_PACE_MIN_STEP_BYTES)
         .max(shortfall);
     target.max(current_bytes.saturating_sub(step))
+}
+
+/// The most that writes may bring disk use to: `base`, plus
+/// [`WRITE_ADMISSION_HEADROOM_BYTES`] while the mount has room.
+fn write_gate_bytes(base: u64, available: u64) -> u64 {
+    if available >= SHRINK_PACE_MIN_FREE_DISK_BYTES {
+        base.saturating_add(WRITE_ADMISSION_HEADROOM_BYTES)
+    } else {
+        base
+    }
 }
 
 /// Whether a shrink of the state budget may be paced: only when a configured
@@ -1628,8 +1640,8 @@ impl HostingManager {
 
     /// Install the aggregate disk-usage tracker with the node's real paths.
     /// Called once at startup (alongside `set_storage`), since `with_time_source`
-    /// has no path access. The tracker starts unseeded; the first sweep tick
-    /// seeds it lazily off the hot path.
+    /// has no path access. The tracker starts unseeded; see
+    /// [`Self::seed_disk_tracker_if_absent`].
     pub(crate) fn configure_disk_tracker(&self, paths: HostingDiskPaths) {
         *self.disk_tracker.write() = Some(DiskUsageTracker::new(paths));
     }
@@ -1964,20 +1976,64 @@ impl HostingManager {
         // sweep drops contracts to free them (`code_shed_due`). With
         // free disk short the gate is the budget itself.
         let shrinking = pace && held_bytes > effective;
-        let write_admission_budget = if available >= SHRINK_PACE_MIN_FREE_DISK_BYTES {
-            let base = if shrinking {
-                disk_budget.max(used)
-            } else {
-                disk_budget
-            };
-            base.saturating_add(WRITE_ADMISSION_HEADROOM_BYTES)
+        let base = if shrinking {
+            disk_budget.max(used)
+        } else {
+            disk_budget
+        };
+        let write_admission_budget = write_gate_bytes(base, available);
+        self.disk_budget_bytes.store(disk_budget, Ordering::Relaxed);
+        self.write_admission_budget_bytes
+            .store(write_admission_budget, Ordering::Relaxed);
+        Some(installed)
+    }
+
+    /// Bound disk writes from startup on, once the tracker is seeded, instead of
+    /// from the first sweep's [`Self::recompute_effective_budget`] over a minute
+    /// later. Installs the write gate only: the state budget is left alone, so
+    /// nothing is evicted before subscriptions had time to re-register.
+    ///
+    /// A node with free disk that already holds more than its budget gets the
+    /// headroom on top of what it holds, as during a paced shrink.
+    pub(crate) fn install_startup_write_gate(&self, available: u64) {
+        let used = {
+            let guard = self.disk_tracker.read();
+            match guard.as_ref() {
+                Some(tracker) if tracker.is_seeded() => tracker.total_bytes(),
+                _ => return,
+            }
+        };
+        let disk_budget = disk_budget_for_clamped(
+            used,
+            available,
+            f64::from_bits(self.disk_pct_bits.load(Ordering::Relaxed)),
+            MIN_DEFAULT_HOSTING_BUDGET_BYTES,
+            self.max_hosting_disk_bytes.load(Ordering::Relaxed),
+        );
+        let base = if available >= SHRINK_PACE_MIN_FREE_DISK_BYTES {
+            disk_budget.max(used)
         } else {
             disk_budget
         };
         self.disk_budget_bytes.store(disk_budget, Ordering::Relaxed);
         self.write_admission_budget_bytes
-            .store(write_admission_budget, Ordering::Relaxed);
-        Some(installed)
+            .store(write_gate_bytes(base, available), Ordering::Relaxed);
+    }
+
+    /// Whether this node does not know yet how much disk it uses, because
+    /// reading its stored contracts failed at startup. The sweep retries. Until
+    /// then no disk limit holds, so transit offers are declined. Everything else
+    /// is still stored: this node's own clients' writes, and what peers ask this
+    /// node itself to host.
+    ///
+    /// Never true without redb, where the tracker is never seeded.
+    fn disk_usage_unknown(&self) -> bool {
+        cfg!(feature = "redb")
+            && self
+                .disk_tracker
+                .read()
+                .as_ref()
+                .is_some_and(|tracker| !tracker.is_seeded())
     }
 
     /// Deprecated no-op retained for 2 releases while `--hosting-mem-share` is
@@ -2073,10 +2129,9 @@ impl HostingManager {
     /// `+delta` is applied later by [`Self::record_state_write`] on the post-write
     /// success path.
     ///
-    /// No-op admit (`Ok`) when the tracker is absent or unseeded: before the first
-    /// 60s recompute the aggregate is not yet meaningful and
-    /// `write_admission_budget_bytes` is `u64::MAX`, so early-startup writes
-    /// are never spuriously rejected.
+    /// No-op admit (`Ok`) when the tracker is absent or unseeded. A node seeds it
+    /// before it takes requests (`Ring::bound_disk_writes_at_startup`), so it is
+    /// unseeded only while reading the stored contracts fails.
     #[cfg(test)]
     pub(crate) fn admit_state_write(
         &self,
@@ -2249,7 +2304,18 @@ impl HostingManager {
     /// that is not already on disk (a re-PUT of existing code adds nothing).
     /// No-op admit when the tracker is absent or unseeded, same as
     /// [`Self::admit_state_write`].
+    #[cfg(test)]
     pub(crate) fn admit_wasm_write(&self, blob_len: u64) -> Result<(), DiskBudgetExceeded> {
+        self.admit_new_code(blob_len, false)
+    }
+
+    /// [`Self::admit_wasm_write`]; code that is `compiled` already, from an
+    /// earlier attempt to store it, needs room for the blob only.
+    pub(crate) fn admit_new_code(
+        &self,
+        blob_len: u64,
+        compiled: bool,
+    ) -> Result<(), DiskBudgetExceeded> {
         let guard = self.disk_tracker.read();
         let Some(tracker) = guard.as_ref() else {
             return Ok(());
@@ -2258,11 +2324,12 @@ impl HostingManager {
             return Ok(());
         }
         let budget = self.write_admission_budget_bytes.load(Ordering::Relaxed);
-        self.note_refusal(tracker, tracker.admit_wasm_write(blob_len, budget))
+        self.note_refusal(tracker, tracker.admit_new_code(blob_len, compiled, budget))
     }
 
     /// The current aggregate disk budget the admission gate checks against
-    /// (#4683). `u64::MAX` until the first 60s recompute installs a real value.
+    /// (#4683). `u64::MAX` until startup (or, if that fails, the first sweep that
+    /// can) installs a real value.
     ///
     /// Also read by the dashboard's "Demand-driven eviction" panel
     /// (`Ring::dashboard_hosting_snapshot`, follow-up to #4683/#4702) to
@@ -2273,10 +2340,10 @@ impl HostingManager {
         self.disk_budget_bytes.load(Ordering::Relaxed)
     }
 
-    /// Lazily seed the disk tracker on first use (like the hosting-cache
-    /// `seed_if_absent`), summing the true on-disk state total from redb rows.
-    /// No-op if the tracker is absent or already seeded. Runs OUTSIDE any cache
-    /// write lock (the caller — the 60s sweep — invokes it off the hot path).
+    /// Seed the disk tracker, summing the true on-disk state total from redb
+    /// rows. No-op if the tracker is absent or already seeded. Runs OUTSIDE any
+    /// cache write lock and off the async threads: at startup, and again from
+    /// each 60s sweep in case that failed.
     ///
     /// The state seed is intentionally fail-loud on I/O error (a too-low seed
     /// would defeat the admission gate): a read failure leaves the
@@ -2348,8 +2415,8 @@ impl HostingManager {
     ///
     /// Calls through even when the tracker is not yet seeded (only skipping when
     /// absent). An unseeded write buffers its post-write size into the tracker's
-    /// per-key map so the lazy seed picks it up instead of dropping it — this is
-    /// what closes the seed/write TOCTOU (a write racing the first sweep tick's
+    /// per-key map so the seed picks it up instead of dropping it — this is
+    /// what closes the seed/write TOCTOU (a write racing the seed's
     /// redb snapshot would otherwise permanently under-count that key). See
     /// [`DiskUsageTracker::record_state_write`].
     pub(crate) fn record_state_write(&self, key: &ContractKey, new_size: u64) {
@@ -2387,6 +2454,14 @@ impl HostingManager {
     pub(crate) fn record_wasm_removed(&self, blob_len: u64) {
         if let Some(tracker) = self.disk_tracker.read().as_ref() {
             tracker.record_wasm_removed(blob_len);
+        }
+    }
+
+    /// Release the assumed compiled size that [`Self::record_wasm_write`]
+    /// charged for code that then failed to compile.
+    pub(crate) fn release_uncompiled_code(&self, blob_len: u64) {
+        if let Some(tracker) = self.disk_tracker.read().as_ref() {
+            tracker.release_uncompiled_code(blob_len);
         }
     }
 
@@ -4334,7 +4409,11 @@ impl HostingManager {
         size_bytes: u64,
         own_location: Option<super::Location>,
     ) -> bool {
+        let disk_usage_unknown = self.disk_usage_unknown();
         let cache = self.hosting_cache.read();
+        if disk_usage_unknown && !cache.contains(key) {
+            return false;
+        }
         if self.should_decline_transit_offer_during_grace(&cache, key) {
             return false;
         }
@@ -14239,7 +14318,8 @@ mod shrink_pacing_tests {
     }
 
     impl CodeHeavyNode {
-        /// Attempt to store 1 MiB of new code.
+        /// Attempt to store 1 MiB of new code, which needs 3 MiB of room with its
+        /// assumed compiled size.
         fn admits(&self) -> bool {
             self.manager.admit_wasm_write(MIB).is_ok()
         }
@@ -14309,9 +14389,9 @@ mod shrink_pacing_tests {
                 },
             ),
             (
-                "subscribed code leaves less than the 1 MiB needed",
+                "subscribed code leaves less than the 3 MiB needed",
                 CodeHeavy {
-                    subscribed: 127,
+                    subscribed: 125,
                     ..Default::default()
                 },
             ),
@@ -14319,7 +14399,7 @@ mod shrink_pacing_tests {
                 "the same with the 64 MiB headroom of ample free disk",
                 CodeHeavy {
                     contracts: 200,
-                    subscribed: 191,
+                    subscribed: 189,
                     available: 100 * GIB,
                     ..Default::default()
                 },
@@ -14348,30 +14428,30 @@ mod shrink_pacing_tests {
                 (
                     "short free disk",
                     CodeHeavy {
-                        subscribed: 126,
+                        subscribed: 124,
                         ..Default::default()
                     },
-                    24,
+                    26,
                 ),
                 (
                     "ample free disk",
                     CodeHeavy {
                         contracts: 200,
-                        subscribed: 190,
+                        subscribed: 188,
                         available: 100 * GIB,
                         ..Default::default()
                     },
-                    10,
+                    12,
                 ),
                 (
                     "free disk that shedding itself makes ample",
                     CodeHeavy {
                         contracts: 200,
-                        subscribed: 190,
+                        subscribed: 188,
                         available: GIB - 10 * MIB,
                         ..Default::default()
                     },
-                    10,
+                    12,
                 ),
             ] {
                 let mut node = spec.node().await;
@@ -14383,7 +14463,7 @@ mod shrink_pacing_tests {
     }
 
     /// The state of contracts that would be shed goes with them, so it must not
-    /// count as staying: 114 MiB of subscribed code leaves room for 1 MiB, but
+    /// count as staying: 114 MiB of subscribed code leaves room for 3 MiB, but
     /// not beside the 14 MiB of state the other contracts hold now.
     #[tokio::test]
     async fn state_that_shedding_frees_counts_as_room() {
@@ -14397,6 +14477,55 @@ mod shrink_pacing_tests {
         .await;
         assert!(node.run_with_writes(40) > 0);
         assert!(node.admits());
+    }
+
+    /// Writes are bounded from startup on, without evicting anything: before the
+    /// first sweep.
+    #[tokio::test]
+    async fn writes_are_bounded_before_the_first_sweep() {
+        // 150 MiB held, over the 128 MiB budget. With free disk the headroom is
+        // measured from what is held.
+        for (available, room) in [(500 * MIB, 0), (100 * GIB, WRITE_ADMISSION_HEADROOM_BYTES)] {
+            let node = CodeHeavy::default().node().await;
+            let manager = &node.manager;
+            let new = key(9_999);
+            assert!(
+                manager.admit_state_write(&new, 100 * GIB).is_ok(),
+                "control: no limit yet"
+            );
+            let budget = manager.hosting_cache.read().budget_bytes();
+            manager.install_startup_write_gate(available);
+            assert_eq!(
+                manager.admit_state_write(&new, room.max(MIB)).is_ok(),
+                room > 0
+            );
+            assert!(manager.admit_state_write(&new, room + MIB).is_err());
+            assert_eq!(manager.hosting_cache.read().budget_bytes(), budget);
+            assert_eq!(manager.hosting_contract_keys().len(), 150);
+        }
+    }
+
+    /// While the node cannot tell how much disk it uses, it takes no copies it
+    /// only passes on, but its own clients can still write.
+    #[tokio::test]
+    async fn transit_offers_are_declined_while_disk_use_is_unknown() {
+        let dir = crate::util::tests::get_temp_dir();
+        let manager = restored_node(&dir, 1, GIB).await;
+        let new = key(9_999);
+        manager.end_startup_grace_for_test();
+        assert!(manager.would_admit_offer(&new, 1024, None), "control");
+        let paths = |name: &str| dir.path().join(name);
+        manager.configure_disk_tracker(super::HostingDiskPaths {
+            contracts_dir: paths("contracts"),
+            wasmtime_cache_dir: paths("cache"),
+            db_dir: paths("db"),
+            webapp_cache_dir: paths("webapp"),
+        });
+        assert!(!manager.would_admit_offer(&new, 1024, None));
+        assert!(manager.would_admit_offer(&key(0), 1024, None), "hosted");
+        assert!(manager.admit_state_write(&new, 1024).is_ok());
+        manager.seed_configured_disk_tracker_for_test([(key(0), CONTRACT_BYTES)]);
+        assert!(manager.would_admit_offer(&new, 1024, None));
     }
 
     /// Shedding must stop when none of the code it should have freed is
