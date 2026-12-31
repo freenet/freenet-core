@@ -2820,6 +2820,35 @@ async fn relay_subscribe_send_response(
     ctx.send_fire_and_forget(upstream_addr, response).await
 }
 
+/// Answer `NotFound` to a `Request` no relay driver is started for, because its
+/// transaction already has a driver on this node.
+pub(crate) async fn refuse_subscribe_request(
+    op_manager: Arc<OpManager>,
+    incoming_tx: Transaction,
+    instance_id: ContractInstanceId,
+    htl: usize,
+    upstream_addr: std::net::SocketAddr,
+) {
+    let hop_count = op_manager.ring.max_hops_to_live.saturating_sub(htl);
+    if let Err(err) = relay_subscribe_send_response(
+        &op_manager,
+        incoming_tx,
+        instance_id,
+        SubscribeMsgResult::NotFound,
+        upstream_addr,
+        hop_count,
+    )
+    .await
+    {
+        tracing::debug!(
+            tx = %incoming_tx,
+            %upstream_addr,
+            error = %err,
+            "SUBSCRIBE relay: NotFound for a refused Request could not be sent"
+        );
+    }
+}
+
 /// Stranded-holder recovery, design §5d(b) (#5846): the search beyond this
 /// peer found no host, so if the REQUESTER holds the contract, pull its state
 /// back with a GET aimed at it and return the key, so the caller answers

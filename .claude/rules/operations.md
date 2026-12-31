@@ -822,6 +822,9 @@ PeerDisconnected routes to the generic advance arm in
 Pins (source-scrape, fail the build on regression):
 - `transaction_orphaned_handler_sends_cause_before_dropping_sender` (p2p_protoc.rs)
 - `handle_orphaned_transactions_wakes_parked_drivers` (p2p_protoc.rs)
+- behavioural: `parked_driver_always_observes_peer_disconnected_under_churn`,
+  `recv_waiter_reply_*` (op_ctx.rs) and
+  `orphaned_transaction_wakes_parked_waiter_with_peer_disconnected` (op_state_manager.rs)
 
 A message for a waiting transaction reaches the waiter only if it comes from
 a peer this node sent a request awaiting a reply for that transaction to
@@ -837,9 +840,18 @@ retry that reuses the transaction for another peer still accepts a late reply
 from an earlier one. A request sent by any path that bypasses that arm would
 have its reply refused: route op requests through `OpCtx` or `P2pBridge::send`.
 Pinned by `event_loop_checks_records_and_sweeps_reply_sources`.
-- behavioural: `parked_driver_always_observes_peer_disconnected_under_churn`,
-  `recv_waiter_reply_*` (op_ctx.rs) and
-  `orphaned_transaction_wakes_parked_waiter_with_peer_disconnected` (op_state_manager.rs)
+
+A transaction belongs to one operation and has at most one driver on a node.
+`dispatch::inbound_refusal` checks both for messages from remote peers, before
+they are dispatched: a request for a transaction with a live waiter starts no
+driver (SUBSCRIBE is answered `NotFound`; a CONNECT request is instead checked
+against `recent_relay_connect_requests` where it is dispatched), and a message
+whose operation is not its transaction's is dropped.
+WHEN adding a message that starts a driver which calls
+`release_pending_op_slot`: add it to `dispatch::starts_releasing_driver`.
+WHEN sending a message: its id must be of that message's own operation type, or
+the receiver drops it.
+Pinned by `inbound_for_a_waiting_transaction`.
 
 ## UPDATE propagation counters (#6143)
 
