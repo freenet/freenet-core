@@ -4460,8 +4460,8 @@ impl HostingManager {
         self.outcome_sample_limiter.cleanup();
     }
 
-    /// Forwarded-GET outcomes not learned from because their requesting host
-    /// had used up its share, since start.
+    /// Forwarded-GET outcomes not learned from since start, because their
+    /// requesting host had used up its share or the limiter had no room for it.
     pub(crate) fn outcome_samples_skipped(&self) -> u64 {
         self.outcome_sample_limiter.suppressed_total()
     }

@@ -1557,7 +1557,7 @@ fn register_ring_metrics(meter: &opentelemetry::metrics::Meter, sources: RingSou
     let _hosting_alt_skipped = meter
         .u64_observable_counter("freenet.hosting.alt_retrievability.skipped")
         .with_description(
-            "!was_hosted forwarded-GET observations not folded into P_alt(d), over the requesting host's share",
+            "!was_hosted forwarded-GET observations not folded into P_alt(d), because the requesting host is over its share or the host table is full",
         )
         .with_callback(move |observer| {
             if let Some(u) = (sources.unified_hosting)() {

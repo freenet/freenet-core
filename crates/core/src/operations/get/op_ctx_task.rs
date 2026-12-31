@@ -15098,6 +15098,14 @@ mod route_attempt_driver_tests {
             (10..20).contains(&from_first),
             "60 GETs from one peer gave {from_first} samples"
         );
+        assert_eq!(
+            op_manager
+                .ring
+                .otel_unified_hosting_snapshot()
+                .alt_retrievability_skipped,
+            60 - from_first,
+            "the rest are exported as skipped"
+        );
         relay_gets(
             &op_manager,
             ContractInstanceId::new([0x77; 32]),
