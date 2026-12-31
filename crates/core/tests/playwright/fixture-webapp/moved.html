@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Freenet shell fixture - moved</title>
+</head>
+<body>
+<!--
+  The page an app leaves at its old address when its signing key, and so its
+  contract id, changes (freenet/freenet-core#6568). It sends the visitor to the
+  same query and fragment at the new address. A real one names its new contract
+  in the script; this fixture takes it from `?to=<contract id>`.
+
+  Each part is there for a reason that only a browser shows, and
+  tests/moved-app.spec.ts checks them:
+
+  - Going Back lands here, and a page that forwards again traps the visitor. So
+    it first adds a marker to the fragment and does not forward when it finds
+    one. The marker goes into this frame's own URL AND the address bar (the
+    shell's `hash` message): on Back, Chromium loads the frame sometimes from
+    one and sometimes from the other.
+  - It waits until shortly after `load`: forwarding while the page loads gives
+    a different history in each browser.
+  - The shell ignores a `navigate` whose address is over 4096 characters.
+    Release 0.2.44 drops the query, and older ones ignore every `navigate`
+    that leaves the app. The link is `target="_blank"` because the browser
+    then opens it without the shell; a plain link goes through the same
+    `navigate` and would be dead too.
+-->
+<h1 id="moved-title">This app has moved</h1>
+<p id="status"></p>
+<p><a id="moved-link" target="_blank">Open it at its new address</a></p>
+<script>
+(function () {
+  'use strict';
+  var MARK = 'fn-moved';
+  var MAX_NAVIGATE = 4096;
+  var status = document.getElementById('status');
+  var to = new URLSearchParams(location.search).get('to') || '';
+  if (!/^[1-9A-HJ-NP-Za-km-z]+$/.test(to)) {
+    status.textContent = 'no address';
+    return;
+  }
+  // Everything but the node's own `__sandbox` flag, byte for byte:
+  // URLSearchParams would re-encode it.
+  var query = location.search
+    .slice(1)
+    .split('&')
+    .filter(function (p) {
+      return p && p.indexOf('__sandbox=') !== 0;
+    })
+    .join('&');
+  var marked = new RegExp('[#&]' + MARK + '$').test(location.hash);
+  var hash = location.hash.replace(new RegExp('[#&]' + MARK + '$'), '');
+  var target =
+    '/v1/contract/web/' + to + '/' + (query ? '?' + query : '') + hash;
+  document.getElementById('moved-link').href = target;
+
+  function shell(message) {
+    message.__freenet_shell__ = true;
+    window.parent.postMessage(message, '*');
+  }
+  if (marked) {
+    status.textContent = 'stopped';
+    return;
+  }
+  if (target.length > MAX_NAVIGATE) {
+    status.textContent = 'too long';
+    return;
+  }
+  status.textContent = 'forwarding';
+  window.addEventListener('load', function () {
+    setTimeout(function () {
+      var stop = (hash ? hash + '&' : '#') + MARK;
+      history.replaceState(null, '', stop);
+      shell({ type: 'hash', hash: stop });
+      shell({ type: 'navigate', href: target });
+    }, 500);
+  });
+})();
+</script>
+</body>
+</html>

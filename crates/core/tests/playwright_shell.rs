@@ -71,7 +71,8 @@ const FIXTURE_KEY_NAME: &str = "smoke-fixture";
 /// [`shell_smoke_via_playwright`] under its own key so it is a different
 /// contract (a different app). `geolocation.spec.ts` uses it to show that one
 /// app's location consent does not carry over to another app on the same
-/// node origin.
+/// node origin, and `moved-app.spec.ts` to forward from one app to another; the
+/// hosted passes publish it too, for the latter.
 const SECOND_FIXTURE_KEY_NAME: &str = "smoke-fixture-b";
 
 /// Env flag that opts in to actually launching Playwright. Unset (the default,
@@ -710,12 +711,14 @@ impl Drop for TlsProxy {
 /// not hosted, then restart the same data directory in hosted mode (with
 /// `custom_domain_target` as its custom-domain target and allowed host, if
 /// given). `before_restart` runs with the contract key between the two.
-/// Returns the data directory (keep it alive), the hosted node and the key.
+/// The fixture is published twice, under two signing keys, so that there is a
+/// second app. Returns the data directory (keep it alive), the hosted node and
+/// the two keys.
 async fn publish_then_restart_hosted(
     custom_domain_target: Option<&str>,
     configure: fn(&mut freenet::config::WebsocketApiArgs),
     before_restart: impl FnOnce(&str),
-) -> anyhow::Result<(tempfile::TempDir, StandaloneNode, String)> {
+) -> anyhow::Result<(tempfile::TempDir, StandaloneNode, String, String)> {
     let data_dir = tempfile::tempdir()?;
     let key = freenet::dev_tool::TransportKeypair::new();
     let keypair_path = data_dir.path().join("private.pem");
@@ -725,6 +728,7 @@ async fn publish_then_restart_hosted(
     // 1. Publish on a node that is not hosted.
     let config_home = tempfile::tempdir()?;
     let contract_key = website_init(config_home.path(), FIXTURE_KEY_NAME)?;
+    let second_key = website_init(config_home.path(), SECOND_FIXTURE_KEY_NAME)?;
     let node = StandaloneNode::start(data_dir.path(), &keypair_path, false, None, |_| {}).await?;
     let ws_url = format!(
         "ws://127.0.0.1:{}/v1/contract/command?encodingProtocol=native",
@@ -732,22 +736,25 @@ async fn publish_then_restart_hosted(
     );
     // The node's API may still be coming up; retry the publish until the
     // shell serves.
-    let first_shell = format!(
-        "http://127.0.0.1:{}/v1/contract/web/{contract_key}/",
-        node.ws_port
-    );
     let published = async {
         let deadline = std::time::Instant::now() + Duration::from_secs(120);
-        loop {
-            website_publish_observed(config_home.path(), &ws_url, FIXTURE_KEY_NAME);
-            if wait_for_shell(&first_shell, Duration::from_secs(20)).await? {
-                return Ok(());
+        for (name, key) in [
+            (FIXTURE_KEY_NAME, &contract_key),
+            (SECOND_FIXTURE_KEY_NAME, &second_key),
+        ] {
+            let shell = format!("http://127.0.0.1:{}/v1/contract/web/{key}/", node.ws_port);
+            loop {
+                website_publish_observed(config_home.path(), &ws_url, name);
+                if wait_for_shell(&shell, Duration::from_secs(20)).await? {
+                    break;
+                }
+                anyhow::ensure!(
+                    std::time::Instant::now() < deadline,
+                    "{name} never published on the node that is not hosted"
+                );
             }
-            anyhow::ensure!(
-                std::time::Instant::now() < deadline,
-                "the fixture never published on the node that is not hosted"
-            );
         }
+        Ok(())
     }
     .await;
     node.stop().await;
@@ -780,7 +787,7 @@ async fn publish_then_restart_hosted(
             Err(e) => return Err(e),
         }
     };
-    Ok((data_dir, node, contract_key))
+    Ok((data_dir, node, contract_key, second_key))
 }
 
 /// The shell's permission routes on a HOSTED node, in a real browser.
@@ -810,7 +817,8 @@ async fn hosted_shell_permission_token_via_playwright() -> anyhow::Result<()> {
         );
         return Ok(());
     }
-    let (_data_dir, node, contract_key) = publish_then_restart_hosted(None, |_| {}, |_| {}).await?;
+    let (_data_dir, node, contract_key, second_key) =
+        publish_then_restart_hosted(None, |_| {}, |_| {}).await?;
     let hosted_shell = format!(
         "http://127.0.0.1:{}/v1/contract/web/{contract_key}/",
         node.ws_port
@@ -841,7 +849,14 @@ async fn hosted_shell_permission_token_via_playwright() -> anyhow::Result<()> {
 
         // 4. The hosted specs.
         let url = shell_url.clone();
-        tokio::task::spawn_blocking(move || run_playwright(&url, SpecSet::Hosted)).await??;
+        tokio::task::spawn_blocking(move || {
+            run_playwright_with(
+                &url,
+                SpecSet::Hosted,
+                &[("FREENET_CONTRACT_KEY_B", second_key)],
+            )
+        })
+        .await??;
         drop(proxy);
         Ok(())
     }
@@ -873,7 +888,7 @@ async fn hosted_busy_page_via_playwright() -> anyhow::Result<()> {
         );
         return Ok(());
     }
-    let (_data_dir, node, contract_key) =
+    let (_data_dir, node, contract_key, _) =
         publish_then_restart_hosted(None, |ws| ws.hosted_max_active_users = Some(1), |_| {})
             .await?;
     let result = async {
@@ -933,7 +948,7 @@ async fn custom_domain_clean_urls_via_playwright() -> anyhow::Result<()> {
         );
         return Ok(());
     }
-    let (_data_dir, node, contract_key) = publish_then_restart_hosted(
+    let (_data_dir, node, contract_key, second_key) = publish_then_restart_hosted(
         Some(CUSTOM_DOMAIN_TARGET),
         |_| {},
         |key| {
@@ -993,6 +1008,7 @@ async fn custom_domain_clean_urls_via_playwright() -> anyhow::Result<()> {
                 &[
                     ("FREENET_HTTP_PROXY", proxy_url),
                     ("FREENET_CONTRACT_KEY", key),
+                    ("FREENET_CONTRACT_KEY_B", second_key),
                 ],
             )
         })
@@ -1053,7 +1069,7 @@ async fn identity_handoff_via_playwright() -> anyhow::Result<()> {
         );
         return Ok(());
     }
-    let (_data_dir, node, contract_key) =
+    let (_data_dir, node, contract_key, _) =
         publish_then_restart_hosted(Some(HANDOFF_SOURCE_HOST), identity_handoff_config, |key| {
             freenet::dev_tool::install_custom_domain_test_dns(
                 ["river.example.test", "app.example.test", "app.other.test"]
