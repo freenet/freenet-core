@@ -303,6 +303,17 @@ impl StateStorage for Pool {
         }
     }
 
+    async fn exists(&self, key: &ContractKey) -> Result<bool, Self::Error> {
+        match sqlx::query("SELECT 1 FROM states WHERE contract = ? AND state IS NOT NULL")
+            .bind(key.as_bytes())
+            .fetch_optional(&self.0)
+            .await
+        {
+            Ok(row) => Ok(row.is_some()),
+            Err(_) => Err(SqlDbError::ContractNotFound),
+        }
+    }
+
     async fn store_params(
         &self,
         key: ContractKey,
@@ -446,6 +457,27 @@ mod tests {
         pool.remove(&key)
             .await
             .expect("double remove should remain Ok");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_exists_requires_non_null_state() {
+        let pool = Pool::new(None).await.expect("create in-memory sqlite pool");
+        let key = make_test_key();
+
+        assert!(!pool.exists(&key).await.unwrap());
+        pool.store_params(key, Parameters::from(vec![7u8; 4]))
+            .await
+            .unwrap();
+        assert!(
+            !pool.exists(&key).await.unwrap(),
+            "params-only row (state = NULL) must not report existing state"
+        );
+        pool.store(key, WrappedState::new(vec![1u8; 8]))
+            .await
+            .unwrap();
+        assert!(pool.exists(&key).await.unwrap());
+        pool.remove(&key).await.unwrap();
+        assert!(!pool.exists(&key).await.unwrap());
     }
 }
 

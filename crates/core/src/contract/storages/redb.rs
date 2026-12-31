@@ -3712,6 +3712,13 @@ impl StateStorage for ReDb {
         })
     }
 
+    async fn exists(&self, key: &ContractKey) -> Result<bool, Self::Error> {
+        self.read_guarded(|txn| {
+            let tbl = txn.open_table(STATE_TABLE)?;
+            Ok(tbl.get(key.as_bytes())?.is_some())
+        })
+    }
+
     async fn store_params(
         &self,
         key: ContractKey,
@@ -6492,5 +6499,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(server_db.page_cache_bytes(), 1024 * 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn test_exists_checks_state_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ReDb::new(dir.path()).await.unwrap();
+        let params = Parameters::from(vec![1u8; 4]);
+        let code = ContractCode::from(vec![2u8; 8]);
+        let key = ContractKey::from_params_and_code(params.clone(), code);
+
+        assert!(!db.exists(&key).await.unwrap());
+        db.store_params(key, params).await.unwrap();
+        assert!(
+            !db.exists(&key).await.unwrap(),
+            "params-only contract must not report existing state"
+        );
+        db.store(key, WrappedState::new(vec![3u8; 16]))
+            .await
+            .unwrap();
+        assert!(db.exists(&key).await.unwrap());
+        db.remove(&key).await.unwrap();
+        assert!(!db.exists(&key).await.unwrap());
     }
 }
