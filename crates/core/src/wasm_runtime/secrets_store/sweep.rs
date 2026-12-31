@@ -17,9 +17,10 @@
 //! The functions here are FREE functions (not `SecretsStore` methods) on purpose:
 //! the sweep runs from a background task that does NOT own a live `SecretsStore`
 //! (the pooled executors each own their own). They operate only on the DURABLE
-//! layer — the on-disk tree (source of truth), the shared ReDb index, and the
-//! process-global quota tracker — all of which a restart rebuilds in-memory
-//! caches from.
+//! layer — the on-disk tree (source of truth) and the shared ReDb index — and
+//! on the process-global quota tracker. They cannot reach anything a live
+//! `SecretsStore` keeps in memory, so a store must not cache per-user state that
+//! the sweep deletes: it reads the per-user index from ReDb each time.
 
 use std::{
     fs,

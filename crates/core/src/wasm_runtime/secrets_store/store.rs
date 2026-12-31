@@ -2590,8 +2590,9 @@ impl SecretsStore {
     ///
     /// The reconstructed `DelegateKey` carries the real 32-byte key (the
     /// directory name) and the real `code_hash` recovered from the in-memory
-    /// index when known (see [`Self::index_code_hashes_by_key`]), or a ZERO
-    /// placeholder otherwise. `code_hash` is never consulted by
+    /// Local index (see [`Self::index_code_hashes_by_key`]) or from ReDb (see
+    /// [`Self::code_hash_from_db`]), or a ZERO placeholder when neither has it.
+    /// `code_hash` is never consulted by
     /// [`Self::scope_dir`], [`Self::derive_user_dek`], [`Self::cipher_for_read`],
     /// or `read_secret_by_hash` (all key-only via `delegate.encode()`), so the
     /// placeholder reads and decrypts the secret identically; it only ends up as
@@ -2621,8 +2622,8 @@ impl SecretsStore {
             Err(e) => return Err(SecretStoreError::IO(e)),
         };
         // Recover each delegate's real `code_hash` from the in-memory index when
-        // this executor knows it, else from ReDb. The on-disk delegate dir name encodes only the
-        // 32-byte key (`DelegateKey::encode()`), NOT the code_hash — but the
+        // this executor knows it, else from ReDb. The on-disk delegate dir name
+        // encodes only the 32-byte key (`DelegateKey::encode()`), NOT the code_hash — but the
         // bundle records `code_hash`, and `DelegateKey`'s `Eq`/`Hash` cover both
         // fields, so a placeholder would make the exported key `!=` the real one.
         // code_hash is otherwise inert (path/DEK/read are key-only), so a secret
@@ -12175,6 +12176,48 @@ mod test {
         assert_eq!(
             db.get_user_secrets_index(delegate.key(), id.as_bytes())?,
             None
+        );
+        Ok(())
+    }
+
+    /// Restoring a user's snapshot after a reclaim must put the secret back in
+    /// the index row. User writes take no snapshots, so one from an older
+    /// version is staged by hand.
+    #[tokio::test]
+    async fn restore_after_reclaim_repopulates_the_user_index_row()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        std::fs::create_dir_all(&secrets_dir)?;
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db.clone())?;
+
+        let delegate = Delegate::from((&vec![51].into(), &vec![].into()));
+        let (id, dek) = fresh_user(&secrets_dir, 0x51);
+        let secret_id = SecretsId::new(vec![52]);
+        store_one_user_secret(&mut store, delegate.key(), &id, &dek, &secret_id, b"v");
+        let scope = || SecretScope::User {
+            id: &id,
+            dek_secret: &dek,
+        };
+        let scope_dir = store.scope_dir(delegate.key(), &scope());
+        let blob = std::fs::read(scope_dir.join(secret_id.encode()))?;
+
+        reclaim_user(&secrets_dir, &db, &id);
+        assert_eq!(
+            db.get_user_secrets_index(delegate.key(), id.as_bytes())?,
+            None
+        );
+
+        let timestamp_ms = 1_700_000_000_000;
+        let snap_dir = scope_dir.join(".snapshots").join(secret_id.encode());
+        std::fs::create_dir_all(&snap_dir)?;
+        std::fs::write(snap_dir.join(timestamp_ms.to_string()), blob)?;
+        store.restore_snapshot(delegate.key(), &secret_id, scope(), timestamp_ms)?;
+
+        assert_eq!(
+            db.get_user_secrets_index(delegate.key(), id.as_bytes())?,
+            Some(vec![*secret_id.hash()]),
         );
         Ok(())
     }
