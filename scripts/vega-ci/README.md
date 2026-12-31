@@ -17,10 +17,10 @@ after it.
 - Vega or the dispatcher stops: the variable `VEGA_CI` is no longer updated, and
   after 5 minutes new jobs take the paid runner.
 - All VMs are busy: the job takes the paid runner. Nothing reserves a VM, so
-  pull requests that arrive within the same half minute can choose the same one,
+  pull requests that arrive within about a minute can choose the same one,
   and then they wait for each other.
 - A job has waited 20 minutes for Vega: the dispatcher cancels that run and
-  starts it again, and it chooses anew.
+  starts it again, and it chooses anew. It does this twice at most.
 - The dispatcher stops while a job waits: a VM that is already up still takes one
   job. Any other waiting run must be started again by hand.
 
@@ -28,9 +28,10 @@ To turn it off, on nova, in this order:
 
     systemctl --user disable --now vega-ci-heartbeat
     gh variable delete VEGA_CI --repo freenet/freenet-core
-    systemctl --user disable --now vega-ci-slot@1 vega-ci-warm.timer vega-ci-image.timer
+    systemctl --user disable --now vega-ci-slot@{1..3} vega-ci-warm.timer vega-ci-image.timer
 
-Then, on Vega, `vega-ci-vm list`, and `vega-ci-vm stop NAME` for each idle VM.
+If `journalctl --user -u vega-ci-heartbeat` ends with a run that was being started
+again, check on GitHub that it did. Then, on Vega, `vega-ci-vm list`, and `vega-ci-vm stop NAME` for each idle VM.
 
 ## Who may run code there
 

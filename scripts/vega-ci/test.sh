@@ -16,17 +16,17 @@ done
 
 # Forks are refused inside the VM. Refusing must switch it off: the runner goes
 # on with `if: always()` steps after a hook that only fails. The stub ends the
-# hook the way a dead machine would.
+# hook the way a dead machine would, on the third call: the first two fail.
 mkdir "$tmp/bin"
-printf '#!/bin/sh\necho "$*" >> "%s/sudo.log"\nkill -9 $PPID\n' "$tmp" > "$tmp/bin/sudo"
+printf '#!/bin/sh\necho "$*" >> "%s/sudo.log"\n[ $(wc -l < "%s/sudo.log") -lt 3 ] || kill -9 $PPID\nexit 1\n' "$tmp" "$tmp" > "$tmp/bin/sudo"
 chmod +x "$tmp/bin/sudo"
 hook() { # hook EVENT_JSON
     local rc=0
     : > "$tmp/sudo.log"
     echo "$1" > "$tmp/event.json"
     PATH=$tmp/bin:$PATH GITHUB_EVENT_PATH=$tmp/event.json GITHUB_REPOSITORY=o/r \
-        bash guest/job-started.sh > /dev/null 2>&1 || rc=$?
-    echo "$rc $(< "$tmp/sudo.log")"
+        bash -e -o pipefail guest/job-started.sh > /dev/null 2>&1 || rc=$?
+    echo "$rc $(sort -u "$tmp/sudo.log")"
 }
 off='137 systemctl poweroff --force --force'
 check "a branch of the repo" "0 " "$(hook '{"pull_request":{"head":{"repo":{"full_name":"o/r"}}}}')"
@@ -110,10 +110,12 @@ old=2020-01-01T00:00:00Z new=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 gh() {
     case "$*" in
         *actions/runners*) jq -c '.[]' <<<"[$vm, ${vm/false/true}, ${vm/online/offline}, ${vm/vega/self-hosted}]" ;;
-        *status=queued*) printf '1\n2\n4\n' ;;
-        *status=in_progress*) printf '2\n3\n' ;;
+        *status=queued*) printf '%s\n' '1 1 a s' '2 2 b s' '4 1 d s' '5 1 e s' '6 3 f s' ;;
+        *status=in_progress*) printf '%s\n' '2 2 b s' '3 1 c s' ;;
+        *git/ref/heads/e*) echo newer ;;
+        *git/ref/heads/*) echo s ;;
         *runs/1/jobs*) echo '{"jobs":[{"status":"queued","created_at":"'$old'","labels":["ubicloud-standard-16"]}]}' ;;
-        *runs/2/jobs*) echo '{"jobs":[{"status":"completed","created_at":"'$old'","labels":["x"]},{"status":"queued","created_at":"'$old'","labels":["vega"]}]}' ;;
+        *runs/[256]/jobs*) echo '{"jobs":[{"status":"completed","created_at":"'$old'","labels":["x"]},{"status":"queued","created_at":"'$old'","labels":["vega"]}]}' ;;
         *runs/3/jobs*) echo '{"jobs":[{"status":"in_progress","created_at":"'$old'","labels":["vega"]}]}' ;;
         *runs/4/jobs*) echo '{"jobs":[{"status":"queued","created_at":"'$new'","labels":["vega"]}]}' ;;
         *)
@@ -128,8 +130,9 @@ check "only our idle online VMs count" 1 "$(count_idle)"
 check "the choice script reads what the dispatcher writes" simulation=vega \
     "$(VEGA_CI=$(status_value 1) EVENT_NAME=pull_request HEAD_REPO=o/r REPO=o/r bash ../ci_pick_runner.sh 2> /dev/null)"
 move_stranded 2> /dev/null
+# Run 5 has a newer push, and run 6 was started again twice already.
 check "only the run that waited long for a VM starts again" \
-    "run cancel 2,run rerun 2,run rerun 2,run rerun 2" \
+    "run cancel 2,run rerun 2,run rerun 2,run rerun 2,run cancel 5" \
     "$(sed 's| --repo freenet/freenet-core||' "$tmp/gh.log" | paste -sd,)"
 gh() { echo '{"message":"Bad gateway"}'; return 1; }
 check "a failed listing is not a count" failed "$(count_idle || echo failed)"

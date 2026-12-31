@@ -7,6 +7,7 @@
 # Refusing means switching the VM off. A failed hook is not enough: the runner
 # marks the job as failed and still runs its steps with `if: always()`.
 set -uo pipefail
+set +e # the runner starts this with `bash -e`, and refuse() must not end early
 
 refuse() {
     echo "::error::This runner does not take $1."

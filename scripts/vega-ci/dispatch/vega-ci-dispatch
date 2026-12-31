@@ -16,7 +16,7 @@ REPO=${VEGA_CI_REPO:-freenet/freenet-core}
 HOST=${VEGA_CI_HOST:-vega}
 LABEL=vega
 BEAT_SECS=30
-# A job that has waited this long for a VM moves to the paid runners.
+# A run with a job that has waited this long for a VM starts again.
 WAIT_LIMIT_SECS=1200
 
 log() { echo "$*" >&2; }
@@ -75,12 +75,15 @@ count_idle() {
 status_value() { echo "$(date +%s) $1"; }
 
 # A run that was cancelled is no longer found by move_stranded, so this must not
-# give up early. GitHub refuses until the last job of the run has stopped.
-start_again() {
-    local try
+# give up early. GitHub refuses until the last job of the run has stopped. After
+# a newer push the old run must stay cancelled: it would cancel the newer one.
+start_again() { # start_again RUN BRANCH SHA
+    local try head
     gh run cancel --repo "$REPO" "$1" || return 0 # it has just finished
     for try in {1..60}; do
         sleep 10
+        head=$(gh api "repos/$REPO/git/ref/heads/$2" --jq .object.sha) || continue
+        [[ $head == "$3" ]] || { log "run $1 is out of date"; return 0; }
         gh run rerun --repo "$REPO" "$1" 2> /dev/null && return 0
     done
     log "run $1 is cancelled and did not start again after $try tries: start it by hand"
@@ -89,16 +92,21 @@ start_again() {
 # Runs with a job that waits for a VM. A job cannot change its runner, so the
 # whole run starts again, and its new runner check sends it elsewhere.
 move_stranded() {
-    local status run
+    local status run attempt branch sha
     for status in queued in_progress; do
-        gh api "repos/$REPO/actions/runs?status=$status&per_page=100" --jq '.workflow_runs[].id'
-    done | sort -u | while read -r run; do
+        gh api "repos/$REPO/actions/runs?status=$status&per_page=100" \
+            --jq '.workflow_runs[] | "\(.id) \(.run_attempt) \(.head_branch) \(.head_sha)"'
+    done | sort -u | while read -r run attempt branch sha; do
         gh api "repos/$REPO/actions/runs/$run/jobs?per_page=100" |
             jq -e --arg label "$LABEL" --argjson limit "$WAIT_LIMIT_SECS" 'any(.jobs[];
                 .status == "queued" and any(.labels[]; . == $label)
                 and now - (.created_at | fromdate) > $limit)' > /dev/null || continue
+        if ((attempt > 2)); then
+            log "run $run waits for a CI VM in attempt $attempt: not starting it again"
+            continue
+        fi
         log "run $run has waited too long for a CI VM: starting it again"
-        start_again "$run"
+        start_again "$run" "$branch" "$sha"
     done
 }
 

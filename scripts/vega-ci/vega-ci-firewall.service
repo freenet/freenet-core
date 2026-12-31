@@ -9,8 +9,9 @@ Wants=network-pre.target
 Before=network-pre.target shutdown.target
 Conflicts=shutdown.target
 After=nftables.service
-# Its restart flushes all rules, these included.
+# Its restart and reload flush all rules, these included.
 PartOf=nftables.service
+ReloadPropagatedFrom=nftables.service
 
 [Service]
 Type=oneshot
