@@ -638,6 +638,14 @@ fn website_moves_forwards_and_changes_keys() -> TestResult {
     assert!(website(&["forward"]).contains("2 forwarding page(s)"));
     let forwarding = get(&old)?;
     assert_ne!(forwarding, old_site);
+    // The wrong contract is another address, where there is no website.
+    let wrong = workspace_root().join("crates/fdev/resources/web_container.wasm");
+    let wrong = ["forward", "--contract-wasm", wrong.to_str().unwrap()];
+    let err = refused(&[&wrong[..], &["--timeout", "60"]].concat(), &key);
+    assert!(
+        err.contains("No website was found at the old address"),
+        "{err}"
+    );
     website(&["forward", "--final"]);
     assert_ne!(get(&old)?, forwarding);
     // Nothing replaces the final version.
@@ -648,7 +656,20 @@ fn website_moves_forwards_and_changes_keys() -> TestResult {
     std::fs::copy(&key, &stale_key)?;
     website(&["change-keys"]);
     assert_eq!(address(), new);
-    website(&["update", &site]);
+    // An archive works as well as a directory, if it is a website.
+    let archive = |name: &str| -> anyhow::Result<String> {
+        let path = at(name);
+        let mut xz = xz2::write::XzEncoder::new(std::fs::File::create(&path)?, 6);
+        let mut tar = tar::Builder::new(&mut xz);
+        tar.append_path_with_name(tmp.path().join("site/index.html"), name)?;
+        tar.finish()?;
+        drop(tar);
+        xz.finish()?;
+        Ok(path)
+    };
+    let err = refused(&["publish", &archive("no-start-page")?], &key);
+    assert!(err.contains("does not contain index.html"), "{err}");
+    website(&["update", &archive("index.html")?]);
     let after_change = get(&new)?;
     assert_ne!(after_change, first_release);
     // The replaced keys no longer publish, and the owner is told.

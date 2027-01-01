@@ -16,8 +16,10 @@ contract compile the same file.
   numbered *key change* that names new ones, and the address stays the same.
 - **Every key in a set must sign.** `fdev` makes sets of Ed25519, ML-DSA-65 and SLH-DSA-SHA2-128s, so
   a forger has to break all three. The contract also accepts ML-DSA-87, and any set with at least one
-  post-quantum key, so if an algorithm is broken or too costly, owners can drop it with a key change
-  instead of a new contract.
+  post-quantum key, so if an algorithm is broken or too costly, owners can stop signing releases with
+  it by a key change, without a new contract. The first keys still sign every key change, all of them.
+- **Only the owner can change a byte.** The release signatures cover all of the metadata before them,
+  including the signatures on the key change.
 - **Nodes always agree.** Releases have a total order: key change number, version, hash. An older
   release is ignored without an error. The state summary holds all three, so two nodes with different
   releases of one version notice and repair it. The older contracts did not

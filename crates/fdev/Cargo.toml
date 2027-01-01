@@ -64,6 +64,7 @@ freenet = { path = "../core", version = "1.0.3", features = ["testing"] }
 freenet-stdlib = { workspace = true }
 
 [dev-dependencies]
+ed25519-dalek = { version = "2", features = ["digest", "hazmat"] }
 tempfile = { workspace = true }
 wat = { workspace = true }
 

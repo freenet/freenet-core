@@ -19,7 +19,9 @@ fn refused(e: format::Error) -> ContractError {
     ContractError::Other(e.to_string())
 }
 
-#[contract]
+// `update_validates` tells nodes that `update_state` checks whatever it lets in,
+// so they need not validate the same archive and signatures two more times.
+#[contract(update_validates)]
 impl ContractInterface for WebContainer {
     fn validate_state(
         parameters: Parameters<'static>,

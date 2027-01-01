@@ -14,7 +14,7 @@ pub(crate) mod format;
 #[cfg(test)]
 mod tests;
 
-use format::{KEY_CHANGE_DOMAIN, KeyChange, Metadata, RELEASE_DOMAIN, Site, SiteId};
+use format::{KEY_CHANGE_DOMAIN, KeyChange, RELEASE_DOMAIN, Site, SiteId};
 
 /// The compiled contract, `contracts/web-container`. Committed, never built with
 /// fdev: its hash is part of every site's address. See the README there.
@@ -77,13 +77,18 @@ impl SiteKeys {
 
     /// These keys with new current ones, and without the first seed. `first` is
     /// where that seed is: `self`, or a copy from before an earlier change.
-    pub(crate) fn change(&self, first: &SiteKeys) -> anyhow::Result<Self> {
-        self.change_to(first, random_seed(), ALGORITHMS)
+    ///
+    /// The change is numbered with the time. An owner who lost the newest key file
+    /// does not know the last number, and a number used twice would leave both key
+    /// sets valid.
+    pub(crate) fn change(&self, first: &SiteKeys, now: u32) -> anyhow::Result<Self> {
+        self.change_to(first, now, random_seed(), ALGORITHMS)
     }
 
     fn change_to(
         &self,
         first: &SiteKeys,
+        number: u32,
         seed: Seed,
         algorithms: &[AlgId],
     ) -> anyhow::Result<Self> {
@@ -94,12 +99,11 @@ impl SiteKeys {
         let first_seed = first
             .first_seed
             .context("the first secret key is not in that file")?;
-        let number = self
-            .changed
-            .as_ref()
-            .map_or(0, |c| c.number)
+        let last = self.changed.as_ref().map_or(0, |c| c.number);
+        let number = last
             .checked_add(1)
-            .context("no key change numbers left")?;
+            .context("no key change numbers left")?
+            .max(number);
         let keys = signing_keys(&seed, algorithms)?.verifying_keys();
         let signatures = matching_signing_keys(&first_seed, &self.first_keys)?.sign(
             KEY_CHANGE_DOMAIN,
@@ -125,23 +129,16 @@ impl SiteKeys {
             None => (self.first_seed, &self.first_keys),
         };
         let seed = seed.context("the key file has no secret key")?;
-        let archive_hash = *blake3::hash(archive).as_bytes();
-        let number = self.changed.as_ref().map_or(0, |c| c.number);
-        let metadata = Metadata {
-            first_keys: self.first_keys.clone(),
-            key_change: self.changed.as_ref().map(|c| KeyChange {
-                number: c.number,
-                keys: c.keys.clone(),
-                signatures: c.signatures.clone(),
-            }),
+        let signed = encode_signed(
+            &self.first_keys,
+            self.changed
+                .as_ref()
+                .map(|c| (c.number, &c.keys, &c.signatures)),
             version,
-            archive_hash,
-            signatures: matching_signing_keys(&seed, keys)?.sign(
-                RELEASE_DOMAIN,
-                &Metadata::signed_payload(&site, number, version, &archive_hash),
-            )?,
-        };
-        let state = encode_state(&metadata, archive);
+            blake3::hash(archive).as_bytes(),
+        );
+        let signatures = matching_signing_keys(&seed, keys)?.sign(RELEASE_DOMAIN, &signed)?;
+        let state = encode_state(signed, &signatures, archive);
         // What the contract will check, so a damaged key file fails here.
         Site::parse(&state)?.verify(&site)?;
         Ok(state)
@@ -169,26 +166,37 @@ fn matching_signing_keys(seed: &Seed, public: &VerifyingKeySet) -> anyhow::Resul
     Ok(keys)
 }
 
-/// The inverse of [`Site::parse`].
-fn encode_state(metadata: &Metadata, archive: &[u8]) -> Vec<u8> {
-    fn put(out: &mut Vec<u8>, bytes: &[u8]) {
-        out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-        out.extend_from_slice(bytes);
-    }
-    let mut meta = format::MAGIC.to_vec();
-    put(&mut meta, &metadata.first_keys.to_bytes());
-    meta.extend_from_slice(&metadata.key_change_number().to_be_bytes());
-    if let Some(change) = &metadata.key_change {
-        put(&mut meta, &change.keys.to_bytes());
-        put(&mut meta, &change.signatures.to_bytes());
-    }
-    meta.extend_from_slice(&metadata.version.to_be_bytes());
-    meta.extend_from_slice(&metadata.archive_hash);
-    put(&mut meta, &metadata.signatures.to_bytes());
+fn put(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    out.extend_from_slice(bytes);
+}
 
-    let mut state = Vec::with_capacity(16 + meta.len() + archive.len());
-    state.extend_from_slice(&(meta.len() as u64).to_be_bytes());
-    state.extend_from_slice(&meta);
+/// The metadata before the release signatures, which cover it. `key_change` is its
+/// number, the keys and the first keys' signatures.
+fn encode_signed(
+    first_keys: &VerifyingKeySet,
+    key_change: Option<(u32, &VerifyingKeySet, &SignatureSet)>,
+    version: u64,
+    archive_hash: &[u8; 32],
+) -> Vec<u8> {
+    let mut out = format::MAGIC.to_vec();
+    put(&mut out, &first_keys.to_bytes());
+    out.extend_from_slice(&key_change.map_or(0, |(number, ..)| number).to_be_bytes());
+    if let Some((_, keys, signatures)) = key_change {
+        put(&mut out, &keys.to_bytes());
+        put(&mut out, &signatures.to_bytes());
+    }
+    out.extend_from_slice(&version.to_be_bytes());
+    out.extend_from_slice(archive_hash);
+    out
+}
+
+fn encode_state(signed: Vec<u8>, signatures: &SignatureSet, archive: &[u8]) -> Vec<u8> {
+    let mut metadata = signed;
+    put(&mut metadata, &signatures.to_bytes());
+    let mut state = Vec::with_capacity(16 + metadata.len() + archive.len());
+    state.extend_from_slice(&(metadata.len() as u64).to_be_bytes());
+    state.extend_from_slice(&metadata);
     state.extend_from_slice(&(archive.len() as u64).to_be_bytes());
     state.extend_from_slice(archive);
     state

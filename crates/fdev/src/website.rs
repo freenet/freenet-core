@@ -83,8 +83,9 @@ pub enum WebsiteCommand {
     },
     /// Replace a moved website's old address with pages that forward to the new one.
     ///
-    /// Run it after `migrate` and `publish`. Each HTML page of the published website
-    /// gets a forwarding page. Links to other files at the old address stop working.
+    /// Run it after `migrate` and `publish`. Each HTML page gets a forwarding page; one
+    /// that the new website does not have forwards to its start page. Links to other
+    /// files at the old address stop working.
     Forward {
         /// Name of the key, or path of the key file
         #[arg(long, short)]
@@ -865,11 +866,19 @@ async fn forward(
         })?;
         let new_site = format::Site::parse(&new_state)?;
         new_site.verify(&site)?;
-        let (archive, pages) = forward::forwarding_site(new_site.archive, new_key.id())?;
-
-        let state = old_state(archive, version, &old_key)?;
-        let old = Address::Old(old_key);
+        let old = Address::Old(old_key.clone());
         let contract = old.contract(old_wasm.as_deref())?;
+        // With a wrong contract WASM this would publish at an address nobody visits.
+        let old_site = client.get(&contract.key()).await.with_context(|| {
+            format!(
+                "No website was found at the old address, {}. If another tool than fdev \
+                 published it, pass its contract with --contract-wasm",
+                contract.key()
+            )
+        })?;
+        let old_site = WebApp::try_from(old_site.as_slice())?.web;
+        let (archive, pages) = forward::forwarding_site(&old_site, new_site.archive, new_key.id())?;
+        let state = old_state(archive, version, &old_key)?;
         println!(
             "Publishing {pages} forwarding page(s) as contract {} (version {version})",
             contract.key()
@@ -900,7 +909,7 @@ fn change_keys(name: String, first_keys: Option<PathBuf>) -> anyhow::Result<()> 
                 first_path.display()
             )
         })?;
-    let changed = keys.change(&first)?;
+    let changed = keys.change(&first, since_epoch()?.as_secs() as u32)?;
     file.save_site_keys(&changed)?;
 
     println!("New signing keys saved to: {}", file.path.display());
@@ -1022,9 +1031,9 @@ fn ensure_published(
     let (number, version) = (published.key_change_number(), published.version);
     if held.key_change_number() > number {
         anyhow::bail!(
-            "Not published: this website's keys were changed ({} change(s), the key file has \
-             {number}). Use the newest key file.",
-            held.key_change_number()
+            "Not published: this website's keys were changed after this key file was made. \
+             Use the newest key file. If it is lost or stolen, make new keys with \
+             `fdev website change-keys` and the first keys."
         );
     }
     anyhow::bail!(
@@ -1453,14 +1462,13 @@ mod tests {
 
         assert_eq!(old_key_from_path(&path), signing_key.to_bytes());
 
-        // The format of River's web-container-tool.
-        let river = bs58::encode(signing_key.to_bytes()).into_string();
-        fs::write(
-            &path,
-            format!("[keys]\nsigning_key = \"river:v1:sk:{river}\"\n"),
-        )
-        .unwrap();
-        assert_eq!(old_key_from_path(&path), signing_key.to_bytes());
+        // What the tools of River, and of Mail and Raven, write.
+        let base58 = bs58::encode(signing_key.to_bytes()).into_string();
+        for prefix in ["river:v1:sk:", ""] {
+            let config = format!("[keys]\nsigning_key = \"{prefix}{base58}\"\n");
+            fs::write(&path, config).unwrap();
+            assert_eq!(old_key_from_path(&path), signing_key.to_bytes());
+        }
     }
 
     fn old_key_from_path(path: &Path) -> [u8; 32] {
@@ -1491,14 +1499,16 @@ mod tests {
         let address = site(&path).site_id().unwrap();
 
         let first_path = dir.path().join("site.first-keys.toml");
-        for number in 1..=2 {
+        let mut last = 0;
+        for _ in 0..2 {
             change_keys(name.clone(), None).unwrap();
             assert!(site(&first_path).has_first_seed());
             assert!(!site(&path).has_first_seed());
             assert_eq!(site(&path).site_id().unwrap(), address);
             let state = site(&path).sign(1, b"site").unwrap();
             let metadata = format::Site::parse(&state).unwrap().metadata;
-            assert_eq!(metadata.key_change_number(), number);
+            assert!(metadata.key_change_number() > last);
+            last = metadata.key_change_number();
         }
         let old = load(&path).old_key().unwrap().unwrap();
         assert_eq!(old.to_bytes(), [42u8; 32]);
@@ -1508,6 +1518,18 @@ mod tests {
             let mode = fs::metadata(path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+
+        // Another website's first keys are never overwritten.
+        let other = dir.path().join("other.toml");
+        init(other.to_str().unwrap().to_string()).unwrap();
+        let other_first = dir.path().join("other.first-keys.toml");
+        fs::copy(&first_path, &other_first).unwrap();
+        change_keys(other.to_str().unwrap().to_string(), None).expect_err("in the way");
+        assert!(site(&other).has_first_seed());
+        assert_eq!(
+            fs::read(&other_first).unwrap(),
+            fs::read(&first_path).unwrap()
+        );
 
         // The first keys kept elsewhere, as advised.
         let offline = dir.path().join("offline.toml");
@@ -1530,7 +1552,7 @@ mod tests {
         check(&mine, &release(&first, 4)).unwrap();
         let e = check(&mine, &release(&first, 6)).unwrap_err();
         assert!(e.contains("newer release (version 6"), "{e}");
-        let e = check(&mine, &release(&first.change(&first).unwrap(), 1)).unwrap_err();
+        let e = check(&mine, &release(&first.change(&first, 0).unwrap(), 1)).unwrap_err();
         assert!(e.contains("Use the newest key file"), "{e}");
     }
 }

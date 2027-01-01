@@ -1,23 +1,34 @@
 //! The pages a moved website leaves at its old address.
 
+use std::collections::BTreeSet;
 use std::io::Read;
 
 use freenet_stdlib::prelude::ContractInstanceId;
+
+const START_PAGE: &str = "index.html";
 
 /// Same script as `moved.html` in freenet's browser-test fixture, which explains
 /// it and tests it in browsers.
 const PAGE: &str = include_str!("../../resources/moved.html");
 
-/// A `.tar.xz` website with a forwarding page for the start page and for every
-/// other HTML page of `new_site`, a `.tar.xz` too.
+/// A website of forwarding pages, one for every HTML page of `old_site` and
+/// `new_site`. A page that the new site does not have forwards to its start page.
+/// All three are `.tar.xz` archives.
 pub(super) fn forwarding_site(
+    old_site: &[u8],
     new_site: &[u8],
     new_address: &ContractInstanceId,
 ) -> anyhow::Result<(Vec<u8>, usize)> {
-    let pages = html_pages(new_site)?;
+    let new_pages = html_pages(new_site)?;
+    let pages: BTreeSet<String> = html_pages(old_site)?.union(&new_pages).cloned().collect();
     let mut tar = tar::Builder::new(Vec::new());
     for page in &pages {
-        let body = forwarding_page(new_address, page);
+        let target = if new_pages.contains(page) {
+            page
+        } else {
+            START_PAGE
+        };
+        let body = forwarding_page(new_address, target);
         let mut header = tar::Header::new_gnu();
         header.set_mode(0o644);
         header.set_size(body.len() as u64);
@@ -26,13 +37,13 @@ pub(super) fn forwarding_site(
     Ok((super::compress(&tar.into_inner()?)?, pages.len()))
 }
 
-/// Paths of the HTML files, sorted, always with `index.html`.
-fn html_pages(site: &[u8]) -> anyhow::Result<Vec<String>> {
+/// Paths of the HTML files, always with [`START_PAGE`].
+fn html_pages(site: &[u8]) -> anyhow::Result<BTreeSet<String>> {
     let mut tar = Vec::new();
     xz2::read::XzDecoder::new(site)
         .take(freenet::server::MAX_DECOMPRESSED_STREAM_BYTES)
         .read_to_end(&mut tar)?;
-    let mut pages = std::collections::BTreeSet::from(["index.html".to_string()]);
+    let mut pages = BTreeSet::from([START_PAGE.to_string()]);
     for entry in tar::Archive::new(tar.as_slice()).entries()? {
         let entry = entry?;
         let path = entry.path()?;
@@ -47,11 +58,11 @@ fn html_pages(site: &[u8]) -> anyhow::Result<Vec<String>> {
             pages.insert(path.to_string());
         }
     }
-    Ok(pages.into_iter().collect())
+    Ok(pages)
 }
 
 fn forwarding_page(new_address: &ContractInstanceId, page: &str) -> String {
-    let path = if page == "index.html" { "" } else { page };
+    let path = if page == START_PAGE { "" } else { page };
     PAGE.replace("{{NEW_ID}}", &new_address.to_string())
         .replace("{{PAGE}}", &percent_encode(path))
 }
@@ -101,26 +112,49 @@ mod tests {
 
     #[test]
     fn every_html_page_forwards_to_its_own_path() {
-        let mut tar = tar::Builder::new(Vec::new());
-        for name in [
+        let site = |names: &[&str]| {
+            let mut tar = tar::Builder::new(Vec::new());
+            for name in names {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(0);
+                header.set_mode(0o644);
+                tar.append_data(&mut header, name, &b""[..]).unwrap();
+            }
+            super::super::compress(&tar.into_inner().unwrap()).unwrap()
+        };
+        let old = site(&["./index.html", "gone.html", "app.js"]);
+        let new = site(&[
             "./index.html",
             "a/it's \"<x>\".html",
             "b/index.HTM",
             "app.js",
-        ] {
-            let mut header = tar::Header::new_gnu();
-            header.set_size(0);
-            header.set_mode(0o644);
-            tar.append_data(&mut header, name, &b""[..]).unwrap();
-        }
-        let site = super::super::compress(&tar.into_inner().unwrap()).unwrap();
+        ]);
         let id = ContractInstanceId::new([7; 32]);
 
-        let (forwarding, count) = forwarding_site(&site, &id).unwrap();
-        assert_eq!(count, 3);
+        let (forwarding, count) = forwarding_site(&old, &new, &id).unwrap();
+        assert_eq!(count, 4);
+        let pages = html_pages(&forwarding).unwrap();
         assert_eq!(
-            html_pages(&forwarding).unwrap(),
-            ["a/it's \"<x>\".html", "b/index.HTM", "index.html"]
+            pages.iter().collect::<Vec<_>>(),
+            [
+                "a/it's \"<x>\".html",
+                "b/index.HTM",
+                "gone.html",
+                "index.html"
+            ]
+        );
+        // Forwarding again, as `--final` does, gives the same pages.
+        let again = forwarding_site(&forwarding, &new, &id).unwrap().0;
+        assert_eq!(again, forwarding);
+        let mut tar = Vec::new();
+        xz2::read::XzDecoder::new(forwarding.as_slice())
+            .read_to_end(&mut tar)
+            .unwrap();
+        let tar = String::from_utf8_lossy(&tar).into_owned();
+        assert_eq!(
+            tar.matches("var PAGE = '';").count(),
+            2,
+            "gone.html, index.html"
         );
 
         let start = forwarding_page(&id, "index.html");

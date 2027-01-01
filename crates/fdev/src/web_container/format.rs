@@ -32,18 +32,21 @@
 //! signatures of the current keys: bytes
 //! ```
 //!
-//! Nothing may follow either part, so nobody but the owner can produce a second
-//! encoding of a valid state.
+//! The current keys sign all of the metadata before their signatures, so nobody
+//! can exchange any part of it, such as a signature on the key change, without
+//! them. Nothing may follow either part. So nobody but the owner can produce a
+//! second encoding of a valid state.
 //!
 //! # Keys
 //!
 //! A key set names the algorithms it uses, and **every** key in a set must sign.
 //! So the owner decides which algorithms are required by choosing the key set,
-//! and can drop a broken one with a key change. A set without a post-quantum
-//! key is refused.
+//! and can stop signing releases with a broken one by a key change. A set without
+//! a post-quantum key is refused.
 //!
 //! A key change is a numbered record in which all of the first keys name the new
-//! current keys. The first keys never change, because the address is their hash.
+//! current keys. The first keys never change, because the address is their hash,
+//! and all of them sign every key change. Numbers may have gaps.
 //!
 //! # Which state wins
 //!
@@ -182,26 +185,12 @@ pub struct Metadata {
 }
 
 impl Metadata {
-    /// Binds the key change number, so that a release signed before a key change
-    /// cannot be combined with a later one that names the same keys again.
-    pub fn signed_payload(
-        site: &SiteId,
-        key_change_number: u32,
-        version: u64,
-        archive_hash: &[u8; 32],
-    ) -> Vec<u8> {
-        let mut payload = site.0.to_vec();
-        payload.extend_from_slice(&key_change_number.to_be_bytes());
-        payload.extend_from_slice(&version.to_be_bytes());
-        payload.extend_from_slice(archive_hash);
-        payload
-    }
-
     pub fn key_change_number(&self) -> u32 {
         self.key_change.as_ref().map_or(0, |c| c.number)
     }
 
-    fn parse(bytes: &[u8]) -> Result<Self, Error> {
+    /// Also returns the part of `bytes` that the release signatures cover.
+    fn parse(bytes: &[u8]) -> Result<(Self, &[u8]), Error> {
         let mut r = Reader(bytes);
         if r.array::<4>()? != *MAGIC {
             return Err(Error::Malformed("not web container v2 metadata"));
@@ -220,18 +209,20 @@ impl Metadata {
             return Err(Error::Malformed("version 0"));
         }
         let archive_hash = r.array()?;
+        let signed = &bytes[..bytes.len() - r.0.len()];
         let signatures = SignatureSet::from_bytes(r.bytes()?)?;
         r.end()?;
-        Ok(Self {
+        let metadata = Self {
             first_keys,
             key_change,
             version,
             archive_hash,
             signatures,
-        })
+        };
+        Ok((metadata, signed))
     }
 
-    fn verify(&self, site: &SiteId) -> Result<(), Error> {
+    fn verify(&self, site: &SiteId, signed: &[u8]) -> Result<(), Error> {
         if SiteId::of(&self.first_keys)? != *site {
             return Err(Error::WrongSite);
         }
@@ -245,17 +236,8 @@ impl Metadata {
             )?;
             current = &change.keys;
         }
-        verify_all(
-            current,
-            RELEASE_DOMAIN,
-            &Self::signed_payload(
-                site,
-                self.key_change_number(),
-                self.version,
-                &self.archive_hash,
-            ),
-            &self.signatures,
-        )
+        // The first keys are in `signed`, so this binds the site too.
+        verify_all(current, RELEASE_DOMAIN, signed, &self.signatures)
     }
 }
 
@@ -278,6 +260,7 @@ fn verify_all(
 pub struct Site<'a> {
     pub metadata: Metadata,
     metadata_bytes: &'a [u8],
+    signed: &'a [u8],
     pub archive: &'a [u8],
 }
 
@@ -292,15 +275,17 @@ impl<'a> Site<'a> {
         let len = u64::from_be_bytes(r.array()?);
         let archive = r.take(len)?;
         r.end()?;
+        let (metadata, signed) = Metadata::parse(metadata_bytes)?;
         Ok(Self {
-            metadata: Metadata::parse(metadata_bytes)?,
+            metadata,
             metadata_bytes,
+            signed,
             archive,
         })
     }
 
     pub fn verify(&self, site: &SiteId) -> Result<(), Error> {
-        self.metadata.verify(site)?;
+        self.metadata.verify(site, self.signed)?;
         if *blake3::hash(self.archive).as_bytes() != self.metadata.archive_hash {
             return Err(Error::WrongArchive);
         }

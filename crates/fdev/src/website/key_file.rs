@@ -102,8 +102,8 @@ impl KeyFile {
     }
 
     /// The Ed25519 key of the website's address from before the shared web
-    /// container: 64 hex digits, or the `river:v1:sk:` form of River's
-    /// `web-container-tool`.
+    /// container: 64 hex digits, or as other apps' tools write it, in base58 with
+    /// or without River's `river:v1:sk:`.
     pub fn old_key(&self) -> anyhow::Result<Option<SigningKey>> {
         let Some(keys) = self.table.get("keys") else {
             return Ok(None);
@@ -112,10 +112,10 @@ impl KeyFile {
             .get("signing_key")
             .and_then(|v| v.as_str())
             .context("Missing keys.signing_key in config")?;
-        let bytes = match text.strip_prefix("river:v1:sk:") {
-            Some(base58) => bs58::decode(base58).into_vec().ok(),
-            None => hex::decode(text).ok(),
-        };
+        let base58 = text.strip_prefix("river:v1:sk:").unwrap_or(text);
+        let bytes = hex::decode(text)
+            .ok()
+            .or_else(|| bs58::decode(base58).into_vec().ok());
         let bytes: [u8; 32] = bytes
             .and_then(|b| b.try_into().ok())
             .context("keys.signing_key is not a 32-byte key")?;

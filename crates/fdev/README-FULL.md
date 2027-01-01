@@ -217,20 +217,26 @@ fdev website forward --key my-site              # the old address forwards visit
 ```
 
 `forward` replaces each HTML page at the old address with one that sends visitors to the same page,
-query and fragment at the new address. When all is well, run it once more with `--final`: nodes that
+query and fragment at the new address, or to the start page if the new site does not have that page.
+Links to other files at the old address stop working. When all is well, run it once more with `--final`: nodes that
 have the forwarding pages then never replace them, even if the old key is forged. You cannot change
 the old address after that.
 
-A site that another tool published with the same metadata format, such as River's
-`web-container-tool`, can move too: pass its key file with `--key`, and its contract WASM to
-`forward` with `--contract-wasm`.
+A site that was published with River's `web-container-tool`, or another tool made from it, can move
+too: pass its key file with `--key`, and its contract WASM to `forward` with `--contract-wasm`.
+
+Nodes need release 0.2.172 or later to open sites with the new keys.
 
 ### Changing keys
 
 `fdev website change-keys --key my-site` replaces the keys that sign releases. The address stays the
 same. The first keys move to `my-site.first-keys.toml`. Keep that file offline: only it can change
-the keys again, so it takes the site back if the signing keys are stolen, and anyone who has it
-controls the site. The change takes effect with the next `publish`.
+the keys again, and anyone who has it controls the site. The change takes effect with the next
+`publish`.
+
+If the signing keys are stolen or lost, take the site back with the first keys: run `change-keys`
+again with `--first-keys <that file>` (or on a copy of that file, if `my-site.toml` is gone), and
+publish.
 
 ---
 
