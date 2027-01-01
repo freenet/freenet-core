@@ -244,7 +244,7 @@ struct PeerHoldings {
 /// one record per contract, so no two of its records rank equal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct RecordRank {
-    len: u64,
+    pub(super) len: u64,
     pub(super) contract: ContractKey,
 }
 
@@ -285,11 +285,8 @@ pub(super) struct RoomRequest<'a> {
 
 /// A stored summary that can be cleared to make room.
 pub(super) struct RoomFound {
-    /// Address of the shared allocation, to recognise copies of the same bytes.
-    /// Compared, never dereferenced.
-    pub(super) alloc: usize,
     pub(super) len: u64,
-    /// Everyone who would lose a copy.
+    /// Everyone who would lose a copy, in no particular order.
     pub(super) holders: Vec<PeerKey>,
 }
 
@@ -877,6 +874,13 @@ impl ContractPeers {
         cleared
     }
 
+    /// Address of the allocation holding `peer`'s summary, to recognise copies
+    /// of the same bytes. Compared, never dereferenced.
+    pub(super) fn summary_address(&self, peer: &PeerKey) -> Option<usize> {
+        let summary = self.peers.get(peer)?.summary.as_ref()?;
+        Some(Arc::as_ptr(summary) as usize)
+    }
+
     /// Whether clearing `peer`'s summary here helps `room`, and what it frees.
     /// Bytes are only freed when every copy goes, so this is `None` when any
     /// copy has to stay: it is our own summary, a holder would not be over
@@ -896,29 +900,28 @@ impl ContractPeers {
         // The write waiting for room replaces the writer's copy in its contract.
         let replaced =
             |holder: &PeerKey| holder == room.writer && self.contract == Some(room.contract);
-        let may_lose = |holder: &PeerKey| {
-            let left = self
-                .ledger
-                .peer_counted_bytes(holder)
-                .saturating_sub(losing.get(holder).copied().unwrap_or(0));
-            left > room.floor && holder != room.writer
-        };
-        // Usually decided by the first few holders, so before collecting them.
-        let must_stay = self.peers.iter().any(|(holder, record)| {
-            record
+        let mut holders = Vec::new();
+        // Locked once for all holders: there can be hundreds.
+        let by_peer = self.ledger.by_peer.lock();
+        for (holder, record) in &self.peers {
+            let has_copy = record
                 .summary
                 .as_ref()
-                .is_some_and(|s| Arc::ptr_eq(s, summary))
-                && !replaced(holder)
-                && !may_lose(holder)
-        });
-        if must_stay {
-            return None;
+                .is_some_and(|s| Arc::ptr_eq(s, summary));
+            if !has_copy || replaced(holder) {
+                continue;
+            }
+            let left = by_peer
+                .get(holder)
+                .map_or(0, |held| held.counted)
+                .saturating_sub(losing.get(holder).copied().unwrap_or(0));
+            if left <= room.floor || holder == room.writer {
+                return None;
+            }
+            holders.push(holder.clone());
         }
-        let mut holders = self.holders_of(summary);
-        holders.retain(|holder| !replaced(holder));
+        drop(by_peer);
         Some(RoomFound {
-            alloc: Arc::as_ptr(summary) as usize,
             len: summary.as_ref().as_ref().len() as u64,
             holders,
         })

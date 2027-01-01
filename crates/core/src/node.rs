@@ -5799,17 +5799,13 @@ async fn handle_interest_sync_message(
                 // already deliver. So dedup is free here in exactly the way a
                 // window is not.
                 //
-                // It is worth doing because bounding the other four loops makes
-                // THIS the cheapest amplification path in the family: `added`
-                // is peer-supplied and long, and every entry costs one
-                // `summary_if_hosted_or_in_use` round trip that re-enters WASM
-                // on a memo miss, sequentially on the handler. Leaving it would
-                // repeat #5155's mistake one level up — bound the paths you
-                // measured and leave the equivalent one you did not.
-                //
-                // Dedup works by DISTINCT hash within one message.
-                // `take_change_summary_token` below limits summaries per
-                // peer. It leaves out summaries, never interests.
+                // It is worth doing because `added` is peer-supplied and long.
+                // The costly part of an entry, a `summary_if_hosted_or_in_use`
+                // round trip that re-enters WASM on a memo miss, is limited per
+                // peer by `take_change_summary_token` below, which leaves out
+                // summaries, never interests. Without dedup, copies of one hash
+                // would use up that allowance, and the other contracts in the
+                // message would go without their summaries.
                 let mut seen_added: HashSet<u32> = HashSet::new();
                 for hash in added {
                     if !seen_added.insert(hash) {
@@ -14713,6 +14709,42 @@ mod tests {
             );
         }
 
+        /// One `ChangeInterests` naming many contracts after the allowance is
+        /// used up: the summaries are left out, but every interest is recorded,
+        /// not only those before the first summary left out.
+        #[tokio::test]
+        async fn change_interests_records_every_interest_after_the_allowance_is_used_up() {
+            use crate::ring::interest::CHANGE_SUMMARIES_REFILL_INTERVAL;
+            let h = build_harness("hf-change-many", 17965, vec![9u8; 64]).await;
+            let keys = host_many(&h, 20);
+            let added = distinct_hashes(&keys);
+            let pk = h.peer_key_of(h.new_peer);
+            let interests = &h.op_manager.interest_manager;
+            // The clock is real here, so allow for what it earns meanwhile.
+            let start = tokio::time::Instant::now();
+            while interests.take_change_summary_token(&pk) {}
+            let message = InterestMessage::ChangeInterests {
+                added,
+                removed: Vec::new(),
+            };
+            let sent = match receive_interest_sync_message(&h.op_manager, h.new_peer, message).await
+            {
+                Some(InterestMessage::Summaries { entries, .. }) => entries.len(),
+                Some(InterestMessage::SummaryDigests { entries, .. }) => entries.len(),
+                Some(other) => panic!("unexpected reply {other:?}"),
+                None => 0,
+            };
+            let earned =
+                start.elapsed().as_millis() / CHANGE_SUMMARIES_REFILL_INTERVAL.as_millis() + 1;
+            assert!(sent as u128 <= earned, "{sent} > {earned}");
+            for key in &keys {
+                assert!(
+                    interests.get_peer_interest(key, &pk).is_some(),
+                    "interest in {key} was not recorded"
+                );
+            }
+        }
+
         /// End-to-end #5157 digest-first `Interests` exchange:
         /// 1. Cold `InterestsDigest` triggers `InterestsRequest`, and immediate repeats are
         ///    per-peer rate-limited (`None`).
@@ -16821,16 +16853,14 @@ mod tests {
         ///
         /// This arm is deliberately not windowed — it is churn-driven, so a
         /// window could defer a newly-added interest indefinitely rather than
-        /// by a bounded number of heartbeats. That leaves it as the cheapest
-        /// amplification path in the family once the other four are bounded:
-        /// `added` is peer-supplied and long, and every entry costs a
-        /// `summary_if_hosted_or_in_use` round trip.
+        /// by a bounded number of heartbeats. `added` is peer-supplied and long,
+        /// and an entry can cost a `summary_if_hosted_or_in_use` round trip, up
+        /// to the peer's allowance (`take_change_summary_token`).
         ///
         /// Dedup is the part that is free. A window can drop a real new
         /// interest; a repeated hash carries nothing the first copy did not,
         /// so collapsing it cannot lose anything. The assertion is therefore
-        /// on REPETITION only — a peer naming many genuinely distinct new
-        /// interests still pays per interest, by design.
+        /// on REPETITION only.
         #[tokio::test]
         async fn change_interests_deduplicates_repeated_hashes() {
             use std::sync::atomic::Ordering;
@@ -16889,10 +16919,8 @@ mod tests {
             assert_eq!(
                 fetches, 1,
                 "{repeats} copies of one hash made {fetches} summarize round \
-                 trips, expected exactly 1. Bounding the other four loops makes \
-                 this arm the cheapest amplification path in the #5238 family, \
-                 and dedup is the one bound here that cannot drop a real new \
-                 interest"
+                 trips, expected exactly 1. Each one uses up some of the peer's \
+                 allowance, leaving less for the other contracts it names"
             );
         }
 
