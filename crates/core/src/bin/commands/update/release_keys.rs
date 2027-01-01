@@ -63,8 +63,9 @@
 //! algorithm is one more way for every node to refuse every release, so the
 //! set is the smallest one that is post-quantum: Ed25519 (the classical
 //! baseline, so a break in ML-DSA alone loses nothing) and ML-DSA-87.
-//! freenet-crypto's optional `slh-dsa` feature is NOT enabled; an SLH-DSA
-//! entry in a future set is ignored by this build (pinned by
+//! freenet's own manifest does NOT enable freenet-crypto's optional `slh-dsa`
+//! feature. An SLH-DSA entry in a future set is ignored, whether or not another
+//! crate in the same build enables it (pinned by
 //! `a_future_slh_dsa_entry_is_ignored`).
 //!
 //! # The previous-release gate
@@ -551,10 +552,13 @@ mod tests {
 
     #[test]
     fn a_future_slh_dsa_entry_is_ignored() {
-        // SLH-DSA is not required and this build is compiled without it.
-        // A later release may add an SLH-DSA entry (signed while ML-DSA is
-        // still trusted); nodes on this code must accept the set anyway.
-        assert!(!AlgId::SLH_DSA_SHA2_128S.is_supported());
+        // SLH-DSA is not required. A later release may add an SLH-DSA entry
+        // (signed while ML-DSA is still trusted); nodes on this code must
+        // accept the set anyway. The shipped binary is built with `-p freenet`
+        // and without SLH-DSA, but a whole-workspace build compiles it in,
+        // because fdev needs it. The entry below is not a valid signature, so
+        // this holds in both builds only if the entry is never checked.
+        assert!(!REQUIRED.contains(&AlgId::SLH_DSA_SHA2_128S));
         let signer = TestSigner::new(10);
         let keysets = test_signing::release_only(&signer);
         let mut entries: Vec<Signature> = signer.sign_set(MANIFEST).signatures().to_vec();
