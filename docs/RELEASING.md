@@ -1143,6 +1143,11 @@ Caveats:
 For a new MAJOR version, run the next-major rehearsal first (see
 [Rehearsing a major version bump](#rehearsing-a-major-version-bump)).
 
+Before asking for approval of a release, run
+`scripts/rustsec-watch.sh list <ship_sha>` and triage what it prints
+([security-advisories.md](security-advisories.md#before-every-release)). The
+pipeline does not do this: its log is public.
+
 A live run's `validate` job runs `scripts/check_release_preflight.sh` before
 anything is created, and refuses when:
 

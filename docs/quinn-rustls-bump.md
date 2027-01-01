@@ -1,20 +1,15 @@
 # Rehearsed bump of quinn / rustls (and the quinn fork sync)
 
-Use this when the RustSec watch (`.github/workflows/rustsec-watch.yml`) fails,
-or when a release fixes a transport/TLS advisory. The watch also gates on the
-WASM runtime (wasmtime, Cranelift, wasmparser, Pulley, regalloc2); for those,
-steps 0, 1, 4 and 5 apply, with a `cargo update -p wasmtime` style bump in
-place of steps 2 and 3. Goal: a reviewed bump PR in
-hours, not days.
+Use this when the RustSec watch (`.github/workflows/rustsec-watch.yml`) fails on
+a transport/TLS crate, or when a release fixes a transport/TLS advisory. For any
+other crate, including the WASM runtime, steps 0, 1, 4 and 5 apply, with a
+`cargo update -p <crate> --precise <patched>` in place of steps 2 and 3. Goal: a
+reviewed bump PR in hours, not days.
 
-0. **Known advisory being fixed?** Add it to `scripts/rustsec-baseline.tsv`
-   (id, crate, version, tracking link, expiry about 14 days out) so the daily
-   run is not red while the fix is in review; delete the entry in the fix PR.
-   A longer expiry is acceptable only when no patched release exists for the
-   version we carry AND the entry states why our builds are not exposed (for
-   example, the affected code is not compiled for any target we ship).
-1. **Read the failing advisory.** The job log lists id, crate, version and
-   patched range. Entries labelled `fork-upstream` are advisories against the
+0. **Decide whether it affects us**, and keep the answer private if it does:
+   [security-advisories.md](security-advisories.md), which also has the deadline.
+1. **Read the failing advisory.** The job log lists id, crate and version;
+   the patched range is on `https://rustsec.org/advisories/<id>`. Entries labelled `fork-upstream` are advisories against the
    upstream crates behind `freenet-quinn*`; they come from
    `scripts/rustsec-fork-upstream.map`, which holds a lower bound (see its
    header), so first check whether the fork head already contains the fix.
