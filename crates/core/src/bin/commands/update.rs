@@ -3713,7 +3713,6 @@ fn strip_backup_name_prefix<'a>(name: &'a str, prefix: &str) -> Option<&'a str> 
 /// On Windows, a delete-pending file (`STATUS_DELETE_PENDING`) returns
 /// `PermissionDenied` from `symlink_metadata`, not `NotFound`; treating any
 /// error as "slot free" would pick an un-renamable delete-pending path.
-#[cfg_attr(unix, allow(dead_code))]
 fn path_is_free(path: &Path) -> bool {
     matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
 }
@@ -6791,6 +6790,9 @@ done
             "Err(e)=>{ifhold_on_skip{hold_staged_release(&e);}returnErr(e);}",
             "Err(e)=>{note_install_failure(latest_version,&format!(\"{e:#}\"));returnErr(e);}",
             "matchinstall_record(&install_result){",
+            // Exit 2 while the other update runs; 0 would make the wrapper
+            // restart as if this run had installed the release.
+            "if!replaced{std::process::exit(EXIT_CODE_ALREADY_UP_TO_DATE);}",
             "InstallRecord::Gate=>super::rollback::record_install_failure(latest_version),",
             "InstallRecord::CoolDown(error)=>note_install_failure(latest_version,&error),\
              InstallRecord::Hold(error)=>exit_for_spent_budget(latest_version,&error),}install_result",
@@ -8082,6 +8084,11 @@ done
         use sha2::Digest;
         use std::os::unix::fs::PermissionsExt;
 
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe = dir.path().join("freenet");
+        // The directory is read-only later, so the lock file must exist.
+        drop(lock_install(&exe));
+
         let state = super::super::auto_update::TestStateDir::new();
         let archive = stub_release_archive("99.99.99");
         let asset_name = staged::freenet_asset_name();
@@ -8099,10 +8106,17 @@ done
             ("SHA256SUMS.txt.sigset".to_string(), "/sigset", sigset),
             (asset_name, "/archive", archive),
         ] {
+            // Serves only while the update holds its lock, as it must for the
+            // whole download.
+            let locked_exe = exe.clone();
+            let serve = move || match lock_install(&locked_exe) {
+                None => status_code(200).body(body.clone()),
+                Some(_) => status_code(500).body(b"not locked".to_vec()),
+            };
             server.expect(
                 Expectation::matching(request::method_path("GET", path))
                     .times(1..)
-                    .respond_with(status_code(200).body(body)),
+                    .respond_with(serve),
             );
             assets.push(Asset {
                 name,
@@ -8117,8 +8131,6 @@ done
         // Reports the old version to the first look and another to the next.
         let scratch = tempfile::tempdir().expect("tempdir");
         let looked = scratch.path().join("looked");
-        let dir = tempfile::tempdir().expect("tempdir");
-        let exe = dir.path().join("freenet");
         write_script(
             &exe,
             &format!(

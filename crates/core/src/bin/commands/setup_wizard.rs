@@ -320,7 +320,7 @@ pub fn maybe_show_setup_wizard() -> anyhow::Result<bool> {
                             eprintln!(
                                 "Warning: failed to upgrade installed Freenet binary ({e:#}), starting existing service"
                             );
-                            // We already stopped the running service above; restart the
+                            // The upgrade may have stopped the running service; start the
                             // existing installed binary rather than letting a Downloads
                             // executable take over as the background service.
                             if installed_exe.is_file() {

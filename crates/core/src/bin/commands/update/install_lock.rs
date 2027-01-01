@@ -28,7 +28,19 @@ const DELETED_SUFFIX: &[u8] = b" (deleted)";
 #[must_use]
 pub(crate) struct InstallLock {
     /// `None` when the lock file could not be used: see [`lock_install`].
-    _file: Option<File>,
+    file: Option<File>,
+}
+
+impl Drop for InstallLock {
+    /// Closing the file is not enough on Unix: a child that another thread has
+    /// forked but that has not reached `exec` yet still shares the open file,
+    /// and with it the lock. Unlocking releases it for both.
+    fn drop(&mut self) {
+        if let Some(file) = &self.file {
+            // On failure, closing the file is what is left to do anyway.
+            drop(file.unlock());
+        }
+    }
 }
 
 /// The lock file for updates of `binary`. It sits beside the binary, not in a
@@ -57,7 +69,7 @@ pub(crate) fn lock_install(binary: &Path) -> Option<InstallLock> {
                 "Warning: could not lock {} against a second update ({e:#}); continuing.",
                 binary.display()
             );
-            Some(InstallLock { _file: None })
+            Some(InstallLock { file: None })
         }
     }
 }
@@ -66,7 +78,7 @@ fn try_lock_install(binary: &Path) -> Result<Option<InstallLock>> {
     let path = install_lock_path(binary)?;
     let file = open_lock_file(&path).with_context(|| format!("opening {}", path.display()))?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(InstallLock { _file: Some(file) })),
+        Ok(()) => Ok(Some(InstallLock { file: Some(file) })),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(e)) => {
             Err(e).with_context(|| format!("locking {}", path.display()))
@@ -194,7 +206,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let binary = dir.path().join("freenet");
         let first = lock_install(&binary).expect("the first update gets the lock");
-        assert!(first._file.is_some(), "the lock must be real");
+        assert!(first.file.is_some(), "the lock must be real");
         assert!(lock_install(&binary).is_none(), "held by the first update");
         assert!(
             lock_install(&dir.path().join("other")).is_some(),
@@ -202,7 +214,7 @@ mod tests {
         );
         drop(first);
         let again = lock_install(&binary).expect("released by the first update");
-        assert!(again._file.is_some());
+        assert!(again.file.is_some());
     }
 
     #[test]
@@ -210,7 +222,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let binary = dir.path().join("missing-dir").join("freenet");
         let lock = lock_install(&binary).expect("must continue without a lock");
-        assert!(lock._file.is_none());
+        assert!(lock.file.is_none());
     }
 
     #[cfg(unix)]
@@ -228,7 +240,7 @@ mod tests {
         let victim = dir.path().join("victim");
         std::os::unix::fs::symlink(&victim, &path).unwrap();
         let lock = lock_install(&binary).expect("must continue without a lock");
-        assert!(lock._file.is_none());
+        assert!(lock.file.is_none());
         assert!(!victim.exists(), "the symlink was followed");
     }
 }
