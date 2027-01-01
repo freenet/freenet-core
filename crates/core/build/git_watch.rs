@@ -449,7 +449,8 @@ mod tests {
             "docker/freenet-node/Dockerfile",
             "docker/freenet-node/release-signing-key.der",
             "docker/freenet-gateway/Dockerfile",
-            "docker/freenet-gateway/release-signing-key.der",
+            "scripts/install.sh",
+            "scripts/gateway-auto-update.sh",
             // Shared freenet:// link-validation vectors, read only by the
             // `commands::open_link` tests.
             "crates/core/tests/data/share-link-vectors.json",

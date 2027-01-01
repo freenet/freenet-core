@@ -672,17 +672,16 @@ if load_step "$CROSS_YML" attach-to-release "Verify the draft's signature set wi
         "$VERIFY/ran" > "$VERIFY/pack/freenet"
     chmod 0644 "$VERIFY/pack/freenet"
     tar -czf "$VERIFY/work/freenet-x86_64-unknown-linux-musl.tar.gz" -C "$VERIFY/pack" freenet
-    # The step verifies the served .sshsig through install.sh's own verifier,
-    # sourced from the checkout. A stand-in records the arguments it was given.
+    # A stand-in for the .sshsig verifier records the arguments it was given.
     mkdir -p "$VERIFY/work/_src/scripts"
-    printf 'verify_manifest_signature() { printf "%%s\\n" "$*" > "%s"; }\n' \
-        "$VERIFY/sshsig_args" > "$VERIFY/work/_src/scripts/install.sh"
+    printf 'printf "%%s\\n" "$*" > "%s"\n' \
+        "$VERIFY/sshsig_args" > "$VERIFY/work/_src/scripts/release-sshsig-verify.sh"
     rc=$(run_step "$VERIFY" GITHUB_REF=refs/tags/v0.2.99 GITHUB_ENV="$VERIFY/github_env" \
         DOWNLOAD_FILES="SHA256SUMS.txt SHA256SUMS.txt.sigset SHA256SUMS.txt.sig SHA256SUMS.txt.sshsig")
     check "Verify draft: runs the extracted 0644 binary (exit status)" "$rc" 0
-    check "Verify draft: the served .sshsig is checked through install.sh's verifier" \
+    check "Verify draft: the served .sshsig is checked" \
         "$(sed -E 's#[^ ]*/(SHA256SUMS[^ ]*)#DIR/\1#g' "$VERIFY/sshsig_args" 2>/dev/null)" \
-        "DIR/SHA256SUMS.txt /dev/null DIR/SHA256SUMS.txt.sshsig"
+        "DIR/SHA256SUMS.txt DIR/SHA256SUMS.txt.sshsig"
     check "Verify draft: the binary was invoked as verify-release --expect release" \
         "$(sed -E 's#verify-release [^ ]+ #verify-release DIR #' "$VERIFY/ran" 2>/dev/null)" \
         "verify-release DIR --expect release"

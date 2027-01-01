@@ -19,8 +19,8 @@
 //!
 //! The legacy `SHA256SUMS.txt.sig` (a raw Ed25519 signature over the manifest
 //! bytes) is still published for nodes older than this code, for
-//! `scripts/install.sh`, `scripts/install.ps1`, `scripts/gateway-auto-update.sh`
-//! and the Docker image builds. This binary does not read it. Rolling back to
+//! `scripts/install.ps1`, and for copies of `scripts/install.sh` and
+//! `scripts/gateway-auto-update.sh` from 1.0.3 and older. This binary does not read it. Rolling back to
 //! a release that predates this code therefore means classical (Ed25519-only)
 //! checks, which is why `.sig` must stay published and correct.
 //!

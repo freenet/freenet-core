@@ -329,7 +329,10 @@ cascade to fire automatically.
   key set baked into the binary for BOTH Ed25519 and ML-DSA-87
   (`crates/core/src/bin/commands/update/release_keys.rs`, `REQUIRED`). The
   auto-updater, the staging cache and the setup wizard read ONLY this
-  (`REQUIRE_RELEASE_SIGNATURE = true`). The **release** key set
+  (`REQUIRE_RELEASE_SIGNATURE = true`), and so do `scripts/install.sh`,
+  `scripts/gateway-auto-update.sh` and the Docker builds, through
+  `freenet verify-release` of a pinned release (`docs/RELEASING.md`, "The pinned
+  release verifier"). The **release** key set
   (`release-keys/release-keyset.bin`) is the Ed25519 key of
   `FREENET_RELEASE_SIGNING_KEY` plus an ML-DSA-87 key derived from
   `FREENET_RELEASE_PQ_SIGNING_SEED`. The **recovery** key set
@@ -337,12 +340,11 @@ cascade to fire automatically.
   used only if the release key material is lost (`docs/RELEASING.md`,
   "Recovery signing" and "Rotation after a loss").
 - `SHA256SUMS.txt.sshsig`: the same Ed25519 key's OpenSSH SSHSIG signature
-  (namespace `freenet-release`, `scripts/release-sshsig-sign.sh`), which
-  `scripts/install.sh` verifies with `ssh-keygen -Y verify` when OpenSSL >= 3.0
-  is unavailable.
+  (namespace `freenet-release`, `scripts/release-sshsig-sign.sh`), for copies of
+  `install.sh` from 1.0.3 and older on systems without OpenSSL >= 3.0.
 - `SHA256SUMS.txt.sig`: the raw Ed25519 signature, for nodes older than #6564,
-  `scripts/install.sh`, `scripts/install.ps1`, `scripts/gateway-auto-update.sh`,
-  the Docker builds, and `.github/workflows/install-e2e.yml`. Keep it published
+  `scripts/install.ps1`, copies of `install.sh` and `gateway-auto-update.sh` from
+  1.0.3 and older, and `.github/workflows/install-e2e.yml`. Keep it published
   and correct: rolling back to a pre-#6564 release means Ed25519-only checks.
 
 **Main refuses every release until the key ceremony is done.** While
@@ -358,14 +360,13 @@ Rules that are easy to break:
 - **Every future signature set must fit the 0.1.0 decoder** the fleet runs: no
   reserved id `0x0000`, at most 16 entries, unknown entries at most 64 KiB.
 - **`freenet verify-release <dir> --expect <release|recovery>` is a stable
-  interface**: later releases run it on older binaries.
+  interface**: later releases run it on older binaries, and the install and
+  gateway scripts look for its `OK: SHA256SUMS.txt.sigset in ` line.
 
 Rotating the Ed25519 key means updating the secret AND every copy of the public
 key: the baked-in `FREENET_RELEASE_PUBKEY`, the Ed25519 entry of
 `release-keyset.bin` (re-derive it, then re-sign `release-keys/fixture/release`
-through the `verify-signing-key` job), `docker/freenet-node/release-signing-key.der` (also read by `.github/workflows/install-e2e.yml`),
-`docker/freenet-gateway/release-signing-key.der`, `RELEASE_PUBKEY_HEX` in
-`scripts/gateway-auto-update.sh`, `RELEASE_PUBKEY_HEX` and `RELEASE_PUBKEY_SSH_ED25519` in `scripts/install.sh`,
+through the `verify-signing-key` job), `docker/freenet-node/release-signing-key.der` (read by `cross-compile.yml`, `install-e2e.yml` and `scripts/release-sshsig-verify.sh`),
 `$releasePubkeyHex` in `scripts/install.ps1`, and `EXPECTED_PUBKEY_HEX` in
 `.github/workflows/cross-compile.yml` (plus syncing the mirrored copies of
 `install.sh` and `install.ps1` in `freenet/web` under `hugo-site/static/`;
@@ -376,10 +377,11 @@ Rotating the PQ seed means a new `release-keyset.bin` and a re-signed release
 fixture. A key set baked into a binary cannot be changed for nodes already
 running it: a release signed only with new key material is refused by every
 node that does not trust it, so rotate in a release still signed with the old
-keys. A mismatch makes clients, image builds, installers, or gateway updates
-refuse the release; tests in `update.rs`, `release_keys.rs`,
-`scripts/test-install-sh.sh`, and `scripts/release-agent/gateway-auto-update_test.sh`
-fail if the in-repo copies drift. To verify the secrets match the baked-in keys
+keys. Before the first release signed only with new keys, also move the pinned
+release verifier of the install script, gateway script and Docker builds
+(`docs/RELEASING.md`, "Rotation after a loss"). A mismatch makes clients, image
+builds, installers, or gateway updates refuse the release; tests in `update.rs`,
+`release_keys.rs` and `scripts/test-install-sh.sh` fail if the in-repo copies drift. To verify the secrets match the baked-in keys
 without cutting a release, run `cross-compile.yml` via `workflow_dispatch` and
 check the `verify-signing-key` job. The full prerequisites table is in
 `docs/RELEASING.md`.

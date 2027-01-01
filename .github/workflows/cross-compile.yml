@@ -931,13 +931,12 @@ jobs:
           fi
 
       # The same Ed25519 release key as the `.sig` above, as an OpenSSH SSHSIG
-      # signature (namespace "freenet-release"). scripts/install.sh verifies it
-      # with `ssh-keygen -Y verify` where OpenSSL >= 3.0 is unavailable (stock
-      # macOS, Linux distributions still on OpenSSL 1.1.1). The `.sig` and its step
-      # are unchanged.
+      # signature (namespace "freenet-release"). Copies of install.sh from 1.0.3 and
+      # older verify it with `ssh-keygen -Y verify` where OpenSSL >= 3.0 is
+      # unavailable (stock macOS, Linux distributions still on OpenSSL 1.1.1).
       # ssh-keygen cannot load the PKCS#8 PEM secret, so the script converts it
       # to an OpenSSH key in a 0700 temp dir, signs, deletes it, and verifies the
-      # result against the release public key pinned in install.sh.
+      # result against the committed release public key.
       # What the key signs here is the SSHSIG structure ("SSHSIG" magic,
       # namespace, and the SHA-512 of SHA256SUMS.txt), never attacker-chosen text.
       - name: Sign SHA256SUMS.txt (OpenSSH signature for install.sh)
@@ -949,7 +948,7 @@ jobs:
             echo "::error::FREENET_RELEASE_SIGNING_KEY is not set."
             exit 1
           fi
-          PUBKEY_HEX="$(sed -n 's/^RELEASE_PUBKEY_HEX="\([0-9a-f]\{64\}\)"$/\1/p' _src/scripts/install.sh)"
+          PUBKEY_HEX="$(tail -c 32 _src/docker/freenet-node/release-signing-key.der | od -An -v -tx1 | tr -d ' \n')"
           KEY_FILE="$(mktemp)"
           chmod 600 "$KEY_FILE"
           trap 'shred -u "$KEY_FILE" 2>/dev/null || rm -f "$KEY_FILE"' EXIT
@@ -964,9 +963,9 @@ jobs:
       # release key set before writing it, so a seed that does not match the
       # baked-in keys fails here, while the release is still a draft.
       #
-      # The `.sig` above stays: nodes older than #6564, install.sh/install.ps1,
-      # gateway-auto-update.sh and the Docker builds verify only that, and
-      # rolling back to a pre-#6564 release relies on it.
+      # The `.sig` above stays: nodes older than #6564, install.ps1, and copies of
+      # install.sh and gateway-auto-update.sh from 1.0.3 and older verify only
+      # that, and rolling back to a pre-#6564 release relies on it.
       - name: Sign SHA256SUMS.txt (hybrid signature set)
         env:
           FREENET_RELEASE_SIGNING_KEY: ${{ secrets.FREENET_RELEASE_SIGNING_KEY }}
@@ -1061,7 +1060,7 @@ jobs:
             exit 1
           fi
           ASSETS="$ASSETS SHA256SUMS.txt.sigset"
-          # install.sh needs it where OpenSSL >= 3.0 is unavailable.
+          # Older copies of install.sh need it where OpenSSL >= 3.0 is unavailable.
           if [ ! -s SHA256SUMS.txt.sshsig ]; then
             echo "::error::SHA256SUMS.txt.sshsig is missing or empty; refusing to upload."
             exit 1
@@ -1139,13 +1138,11 @@ jobs:
           # here. The 0.2.172 cut failed at this step with exit 126.
           chmod +x "$BIN_DIR/freenet"
           "$BIN_DIR/freenet" verify-release "$DRAFT_DIR" --expect release
-          # The OpenSSH signature install.sh uses where OpenSSL 3 is missing,
-          # checked through install.sh's own verifier on the ssh-keygen path,
-          # as served by the draft.
+          # The OpenSSH signature that older copies of install.sh use where
+          # OpenSSL 3 is missing, as served by the draft.
           [ -s "$DRAFT_DIR/SHA256SUMS.txt.sshsig" ] \
             || { echo "::error::the draft serves no SHA256SUMS.txt.sshsig"; exit 1; }
-          FREENET_INSTALL_SH_LIB=1 sh -c '. _src/scripts/install.sh; find_openssl_v3() { return 1; }; verify_manifest_signature "$1" /dev/null "$2"' \
-            _ "$DRAFT_DIR/SHA256SUMS.txt" "$DRAFT_DIR/SHA256SUMS.txt.sshsig"
+          bash _src/scripts/release-sshsig-verify.sh "$DRAFT_DIR/SHA256SUMS.txt" "$DRAFT_DIR/SHA256SUMS.txt.sshsig"
 
       # #6564. The fleet updates FROM the previous release, so ITS verifier
       # decides whether nodes can install this one. This is the gate against a
@@ -1837,16 +1834,14 @@ jobs:
           FREENET_RELEASE_SIGNING_KEY: ${{ secrets.FREENET_RELEASE_SIGNING_KEY }}
         run: |
           set -euo pipefail
-          PUBKEY_HEX="$(sed -n 's/^RELEASE_PUBKEY_HEX="\([0-9a-f]\{64\}\)"$/\1/p' scripts/install.sh)"
+          PUBKEY_HEX="$(tail -c 32 docker/freenet-node/release-signing-key.der | od -An -v -tx1 | tr -d ' \n')"
           WORK="$(mktemp -d)"
           trap 'rm -rf "$WORK"' EXIT
           (umask 077; printf '%s\n' "$FREENET_RELEASE_SIGNING_KEY" > "$WORK/key.pem")
           M=release-signing-dry-run/sample/SHA256SUMS.txt
           bash scripts/release-sigset-gate.sh fixture-manifest "$M"
           bash scripts/release-sshsig-sign.sh "$WORK/key.pem" "$M" "$M.sshsig" "$PUBKEY_HEX"
-          # And with install.sh's own verifier, on the ssh-keygen path.
-          FREENET_INSTALL_SH_LIB=1 sh -c '. scripts/install.sh; find_openssl_v3() { return 1; }; verify_manifest_signature "$1" /dev/null "$2"' \
-            _ "$M" "$M.sshsig"
+          bash scripts/release-sshsig-verify.sh "$M" "$M.sshsig"
 
       - name: Upload the release-signed fixture and dry-run artifacts
         uses: actions/upload-artifact@v7

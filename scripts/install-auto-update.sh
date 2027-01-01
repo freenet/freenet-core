@@ -28,7 +28,7 @@ fi
 # Check dependencies
 echo "Checking dependencies..."
 MISSING=()
-for cmd in curl jq tar unzip openssl; do
+for cmd in curl jq tar unzip; do
     if ! command -v "$cmd" &> /dev/null; then
         MISSING+=("$cmd")
     fi
@@ -37,15 +37,6 @@ done
 if [[ ${#MISSING[@]} -gt 0 ]]; then
     echo -e "${YELLOW}Installing missing dependencies: ${MISSING[*]}${NC}"
     apt-get update && apt-get install -y "${MISSING[@]}"
-fi
-# gateway-auto-update.sh verifies each release's signed SHA256SUMS.txt with
-# `openssl pkeyutl -rawin` (OpenSSL >= 3.0) and refuses every update without it.
-# Capture first: `openssl version | grep -q` under pipefail can read a good
-# version as bad when grep exits before openssl finishes writing (SIGPIPE).
-openssl_version=$(openssl version 2>/dev/null || true)
-if ! grep -qE '^OpenSSL ([3-9]|[1-9][0-9])\.' <<<"$openssl_version"; then
-    echo -e "${RED}Error: OpenSSL >= 3.0 is required (found: $(openssl version 2>/dev/null || echo none))${NC}"
-    exit 1
 fi
 if ! command -v sha256sum &> /dev/null; then
     echo -e "${RED}Error: sha256sum (coreutils) is required${NC}"

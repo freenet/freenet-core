@@ -12,8 +12,7 @@
 # Ed25519 public key that signs every release's SHA256SUMS.txt, as 64 lowercase
 # hex characters (raw 32-byte key). MUST equal FREENET_RELEASE_PUBKEY in
 # crates/core/src/bin/commands/update.rs, docker/freenet-node/release-signing-key.der,
-# scripts/gateway-auto-update.sh, scripts/install.sh, and EXPECTED_PUBKEY_HEX
-# in .github/workflows/cross-compile.yml.
+# and EXPECTED_PUBKEY_HEX in .github/workflows/cross-compile.yml.
 # Assigned unconditionally, never from the environment.
 $releasePubkeyHex = "eb2986604e34a3f985279a7e70852f3764d3347fe82074d92b1e4bc6336f8664"
 

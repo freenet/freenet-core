@@ -3,10 +3,10 @@
 # "freenet-release") over the release manifest, made with the SAME Ed25519
 # release key that produces the raw SHA256SUMS.txt.sig.
 #
-# Why: scripts/install.sh verifies the raw .sig with `openssl pkeyutl -rawin`,
-# which needs OpenSSL >= 3.0. Stock macOS (LibreSSL) and Linux distributions
-# still on OpenSSL 1.1.1 lack that, but ship an OpenSSH whose
-# `ssh-keygen -Y verify` can check this signature instead.
+# Why: copies of scripts/install.sh from 1.0.3 and older verify the raw .sig with
+# `openssl pkeyutl -rawin`, which needs OpenSSL >= 3.0. Where that is missing (stock
+# macOS, OpenSSL 1.1.1 distributions) they check this signature with `ssh-keygen -Y
+# verify`. Later copies need neither: they require SHA256SUMS.txt.sigset.
 #
 # The release secret FREENET_RELEASE_SIGNING_KEY is a PKCS#8 PEM Ed25519 key,
 # which ssh-keygen cannot load. This script converts it to an unencrypted
