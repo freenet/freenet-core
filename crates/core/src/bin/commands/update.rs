@@ -22,8 +22,10 @@ macro_rules! stderr_line {
     }};
 }
 
+mod install_lock;
 mod release_keys;
 mod staged;
+pub(crate) use install_lock::{install_lock_path, lock_install};
 pub(crate) use release_keys::{MANIFEST_ASSET, SIGSET_ASSET};
 #[cfg(test)]
 pub(super) use staged::{ByteMeter, download_resumable};
@@ -303,6 +305,9 @@ enum InstallRecord {
     /// hold it without counting a failure, as a run the budget refuses up
     /// front does.
     Hold(String),
+    /// Another update of this binary is at work or has finished: its own run
+    /// does the recording.
+    LeaveAlone { replaced: bool, reason: String },
 }
 
 fn install_record(result: &Result<InstallOutcome>) -> InstallRecord {
@@ -318,6 +323,10 @@ fn install_record(result: &Result<InstallOutcome>) -> InstallRecord {
         }) => InstallRecord::CoolDown(format!(
             "the app bundle update could not be downloaded: {reason}"
         )),
+        Ok(InstallOutcome::OtherUpdate { replaced, reason }) => InstallRecord::LeaveAlone {
+            replaced: *replaced,
+            reason: reason.clone(),
+        },
         Err(e) if is_release_verification_failure(e) => InstallRecord::Gate,
         Err(e) if e.downcast_ref::<staged::BudgetSpent>().is_some() => {
             InstallRecord::Hold(format!("{e:#}"))
@@ -515,6 +524,10 @@ enum InstallOutcome {
         verification_failure: bool,
         reason: String,
     },
+    /// Another update of this binary got in the way, so this run installed
+    /// nothing and has nothing to record. `replaced` is true when the binary on
+    /// disk has already changed, false while the other update still runs.
+    OtherUpdate { replaced: bool, reason: String },
 }
 
 /// `freenet verify-release <dir>`: verify `<dir>/SHA256SUMS.txt` against
@@ -599,6 +612,11 @@ impl UpdateCommand {
     }
 
     async fn run_async(&self, current_version: &str) -> Result<()> {
+        // Before anything slow: on Linux the answer changes once another
+        // update replaces the file. Only an install needs it, so an error
+        // waits until then.
+        let install_target = install_lock::resolve_install_target();
+
         // #4073 crash-loop auto-rollback. When a supervisor runs `freenet
         // update` immediately after the node stopped, it forwards the node's
         // stop status (exit code or signal name) via POST_STOP_EXIT_CODE_ENV_VAR.
@@ -841,6 +859,8 @@ impl UpdateCommand {
             std::process::exit(EXIT_CODE_ALREADY_UP_TO_DATE);
         }
 
+        let install_target = install_target?;
+
         // #5799: staging and the updater share one byte budget per node per
         // day. Checked before the asset list is requested, unless a
         // staged copy can be installed without downloading the archive.
@@ -888,7 +908,7 @@ impl UpdateCommand {
         // `BundleSkipped { verification_failure }`, which carries the same
         // deterministic-vs-transient distinction.
         let install_result = self
-            .download_and_install(&latest, current_version, &meter)
+            .download_and_install(&latest, current_version, &install_target, &meter)
             .await;
         // Transient failures cool the release down rather than gating it.
         // That DELIBERATELY includes the fail-closed "missing artifact"
@@ -908,6 +928,14 @@ impl UpdateCommand {
                 // failure, so the next attempt need not download it again.
                 staged::discard();
             }
+            InstallRecord::LeaveAlone { replaced, reason } => {
+                stderr_line!("Freenet update: {reason}");
+                // Exit 0 once the binary changed, so that a supervisor moves
+                // to it as after its own update; otherwise nothing to do yet.
+                if !replaced {
+                    std::process::exit(EXIT_CODE_ALREADY_UP_TO_DATE);
+                }
+            }
             InstallRecord::Gate => super::rollback::record_install_failure(latest_version),
             InstallRecord::CoolDown(error) => note_install_failure(latest_version, &error),
             InstallRecord::Hold(error) => exit_for_spent_budget(latest_version, &error),
@@ -915,10 +943,13 @@ impl UpdateCommand {
         install_result.map(|_| ())
     }
 
+    /// Install `release` over `current_exe`, the binary this process was started
+    /// from (see [`install_lock::resolve_install_target`]).
     async fn download_and_install(
         &self,
         release: &Release,
         current_version: &str,
+        current_exe: &Path,
         meter: &staged::ByteMeter<'_>,
     ) -> Result<InstallOutcome> {
         let expected_version = Version::parse(super::auto_update::version_from_tag(
@@ -1036,6 +1067,25 @@ impl UpdateCommand {
             }
         }
 
+        // Taken only here because a file beside the binary would break the
+        // signature of a macOS bundle, which has its own lock.
+        let Some(install_lock) = lock_install(current_exe) else {
+            return Ok(InstallOutcome::OtherUpdate {
+                replaced: false,
+                reason: format!(
+                    "another update of {} is already running; leaving it to finish.",
+                    current_exe.display()
+                ),
+            });
+        };
+        // The update that held the lock before us may have just finished.
+        if let Some(reason) = install_lock::replaced_by_other(current_exe, &current_ver) {
+            return Ok(InstallOutcome::OtherUpdate {
+                replaced: true,
+                reason,
+            });
+        }
+
         let target = get_target_triple();
         let freenet_asset_name = staged::freenet_asset_name();
         let fdev_asset_name = staged::fdev_asset_name();
@@ -1143,7 +1193,16 @@ impl UpdateCommand {
             Some(&expected_version),
         )?;
 
-        let current_exe = std::env::current_exe().context("Failed to get current executable")?;
+        // Again, because the download can take minutes and not everything that
+        // replaces the binary takes the lock (older releases, install scripts,
+        // a crash-loop rollback). Before the snapshot below, which would
+        // otherwise store the other version under this one's label.
+        if let Some(reason) = install_lock::replaced_by_other(current_exe, &current_ver) {
+            return Ok(InstallOutcome::OtherUpdate {
+                replaced: true,
+                reason,
+            });
+        }
 
         // #4073 crash-loop auto-rollback: decide the rollback target BEFORE
         // overwriting the live binary. `prepare_known_good_for_install` computes
@@ -1156,7 +1215,7 @@ impl UpdateCommand {
         // safety net for this cycle.
         let known_good = match rollback::prepare_known_good_for_install(
             current_version,
-            &current_exe,
+            current_exe,
         ) {
             Ok(prepared) => Some(prepared),
             Err(e) => {
@@ -1188,7 +1247,7 @@ impl UpdateCommand {
         // disable auto-update after a brief network hiccup (Codex P1 on
         // PR #3941). Only genuine install-stage failures (AV lock,
         // read-only install dir, permission-denied) should accumulate.
-        match replace_binary(&extracted_freenet, &current_exe) {
+        match replace_binary(&extracted_freenet, current_exe) {
             Ok(()) => {
                 super::auto_update::clear_update_failures();
             }
@@ -1208,7 +1267,7 @@ impl UpdateCommand {
             if let Err(e) = rollback::begin_probation(
                 release.tag_name.trim_start_matches('v'),
                 &previous_version,
-                &current_exe,
+                current_exe,
                 &meta,
             ) {
                 // NOT gated on `--quiet` — see the sibling above (#5244).
@@ -1235,7 +1294,7 @@ impl UpdateCommand {
         // Before fdev (#5790): fdev may still need a download, and under
         // systemd's `TimeoutStopSec` a slow one can be killed; the unit refresh
         // must not depend on it finishing.
-        if let Err(e) = ensure_service_file_updated(&current_exe, self.quiet) {
+        if let Err(e) = ensure_service_file_updated(current_exe, self.quiet) {
             if !self.quiet {
                 stderr_line!(
                     "Warning: Failed to update service file: {}. \
@@ -1259,12 +1318,16 @@ impl UpdateCommand {
                 &checksums,
                 (temp_dir.path(), meter),
                 staged_fdev,
-                &current_exe,
+                current_exe,
             )
             .await;
         } else if !self.quiet {
             stderr_line!("Warning: fdev not found in release assets. Skipping fdev update.");
         }
+
+        // Everything is in place, and the restarted service may run its own
+        // `freenet update`.
+        drop(install_lock);
 
         // Automatically restart service if running
         // Note: When called from ExecStopPost or wrapper script, we should NOT restart
@@ -1274,7 +1337,7 @@ impl UpdateCommand {
             #[cfg(target_os = "linux")]
             {
                 use super::service::{UpdatedService, restart_updated_service};
-                match restart_updated_service(&current_exe) {
+                match restart_updated_service(current_exe) {
                     UpdatedService::NotRunning => {}
                     UpdatedService::Restarted => println!("Service restarted successfully."),
                     UpdatedService::RestartWith(command) => stderr_line!(
@@ -1322,7 +1385,7 @@ impl UpdateCommand {
                     super::service::kill_freenet_service_processes();
                     // Brief pause to ensure the old process is fully stopped
                     std::thread::sleep(std::time::Duration::from_secs(2));
-                    let status = Command::new(&current_exe)
+                    let status = Command::new(current_exe)
                         .args(["service", "start"])
                         .status();
                     match status {
@@ -2820,6 +2883,10 @@ fn ensure_service_file_updated_at(
     euid: u32,
 ) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
+
+    // The path goes into the unit unquoted, where the parentheses would break
+    // both startup and the post-stop update that could repair it.
+    install_lock::refuse_deleted(binary_path)?;
 
     let regular_file = |path: &Path| {
         fs::symlink_metadata(path)
@@ -5974,7 +6041,7 @@ done
         // match (the macOS path isn't exercised on Linux CI).
         const SRC: &str = include_str!("update.rs");
         let (_, run_async) = SRC
-            .split_once(".download_and_install(&latest, current_version, &meter)")
+            .split_once(".download_and_install(&latest, current_version, &install_target, &meter)")
             .expect("download_and_install call site not found");
         let (matchbody, _) = run_async
             .split_once("install_result.map(|_| ())")
@@ -6594,6 +6661,18 @@ done
             install_record(&Ok(InstallOutcome::Installed)),
             InstallRecord::Clear
         );
+        for replaced in [false, true] {
+            assert_eq!(
+                install_record(&Ok(InstallOutcome::OtherUpdate {
+                    replaced,
+                    reason: "other".into(),
+                })),
+                InstallRecord::LeaveAlone {
+                    replaced,
+                    reason: "other".into(),
+                }
+            );
+        }
         assert_eq!(
             install_record(&Ok(InstallOutcome::BundleSkipped {
                 verification_failure: true,
@@ -7901,8 +7980,221 @@ done
         );
     }
 
+    /// A release tarball whose `freenet` reports `version`.
+    #[cfg(unix)]
+    fn stub_release_archive(version: &str) -> Vec<u8> {
+        let script = format!(
+            "#!/bin/sh\necho 'Freenet version: {version} (stub)'\n\
+             echo 'Build timestamp: 2026-01-01T00:00:00Z'\n"
+        );
+        let enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut tar = tar::Builder::new(enc);
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_size(script.len() as u64);
+        hdr.set_mode(0o755);
+        hdr.set_cksum();
+        tar.append_data(&mut hdr, "freenet", script.as_bytes())
+            .expect("append stub");
+        tar.into_inner()
+            .expect("finish tar")
+            .finish()
+            .expect("finish gzip")
+    }
+
+    #[cfg(unix)]
+    fn write_script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(path, format!("#!/bin/sh\n{body}\n")).expect("write script");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod script");
+    }
+
+    /// Two updates started from the same old binary: the one that gets the lock
+    /// second must not install again over what the first one installed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_overlapping_update_installs_nothing() {
+        let cmd = UpdateCommand {
+            check: false,
+            force: true,
+            quiet: true,
+        };
+        let meter = staged::ByteMeter::new(1024 * 1024);
+        // No assets: going on to install fails with an error, not an outcome.
+        let release = Release {
+            tag_name: "v0.2.170".to_string(),
+            assets: Vec::new(),
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe = dir.path().join("freenet");
+        write_script(&exe, "echo 'Freenet version: 0.2.167 (old)'");
+
+        let other = lock_install(&exe).expect("lock is free");
+        let outcome = cmd
+            .download_and_install(&release, "0.2.167", &exe, &meter)
+            .await
+            .expect("a held lock is not a failed install");
+        assert!(
+            matches!(
+                outcome,
+                InstallOutcome::OtherUpdate {
+                    replaced: false,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+
+        // Unchanged and unlocked: goes on.
+        drop(other);
+        let err = cmd
+            .download_and_install(&release, "0.2.167", &exe, &meter)
+            .await
+            .expect_err("must go on to the asset lookup");
+        assert!(err.to_string().contains("No binary available"), "{err:#}");
+
+        write_script(&exe, "echo 'Freenet version: 0.2.170 (new)'");
+        let outcome = cmd
+            .download_and_install(&release, "0.2.167", &exe, &meter)
+            .await
+            .expect("an update that already landed is not a failed install");
+        assert!(
+            matches!(outcome, InstallOutcome::OtherUpdate { replaced: true, .. }),
+            "{outcome:?}"
+        );
+
+        fs::remove_file(&exe).expect("remove exe");
+        let outcome = cmd
+            .download_and_install(&release, "0.2.167", &exe, &meter)
+            .await
+            .expect("an uninstalled binary is not a failed install");
+        assert!(
+            matches!(outcome, InstallOutcome::OtherUpdate { replaced: true, .. }),
+            "{outcome:?}"
+        );
+    }
+
+    /// A program that does not take the lock (an older release, an install
+    /// script) replaces the binary while this update downloads.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_binary_replaced_during_the_download_is_left_alone() {
+        use httptest::{Expectation, matchers::request, responders::status_code};
+        use sha2::Digest;
+        use std::os::unix::fs::PermissionsExt;
+
+        let state = super::super::auto_update::TestStateDir::new();
+        let archive = stub_release_archive("99.99.99");
+        let asset_name = staged::freenet_asset_name();
+        let sums = format!(
+            "{}  {asset_name}\n",
+            hex::encode(sha2::Sha256::digest(&archive))
+        );
+        let signer = test_signing::TestSigner::new(99);
+        let keysets = test_signing::release_only(&signer);
+        let sigset = signer.sign(sums.as_bytes());
+        let server = httptest::Server::run();
+        let mut assets = Vec::new();
+        for (name, path, body) in [
+            ("SHA256SUMS.txt".to_string(), "/sums", sums.into_bytes()),
+            ("SHA256SUMS.txt.sigset".to_string(), "/sigset", sigset),
+            (asset_name, "/archive", archive),
+        ] {
+            server.expect(
+                Expectation::matching(request::method_path("GET", path))
+                    .times(1..)
+                    .respond_with(status_code(200).body(body)),
+            );
+            assets.push(Asset {
+                name,
+                browser_download_url: server.url_str(path),
+            });
+        }
+        let release = Release {
+            tag_name: "v99.99.99".to_string(),
+            assets,
+        };
+
+        // Reports the old version to the first look and another to the next.
+        let scratch = tempfile::tempdir().expect("tempdir");
+        let looked = scratch.path().join("looked");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe = dir.path().join("freenet");
+        write_script(
+            &exe,
+            &format!(
+                "if [ -e '{0}' ]; then v=0.2.170; else v=0.2.167; : > '{0}'; fi\n\
+                 echo \"Freenet version: $v (stub)\"",
+                looked.display()
+            ),
+        );
+        let before = fs::read(&exe).expect("read exe");
+        // Read-only, so that a regression fails to install here instead of
+        // going on to this machine's real service unit.
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).expect("chmod");
+
+        let cmd = UpdateCommand {
+            check: false,
+            force: false,
+            quiet: true,
+        };
+        let meter = staged::ByteMeter::new(1024 * 1024);
+        let result = TEST_RELEASE_KEYSETS
+            .scope(
+                keysets,
+                cmd.download_and_install(&release, "0.2.167", &exe, &meter),
+            )
+            .await;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let outcome = result.expect("not a failed install");
+        assert!(
+            matches!(outcome, InstallOutcome::OtherUpdate { replaced: true, .. }),
+            "{outcome:?}"
+        );
+        assert!(looked.exists(), "the first look must have run");
+        assert_eq!(fs::read(&exe).expect("read exe"), before);
+        assert_eq!(
+            fs::read_dir(state.path()).expect("state dir").count(),
+            0,
+            "no rollback snapshot of the other version"
+        );
+    }
+
+    /// Regression: the second of two overlapping updates wrote
+    /// `/path/freenet (deleted)` into the unit, which then could not start.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_deleted_binary_path_never_reaches_the_service_unit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let unit = dir.path().join("freenet.service");
+        let content = "[Service]\nExecStart=/usr/local/bin/freenet network\n";
+        fs::write(&unit, content).expect("write unit");
+        // SAFETY: `geteuid(2)` is always safe and touches no memory.
+        let euid = unsafe { libc::geteuid() };
+        let refresh = |binary: &str| {
+            ensure_service_file_updated_at(
+                Path::new(binary),
+                Some(&unit),
+                &dir.path().join("no-system-unit"),
+                true,
+                euid,
+            )
+        };
+        let err = refresh("/usr/local/bin/freenet (deleted)").expect_err("must be refused");
+        assert!(err.to_string().contains("nothing was changed"), "{err:#}");
+        assert_eq!(fs::read_to_string(&unit).expect("read unit"), content);
+
+        // The same call with a good path does rewrite the unit.
+        refresh("/usr/local/bin/freenet").expect("refresh");
+        assert_ne!(fs::read_to_string(&unit).expect("read unit"), content);
+    }
+
     #[tokio::test]
     async fn download_and_install_binds_target_version_from_release_tag() {
+        // Reports no version, so it never looks replaced.
+        let install_dir = tempfile::tempdir().expect("tempdir");
+        let exe = install_dir.path().join("freenet");
+        fs::write(&exe, b"stub").expect("write stub exe");
         let meter = staged::ByteMeter::new(1024 * 1024);
         let cmd = UpdateCommand {
             check: false,
@@ -7918,7 +8210,7 @@ done
                 assets: Vec::new(),
             };
             let err = cmd
-                .download_and_install(&release, "0.2.167", &meter)
+                .download_and_install(&release, "0.2.167", &exe, &meter)
                 .await
                 .expect_err("equal or lower tag must be refused");
             assert!(
@@ -7937,7 +8229,7 @@ done
             assets: Vec::new(),
         };
         let higher_err = cmd
-            .download_and_install(&higher_release, "0.2.167", &meter)
+            .download_and_install(&higher_release, "0.2.167", &exe, &meter)
             .await
             .expect_err("empty asset list must fail after non-upgrade guard");
         assert!(
@@ -7962,7 +8254,7 @@ done
             assets: Vec::new(),
         };
         let forced_err = forced
-            .download_and_install(&lower_release, "0.2.167", &meter)
+            .download_and_install(&lower_release, "0.2.167", &exe, &meter)
             .await
             .expect_err("empty asset list must fail after --force bypass");
         assert!(
@@ -7982,25 +8274,7 @@ done
         {
             use sha2::Digest;
 
-            let dir = tempfile::tempdir().expect("tempdir");
-            let archive_path = dir.path().join("freenet.tar.gz");
-            {
-                let file = File::create(&archive_path).expect("create tarball");
-                let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
-                let mut tar = tar::Builder::new(enc);
-                let script = b"#!/bin/sh\necho 'Freenet version: 0.2.167 (oldhash)'\necho 'Build timestamp: 2026-01-01T00:00:00Z'\n";
-                let mut hdr = tar::Header::new_gnu();
-                hdr.set_size(script.len() as u64);
-                hdr.set_mode(0o755);
-                hdr.set_cksum();
-                tar.append_data(&mut hdr, "freenet", &script[..])
-                    .expect("append stub");
-                tar.into_inner()
-                    .expect("finish tar")
-                    .finish()
-                    .expect("finish gzip");
-            }
-            let archive_bytes = fs::read(&archive_path).expect("read tarball");
+            let archive_bytes = stub_release_archive("0.2.167");
             let digest = hex::encode(sha2::Sha256::digest(&archive_bytes));
             let asset_name = staged::freenet_asset_name();
             let sums_body = format!("{digest}  {asset_name}\n");
@@ -8063,7 +8337,7 @@ done
             };
             let missing_sig_err = TEST_RELEASE_KEYSETS
                 .scope(keysets.clone(), async {
-                    cmd.download_and_install(&unsigned_release, "0.2.167", &meter)
+                    cmd.download_and_install(&unsigned_release, "0.2.167", &exe, &meter)
                         .await
                 })
                 .await
@@ -8100,7 +8374,7 @@ done
             };
             let legacy_err = TEST_RELEASE_KEYSETS
                 .scope(keysets.clone(), async {
-                    cmd.download_and_install(&legacy_only_release, "0.2.167", &meter)
+                    cmd.download_and_install(&legacy_only_release, "0.2.167", &exe, &meter)
                         .await
                 })
                 .await
@@ -8134,7 +8408,7 @@ done
             // the baked-in key sets and rejects the throwaway-key signature as
             // a deterministic ReleaseVerificationError.
             let wrong_key_err = cmd
-                .download_and_install(&mock_release, "0.2.167", &meter)
+                .download_and_install(&mock_release, "0.2.167", &exe, &meter)
                 .await
                 .expect_err("signature by an untrusted key must fail closed outside test scope");
             assert!(
@@ -8153,7 +8427,7 @@ done
                 .scope(keysets, async {
                     loop {
                         let res = cmd
-                            .download_and_install(&mock_release, "0.2.167", &meter)
+                            .download_and_install(&mock_release, "0.2.167", &exe, &meter)
                             .await;
                         match res {
                             Err(e)

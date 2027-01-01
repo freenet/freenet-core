@@ -29,26 +29,21 @@ use std::time::Duration;
 
 /// Maximum time to wait for an already-installed binary's `--version` probe
 /// before giving up and falling back to existing behavior.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum stdout bytes read from an installed binary's `--version` probe.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const MAX_VERSION_PROBE_STDOUT: u64 = 64 * 1024;
 
 /// Poll interval while waiting for the `--version` probe child process to exit.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const VERSION_PROBE_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Maximum retries for transient Linux `ETXTBSY` when spawning a freshly
 /// written executable during version probing (matches `update.rs` / `service.rs`).
 #[cfg(unix)]
-#[allow(dead_code)]
 const VERSION_PROBE_ETXTBSY_MAX_RETRIES: u32 = 50;
 
 /// Base backoff between `ETXTBSY` spawn retries (jittered +-20%).
 #[cfg(unix)]
-#[allow(dead_code)]
 const VERSION_PROBE_ETXTBSY_RETRY_BASE: Duration = Duration::from_millis(20);
 
 /// Number of replacement attempts in `upgrade_installed_binary` to tolerate
@@ -62,7 +57,6 @@ const UPGRADE_REPLACE_RETRY_BASE: Duration = Duration::from_millis(500);
 
 /// Apply +-20% random jitter via [`freenet::config::GlobalRng`] to a retry
 /// backoff duration.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn jittered_retry_delay(base: Duration) -> Duration {
     let factor = freenet::config::GlobalRng::random_range(0.8_f64..=1.2_f64);
     base.mul_f64(factor)
@@ -120,7 +114,6 @@ fn resolve_canonical_upgrade_target(
 /// Accepts the canonical `Freenet version: <semver> (...)` output via
 /// [`super::update::parse_reported_freenet_version`], and falls back to older
 /// single-line `freenet <semver>` clap output.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn parse_installed_version_output(stdout: &str) -> Option<Version> {
     if let Some(version) = super::update::parse_reported_freenet_version(stdout) {
         return Some(version);
@@ -193,7 +186,6 @@ fn decide_already_installed_action(
     }
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn spawn_version_probe_child(
     exe: &Path,
     clock: &RealTime,
@@ -244,8 +236,7 @@ fn spawn_version_probe_child(
 
 /// Run `<exe> --version` with a bounded timeout and stdout cap, returning its
 /// parsed semver version on clean exit.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn probe_binary_version_with_timeout(exe: &Path, timeout: Duration) -> Option<Version> {
+pub(super) fn probe_binary_version_with_timeout(exe: &Path, timeout: Duration) -> Option<Version> {
     let clock = RealTime::new();
     let mut child = spawn_version_probe_child(exe, &clock, timeout)?;
 
@@ -379,6 +370,20 @@ fn upgrade_installed_binary(
     let current_exe =
         std::env::current_exe().context("Could not determine current executable path")?;
     if detection::paths_equivalent(&current_exe, installed_exe) {
+        return Ok(());
+    }
+
+    // Against a `freenet update` of the installed binary, held until the
+    // upgrade is complete.
+    let Some(_install_lock) = super::update::lock_install(installed_exe) else {
+        anyhow::bail!("another update of it is already running");
+    };
+    // That update may have finished since the caller looked.
+    let probed = probe_binary_version_with_timeout(installed_exe, VERSION_PROBE_TIMEOUT);
+    let installed_version = probed.as_ref().unwrap_or(installed_version);
+    if decide_already_installed_action(false, Some(current_version), Some(installed_version))
+        == AlreadyInstalledAction::StartExisting
+    {
         return Ok(());
     }
 
