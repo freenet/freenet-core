@@ -3212,7 +3212,7 @@ mod tests {
     /// Response arm, replace the `take_backing` derivation of `backed`, or move
     /// it after the `if state.response_forwarded {` re-route, and this fails.
     #[test]
-    fn connect_failed_arm_counts_only_backed_reports_before_rerouting() {
+    fn connect_failed_arm_scores_only_backed_reports_before_rerouting() {
         const SOURCE: &str = include_str!("op_ctx_task.rs");
         let prod_end = SOURCE
             .find("\n#[cfg(test)]\n")
@@ -3251,7 +3251,7 @@ mod tests {
         )
         .expect(
             "the relay Response arm no longer records relayed acceptor answers; \
-                 a ConnectFailed must be backed by one before it counts",
+                 a ConnectFailed must be backed by one before it scores the acceptor",
         );
         assert!(read < recorded);
 
@@ -10422,7 +10422,7 @@ mod driver_timing_tests {
     /// A first hop (here a gateway with plenty of room) keeps only connections
     /// its own admission rule chooses: however often a joiner's CONNECTs are
     /// refused downstream, it passes each refusal on and never takes the joiner
-    /// itself. Taking such joiners filled the production gateways (#6813).
+    /// itself. Taking such joiners (#6719, #6738) filled the production gateways.
     #[tokio::test(start_paused = true)]
     async fn drive_relay_connect_first_hop_never_takes_a_repeatedly_rejected_joiner() {
         let (op_manager, mut events, mut op_execution, desired) =

@@ -623,7 +623,8 @@ fn is_invalid_observed_addr(addr: &SocketAddr) -> bool {
 type PendingReservationEntry = (Location, Instant, u64);
 
 /// The source unit of the per-source leaf bound (`ring/leaves.rs`) and of
-/// `hosting::RequestSource`: an IPv4 address (IPv4-mapped IPv6 included) or an IPv6 /48.
+/// `hosting::RequestSource`: an IPv4 address (IPv4-mapped IPv6 included) or an
+/// IPv6 /48.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum JoinerSource {
     V4(u32),
@@ -828,8 +829,7 @@ pub(crate) struct ConnectionManager {
     /// reservations and the candidate together reach `max_connections` (and
     /// no lattice exemption admitted it), for tests that must tell a
     /// saturated ring from one with room (#6744). Other gates that refuse
-    /// near the cap (the first-hop fallback ceiling, promotion at the cap) are
-    /// not counted.
+    /// near the cap (promotion at the cap) are not counted.
     #[cfg(test)]
     refused_at_max_connections: Arc<AtomicU64>,
     /// Transient entries in registration order, as `(addr, generation)`;
@@ -8094,8 +8094,9 @@ mod tests {
         SocketAddr::from(([203, 0, a, b], port))
     }
 
-    /// IPv6 peers are grouped by /48 as one source (one subscriber commonly holds a whole /48 or /56), and an IPv4-mapped IPv6
-    /// address counts as its IPv4 address.
+    /// IPv6 peers are grouped by /48 as one source (one subscriber commonly
+    /// holds a whole /48 or /56), and an IPv4-mapped IPv6 address counts as its
+    /// IPv4 address.
     #[test]
     fn joiner_source_groups_ipv6_by_48_and_maps_ipv4() {
         let v6 = |s: &str| -> SocketAddr { format!("[{s}]:1000").parse().unwrap() };

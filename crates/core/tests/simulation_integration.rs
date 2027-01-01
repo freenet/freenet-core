@@ -9537,8 +9537,16 @@ fn test_gateway_zombie_sweep_keeps_unjoined_peers_live_link() {
 /// (a permanent partition), so every acceptor it is offered fails, as a
 /// punch-dropping NAT would make it, while the gateway can still reach it.
 ///
-/// **What is checked.** The other nodes join, and node 8, whose only possible
-/// ring peer is the gateway, ends the run with no ring connection.
+/// The gateway PUTs a contract and node 8 then GETs it.
+///
+/// **What is checked.** The other nodes join. Node 8's GET delivers the state,
+/// which can only have come through the gateway, so the two were connected. Yet
+/// node 8, whose only possible ring peer is the gateway, ends the run with no
+/// ring connection.
+///
+/// The gateway may still choose such a joiner by its ordinary rule
+/// (`should_accept` at the CONNECT's terminus). With this seed it does not; if
+/// an unrelated routing change makes this fail, check which path admitted it.
 #[test_log::test]
 fn test_gateway_does_not_take_an_unreachable_joiner() {
     use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation, register_crdt_contract};
@@ -9585,15 +9593,26 @@ fn test_gateway_does_not_take_an_unreachable_joiner() {
     );
 
     let contract = SimOperation::create_test_contract(0x62);
-    register_crdt_contract(*contract.key().id());
-    let operations = vec![ScheduledOperation::new(
-        NodeLabel::gateway(NETWORK_NAME, 0),
-        SimOperation::Put {
-            contract,
-            state: SimOperation::create_crdt_state(1, 0x62),
-            subscribe: true,
-        },
-    )];
+    let contract_id = *contract.key().id();
+    register_crdt_contract(contract_id);
+    let operations = vec![
+        ScheduledOperation::new(
+            NodeLabel::gateway(NETWORK_NAME, 0),
+            SimOperation::Put {
+                contract: contract.clone(),
+                state: SimOperation::create_crdt_state(1, 0x62),
+                subscribe: true,
+            },
+        ),
+        ScheduledOperation::new(
+            NodeLabel::node(NETWORK_NAME, STRANDED_NODE),
+            SimOperation::Get {
+                contract_id,
+                return_contract_code: true,
+                subscribe: false,
+            },
+        ),
+    ];
 
     let result = sim.run_controlled_simulation(
         SEED,
@@ -9623,6 +9642,14 @@ fn test_gateway_does_not_take_an_unreachable_joiner() {
             count_of(*addr)
         );
     }
+    assert!(
+        result
+            .node_storages
+            .get(&NodeLabel::node(NETWORK_NAME, STRANDED_NODE))
+            .is_some_and(|s| s.get_stored_state(&contract.key()).is_some()),
+        "premise: node {STRANDED_NODE} must have reached the gateway, its only possible \
+         source for the contract"
+    );
     assert_eq!(
         count_of(stranded_addr),
         Some(0),

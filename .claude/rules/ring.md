@@ -899,13 +899,16 @@ See: RelayState::handle_request in operations/connect.rs
 
 NO EXCEPTION for a joiner that no acceptor can reach, or whose downstream
 relays are all full: the first hop re-routes or passes the refusal on, and does
-not take the joiner itself. A gateway keeps only the long-lived connections
-`should_accept` chooses; any other connection to it is a transient, for joining.
-0.2.175 to 1.0.3 had such an exception (#6719, #6738). Joiners admitted by it held
-about half of a production gateway's ring connections and kept it at the
-exception's 3/4 fill ceiling, so it then refused thousands of requests an hour.
-Do not bring it back: a node with no reachable acceptor needs more nodes that
-can take it (#5916, #6813), not a place on a gateway.
+not take the joiner into its ring over the refusal of `should_accept`. A
+gateway's ring connections are the ones `should_accept` chooses; a joiner it did
+not choose stays a transient. (IPv6-only leaves, #7074, are not ring connections
+and keep their own admission.)
+0.2.175 to 1.0.3 had such an exception (#6719, #6738), limited to gateways under
+3/4 of `max_connections`. Joiners admitted by it held about half of a production
+gateway's ring connections and kept it at that 3/4 limit, where the exception
+then refused thousands of further requests an hour. Do not bring it back: a node
+with no reachable acceptor needs more nodes that can take it (#5916, #6813), not
+a place on a gateway.
 ```
 
 ## Common Patterns

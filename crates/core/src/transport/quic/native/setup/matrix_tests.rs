@@ -986,7 +986,7 @@ fn a_gate_cell_runs_the_same_twice() {
 /// included. Each side dials the other's own address, the stand-in for what a
 /// peer learns of a symmetric node (the port its NAT opened toward a gateway,
 /// which admits nobody else), and the setup admits only the peer's known
-/// address. Strict NAT is Decision 7, tracked in #6247 (not a 1.0 must).
+/// address. Strict NAT is Decision 7, tracked in #6813 (not a 1.0 must).
 #[test]
 fn native_setups_with_a_symmetric_nat() {
     let sym = NatFiltering::Symmetric;
