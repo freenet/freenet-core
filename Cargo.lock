@@ -2423,7 +2423,7 @@ dependencies = [
  "anyhow",
  "clap",
  "freenet-crypto",
- "getrandom 0.3.4",
+ "getrandom 0.4.2",
  "hex",
  "sha2 0.11.3",
  "tempfile",
