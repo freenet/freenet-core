@@ -57,7 +57,7 @@ async fn main() -> Result<()> {
     );
 
     let listen_addr = config.listen_addr;
-    let latest_source = Arc::new(GitHubLatest::new(http, config.github_repo.clone()));
+    let latest_source = Arc::new(GitHubLatest::new(http, config.github_repo.clone())?);
     let state = AppState {
         config: Arc::new(config),
         secret: Arc::new(secret),

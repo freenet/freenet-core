@@ -308,7 +308,7 @@ agent and is used by the existing release flow.
 | `403` with `"reason":"not_github_latest"` | GitHub release wasn't tagged `latest` yet (pre-release flag still set). Wait for the `release.yml` workflow to finalize. |
 | `409` from `/update` | An update is already in flight on this gateway (overlapping/duplicate POST). The in-flight guard rejected the duplicate to prevent the #4271 double-stop. NOT a failure — the in-progress update is the one that applies; `gateway-update.yml` logs a `::notice::` and proceeds to the verify step. |
 | `429` from `/update` | Rate-limited: another update was accepted within `rate_limit_seconds` (default 600). The recent update is in effect; the workflow treats this as non-fatal and proceeds to verify. |
-| `502` | GitHub API unreachable from gateway. Transient — workflow will retry. |
+| `502` | The gateway could not learn the latest release from GitHub, neither from the API (unreachable, or its hourly allowance for this IP address is used up) nor from the release page redirect. Transient — workflow will retry. |
 | `500` after flipping `dry_run=false` | `sudo -n` rejected the invocation. `sudo -l -U freenet-update` should show the sudoers entry. If not, re-run `visudo -c -f /etc/sudoers.d/freenet-release-agent`. |
 | Caddy can't get a cert | DNS A record not propagated yet, or Caddy not reachable on 80/tcp for the ACME HTTP-01 challenge. |
 

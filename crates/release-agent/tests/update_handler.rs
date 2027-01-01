@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use freenet_release_agent::{
     auth::{HEADER_SIGNATURE, sign},
     config::Config,
-    github::{LatestSource, StaticLatest},
+    github::{GitHubLatest, LatestSource, StaticLatest},
     server::{AppState, LatestRetryPolicy, UpdateRequest, build_router},
     updater::Updater,
     version::{ServiceHealthCache, VersionCache},
@@ -1860,6 +1860,65 @@ async fn github_rate_limit_error_fails_fast_without_retry() {
         1,
         "GitHub rate-limit exhaustion must fail fast without retrying"
     );
+}
+
+/// The API allowance is used up and the release page still shows the previous
+/// release on the first try: the push must succeed once the page catches up.
+#[tokio::test]
+async fn rate_limited_api_converges_through_lagging_redirect() {
+    use axum::{Router, http::StatusCode, routing::get};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let page_hits = Arc::new(AtomicUsize::new(0));
+    let hits = page_hits.clone();
+    let github = Router::new()
+        .route(
+            "/repos/freenet/freenet-core/releases/latest",
+            get(|| async { (StatusCode::FORBIDDEN, [("x-ratelimit-remaining", "0")]) }),
+        )
+        .route(
+            "/freenet/freenet-core/releases/latest",
+            get(move || async move {
+                let version = match hits.fetch_add(1, Ordering::SeqCst) {
+                    0 => "0.2.55",
+                    _ => "0.2.56",
+                };
+                let url =
+                    format!("https://github.com/freenet/freenet-core/releases/tag/v{version}");
+                (StatusCode::FOUND, [("location", url)])
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, github).await.unwrap();
+    });
+
+    let source = GitHubLatest::with_mock_base(
+        reqwest::Client::new(),
+        "freenet/freenet-core".into(),
+        &format!("http://{addr}"),
+    )
+    .unwrap();
+    let policy = LatestRetryPolicy {
+        max_attempts: 3,
+        retry_delay: std::time::Duration::from_millis(5),
+        max_elapsed: std::time::Duration::from_secs(5),
+    };
+    let h = build_with_latest_source("0.2.55", Arc::new(source), policy).await;
+    let (body, sig) = h.signed_body("0.2.56", now_secs());
+    let resp = reqwest::Client::new()
+        .post(format!("{}/update", h.base))
+        .header(HEADER_SIGNATURE.as_str(), &sig)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let j: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(j["accepted"], true);
+    assert_eq!(j["target_version"], "0.2.56");
+    assert_eq!(page_hits.load(Ordering::SeqCst), 2);
 }
 
 struct SlowLatest {
