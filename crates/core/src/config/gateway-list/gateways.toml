@@ -1,0 +1,53 @@
+# Freenet bootstrap gateways.
+#
+# Names are ROLE-based (gwN.freenet.org), deliberately not machine-based. A
+# gateway can then move host with a DNS change and nothing else, the churn that
+# migrating off AWS in August 2026 had to pay for.
+#
+# Peers re-fetch this file at every startup, so changes here take effect as peers
+# restart. The previous personal-domain names were removed on 2026-08-29; keep
+# their DNS records alive for a while yet, because a peer holding an older copy
+# of this file still resolves them.
+
+# This file is SIGNED. Nodes ignore it unless gateways.toml.sigset beside it is a
+# valid signature over these exact bytes, so after ANY edit, comments included,
+# sign it again. How: "Signing the gateway list" in docs/RELEASING.md of
+# freenet/freenet-core.
+#
+# `key` is the gateway's X25519 public key. `public_key` is a file with the same
+# key, for nodes from before the list was signed: they ignore `key`.
+
+# gw1: primary gateway.
+[[gateways]]
+public_key = "keys/public.nova.gw.pem"
+key = "25836988b1d2449f7971a3c553dc896619a170d9c6ad46e75c2443778d70585a"
+
+[gateways.address]
+hostname = "gw1.freenet.org:31337"
+
+# gw2: secondary gateway. Since 2026-12-31 it runs on its own machine, on a
+# separate host and network from gw1. Before that it was a second process on
+# gw1's host, which is why it uses port 31338: only one process could bind 31337
+# there. It kept its port and its key when it moved, so this entry did not change.
+#
+# `native = true` marks gw2 for the QUIC-native join trial (re-added
+# 2026-12-05). The first attempt (2026-11-27 to 11-29) was removed because gw2
+# then ran transport-quic = "shadow", which does not admit native joins. gw2 now
+# runs "prefer" and logs "QUIC gateway admission of native joins enabled=true".
+# gw1 stays unmarked as the comparison. To roll back, remove the line.
+[[gateways]]
+public_key = "keys/public.gw2.pem"
+key = "a7e93b2b0f6c353a66a115b618547bcb739353f4640f1431cae91833beaf690c"
+native = true
+
+[gateways.address]
+hostname = "gw2.freenet.org:31338"
+
+# gw3: third gateway, on a separate host and network from both gw1 and gw2, so
+# that bootstrap survives the loss of either. Added 2026-11-08.
+[[gateways]]
+public_key = "keys/public.gw3.pem"
+key = "0d4a65d85b0772d46878668ecbad74332aa599dbea947969eb6c99def5adbb62"
+
+[gateways.address]
+hostname = "gw3.freenet.org:31336"

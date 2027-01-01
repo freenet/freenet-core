@@ -386,6 +386,15 @@ without cutting a release, run `cross-compile.yml` via `workflow_dispatch` and
 check the `verify-signing-key` job. The full prerequisites table is in
 `docs/RELEASING.md`.
 
+### The gateway list (`FREENET_GATEWAY_LIST_SIGNING_SEED`)
+
+Nodes ignore `freenet.org/keys/gateways.toml` unless `gateways.toml.sigset`
+beside it is a valid signature over its exact bytes, by a key used for nothing
+else (#6565). So every edit of the list in `freenet/web` must be signed again with
+`sign-gateway-list.yml`, and `release.yml` refuses a release while the published
+list is not validly signed. Steps: `docs/RELEASING.md`, "Signing the gateway
+list".
+
 ### Reserved offline revocation key (`FREENET_REVOCATION_PUBKEY`)
 
 A second ed25519 public key, `FREENET_REVOCATION_PUBKEY`, is baked into the

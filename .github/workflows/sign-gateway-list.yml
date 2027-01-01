@@ -1,0 +1,101 @@
+name: Sign gateway list
+
+# Signs the list of gateways that new nodes download from freenet.org (#6565).
+# The list lives in freenet/web, hugo-site/static/keys/gateways.toml. Nodes
+# ignore it unless gateways.toml.sigset beside it is a signature over its exact
+# bytes, so every edit needs a run of this. Steps: "Signing the gateway list" in
+# docs/RELEASING.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      web_ref:
+        description: 'Full 40-character SHA of the freenet/web commit holding the reviewed list'
+        required: true
+        type: string
+      list_sha256:
+        description: 'sha256 of the reviewed gateways.toml. Nothing else gets signed.'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  sign:
+    name: Sign the gateway list
+    # The signing code and the public key come from main, not from a branch.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check the inputs
+        env:
+          WEB_REF: ${{ inputs.web_ref }}
+          LIST_SHA256: ${{ inputs.list_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$WEB_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::web_ref must be a full commit SHA"; exit 1; }
+          [[ "$LIST_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::list_sha256 must be 64 hex characters"; exit 1; }
+
+      - uses: actions/checkout@v7
+
+      - uses: actions/checkout@v7
+        with:
+          repository: freenet/web
+          ref: ${{ inputs.web_ref }}
+          path: web
+          sparse-checkout: hugo-site/static/keys
+
+      # GitHub serves commits from forks under the parent repository's name, so
+      # the commit alone does not say who wrote the list. The digest does tie it
+      # to what was reviewed.
+      - name: Check that this is the reviewed list
+        env:
+          LIST_SHA256: ${{ inputs.list_sha256 }}
+        run: |
+          set -euo pipefail
+          echo "$LIST_SHA256  web/hugo-site/static/keys/gateways.toml" | sha256sum -c -
+          cat web/hugo-site/static/keys/gateways.toml
+
+      # Nodes from before the signature read the key from the file, newer ones
+      # from the list. The two must not disagree.
+      - name: Check the key files against the list
+        run: |
+          python3 -I - <<'PY'
+          import pathlib, sys, tomllib
+          keys = pathlib.Path("web/hugo-site/static/keys")
+          bad = 0
+          for gw in tomllib.loads((keys / "gateways.toml").read_text())["gateways"]:
+              path = gw["public_key"]
+              file = keys / pathlib.PurePosixPath(path).name
+              if path != f"keys/{file.name}" or file.read_text().strip() != gw["key"]:
+                  print(f"::error::{path} does not hold the key listed for {gw['address']}")
+                  bad = 1
+          sys.exit(bad)
+          PY
+
+      # Apart from the signing step, so that no dependency's build script runs
+      # with the seed in its environment.
+      - name: Build the signing tool
+        run: cargo build --locked -p freenet-release-sign
+
+      - name: Sign
+        env:
+          FREENET_GATEWAY_LIST_SIGNING_SEED: ${{ secrets.FREENET_GATEWAY_LIST_SIGNING_SEED }}
+        run: |
+          set -euo pipefail
+          mkdir out
+          cp web/hugo-site/static/keys/gateways.toml out/
+          # Refuses to write a signature that the committed key set does not verify.
+          target/debug/freenet-release-sign sign --kind gateway-list \
+            --seed-env FREENET_GATEWAY_LIST_SIGNING_SEED --derive-ed25519 \
+            --manifest out/gateways.toml \
+            --keyset crates/core/src/config/gateway-list/keyset.bin \
+            --out out/gateways.toml.sigset
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: signed-gateway-list
+          path: out
+          if-no-files-found: error
