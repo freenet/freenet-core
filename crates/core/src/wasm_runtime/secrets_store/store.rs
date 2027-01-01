@@ -349,13 +349,9 @@ pub struct SecretsStore {
     /// Populated from ReDb on startup and kept in sync with it; never
     /// updated unless the corresponding ReDb write succeeded.
     key_to_secret_part: Arc<DashMap<DelegateKey, HashSet<SecretKey>>>,
-    /// In-memory index for the per-user ([`SecretScope::User`]) dimension:
-    /// (DelegateKey, UserId) -> Set of secret key hashes. Kept disjoint from
-    /// `key_to_secret_part` so the Local index is byte-for-byte unchanged.
-    /// Mirrors the separate `user_secrets_index` ReDb table; populated on
-    /// startup and updated only after the corresponding ReDb write succeeds.
-    user_key_to_secret_part: Arc<DashMap<(DelegateKey, UserId), HashSet<SecretKey>>>,
-    /// ReDb storage for persistent index
+    /// ReDb storage for persistent index. The per-user index is read from here
+    /// each time ([`Self::user_index`]) and never mirrored in memory: the
+    /// inactive-user reclaim deletes its rows and cannot reach a live store.
     db: Storage,
     default_encryption: Encryption,
     /// Last-resort decrypt fallback seeded with the historical
@@ -475,31 +471,6 @@ impl SecretsStore {
             }
         }
 
-        // Load the per-user index from its SEPARATE ReDb table. A pre-#4381
-        // database simply has no rows here (redb creates the table empty on
-        // first open), so old nodes load an empty user index — the Local
-        // index above is untouched.
-        let user_key_to_secret_part = Arc::new(crate::util::compact_dashmap());
-        match db.load_all_user_secrets_index() {
-            Ok(entries) => {
-                for ((delegate_key, user_bytes), secret_keys) in entries {
-                    if secret_keys.is_empty() {
-                        continue;
-                    }
-                    let secret_set: HashSet<SecretKey> = secret_keys.into_iter().collect();
-                    user_key_to_secret_part
-                        .insert((delegate_key, UserId::new(user_bytes)), secret_set);
-                }
-                tracing::debug!(
-                    "Loaded {} user-scoped secrets index entries from ReDb",
-                    user_key_to_secret_part.len()
-                );
-            }
-            Err(e) => {
-                tracing::warn!("Failed to load user-scoped secrets index from ReDb: {e}");
-            }
-        }
-
         // Seed the legacy-migration fallback with the historical
         // (LEGACY_DEFAULT_CIPHER, LEGACY_DEFAULT_NONCE) pair regardless
         // of what the operator's configured `secrets` carries. This is
@@ -520,7 +491,6 @@ impl SecretsStore {
             kek_check,
             ciphers: std::collections::HashMap::new(),
             key_to_secret_part,
-            user_key_to_secret_part,
             db,
             default_encryption: Encryption {
                 cipher: secrets.cipher(),
@@ -1182,8 +1152,8 @@ impl SecretsStore {
 
         // Update index in ReDb and in-memory only after the active path has
         // the new value durably committed. The Local and User indices live in
-        // separate ReDb tables + separate in-memory maps, so a User write
-        // never perturbs a Local entry and vice-versa.
+        // separate ReDb tables, and only the Local one has an in-memory map, so
+        // a User write never perturbs a Local entry and vice-versa.
         self.add_to_index(delegate, &scope, secret_key)?;
 
         // Register the RAW key for enumeration (#4355). Best-effort and
@@ -1501,11 +1471,32 @@ impl SecretsStore {
         Ok(total)
     }
 
-    /// Add `secret_key` to the index for `(delegate, scope)`, persisting to
-    /// the scope's ReDb table FIRST and only then updating the in-memory
-    /// mirror (so a transient DB failure can't leave the in-memory map ahead
-    /// of the durable state). Local and User scopes use disjoint tables and
-    /// maps.
+    /// The secret key hashes indexed for `(delegate, id)`, read from ReDb; empty
+    /// when there is no row. A malformed row also counts as empty, with a
+    /// warning, so the next write replaces it instead of failing forever. Any
+    /// other error is returned: treating it as empty would let the next write
+    /// drop the hashes already in the row.
+    fn user_index(&self, delegate: &DelegateKey, id: &UserId) -> std::io::Result<Vec<SecretKey>> {
+        match self.db.get_user_secrets_index(delegate, id.as_bytes()) {
+            Ok(row) => Ok(row.unwrap_or_default()),
+            Err(redb::Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
+                tracing::warn!(
+                    delegate = %delegate.encode(),
+                    error = %e,
+                    "Malformed user secrets index row; treating it as empty"
+                );
+                Ok(Vec::new())
+            }
+            Err(e) => Err(std::io::Error::other(format!(
+                "Failed to read user secrets index: {e}"
+            ))),
+        }
+    }
+
+    /// Add `secret_key` to the index for `(delegate, scope)`. Local and User
+    /// scopes use disjoint ReDb tables. For Local, the table is written FIRST
+    /// and only then the in-memory mirror (so a transient DB failure can't
+    /// leave the in-memory map ahead of the durable state); User has no mirror.
     fn add_to_index(
         &self,
         delegate: &DelegateKey,
@@ -1535,12 +1526,7 @@ impl SecretsStore {
                 self.key_to_secret_part.insert(delegate.clone(), secret_set);
             }
             SecretScope::User { id, .. } => {
-                let map_key = (delegate.clone(), **id);
-                let mut current: Vec<SecretKey> = self
-                    .user_key_to_secret_part
-                    .get(&map_key)
-                    .map(|entry| entry.value().iter().copied().collect())
-                    .unwrap_or_default();
+                let mut current = self.user_index(delegate, id)?;
                 if current.contains(&secret_key) {
                     return Ok(());
                 }
@@ -1548,8 +1534,6 @@ impl SecretsStore {
                 self.db
                     .store_user_secrets_index(delegate, id.as_bytes(), &current)
                     .map_err(|e| anyhow::anyhow!("Failed to store user secrets index: {e}"))?;
-                let secret_set: HashSet<SecretKey> = current.into_iter().collect();
-                self.user_key_to_secret_part.insert(map_key, secret_set);
             }
         }
         Ok(())
@@ -1730,7 +1714,8 @@ impl SecretsStore {
         // resurrect the deleted entry on the next restart (because
         // `new()` rebuilds the in-memory map from ReDb). Mirroring
         // `store_secret`, we treat persistence failure as fatal here
-        // and only mutate the in-memory map after ReDb commits.
+        // and only mutate the in-memory map after ReDb commits. (Only the
+        // Local index has an in-memory map.)
         let secret_key = *key.hash();
         match &scope {
             SecretScope::Local => {
@@ -1756,12 +1741,7 @@ impl SecretsStore {
                 }
             }
             SecretScope::User { id, .. } => {
-                let map_key = (delegate.clone(), **id);
-                let mut current: Vec<SecretKey> = self
-                    .user_key_to_secret_part
-                    .get(&map_key)
-                    .map(|e| e.value().iter().copied().collect())
-                    .unwrap_or_default();
+                let mut current = self.user_index(delegate, id)?;
                 current.retain(|k| k != &secret_key);
                 if current.is_empty() {
                     self.db
@@ -1771,7 +1751,6 @@ impl SecretsStore {
                                 "Failed to update user secrets index: {e}"
                             ))
                         })?;
-                    self.user_key_to_secret_part.remove(&map_key);
                 } else {
                     self.db
                         .store_user_secrets_index(delegate, id.as_bytes(), &current)
@@ -1780,8 +1759,6 @@ impl SecretsStore {
                                 "Failed to update user secrets index: {e}"
                             ))
                         })?;
-                    let secret_set: HashSet<SecretKey> = current.into_iter().collect();
-                    self.user_key_to_secret_part.insert(map_key, secret_set);
                 }
             }
         }
@@ -2416,9 +2393,9 @@ impl SecretsStore {
         // (e.g. user called `remove_secret` then realized they wanted a
         // value back). In the common case the secret is already in the
         // index and the block below is a no-op (no ReDb write). This is
-        // the only part of restore that needs the in-memory map + ReDb,
-        // so it stays here rather than in the shared filesystem core.
-        // Local and User repair disjoint tables/maps; the Local branch is
+        // the only part of restore that needs the index, so it stays here
+        // rather than in the shared filesystem core.
+        // Local and User repair disjoint tables; the Local branch is
         // byte-for-byte the pre-#4381 code (it skips the ReDb write when
         // the key is already present, rather than rewriting unconditionally).
         let secret_key = *key.hash();
@@ -2441,12 +2418,7 @@ impl SecretsStore {
                 }
             }
             SecretScope::User { id, .. } => {
-                let map_key = (delegate.clone(), **id);
-                let mut current_secrets: Vec<[u8; 32]> = self
-                    .user_key_to_secret_part
-                    .get(&map_key)
-                    .map(|entry| entry.value().iter().copied().collect())
-                    .unwrap_or_default();
+                let mut current_secrets = self.user_index(delegate, id)?;
                 if !current_secrets.contains(&secret_key) {
                     current_secrets.push(secret_key);
                     self.db
@@ -2456,8 +2428,6 @@ impl SecretsStore {
                                 "Failed to update user secrets index: {e}"
                             ))
                         })?;
-                    let secret_set: HashSet<SecretKey> = current_secrets.into_iter().collect();
-                    self.user_key_to_secret_part.insert(map_key, secret_set);
                 }
             }
         }
@@ -2495,7 +2465,7 @@ impl SecretsStore {
     // ===================== Export / import (P3 of #4381) =====================
     //
     // The export path enumerates every `(DelegateKey, secret_hash)` the store
-    // holds for a scope (from the in-memory index, which mirrors ReDb), reads
+    // holds for a scope (from disk, see `walk_scope_secrets_on_disk`), reads
     // the active on-disk blob, and decrypts it. It recovers only the
     // `bs58(hash)` on-disk name — NOT the `SecretsId` pre-image, which the
     // store never persists (the ReDb index stores `SecretsId::hash` only). So
@@ -2511,7 +2481,8 @@ impl SecretsStore {
     /// index for `scope`, so the on-disk enumeration can recover the real
     /// `code_hash` of a delegate the dir name (key-only) can't carry. A
     /// delegate missing here is looked up in ReDb per key by
-    /// [`Self::code_hash_from_db`]; see there for why.
+    /// [`Self::code_hash_from_db`]; see there for why. A User scope has no
+    /// in-memory index, so it is always looked up there.
     fn index_code_hashes_by_key(
         &self,
         scope: &SecretScope<'_>,
@@ -2525,22 +2496,16 @@ impl SecretsStore {
                     out.insert(**dk, *dk.code_hash());
                 }
             }
-            SecretScope::User { id, .. } => {
-                for entry in self.user_key_to_secret_part.iter() {
-                    let (dk, user) = entry.key();
-                    if user == *id {
-                        out.insert(**dk, *dk.code_hash());
-                    }
-                }
-            }
+            SecretScope::User { .. } => {}
         }
         out
     }
 
     /// The real code hash of delegate `key` for `scope`, from the shared ReDb
-    /// index, when this store's in-memory index does not have it.
+    /// index, when this store's in-memory index does not have it (for a User
+    /// scope, always).
     ///
-    /// Each `Runtime` owns its own `SecretsStore`, whose in-memory index is
+    /// Each `Runtime` owns its own `SecretsStore`, whose in-memory Local index is
     /// loaded from ReDb at construction and then updated only by its own
     /// writes, while every delegate secret write now happens on the node's one
     /// delegate executor (`PooledDelegateRunner`) and the hosted export runs
@@ -2625,8 +2590,9 @@ impl SecretsStore {
     ///
     /// The reconstructed `DelegateKey` carries the real 32-byte key (the
     /// directory name) and the real `code_hash` recovered from the in-memory
-    /// index when known (see [`Self::index_code_hashes_by_key`]), or a ZERO
-    /// placeholder otherwise. `code_hash` is never consulted by
+    /// Local index (see [`Self::index_code_hashes_by_key`]) or from ReDb (see
+    /// [`Self::code_hash_from_db`]), or a ZERO placeholder when neither has it.
+    /// `code_hash` is never consulted by
     /// [`Self::scope_dir`], [`Self::derive_user_dek`], [`Self::cipher_for_read`],
     /// or `read_secret_by_hash` (all key-only via `delegate.encode()`), so the
     /// placeholder reads and decrypts the secret identically; it only ends up as
@@ -2656,17 +2622,14 @@ impl SecretsStore {
             Err(e) => return Err(SecretStoreError::IO(e)),
         };
         // Recover each delegate's real `code_hash` from the in-memory index when
-        // this executor knows it. The on-disk delegate dir name encodes only the
-        // 32-byte key (`DelegateKey::encode()`), NOT the code_hash — but the
+        // this executor knows it, else from ReDb. The on-disk delegate dir name
+        // encodes only the 32-byte key (`DelegateKey::encode()`), NOT the code_hash — but the
         // bundle records `code_hash`, and `DelegateKey`'s `Eq`/`Hash` cover both
         // fields, so a placeholder would make the exported key `!=` the real one.
         // code_hash is otherwise inert (path/DEK/read are key-only), so a secret
-        // written by ANOTHER executor for a delegate THIS executor never
-        // registered still exports + decrypts correctly under the zero
-        // placeholder; it just carries a placeholder code_hash in the bundle
-        // (inert for import). The exporting executor has almost always
-        // registered the delegate, so the real code_hash is recovered in
-        // practice.
+        // whose index row is missing still exports + decrypts correctly under
+        // the zero placeholder; it just carries a placeholder code_hash in the
+        // bundle (inert for import).
         let code_hashes = self.index_code_hashes_by_key(scope);
         for delegate_entry in delegate_dirs {
             // A per-entry read error mid-iteration is unexpected ⇒ fail loud.
@@ -6213,8 +6176,6 @@ mod test {
             },
             Zeroizing::new(b"user-val-2".to_vec()),
         )?;
-        let map_key = (delegate.key().clone(), user_id);
-        assert!(store.user_key_to_secret_part.contains_key(&map_key));
         // Removing one of two user secrets must keep the remaining secret indexed.
         store.remove_secret(
             delegate.key(),
@@ -6225,22 +6186,13 @@ mod test {
             },
         )?;
         assert_eq!(
-            store.user_key_to_secret_part.get(&map_key).map(|e| e
-                .value()
-                .iter()
-                .copied()
-                .collect::<Vec<_>>()),
-            Some(vec![*secret_id_2.hash()]),
-            "removing one of two user secrets must retain the remaining secret in memory"
-        );
-        assert_eq!(
             store
                 .db
                 .get_user_secrets_index(delegate.key(), user_id.as_bytes())?,
             Some(vec![*secret_id_2.hash()]),
             "removing one of two user secrets must retain the remaining secret in ReDb"
         );
-        // Removing the last user secret must delete both the map entry and the ReDb row.
+        // Removing the last user secret must delete the ReDb row.
         store.remove_secret(
             delegate.key(),
             &secret_id_2,
@@ -6250,10 +6202,6 @@ mod test {
             },
         )?;
         assert!(
-            !store.user_key_to_secret_part.contains_key(&map_key),
-            "removing the last user secret must remove the map entry rather than keeping an empty HashSet"
-        );
-        assert!(
             store
                 .db
                 .get_user_secrets_index(delegate.key(), user_id.as_bytes())?
@@ -6261,20 +6209,15 @@ mod test {
             "removing the last user secret must remove the ReDb user index row"
         );
 
-        // Pre-existing empty rows on disk (from older versions) must also be skipped on reopen.
+        // Pre-existing empty rows on disk (from older versions) must also read as no secrets.
         let legacy_delegate = Delegate::from((&vec![78].into(), &vec![].into()));
         db.store_secrets_index(legacy_delegate.key(), &[])?;
         db.store_user_secrets_index(legacy_delegate.key(), user_id.as_bytes(), &[])?;
-        let legacy_map_key = (legacy_delegate.key().clone(), user_id);
 
         let reopened = SecretsStore::new(secrets_dir, Default::default(), db)?;
         assert!(
             !reopened.key_to_secret_part.contains_key(delegate.key()),
             "reopened SecretsStore must not hydrate removed local index rows"
-        );
-        assert!(
-            !reopened.user_key_to_secret_part.contains_key(&map_key),
-            "reopened SecretsStore must not hydrate removed user index rows"
         );
         assert!(
             !reopened
@@ -6283,10 +6226,10 @@ mod test {
             "reopened SecretsStore must skip legacy empty local index rows"
         );
         assert!(
-            !reopened
-                .user_key_to_secret_part
-                .contains_key(&legacy_map_key),
-            "reopened SecretsStore must skip legacy empty user index rows"
+            reopened
+                .user_index(legacy_delegate.key(), &user_id)?
+                .is_empty(),
+            "a legacy empty user index row must read as no secrets"
         );
         Ok(())
     }
@@ -9144,15 +9087,10 @@ mod test {
             "User secret must round-trip across a store reopen"
         );
 
-        // The in-memory user index was rehydrated from the per-user table.
-        let rehydrated = store
-            .user_key_to_secret_part
-            .get(&(delegate.key().clone(), alice))
-            .map(|e| e.value().contains(user_id_secret.hash()))
-            .unwrap_or(false);
-        assert!(
-            rehydrated,
-            "per-user in-memory index must rehydrate from ReDb on reopen"
+        assert_eq!(
+            store.user_index(delegate.key(), &alice)?,
+            vec![*user_id_secret.hash()],
+            "the per-user index must survive a store reopen"
         );
         Ok(())
     }
@@ -9641,8 +9579,8 @@ mod test {
         Ok(())
     }
 
-    /// The same for a USER scope: the code hash comes from the per-user ReDb
-    /// rows of the requesting user.
+    /// The same for a USER scope, which has no in-memory index: the code hash
+    /// comes from the per-user ReDb rows of the requesting user.
     ///
     /// FALSIFY: as above.
     #[tokio::test]
@@ -9661,9 +9599,6 @@ mod test {
             ctx.scope(),
             Zeroizing::new(b"uval".to_vec()),
         )?;
-        store
-            .user_key_to_secret_part
-            .remove(&(delegate.key().clone(), *ctx.user_id()));
         let entries = store.export_scope_entries(ctx.scope())?;
         assert_eq!(entries.len(), 1);
         assert_eq!(
@@ -9791,25 +9726,13 @@ mod test {
             Zeroizing::new(b"uval".to_vec()),
         )?;
 
-        // Drop the user-index row + in-memory mirror, leaving the file.
+        // Empty the user-index row, leaving the file.
         store
             .db
             .store_user_secrets_index(delegate.key(), ctx.user_id().as_bytes(), &[])?;
-        store
-            .user_key_to_secret_part
-            .remove(&(delegate.key().clone(), *ctx.user_id()));
 
-        // In-memory index row dropped, but the disk-based export (the source of
-        // truth, for cross-executor consistency) still sees the completed
-        // on-disk secret pre-repair — the intended improvement (was "invisible"
-        // only under the OLD in-memory-index enumeration).
-        assert!(
-            store
-                .user_key_to_secret_part
-                .get(&(delegate.key().clone(), *ctx.user_id()))
-                .is_none(),
-            "pre-condition: the in-memory user-index entry was dropped"
-        );
+        // The disk-based export (the source of truth, for cross-executor
+        // consistency) still sees the completed on-disk secret pre-repair.
         assert_eq!(
             store.export_scope_entries(ctx.scope())?.len(),
             1,
@@ -9825,16 +9748,14 @@ mod test {
         )?;
         assert!(!wrote);
 
-        // Post-condition: import repaired the ReDb + in-memory user index (for
-        // index consumers other than export, e.g. the `.keys` registry / ReDb
-        // consistency), and export still enumerates the secret.
-        assert!(
+        // Post-condition: import repaired the ReDb user index row, and export
+        // still enumerates the secret.
+        assert_eq!(
             store
-                .user_key_to_secret_part
-                .get(&(delegate.key().clone(), *ctx.user_id()))
-                .map(|e| e.value().contains(&secret_hash))
-                .unwrap_or(false),
-            "in-memory user index must be repaired"
+                .db
+                .get_user_secrets_index(delegate.key(), ctx.user_id().as_bytes())?,
+            Some(vec![secret_hash]),
+            "user index row must be repaired"
         );
         let entries = store.export_scope_entries(ctx.scope())?;
         assert_eq!(
@@ -12061,8 +11982,8 @@ mod test {
     /// A user whose `.last_seen` is older than the TTL is reclaimed, and EVERY
     /// piece of their durable state is gone afterward: the on-disk user secret
     /// subtree, the activity-marker tree, the ReDb user-index row, and the
-    /// process-global quota-tracker entry. (The in-memory map is checked in
-    /// `reclaim_clears_in_memory_index` since that needs the live store.)
+    /// process-global quota-tracker entry. (A live store that outlives the reclaim
+    /// is covered by `reclaimed_user_who_returns_gets_a_fresh_index_row`.)
     #[tokio::test]
     async fn reclaim_inactive_user_clears_all_durable_state()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -12149,13 +12070,14 @@ mod test {
             .join(id.encode())
     }
 
-    /// Reclaim also drops the LIVE store's in-memory `user_key_to_secret_part`
-    /// entry for the user (when the same store handle is used for both the write
-    /// and the reclaim — the production sweep runs on the durable layer and
-    /// leaves a pooled executor's cache to self-heal, but the function clears
-    /// the map it can reach). We assert the map no longer lists the user.
+    /// A user reclaimed for inactivity while the node keeps running, who then
+    /// returns, gets an index row listing exactly what they stored since. The
+    /// reclaim runs on the durable layer and cannot reach a live store, so a
+    /// store that kept its own copy of the row would either skip the write
+    /// (same secret again) or bring the deleted secret's hash back (a new one).
     #[tokio::test]
-    async fn reclaim_clears_in_memory_index() -> Result<(), Box<dyn std::error::Error>> {
+    async fn reclaimed_user_who_returns_gets_a_fresh_index_row()
+    -> Result<(), Box<dyn std::error::Error>> {
         let temp_dir = tempfile::tempdir()?;
         let secrets_dir = temp_dir.path().join("s");
         std::fs::create_dir_all(&secrets_dir)?;
@@ -12163,29 +12085,174 @@ mod test {
         let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db.clone())?;
 
         let delegate = Delegate::from((&vec![43].into(), &vec![].into()));
-        let (id, dek) = fresh_user(&secrets_dir, 0x43);
-        let secret_id = SecretsId::new(vec![44]);
-        store_one_user_secret(&mut store, delegate.key(), &id, &dek, &secret_id, b"v");
+        let first = SecretsId::new(vec![44]);
+        let second = SecretsId::new(vec![45]);
 
-        // The write populated the in-memory user index.
+        for (id_byte, stored_on_return) in [(0x43, &first), (0x44, &second)] {
+            let (id, dek) = fresh_user(&secrets_dir, id_byte);
+            store_one_user_secret(&mut store, delegate.key(), &id, &dek, &first, b"v");
+            assert_eq!(
+                db.get_user_secrets_index(delegate.key(), id.as_bytes())?,
+                Some(vec![*first.hash()]),
+                "pre-condition: the first write is indexed"
+            );
+
+            reclaim_user(&secrets_dir, &db, &id);
+            assert_eq!(
+                db.get_user_secrets_index(delegate.key(), id.as_bytes())?,
+                None,
+                "pre-condition: reclaim removes the index row"
+            );
+
+            store_one_user_secret(
+                &mut store,
+                delegate.key(),
+                &id,
+                &dek,
+                stored_on_return,
+                b"v2",
+            );
+            assert_eq!(
+                db.get_user_secrets_index(delegate.key(), id.as_bytes())?,
+                Some(vec![*stored_on_return.hash()]),
+                "the returning user's row must list exactly the secret stored since"
+            );
+
+            // What the user sees: an export carries the delegate's real code hash,
+            // also from another executor's store.
+            let other = SecretsStore::new(secrets_dir.clone(), Default::default(), db.clone())?;
+            for exporting in [&store, &other] {
+                let entries = exporting.export_scope_entries(SecretScope::User {
+                    id: &id,
+                    dek_secret: &dek,
+                })?;
+                assert_eq!(entries.len(), 1);
+                assert_eq!(
+                    entries[0].delegate_key.code_hash(),
+                    delegate.key().code_hash(),
+                    "the export must not carry the placeholder code hash"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// A malformed index row (its length is not a multiple of 32) must not lock
+    /// the user out: the next write replaces it, and a remove clears it.
+    #[tokio::test]
+    async fn malformed_user_index_row_is_replaced_by_the_next_write()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        std::fs::create_dir_all(&secrets_dir)?;
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db.clone())?;
+
+        let delegate = Delegate::from((&vec![49].into(), &vec![].into()));
+        let (id, dek) = fresh_user(&secrets_dir, 0x49);
+        let secret_id = SecretsId::new(vec![50]);
+
+        db.test_put_raw_user_secrets_index(delegate.key(), id.as_bytes(), &[0x66; 33]);
         assert!(
-            store
-                .user_key_to_secret_part
-                .iter()
-                .any(|e| e.key().1 == id),
-            "in-memory index must list the user after a write"
+            db.get_user_secrets_index(delegate.key(), id.as_bytes())
+                .is_err(),
+            "pre-condition: the row is malformed"
+        );
+        store_one_user_secret(&mut store, delegate.key(), &id, &dek, &secret_id, b"v");
+        assert_eq!(
+            db.get_user_secrets_index(delegate.key(), id.as_bytes())?,
+            Some(vec![*secret_id.hash()]),
         );
 
-        // Reclaim via the same store's db handle; then clear the in-memory map
-        // for this user as the live store would on the next hydrate. Since the
-        // durable reclaim removes the ReDb row, a store rebuilt from ReDb won't
-        // see the user — assert that by clearing and re-loading is overkill;
-        // instead assert the durable row is gone (the cache self-heals).
+        db.test_put_raw_user_secrets_index(delegate.key(), id.as_bytes(), &[0x66; 33]);
+        store.remove_secret(
+            delegate.key(),
+            &secret_id,
+            SecretScope::User {
+                id: &id,
+                dek_secret: &dek,
+            },
+        )?;
+        assert_eq!(
+            db.get_user_secrets_index(delegate.key(), id.as_bytes())?,
+            None
+        );
+        Ok(())
+    }
+
+    /// Restoring a user's snapshot after a reclaim must put the secret back in
+    /// the index row. User writes take no snapshots, so one from an older
+    /// version is staged by hand.
+    #[tokio::test]
+    async fn restore_after_reclaim_repopulates_the_user_index_row()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        std::fs::create_dir_all(&secrets_dir)?;
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db.clone())?;
+
+        let delegate = Delegate::from((&vec![51].into(), &vec![].into()));
+        let (id, dek) = fresh_user(&secrets_dir, 0x51);
+        let secret_id = SecretsId::new(vec![52]);
+        store_one_user_secret(&mut store, delegate.key(), &id, &dek, &secret_id, b"v");
+        let scope = || SecretScope::User {
+            id: &id,
+            dek_secret: &dek,
+        };
+        let scope_dir = store.scope_dir(delegate.key(), &scope());
+        let blob = std::fs::read(scope_dir.join(secret_id.encode()))?;
+
         reclaim_user(&secrets_dir, &db, &id);
-        assert!(
-            db.get_user_secrets_index(delegate.key(), id.as_bytes())?
-                .is_none(),
-            "durable ReDb row gone => a rebuilt in-memory index won't list the user"
+        assert_eq!(
+            db.get_user_secrets_index(delegate.key(), id.as_bytes())?,
+            None
+        );
+
+        let timestamp_ms = 1_700_000_000_000;
+        let snap_dir = scope_dir.join(".snapshots").join(secret_id.encode());
+        std::fs::create_dir_all(&snap_dir)?;
+        std::fs::write(snap_dir.join(timestamp_ms.to_string()), blob)?;
+        store.restore_snapshot(delegate.key(), &secret_id, scope(), timestamp_ms)?;
+
+        assert_eq!(
+            db.get_user_secrets_index(delegate.key(), id.as_bytes())?,
+            Some(vec![*secret_id.hash()]),
+        );
+        Ok(())
+    }
+
+    /// Removing a secret after returning must leave only what the user stored
+    /// since the reclaim, not the hashes that the reclaim deleted.
+    #[tokio::test]
+    async fn remove_after_reclaim_does_not_resurrect_reclaimed_hashes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        std::fs::create_dir_all(&secrets_dir)?;
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db.clone())?;
+
+        let delegate = Delegate::from((&vec![46].into(), &vec![].into()));
+        let (id, dek) = fresh_user(&secrets_dir, 0x46);
+        let first = SecretsId::new(vec![47]);
+        let second = SecretsId::new(vec![48]);
+        store_one_user_secret(&mut store, delegate.key(), &id, &dek, &first, b"v");
+        store_one_user_secret(&mut store, delegate.key(), &id, &dek, &second, b"v");
+        reclaim_user(&secrets_dir, &db, &id);
+
+        store.remove_secret(
+            delegate.key(),
+            &first,
+            SecretScope::User {
+                id: &id,
+                dek_secret: &dek,
+            },
+        )?;
+        assert_eq!(
+            db.get_user_secrets_index(delegate.key(), id.as_bytes())?,
+            None,
+            "the reclaimed second secret must not come back into the index"
         );
         Ok(())
     }
