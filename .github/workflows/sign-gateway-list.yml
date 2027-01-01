@@ -55,8 +55,8 @@ jobs:
           LIST_SHA256: ${{ inputs.list_sha256 }}
         run: |
           set -euo pipefail
-          cat web/hugo-site/static/keys/gateways.toml
           echo "$LIST_SHA256  web/hugo-site/static/keys/gateways.toml" | sha256sum -c -
+          cat web/hugo-site/static/keys/gateways.toml
 
       # Nodes from before the signature read the key from the file, newer ones
       # from the list. The two must not disagree.
@@ -75,12 +75,16 @@ jobs:
           sys.exit(bad)
           PY
 
+      # Apart from the signing step, so that no dependency's build script runs
+      # with the seed in its environment.
+      - name: Build the signing tool
+        run: cargo build --locked -p freenet-release-sign
+
       - name: Sign
         env:
           FREENET_GATEWAY_LIST_SIGNING_SEED: ${{ secrets.FREENET_GATEWAY_LIST_SIGNING_SEED }}
         run: |
           set -euo pipefail
-          cargo build --locked -p freenet-release-sign
           mkdir out
           cp web/hugo-site/static/keys/gateways.toml out/
           # Refuses to write a signature that the committed key set does not verify.

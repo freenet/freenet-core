@@ -1619,6 +1619,12 @@ impl ConfigArgs {
                 .await
             {
                 Ok(load) => {
+                    if load.gateways.gateways.is_empty() {
+                        gateway_index_error = Some(format!(
+                            "none of the {} gateways in the list could be used",
+                            load.unusable.len()
+                        ));
+                    }
                     let cache = fs::read_to_string(&gateways_file)
                         .ok()
                         .and_then(|content| parse_gateways_toml(&content, "gateways.toml").ok())
@@ -5114,7 +5120,7 @@ pub struct NetworkApiConfig {
     pub ignored_empty_gateways_file: Option<PathBuf>,
 
     /// Why this boot did not use the remote gateway list, if it asked for it:
-    /// unreachable, or not validly signed (#6565). Recorded for
+    /// unreachable, not validly signed, or without a usable entry (#6565). Recorded for
     /// [`Config::log_gateway_index_error`], like the field above.
     #[serde(skip)]
     pub gateway_index_error: Option<String>,
@@ -16515,6 +16521,17 @@ shutdown-drain-secs = 42
     async fn a_forged_index_leaves_the_node_on_its_known_gateways() {
         let dir = tempfile::tempdir().unwrap();
         write_cached_gateways(dir.path(), &[("gw-a.example:31337", "cached_a.pub")]);
+        // Both places a key file can be: where the cache points, and where the
+        // index's keys are stored.
+        let key_a = random_key_hex();
+        let key_files = [
+            dir.path().join("cached_a.pub"),
+            dir.path().join("secrets").join("cached_a.pub"),
+        ];
+        fs::create_dir_all(dir.path().join("secrets")).unwrap();
+        for file in &key_files {
+            fs::write(file, &key_a).unwrap();
+        }
         let forged = index_entry("evil.example:31337", "cached_a.pub", &random_key_hex());
         let server = Server::run();
         expect_index(
@@ -16543,6 +16560,9 @@ shutdown-drain-secs = 42
         );
         let saved = fs::read_to_string(dir.path().join("gateways.toml")).unwrap();
         assert!(!saved.contains("evil"), "{saved}");
+        for file in &key_files {
+            assert_eq!(fs::read_to_string(file).unwrap(), key_a, "{file:?}");
+        }
 
         let (logs, guard) = crate::util::test_log_capture::install();
         cfg.log_gateway_index_error();
@@ -16668,6 +16688,21 @@ shutdown-drain-secs = 42
         let dir = tempfile::tempdir().unwrap();
         let load = load_test_index(&server, dir.path()).await.unwrap();
         assert!(load.gateways.gateways.is_empty());
+
+        let key = random_key_hex();
+        let cfg = plain_peer_args(dir.path())
+            .build_with_gateway_sources(
+                &server.url_str("/gateways"),
+                &gateway_index::test_signing::TEST_KEYSET,
+                &one_fallback(&key),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cfg.gateways.len(), 1);
+        assert_eq!(
+            cfg.network_api.gateway_index_error.as_deref(),
+            Some("none of the 1 gateways in the list could be used")
+        );
     }
 
     /// A key that changed in the list replaces the cached one, and a key that
@@ -18210,13 +18245,17 @@ shutdown-drain-secs = 42
                 })
         };
         let logger = at_statement("freenet::config::set_logger(");
-        at_statement("config.log_gateway_index_error();");
+        let index_error = at_statement("config.log_gateway_index_error();");
         let report = at_statement("config.log_ignored_empty_gateways_file();");
         let node = at_statement("run(config).await");
         assert!(
             logger < report && report < node,
             "log_ignored_empty_gateways_file must run after set_logger (or its warning \
              has no subscriber) and before the node starts"
+        );
+        assert!(
+            logger < index_error && index_error < node,
+            "log_gateway_index_error must run after set_logger, for the same reason"
         );
     }
 

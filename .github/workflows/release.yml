@@ -195,6 +195,8 @@ jobs:
       # #6565. Nodes ignore a gateway list they cannot verify.
       - name: Verify the signature of the gateway list on freenet.org
         if: steps.mode.outputs.live == 'true'
+        env:
+          SKIP_GATEWAY_LIST_CHECK: ${{ vars.SKIP_GATEWAY_LIST_CHECK }}
         run: bash scripts/check-gateway-list.sh
 
       - name: Resolve + validate version

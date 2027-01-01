@@ -407,8 +407,9 @@ fn sign(seed: &[u8; 32], ed: Ed25519Entry, domain: &[u8], payload: &[u8]) -> Res
 }
 
 /// Check a gateway list for mistakes that would leave nodes with a correctly
-/// signed list they cannot use. Each entry needs an `address`, the gateway's
-/// X25519 `key` in hex, and the `public_key` path: nodes that predate the
+/// signed list they cannot use: they skip an entry they cannot parse, and the
+/// gateway is lost to them. Each entry needs an `address` with a port, the
+/// gateway's X25519 `key` in hex, and the `public_key` path: nodes that predate the
 /// signature fetch the key from there, and newer ones name their local copy of
 /// the key after its file name, so two entries must not share one.
 fn check_gateway_list(payload: &[u8]) -> Result<()> {
@@ -422,9 +423,38 @@ fn check_gateway_list(payload: &[u8]) -> Result<()> {
     let mut names = HashSet::new();
     for (i, entry) in entries.iter().enumerate() {
         let n = i + 1;
+        let address = entry
+            .get("address")
+            .and_then(|a| a.as_table())
+            .with_context(|| format!("gateway {n} has no address"))?;
+        let address: Vec<_> = address
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let valid = match address[..] {
+            [("hostname", Some(host))] => host
+                .rsplit_once(':')
+                .is_some_and(|(name, port)| !name.is_empty() && port.parse::<u16>().is_ok()),
+            [("host_address", Some(ip))] => ip.parse::<std::net::SocketAddr>().is_ok(),
+            _ => false,
+        };
         ensure!(
-            entry.get("address").is_some_and(|a| a.is_table()),
-            "gateway {n} has no address"
+            valid,
+            "gateway {n}: `address` must hold either `hostname = \"name:port\"` or `host_address = \"ip:port\"`"
+        );
+        ensure!(
+            entry.get("native").is_none_or(|v| v.is_bool()),
+            "gateway {n}: `native` must be true or false"
+        );
+        ensure!(
+            entry.get("ipv6").is_none_or(|v| v
+                .as_str()
+                .is_some_and(|ip| ip.parse::<std::net::Ipv6Addr>().is_ok())),
+            "gateway {n}: `ipv6` must be an IPv6 address"
+        );
+        ensure!(
+            entry.get("location").is_none(),
+            "gateway {n}: nodes ignore `location`, so leave it out"
         );
         let key = entry
             .get("key")
@@ -646,6 +676,18 @@ mod tests {
         let key = "ab".repeat(32);
         let good = entry("a.pem", &key) + &entry("b.pem", &key);
         check_gateway_list(good.as_bytes()).unwrap();
+        check_gateway_list(include_bytes!(
+            "../../core/src/config/gateway-list/gateways.toml"
+        ))
+        .unwrap();
+        let with_address = |line: &str| good.replacen("hostname = \"gw.example:1\"", line, 1);
+        let with_field = |line: &str| good.replacen("\nkey = ", &format!("\n{line}\nkey = "), 1);
+        for ok in [
+            with_address("host_address = \"203.0.113.1:31337\""),
+            with_field("native = true\nipv6 = \"2001:db8::1\""),
+        ] {
+            check_gateway_list(ok.as_bytes()).unwrap();
+        }
 
         let no_address = format!("[[gateways]]\npublic_key = \"a.pem\"\nkey = \"{key}\"\n");
         let no_key = good.replacen("key = \"abab", "other = \"abab", 1);
@@ -655,6 +697,22 @@ mod tests {
             ("no entries", "name = 1\n".to_string()),
             ("empty list", "gateways = []\n".to_string()),
             ("no address", no_address),
+            (
+                "misspelled address",
+                with_address("hostnam = \"gw.example:1\""),
+            ),
+            ("no port", with_address("hostname = \"gw.example\"")),
+            (
+                "bad IP address",
+                with_address("host_address = \"203.0.113.999:1\""),
+            ),
+            (
+                "two addresses",
+                with_address("hostname = \"a:1\"\nhost_address = \"203.0.113.1:1\""),
+            ),
+            ("native is text", with_field("native = \"true\"")),
+            ("bad IPv6", with_field("ipv6 = \"203.0.113.1\"")),
+            ("location", with_field("location = 0.5")),
             ("no key", no_key),
             ("short key", entry("a.pem", &"ab".repeat(31))),
             ("key not hex", entry("a.pem", &"zz".repeat(32))),

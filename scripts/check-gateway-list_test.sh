@@ -55,6 +55,9 @@ check 1 "is not signed" 200 404 0 "a missing signature fails"
 check 1 "is not signed" 404 200 0 "a missing list fails"
 check 0 "::warning" 000 200 1 "an unreachable website only warns"
 check 0 "::warning" 200 503 1 "a website error only warns"
+check 0 "::warning" 429 200 1 "being rate-limited only warns"
+SKIP_GATEWAY_LIST_CHECK=true check 0 "SKIP_GATEWAY_LIST_CHECK is set" 200 404 1 "the override skips the check"
+SKIP_GATEWAY_LIST_CHECK='' check 1 "is not signed" 200 404 0 "an unset override does not"
 
 if grep -qE '^ +run: bash scripts/check-gateway-list\.sh$' "$HERE/../.github/workflows/release.yml"; then
   echo "ok   - release.yml runs the check"

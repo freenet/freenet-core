@@ -22,9 +22,13 @@
 //!
 //! A signature does not expire, so someone who controls the download can serve
 //! an older list that was validly signed. That can only send nodes to gateways
-//! that were once ours, and impersonating one still needs its private key. If a
-//! gateway's private key leaks, removing it from the list is therefore not
-//! enough: replace the signing key as well (docs/RELEASING.md).
+//! that were once ours (or, if those are all gone, to none), and impersonating
+//! one still needs its private key. If a gateway's private key leaks, removing
+//! it from the list is therefore not enough: replace the signing key as well
+//! (docs/RELEASING.md).
+//!
+//! The local cache is trusted as it is. A forged entry that a release from
+//! before the signature cached stays until a signed list loads and replaces it.
 //!
 //! # Keys
 //!
