@@ -224,6 +224,31 @@ fn quic_mode() -> Result<bool> {
     }
 }
 
+/// The floor test's claim is "N-1 is accepted, N-2 is refused", so N-2 < floor
+/// <= N-1. The floor also cannot exceed HEAD's own version: between a release
+/// being published and its version bump reaching main, N-1 is newer than HEAD,
+/// and the build refuses such a floor. `fetch-release-binary.sh --core-toml`
+/// picks an N-2 below HEAD for that case, so a violation here is a wrong setup.
+fn check_floor_order(
+    floor: Version,
+    head: Version,
+    n1: Version,
+    n2: Option<Version>,
+) -> Result<()> {
+    if floor > n1 {
+        bail!("N' floor {floor} is above N-1's version {n1}: N-1 would be refused");
+    }
+    if floor > head {
+        bail!("N' floor {floor} is above HEAD's version {head}: the build cannot use it");
+    }
+    if let Some(n2) = n2
+        && n2 >= floor
+    {
+        bail!("N-2 {n2} is not below N' floor {floor}: the floor test cannot refuse it");
+    }
+    Ok(())
+}
+
 struct Builds {
     head: Build,
     /// Same source as `head` with its floor set to min(N-1, HEAD) versions.
@@ -315,24 +340,12 @@ fn load_builds() -> Result<Builds> {
         _ => None,
     };
     if let Some(np) = &nprime {
-        // The floor test's claim is "N-1 is accepted, N-2 is refused", so N-2 <
-        // floor <= N-1. The floor also cannot exceed HEAD's own version: between
-        // a release being published and its version bump reaching main, N-1 can
-        // be newer than HEAD, and the build refuses such a floor.
-        if np.floor > n1.version {
-            bail!(
-                "N' floor {} is above N-1's version {}: N-1 would be refused",
-                np.floor,
-                n1.version
-            );
-        }
-        if np.floor > head.version {
-            bail!(
-                "N' floor {} is above HEAD's version {}: the build cannot use it",
-                np.floor,
-                head.version
-            );
-        }
+        check_floor_order(
+            np.floor,
+            head.version,
+            n1.version,
+            n2.as_ref().map(|b| b.version),
+        )?;
         eprintln!(
             "N' floor {}: {}",
             np.floor,
@@ -342,15 +355,6 @@ fn load_builds() -> Result<Builds> {
                 "capped at HEAD's version, which is below N-1's (a release not yet merged back)"
             }
         );
-        if let Some(n2) = &n2
-            && n2.version >= np.floor
-        {
-            bail!(
-                "N-2 {} is not below N' floor {}: the floor test cannot refuse it",
-                n2.version,
-                np.floor
-            );
-        }
     }
 
     // A floor above its own version would refuse the node itself: a wrong read.
@@ -1488,6 +1492,35 @@ mod tests {
         // An old node whose own floor is above N refuses N.
         let future = build("0.2.170", "0.2.169");
         assert!(!can_connect(&new, &future));
+    }
+
+    /// The setups `fetch-release-binary.sh` produces pass, and a wrong N-2 or
+    /// floor is still an error, in the window after a release as well.
+    #[test]
+    fn floor_order_rejects_a_wrong_n2_or_floor() {
+        let (v1, v2, v3, v4) = (
+            Version(1, 0, 1),
+            Version(1, 0, 2),
+            Version(1, 0, 3),
+            Version(1, 0, 4),
+        );
+        let err = |r: Result<()>| r.unwrap_err().to_string();
+
+        // HEAD at the newest release: floor = N-1 = HEAD.
+        assert!(check_floor_order(v3, v3, v3, Some(v2)).is_ok());
+        assert!(check_floor_order(v3, v3, v3, None).is_ok());
+        // 1.0.3 published, HEAD still 1.0.2: floor = HEAD, N-2 below HEAD.
+        assert!(check_floor_order(v2, v2, v3, Some(v1)).is_ok());
+
+        // N-2 equal to HEAD in that window, and N-2 above HEAD.
+        assert!(err(check_floor_order(v2, v2, v3, Some(v2))).contains("N-2 1.0.2 is not below"));
+        assert!(err(check_floor_order(v1, v1, v3, Some(v2))).contains("N-2 1.0.2 is not below"));
+        // Outside the window: N-2 not older than N-1, a floor lowered to N-2,
+        // and floors above N-1 or HEAD.
+        assert!(err(check_floor_order(v3, v3, v3, Some(v3))).contains("N-2 1.0.3 is not below"));
+        assert!(err(check_floor_order(v2, v3, v3, Some(v2))).contains("N-2 1.0.2 is not below"));
+        assert!(err(check_floor_order(v4, v4, v3, Some(v2))).contains("above N-1's version"));
+        assert!(err(check_floor_order(v3, v2, v3, Some(v1))).contains("above HEAD's version"));
     }
 
     #[test]
