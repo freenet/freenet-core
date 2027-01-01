@@ -519,7 +519,8 @@ enum InstallOutcome {
     /// update was installed. `verification_failure` is true
     /// when the cause was a deterministic DMG checksum/signature failure (counts
     /// toward the gate) and false for a transient failure (leaves the gate
-    /// unchanged so a flaky network does not gate a good release).
+    /// unchanged so a flaky network does not gate a good release). A spent
+    /// download budget is an error instead (see [`bundle_failure_outcome`]).
     ///
     /// Only constructed on macOS; the variant exists on all targets so the
     /// caller's match is uniform.
@@ -528,6 +529,25 @@ enum InstallOutcome {
         verification_failure: bool,
         reason: String,
     },
+}
+
+/// What a failed macOS DMG swap, with the signed bundle left alone, returns to
+/// the caller. No update was installed, so it is a bundle-skip saying whether
+/// the cause was a deterministic DMG checksum, signature or binary version
+/// failure (counts toward the #4073 gate) or a transient one (leaves the gate
+/// unchanged). A spent download budget is neither: it stays the error it is,
+/// so [`install_record`] holds the release without counting a failure (#5799).
+///
+/// Only called on macOS; compiled everywhere so CI on Linux tests it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn bundle_failure_outcome(error: anyhow::Error) -> Result<InstallOutcome> {
+    if error.downcast_ref::<staged::BudgetSpent>().is_some() {
+        return Err(error);
+    }
+    Ok(InstallOutcome::BundleSkipped {
+        verification_failure: is_release_verification_failure(&error),
+        reason: format!("{error:#}"),
+    })
 }
 
 /// `freenet verify-release <dir>`: verify `<dir>/SHA256SUMS.txt` against
@@ -899,7 +919,8 @@ impl UpdateCommand {
         // On the macOS DMG-swap path `download_and_install` exits the process on
         // success and never returns here; a bundle FAILURE returns
         // `BundleSkipped { verification_failure }`, which carries the same
-        // deterministic-vs-transient distinction.
+        // deterministic-vs-transient distinction, or the error itself when
+        // the download budget ran out.
         let install_result = self
             .download_and_install(&latest, current_version, &meter)
             .await;
@@ -1024,17 +1045,9 @@ impl UpdateCommand {
                             "Bundle update failed: {e:#}. Skipping update to avoid corrupting the signed bundle. Next attempt will retry."
                         );
                     }
-                    // No update was installed. Surface as a bundle-skip carrying
-                    // whether the cause was a deterministic DMG checksum,
-                    // signature, or binary version failure (counts toward the
-                    // gate, #4073) vs a transient one (leaves the gate
-                    // unchanged). Returning here is what protects the signed
-                    // bundle; `install_exit` still makes the process fail.
-                    let verification_failure = is_release_verification_failure(&e);
-                    return Ok(InstallOutcome::BundleSkipped {
-                        verification_failure,
-                        reason: format!("{e:#}"),
-                    });
+                    // Returning here, never falling through to the
+                    // binary-replace below, protects the signed bundle.
+                    return bundle_failure_outcome(e);
                 }
                 Err(e) => {
                     // Not in a bundle: safe to fall through to binary-
@@ -6652,6 +6665,51 @@ done
         }
         let err = install_exit(Err(anyhow::anyhow!("disk full"))).unwrap_err();
         assert_eq!(err.to_string(), "disk full");
+    }
+
+    /// #5799: a macOS app bundle update that runs out of today's download
+    /// budget holds the release without counting a failure, as the plain
+    /// binary path does. Every other bundle failure keeps its record.
+    #[test]
+    fn a_bundle_update_that_spends_the_budget_is_held_not_counted() {
+        let spent = || anyhow::Error::new(staged::BudgetSpent);
+        for error in [spent(), spent().context("Failed to download the DMG")] {
+            let shown = format!("{error:#}");
+            assert_eq!(
+                install_record(&bundle_failure_outcome(error)),
+                InstallRecord::Hold(shown)
+            );
+        }
+        let bad = anyhow::Error::new(ReleaseVerificationError("checksum mismatch".into()));
+        assert_eq!(
+            install_record(&bundle_failure_outcome(bad)),
+            InstallRecord::Gate
+        );
+        let network = anyhow::anyhow!("timed out").context("Failed to download file");
+        assert_eq!(
+            install_record(&bundle_failure_outcome(network)),
+            InstallRecord::CoolDown(
+                "the app bundle update could not be downloaded: Failed to download file: timed out"
+                    .into()
+            )
+        );
+
+        // The macOS-only arm is not compiled on Linux CI, so pin that it
+        // returns this outcome rather than building its own.
+        let src = include_str!("update.rs").replace("\r\n", "\n");
+        let start = src
+            .find("\n    async fn download_and_install(")
+            .expect("download_and_install");
+        let install = &src[start..];
+        let install = &install[..install.find("\n    }\n").expect("its end")];
+        let arm = install
+            .split_once("Err(e) if running_in_bundle => {")
+            .expect("in-bundle error arm")
+            .1;
+        let arm = &arm[..arm.find("\n                }\n").expect("the arm's end")];
+        let last = arm.lines().map(str::trim).rfind(|l| !l.is_empty());
+        assert_eq!(last, Some("return bundle_failure_outcome(e);"), "{arm}");
+        assert!(!install.contains("InstallOutcome::BundleSkipped"));
     }
 
     /// A failed install records its error against the release and writes
