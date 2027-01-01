@@ -306,6 +306,8 @@ pub(super) struct LinkUseStamp {
     /// Microseconds after `base` of the latest ConnectRequest, plus one, so
     /// that zero means none has arrived.
     connect_micros_plus_one: Arc<std::sync::atomic::AtomicU64>,
+    /// Whether the connection has been promoted (into the ring or as a leaf).
+    promoted: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl LinkUseStamp {
@@ -314,7 +316,19 @@ impl LinkUseStamp {
             base,
             micros_since_base: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             connect_micros_plus_one: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            promoted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// Records that the connection was promoted.
+    pub(super) fn record_promoted(&self) {
+        self.promoted
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether the connection has ever been promoted.
+    pub(super) fn was_promoted(&self) -> bool {
+        self.promoted.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Records that a ConnectRequest arrived at `now`.

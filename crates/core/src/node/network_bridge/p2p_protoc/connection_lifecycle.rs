@@ -997,7 +997,7 @@ impl P2pConnManager {
                 if let Some(entry) = self.connections.get_mut(&peer_addr) {
                     entry.promoted = false;
                 }
-                self.count_refused_promotion(peer_addr);
+                self.count_outside_ring(peer_addr);
                 if replace.became_unready {
                     self.flush_deferred_ready_state(Some(false)).await;
                 }
@@ -1044,7 +1044,7 @@ impl P2pConnManager {
                 if let Some(entry) = self.connections.get_mut(&peer_addr) {
                     entry.promoted = false;
                 }
-                self.count_refused_promotion(peer_addr);
+                self.count_outside_ring(peer_addr);
                 if replace.became_unready {
                     self.flush_deferred_ready_state(Some(false)).await;
                 }
@@ -1058,6 +1058,7 @@ impl P2pConnManager {
             if outcome.added {
                 if let Some(entry) = self.connections.get_mut(&peer_addr) {
                     entry.promoted = true;
+                    entry.link_use.record_promoted();
                 }
                 if replace.same_key_held && !entry_promoted {
                     self.record_same_key_ghost_relocation(peer_addr);
@@ -1132,7 +1133,7 @@ impl P2pConnManager {
             Ok(new) => new,
             Err(refusal) => {
                 tracing::info!(%peer_addr, ?refusal, "No room for another IPv6-only peer");
-                self.count_refused_promotion(peer_addr);
+                self.count_outside_ring(peer_addr);
                 return Promotion::Refused;
             }
         };
@@ -1141,6 +1142,7 @@ impl P2pConnManager {
         }
         if let Some(entry) = self.connections.get_mut(&peer_addr) {
             entry.promoted = true;
+            entry.link_use.record_promoted();
         }
         tracing::info!(
             %peer_addr,
@@ -1169,12 +1171,13 @@ impl P2pConnManager {
         Promotion::Promoted
     }
 
-    /// A connection the ring refused stays open outside it, so it must hold a
-    /// transient slot like any other such connection. One with no entry (it
+    /// A connection that stays open outside the ring (the ring refused it, or a
+    /// transient ConnectPeer reused it) must hold a transient slot like any
+    /// other such connection. One with no entry (it
     /// never had one) is registered and held here; when the budget or its
     /// source's share refuses that, it stays uncounted and
     /// [`Self::uncounted_outside_ring`] reports it, for the caller to close.
-    fn count_refused_promotion(&self, peer_addr: SocketAddr) {
+    fn count_outside_ring(&self, peer_addr: SocketAddr) {
         let cm = &self.bridge.op_manager.ring.connection_manager;
         if cm.is_transient(peer_addr) || self.is_in_ring_for_this_conn(peer_addr) {
             return;
@@ -1208,6 +1211,70 @@ impl P2pConnManager {
             && !addr.ip().is_unspecified()
             && !cm.is_leaf_gateway_addr(addr)
             && !self.connections.contains_key(&addr)
+    }
+
+    /// Answers `requesters` of an ended dial to the peer `key` with the open
+    /// connection at `addr`, if it is that peer's, and with `failure`
+    /// otherwise. With `promote` (one of them needs a ring connection) the
+    /// connection is promoted first, and a refusal by the ring is a failure
+    /// too, as for a ConnectPeer that reuses a connection: the connect op is
+    /// never told `Ok` for a peer that is then left out of the ring.
+    #[allow(clippy::too_many_arguments)]
+    async fn answer_with_open_connection(
+        &mut self,
+        addr: SocketAddr,
+        key: &TransportPublicKey,
+        tx: Transaction,
+        requesters: Vec<BesideUdpRequester>,
+        promote: bool,
+        failure: Option<crate::transport::NativeSetupOutcome>,
+        state: &mut EventListenerState,
+        handshake_commands: &HandshakeCommandSender,
+    ) {
+        let mut usable = self
+            .connections
+            .get(&addr)
+            .is_some_and(|entry| entry.pub_key() == Some(key));
+        if usable && promote && !requesters.is_empty() {
+            match self
+                .promote_existing_connection(addr, key, Some(tx), state)
+                .await
+            {
+                Promotion::Promoted => self.tell_transport_peer_identity(addr, key),
+                Promotion::AlreadyInRing => {}
+                Promotion::Refused => {
+                    usable = false;
+                    // Kept open, it would be outside the ring and uncounted.
+                    if self.uncounted_outside_ring(addr) {
+                        self.drop_connection_by_addr(
+                            addr,
+                            handshake_commands,
+                            crate::tracing::DisconnectReason::ConnectionLimitReached,
+                            state,
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+        if usable && !requesters.is_empty() {
+            state.probe_only_links.remove(&addr);
+        }
+        // The dial is over, so a reservation it did not turn into a ring
+        // connection is not used, unless another dial to the address is.
+        if !has_in_flight_dial(state, &addr) {
+            self.bridge
+                .op_manager
+                .ring
+                .connection_manager
+                .release_pending_reservation(addr);
+        }
+        let result = if usable {
+            Ok((addr, None))
+        } else {
+            Err(failure)
+        };
+        answer_requesters(addr, requesters, result).await;
     }
 
     // `origin` is telemetry carried alongside the dial; bundling it with the
@@ -1340,13 +1407,16 @@ impl P2pConnManager {
             );
         }
 
-        // If a transient transport already exists, promote it without dialing anew.
+        // Reuse an open connection without dialing anew. A requester that needs
+        // a ring connection has it promoted; a transient one (a join's dial to
+        // its gateway) needs only the transport, and the CONNECT it carries
+        // may still be refused, so the connection stays as it is.
         if self.connections.contains_key(&peer_addr) {
             tracing::info!(
                 tx = %tx,
                 remote = %peer,
                 transient,
-                "connect_peer: reusing existing transport / promoting transient if present"
+                "connect_peer: reusing existing transport"
             );
             // The connection keeps the identity it has, and is promoted only
             // under it: a ConnectPeer naming another key is refused before
@@ -1364,10 +1434,23 @@ impl P2pConnManager {
             );
             let refused = match &check {
                 BindOutcome::Bound | BindOutcome::Same => {
-                    let promotion = self
-                        .promote_existing_connection(peer_addr, peer.pub_key(), Some(tx), state)
-                        .await;
-                    if promotion == Promotion::Refused {
+                    let promotion = if transient {
+                        self.count_outside_ring(peer_addr);
+                        None
+                    } else {
+                        Some(
+                            self.promote_existing_connection(
+                                peer_addr,
+                                peer.pub_key(),
+                                Some(tx),
+                                state,
+                            )
+                            .await,
+                        )
+                    };
+                    if promotion == Some(Promotion::Refused)
+                        || (transient && self.uncounted_outside_ring(peer_addr))
+                    {
                         true
                     } else {
                         let outcome = self.bind_identity(
@@ -1381,7 +1464,7 @@ impl P2pConnManager {
                         }
                         // After the bind: a connection without an identity is
                         // bound only once the ring has taken it.
-                        if promotion == Promotion::Promoted {
+                        if promotion == Some(Promotion::Promoted) {
                             self.tell_transport_peer_identity(peer_addr, peer.pub_key());
                         }
                         state.probe_only_links.remove(&peer_addr);
@@ -1572,11 +1655,12 @@ impl P2pConnManager {
         // joins the one already beside it.
         if !transport.is_native() {
             if let Some(beside) = state.udp_beside_native.get_mut(&peer_addr) {
-                beside.push((tx, callback));
+                beside.requesters.push((tx, callback));
+                beside.promote |= !transient;
                 tracing::info!(
                     tx = %tx,
                     remote = %peer_addr,
-                    pending = beside.len(),
+                    pending = beside.requesters.len(),
                     "connect_peer: UDP dial beside a native dial pending; queued callback"
                 );
                 return Ok(());
@@ -1588,9 +1672,13 @@ impl P2pConnManager {
                     transient,
                     "connect_peer: native dial pending; starting a UDP dial beside it"
                 );
-                state
-                    .udp_beside_native
-                    .insert(peer_addr, vec![(tx, callback)]);
+                state.udp_beside_native.insert(
+                    peer_addr,
+                    BesideUdpDial {
+                        requesters: vec![(tx, callback)],
+                        promote: !transient,
+                    },
+                );
                 let origin = dial_origin(origin, peer_addr, &self.gateways);
                 if !handshake_commands.try_send(HandshakeCommand::Connect {
                     peer: peer.clone(),
@@ -1647,9 +1735,16 @@ impl P2pConnManager {
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
                 // Defensive cleanup: a fresh dial can never inherit stale
-                // probe-only or coalesced-promotion flags from a prior dial.
+                // probe-only or promotion flags from a prior dial.
                 state.probe_only_dials.remove(&peer_addr);
-                state.awaiting_promote.remove(&peer_addr);
+                // Another connection than this dial's own (a transient UDP
+                // dial beside a native one, or an inbound one) may answer this
+                // requester, and must then be promoted if it needs the ring.
+                if transient {
+                    state.awaiting_promote.remove(&peer_addr);
+                } else {
+                    state.awaiting_promote.insert(peer_addr);
+                }
                 let txs_entry = state.awaiting_connection_txs.entry(peer_addr).or_default();
                 txs_entry.push(tx);
                 tracing::debug!(
@@ -1959,29 +2054,32 @@ impl P2pConnManager {
                                 },
                             );
                         }
-                        let mut requesters = Vec::new();
+                        let (mut requesters, mut promote) =
+                            take_dial_requesters(state, peer_addr, transaction);
+                        promote |= !transient;
                         if let Some(beside) = beside {
                             // The pair's own native dial connected first.
                             TRANSPORT_METRICS.record_connect_native_both_dials_connected(true);
-                            requesters = beside;
+                            requesters.extend(beside.requesters);
+                            promote |= beside.promote;
                         }
-                        state.awaiting_connection_txs.remove(&peer_addr);
-                        state.probe_only_dials.remove(&peer_addr);
-                        state.awaiting_promote.remove(&peer_addr);
-                        if let Some(callbacks) = state.awaiting_connection.remove(&peer_addr) {
-                            requesters.extend(
-                                callbacks
-                                    .into_iter()
-                                    .map(|callback| (transaction, callback)),
-                            );
-                        }
-                        // Answered with the connection that holds the peer.
-                        answer_beside(peer_addr, requesters, Ok((holder, None))).await;
                         if hold {
                             self.swap_udp_in_beside_native(holder, connection).await?;
                         } else {
                             drop(connection);
                         }
+                        // Answered with the connection that holds the peer.
+                        self.answer_with_open_connection(
+                            holder,
+                            peer.pub_key(),
+                            transaction,
+                            requesters,
+                            promote,
+                            None,
+                            state,
+                            handshake_commands,
+                        )
+                        .await;
                         return Ok(());
                     }
                     if let Some(beside) = beside {
@@ -1994,18 +2092,7 @@ impl P2pConnManager {
                         if state.native_pending.contains(&peer_addr) {
                             state.beside_udp_connected.insert(peer_addr);
                         }
-                        for (tx, callback) in beside {
-                            state
-                                .awaiting_connection
-                                .entry(peer_addr)
-                                .or_default()
-                                .push(callback);
-                            state
-                                .awaiting_connection_txs
-                                .entry(peer_addr)
-                                .or_default()
-                                .push(tx);
-                        }
+                        merge_beside_requesters(state, peer_addr, beside);
                     }
                 }
 
@@ -2097,22 +2184,27 @@ impl P2pConnManager {
                                 TRANSPORT_METRICS.record_connect_native_both_dials_connected(false);
                             }
                         }
-                        state.awaiting_connection_txs.remove(&peer_addr);
-                        state.probe_only_dials.remove(&peer_addr);
-                        state.awaiting_promote.remove(&peer_addr);
-                        let mut requesters: Vec<_> = state
-                            .awaiting_connection
-                            .remove(&peer_addr)
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|callback| (transaction, callback))
-                            .collect();
+                        let (mut requesters, mut promote) =
+                            take_dial_requesters(state, peer_addr, transaction);
+                        promote |= !transient;
                         // A UDP dial beside this one still runs; its outcome
                         // ends the entry, which stays, empty.
                         if let Some(beside) = state.udp_beside_native.get_mut(&peer_addr) {
-                            requesters.append(beside);
+                            let beside = std::mem::take(beside);
+                            requesters.extend(beside.requesters);
+                            promote |= beside.promote;
                         }
-                        answer_beside(peer_addr, requesters, Ok((peer_addr, None))).await;
+                        self.answer_with_open_connection(
+                            peer_addr,
+                            peer.pub_key(),
+                            transaction,
+                            requesters,
+                            promote,
+                            None,
+                            state,
+                            handshake_commands,
+                        )
+                        .await;
                         return Ok(());
                     }
                 }
@@ -2128,6 +2220,16 @@ impl P2pConnManager {
                         IdentitySource::Proven
                     }
                 };
+                // This connection also answers the requesters of a UDP dial still
+                // running beside it, so it is promoted if one of them needs that.
+                if transport.is_native()
+                    && state
+                        .udp_beside_native
+                        .get(&peer_addr)
+                        .is_some_and(|beside| beside.promote)
+                {
+                    state.awaiting_promote.insert(peer_addr);
+                }
                 // For outbound connections, respect the transient flag from the handshake.
                 // Gateway connections should remain transient until CONNECT acceptance.
                 self.handle_successful_connection(
@@ -2147,8 +2249,8 @@ impl P2pConnManager {
                 // until that dial's outcome arrives.
                 if transport.is_native() && self.connections.contains_key(&peer_addr) {
                     if let Some(beside) = state.udp_beside_native.get_mut(&peer_addr) {
-                        let requesters = std::mem::take(beside);
-                        answer_beside(peer_addr, requesters, Ok((peer_addr, None))).await;
+                        let requesters = std::mem::take(beside).requesters;
+                        answer_requesters(peer_addr, requesters, Ok((peer_addr, None))).await;
                     }
                 }
             }
@@ -2210,72 +2312,82 @@ impl P2pConnManager {
                     state.beside_udp_connected.remove(&peer_addr);
                 }
                 // A UDP dial beside a native one failed.
-                // - The pair is connected (the native dial won): its
-                //   requesters get that connection; nothing else.
-                // - The native dial is still pending: its requesters get the
-                //   failure; the native dial keeps the in-transit slot, the
-                //   address is not marked, and there is no backoff, since the
-                //   native dial's own UDP fallback, up to
-                //   NATIVE_FALLBACK_AFTER later, still needs the peer and a
-                //   30 s backoff would refuse it.
-                // - The native dial has ended without a connection: this was
-                //   the last dial, so its requesters take the ordinary failure
-                //   path below (in-transit release, failed address,
-                //   diagnostics, backoff).
+                // - The native dial is still pending: only this dial's own
+                //   requesters are answered, with the peer's connection if it
+                //   has one and with the failure otherwise. The native dial
+                //   keeps the in-transit slot, the address is not marked, and
+                //   there is no backoff, since the native dial's own UDP
+                //   fallback, up to NATIVE_FALLBACK_AFTER later, still needs
+                //   the peer and a 30 s backoff would refuse it.
+                // - The native dial has ended: this was the last dial, so its
+                //   requesters take the ordinary failure path below.
                 let mut beside_udp_failed = false;
                 if !native {
                     if let Some(beside) = state.udp_beside_native.remove(&peer_addr) {
                         beside_udp_failed = true;
-                        let connected = self.connections.contains_key(&peer_addr);
                         let native_pending = state.native_pending.contains(&peer_addr);
                         tracing::info!(
                             remote = %peer_addr,
                             transaction = %transaction,
                             ?error,
-                            connected,
+                            connected = self.connections.contains_key(&peer_addr),
                             native_pending,
                             "UDP dial beside a native dial failed"
                         );
-                        if connected {
-                            answer_beside(peer_addr, beside, Ok((peer_addr, None))).await;
-                            return Ok(());
-                        }
                         if native_pending {
-                            answer_beside(peer_addr, beside, Err(None)).await;
+                            self.answer_with_open_connection(
+                                peer_addr,
+                                peer.pub_key(),
+                                transaction,
+                                beside.requesters,
+                                beside.promote,
+                                None,
+                                state,
+                                handshake_commands,
+                            )
+                            .await;
                             return Ok(());
                         }
-                        for (tx, callback) in beside {
-                            state
-                                .awaiting_connection
-                                .entry(peer_addr)
-                                .or_default()
-                                .push(callback);
-                            state
-                                .awaiting_connection_txs
-                                .entry(peer_addr)
-                                .or_default()
-                                .push(tx);
-                        }
+                        merge_beside_requesters(state, peer_addr, beside);
                     }
                 }
-                // A native setup can end after the pair connected another way:
-                // the server waits longer than the client, and the client's UDP
-                // fallback can connect the pair meanwhile. Its failure then
-                // must not touch that connection, and nothing waits on this
-                // dial any more (the connection answered its callback). A path
-                // failure here is a rescue when that connection is UDP, struck
-                // above; nothing else to do.
-                if native && self.connections.contains_key(&peer_addr) {
+                // A dial can end after the pair connected another way: the
+                // server of a native setup waits longer than the client, whose
+                // UDP fallback can connect the pair meanwhile, and the peer can
+                // reach this node while it dials (#6227). The ring entry, the
+                // address-keyed failed-address mark and the backoff belong to
+                // that connection, so the failure must not touch them, or
+                // CONNECT would avoid a working neighbour. A requester still
+                // waiting gets that connection if it is to the dialled peer;
+                // an unidentified one, or another peer's, answered nobody when
+                // it arrived and does not now.
+                if self.connections.contains_key(&peer_addr) {
                     tracing::debug!(
                         remote = %peer_addr,
                         transaction = %transaction,
-                        "QUIC-native setup ended after the peer connected another way; keeping that connection"
+                        native,
+                        ?error,
+                        "Dial ended after the address connected another way; keeping that connection"
                     );
                     #[cfg(any(test, feature = "testing"))]
-                    crate::operations::connect::native_wire_trace::record_at(
+                    if native {
+                        crate::operations::connect::native_wire_trace::record_at(
+                            peer_addr,
+                            crate::operations::connect::native_wire_trace::NativeWireEvent::NativeSuperseded,
+                        );
+                    }
+                    let (requesters, promote) = take_dial_requesters(state, peer_addr, transaction);
+                    self.answer_with_open_connection(
                         peer_addr,
-                        crate::operations::connect::native_wire_trace::NativeWireEvent::NativeSuperseded,
-                    );
+                        peer.pub_key(),
+                        transaction,
+                        requesters,
+                        promote || !transient,
+                        if native { native_outcome } else { None },
+                        state,
+                        handshake_commands,
+                    )
+                    .await;
                     return Ok(());
                 }
 
@@ -2287,15 +2399,6 @@ impl P2pConnManager {
                     "Outbound connection failed"
                 );
 
-                // A UDP dial to an address with a live transport ended after
-                // the pair connected another way (#6227; a native one returned
-                // above). The ring entry, the address-keyed failed-address mark
-                // and the backoff belong to that connection: release only the
-                // pending reservation, and take no failure mark,
-                // gateway-failure record or backoff, or CONNECT would avoid a
-                // working neighbour.
-                let transport_live = self.connections.contains_key(&peer_addr);
-                debug_assert!(!(native && transport_live));
                 // Local transport queue contention (#5947) means no dial ever
                 // reached the wire: release pending-connect bookkeeping and
                 // notify awaiting callbacks, but do not blame the remote peer
@@ -2306,13 +2409,7 @@ impl P2pConnManager {
 
                 let failed_at = tokio::time::Instant::now();
                 let mut ghost = false;
-                if transport_live {
-                    self.bridge
-                        .op_manager
-                        .ring
-                        .connection_manager
-                        .release_pending_reservation(peer_addr);
-                } else if !(native && state.udp_beside_native.contains_key(&peer_addr)) {
+                if !(native && state.udp_beside_native.contains_key(&peer_addr)) {
                     // A UDP dial beside this native one still holds the
                     // in-transit slot; it releases it when it ends. A ring
                     // entry here with no transport (a ghost) is not dropped
@@ -2370,7 +2467,6 @@ impl P2pConnManager {
                     );
                 }
                 if !native
-                    && !transport_live
                     && matches!(
                         error,
                         ConnectionError::TransportError(_)
@@ -2386,7 +2482,7 @@ impl P2pConnManager {
                 }
 
                 // Record failure for the connecting page diagnostics
-                if !transport_live && !local_queue_full {
+                if !local_queue_full {
                     let failure_reason = match &error {
                         ConnectionError::TransportError(msg) => {
                             crate::node::network_status::classify_transport_error(msg)
@@ -2412,11 +2508,7 @@ impl P2pConnManager {
                 }
 
                 // Record failure for exponential backoff to prevent rapid retries
-                if !native
-                    && !transport_live
-                    && !local_queue_full
-                    && !peer_addr.ip().is_unspecified()
-                {
+                if !native && !local_queue_full && !peer_addr.ip().is_unspecified() {
                     state.peer_backoff.record_failure(peer_addr);
                     self.bridge
                         .op_manager
@@ -3058,7 +3150,7 @@ impl P2pConnManager {
         let awaiting = std::mem::take(&mut state.awaiting_connection);
         let awaiting_txs = std::mem::take(&mut state.awaiting_connection_txs);
         for (addr, beside) in std::mem::take(&mut state.udp_beside_native) {
-            for (_, mut callback) in beside {
+            for (_, mut callback) in beside.requesters {
                 callback
                     .send_result(Err(None))
                     .await
@@ -3104,6 +3196,11 @@ impl P2pConnManager {
     /// registration carried for an inbound connection matched to it
     /// ([`IdentitySource::Claimed`]). `None` for any other inbound
     /// connection, which starts without an identity.
+    ///
+    /// Only a connection with a `peer_id` answers the dials pending to its
+    /// address. One without says nothing about the peer they are for (a
+    /// native join is bound to its proven key only after this returns, and is
+    /// closed if it is not used), so they are left to their own outcomes.
     #[allow(clippy::too_many_arguments)]
     async fn handle_successful_connection(
         &mut self,
@@ -3130,9 +3227,10 @@ impl P2pConnManager {
             .op_manager
             .gateway_dials
             .record_connected(peer_addr);
-        let was_probe_only = state.probe_only_dials.remove(&peer_addr);
-        let promoted_by_coalesced = state.awaiting_promote.remove(&peer_addr);
-        let is_transient = is_transient && !promoted_by_coalesced;
+        let answers_dials = peer_id.is_some();
+        let was_probe_only = answers_dials && state.probe_only_dials.remove(&peer_addr);
+        let ring_requested = answers_dials && state.awaiting_promote.remove(&peer_addr);
+        let is_transient = is_transient && !ring_requested;
 
         if is_transient && !connection_manager.try_register_transient(peer_addr, None) {
             tracing::warn!(
@@ -3141,14 +3239,10 @@ impl P2pConnManager {
                 current = connection_manager.transient_count(),
                 "Transient connection budget exhausted; dropping inbound connection"
             );
-            if let Some(callbacks) = state.awaiting_connection.remove(&peer_addr) {
-                for mut cb in callbacks {
-                    // Best effort - caller will handle the connection failure
-                    #[allow(clippy::let_underscore_must_use)]
-                    let _ = cb.send_result(Err(None)).await;
-                }
+            if answers_dials {
+                let (requesters, _) = take_dial_requesters(state, peer_addr, *Transaction::NULL);
+                answer_requesters(peer_addr, requesters, Err(None)).await;
             }
-            state.awaiting_connection_txs.remove(&peer_addr);
             return Ok(());
         }
 
@@ -3299,14 +3393,11 @@ impl P2pConnManager {
                 self.flush_deferred_ready_state(broadcast_ready).await;
                 // As the refusal at the top: whoever waits for this
                 // connection is told it failed.
-                if let Some(callbacks) = state.awaiting_connection.remove(&peer_addr) {
-                    for mut cb in callbacks {
-                        // Best effort - caller will handle the connection failure
-                        #[allow(clippy::let_underscore_must_use)]
-                        let _ = cb.send_result(Err(None)).await;
-                    }
+                if answers_dials {
+                    let (requesters, _) =
+                        take_dial_requesters(state, peer_addr, *Transaction::NULL);
+                    answer_requesters(peer_addr, requesters, Err(None)).await;
                 }
-                state.awaiting_connection_txs.remove(&peer_addr);
                 return Ok(());
             }
         }
@@ -3450,12 +3541,17 @@ impl P2pConnManager {
         // Now safe to remove from awaiting_connection and notify callbacks.
         // self.connections already has the entry, so concurrent connect() calls
         // will see it and reuse the existing connection instead of tearing it down.
-        let pending_txs = state
-            .awaiting_connection_txs
-            .remove(&peer_addr)
-            .unwrap_or_default();
+        let (pending_txs, callbacks) = if answers_dials {
+            (
+                state.awaiting_connection_txs.remove(&peer_addr),
+                state.awaiting_connection.remove(&peer_addr),
+            )
+        } else {
+            (None, None)
+        };
+        let pending_txs = pending_txs.unwrap_or_default();
         let mut any_callback_delivered = false;
-        if let Some(callbacks) = state.awaiting_connection.remove(&peer_addr) {
+        if let Some(callbacks) = callbacks {
             // The callback expects the remote peer's address (not our own)
             let resolved_addr = peer_addr;
             tracing::debug!(
@@ -3891,7 +3987,9 @@ impl P2pConnManager {
                             state,
                         )
                         .await;
-                        fail_awaiting_connection_callbacks(state, peer_addr).await;
+                        if answers_dials {
+                            fail_awaiting_connection_callbacks(state, peer_addr).await;
+                        }
                     } else {
                         // The connection stays open outside the ring, so it
                         // keeps its slot until it is promoted or closed
@@ -4320,9 +4418,10 @@ const NATIVE_JOIN_REQUEST_WITHIN: Duration = Duration::from_secs(5);
 /// Close the native join at `peer_addr` unless its peer sends a
 /// ConnectRequest (`zombie_sweep::LinkUseStamp::connect_requested`; any
 /// other request does not count) within
-/// [`NATIVE_JOIN_REQUEST_WITHIN`]. The drop notice goes to that
-/// connection's own task, so a later connection at the address is not
-/// touched. The task ends after one wait. It holds the channel weakly, so a
+/// [`NATIVE_JOIN_REQUEST_WITHIN`], or this node promotes it: then this node
+/// had dialled the peer for a CONNECT, and no request is due. The drop notice
+/// goes to that connection's own task, so a later connection at the address
+/// is not touched. The task ends after one wait. It holds the channel weakly, so a
 /// connection replaced or dropped in the meantime closes at once rather than
 /// at the deadline, and is not counted.
 fn watch_native_join(
@@ -4332,7 +4431,7 @@ fn watch_native_join(
 ) {
     drop(GlobalExecutor::spawn(async move {
         sleep(NATIVE_JOIN_REQUEST_WITHIN).await;
-        if link_use.connect_requested() {
+        if link_use.connect_requested() || link_use.was_promoted() {
             return;
         }
         let Some(sender) = sender.upgrade().filter(|sender| !sender.is_closed()) else {
@@ -4473,12 +4572,57 @@ async fn fail_udp_beside_native(state: &mut EventListenerState, peer_addr: Socke
     let requesters = state
         .udp_beside_native
         .remove(&peer_addr)
-        .unwrap_or_default();
-    answer_beside(peer_addr, requesters, Err(None)).await;
+        .unwrap_or_default()
+        .requesters;
+    answer_requesters(peer_addr, requesters, Err(None)).await;
 }
 
-/// Answers requesters of a UDP dial beside a native one with `result`.
-async fn answer_beside(
+/// Ends the dial to `addr` in `awaiting_connection`: takes its requesters,
+/// labelled `tx` for logs, and whether one of them needs a ring connection.
+fn take_dial_requesters(
+    state: &mut EventListenerState,
+    addr: SocketAddr,
+    tx: Transaction,
+) -> (Vec<BesideUdpRequester>, bool) {
+    state.awaiting_connection_txs.remove(&addr);
+    state.probe_only_dials.remove(&addr);
+    let promote = state.awaiting_promote.remove(&addr);
+    let requesters = state
+        .awaiting_connection
+        .remove(&addr)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|callback| (tx, callback))
+        .collect();
+    (requesters, promote)
+}
+
+/// Hands the requesters of an ended UDP dial beside a native one to
+/// `awaiting_connection`, to be answered with that dial's.
+fn merge_beside_requesters(
+    state: &mut EventListenerState,
+    addr: SocketAddr,
+    beside: BesideUdpDial,
+) {
+    if beside.promote {
+        state.awaiting_promote.insert(addr);
+    }
+    for (tx, callback) in beside.requesters {
+        state
+            .awaiting_connection
+            .entry(addr)
+            .or_default()
+            .push(callback);
+        state
+            .awaiting_connection_txs
+            .entry(addr)
+            .or_default()
+            .push(tx);
+    }
+}
+
+/// Answers the requesters of a dial to `peer_addr` with `result`.
+async fn answer_requesters(
     peer_addr: SocketAddr,
     requesters: Vec<(Transaction, Box<dyn ConnectResultSender>)>,
     result: crate::message::ConnectResult,
@@ -4492,7 +4636,7 @@ async fn answer_beside(
                     %tx,
                     remote = %peer_addr,
                     ?err,
-                    "Failed to answer a UDP dial beside a native one"
+                    "Failed to answer the requester of a dial"
                 );
             })
             .ok();
