@@ -293,6 +293,10 @@ jobs:
           bash scripts/ci_pick_runner_test.sh
           bash scripts/vega-ci/test.sh
 
+      # Which jobs the runner on nova takes.
+      - name: Self-test nova runner hook
+        run: bash scripts/nova-runner/test.sh
+
       # Release selection and the checksum gate of the mixed-version test's
       # binary resolver (semver ordering, junk tags, tampered and unlisted
       # archives, cache reuse), against local fixtures with no network.
