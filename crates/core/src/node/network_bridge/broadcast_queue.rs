@@ -4438,6 +4438,41 @@ mod queue {
             rig.stop().await;
         }
 
+        /// A round of updates to many peers goes out at the full rate of the
+        /// idle share, without a stop each time the round's own bytes fill a
+        /// measurement. The next round, after a quiet pause, starts at once.
+        /// FALSIFY: in `uplink_busy_for`, do not subtract `own_bytes`, or call
+        /// every window older than `UPLINK_WINDOW_MAX` busy.
+        #[tokio::test(start_paused = true)]
+        #[serial_test::serial(broadcast_queue_depth_gauge)]
+        async fn a_round_of_idle_legs_goes_out_without_a_stop() {
+            const LEGS: u16 = 60;
+            const LEG: usize = 10_000;
+            let mut rig = IdleRig::new();
+            let room = contract(0xCC);
+            rig.sink_into_debt(&room);
+            // 60 legs of 10 KB at 50 KB/s; the very first measurement is extra.
+            for (round, allowed) in [(0, 15), (1, 13)] {
+                let begun = tokio::time::Instant::now();
+                for port in 1..=LEGS {
+                    rig.enqueue_in(QueuedPayloadClass::Small, room, port, LEG)
+                        .await;
+                }
+                for _ in 0..LEGS {
+                    rig.next_start(Duration::from_secs(60))
+                        .await
+                        .expect("an idle uplink must carry the next leg");
+                }
+                let took = begun.elapsed();
+                assert!(
+                    took <= Duration::from_secs(allowed),
+                    "round {round} took {took:?}"
+                );
+                tokio::time::sleep(Duration::from_secs(20)).await;
+            }
+            rig.stop().await;
+        }
+
         /// A busy chat room's leg and a large website's leg.
         const ROOM_LEG: usize = 52_000;
         const SITE_LEG: usize = 600_000;
@@ -4619,11 +4654,6 @@ mod queue {
             assert_eq!(budget.idle_check(), IdleCheck::NotYet { wake_in: None });
             tokio::time::sleep(Duration::from_secs(2)).await;
             assert!(!send.is_finished(), "the send itself is still waiting");
-            assert!(matches!(
-                budget.idle_check(),
-                IdleCheck::NotYet { wake_in: Some(_) }
-            ));
-            tokio::time::sleep(Duration::from_secs(2)).await;
             assert_eq!(budget.idle_check(), IdleCheck::Open);
             send.abort();
         }

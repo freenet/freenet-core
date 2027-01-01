@@ -38,10 +38,11 @@
 //!   never touches the main bucket, so large legs are paced exactly as before.
 //!   Without it, a tombstone queued behind one 5 MB leg on a 100 KB/s relay
 //!   waited out the whole debt, about 20 minutes.
-//! - Idle share (#6854): while no other queued leg may be sent and the node has
-//!   recently sent less than half its upload cap, ONE leg at a time of a
-//!   contract in debt may still go, against a single node-wide allowance that
-//!   refills at [`IDLE_UPLINK_SHARE`] of the cap. Contracts share it equally by
+//! - Idle share (#6854): while no other queued leg may be sent and the node's
+//!   other traffic has recently used less than half its upload cap, ONE leg at
+//!   a time of a contract in debt may still go, against a single node-wide
+//!   allowance that refills at [`IDLE_UPLINK_SHARE`] of the cap. Legs sent this
+//!   way are not part of that other traffic. Contracts share it equally by
 //!   bytes: the turn goes to the one that has used the fewest. Without the
 //!   share a relay with an idle uplink sat on a 5 MB leg for about 20 minutes.
 //!   The allowance is shared, so creating contracts does not enlarge it. A leg
@@ -207,9 +208,9 @@ pub(crate) const SMALL_LEG_BURST_BYTES: f64 = 64.0 * 1024.0;
 pub(crate) const SMALL_LEG_RATE_BYTES_PER_SEC: f64 = 512.0;
 
 /// Share of the node's upload cap at which the idle share (#6854) refills, and
-/// the recent sending rate, as a share of the cap, below which the uplink
-/// counts as idle. One number for both, so the idle share plus the traffic it
-/// yields to fit in the cap.
+/// the recent rate of all other sending, as a share of the cap, below which the
+/// uplink counts as idle. One number for both, so the idle share plus the
+/// traffic it yields to fit in the cap.
 ///
 /// This is what contracts already over their own budget can add, all together,
 /// by updating without pause: about 43 GB a day on a default 1 MB/s peer. The
@@ -245,9 +246,11 @@ const UNCAPPED_IDLE_BASIS_BYTES_PER_SEC: usize = crate::config::DEFAULT_PEER_TOT
 /// the uplink is idle.
 const UPLINK_WINDOW: Duration = Duration::from_secs(2);
 
-/// A measurement that began longer ago than this is discarded: averaged over a
-/// long gap, a burst that is still running would look idle. Longer than
-/// [`MAX_WAKE_POLL_INTERVAL`], so a waiting lane's own polling completes one.
+/// A measurement that began longer ago than this is not averaged: over a long
+/// gap, a burst that is still running would look idle. It counts as idle only
+/// if the whole gap's bytes, sent within one [`UPLINK_WINDOW`], would. Longer
+/// than [`MAX_WAKE_POLL_INTERVAL`], so a waiting lane's own polling completes
+/// a measurement in time.
 const UPLINK_WINDOW_MAX: Duration = Duration::from_secs(10);
 
 /// Cap on the sleep duration returned to `drain_lane` for a paced contract.
@@ -526,6 +529,9 @@ struct IdleShare {
     /// Start of the current sending-rate measurement and the bytes sent by
     /// then.
     window: Option<(Instant, u64)>,
+    /// Bytes this share committed since then. They are in `uplink_bytes_sent`
+    /// too, once on the wire.
+    own_bytes: u64,
     /// Result of the measurement before the current one.
     quiet: bool,
 }
@@ -564,28 +570,39 @@ impl IdleShare {
         }
     }
 
-    /// `None` if the node sent less than `limit_bps` over the last measurement
-    /// window, else how long until the next answer. Measured on demand: the
-    /// first call after a gap starts a window and says busy.
+    /// `None` if the node's other traffic stayed below `limit_bps` over the
+    /// last measurement window, else how long until the next answer. Measured
+    /// on demand. The first call ever starts a window and says busy, and so
+    /// does one after a gap in which a busy window may have gone unseen.
+    ///
+    /// The share's own legs do not count: they alone use all of `limit_bps`,
+    /// so they would close the share every other window. Only the bytes they
+    /// were charged are left out, so their packet overhead, a few percent,
+    /// counts as other traffic. A leg charged but never sent can hide as many
+    /// bytes of other traffic until the next window; the uplink then carries no
+    /// more than if the leg had been sent.
     fn uplink_busy_for(&mut self, now: Instant, limit_bps: f64) -> Option<Duration> {
         let sent = (self.uplink_bytes_sent)();
+        let busy_window = limit_bps * UPLINK_WINDOW.as_secs_f64();
         if let Some((start, sent_before)) = self.window {
             let age = now.saturating_duration_since(start);
-            let bytes = sent.saturating_sub(sent_before) as f64;
+            let others = sent
+                .saturating_sub(sent_before)
+                .saturating_sub(self.own_bytes) as f64;
             if age < UPLINK_WINDOW {
                 // Traffic that began since the last measurement counts at once.
-                self.quiet &= bytes < limit_bps * UPLINK_WINDOW.as_secs_f64();
+                self.quiet &= others < busy_window;
                 return (!self.quiet).then(|| UPLINK_WINDOW - age);
             }
-            if age <= UPLINK_WINDOW_MAX {
-                self.quiet = bytes < limit_bps * age.as_secs_f64();
-                self.window = Some((now, sent));
-                return (!self.quiet).then_some(UPLINK_WINDOW);
-            }
+            self.quiet = if age <= UPLINK_WINDOW_MAX {
+                others < limit_bps * age.as_secs_f64()
+            } else {
+                others < busy_window
+            };
         }
-        self.quiet = false;
         self.window = Some((now, sent));
-        Some(UPLINK_WINDOW)
+        self.own_bytes = 0;
+        (!self.quiet).then_some(UPLINK_WINDOW)
     }
 }
 
@@ -753,13 +770,14 @@ impl BroadcastBudget {
             last_refill: self.time_source.now(),
             in_flight: false,
             window: None,
+            own_bytes: 0,
             quiet: false,
         }));
         self
     }
 
-    /// Refill rate of the idle share, and the sending rate below which the
-    /// uplink counts as idle.
+    /// Refill rate of the idle share, and the rate of other sending below which
+    /// the uplink counts as idle.
     fn idle_rate(&self) -> f64 {
         let cap = self
             .global_bandwidth
@@ -1119,7 +1137,10 @@ impl BroadcastBudget {
                     // large), and forgiving the rest would double the share.
                     // One leg at a time, admitted when nothing is owed, is
                     // all the bound this debt needs.
-                    idle.lock().tokens -= bytes as f64;
+                    let mut idle = idle.lock();
+                    idle.tokens -= bytes as f64;
+                    idle.own_bytes = idle.own_bytes.saturating_add(bytes as u64);
+                    drop(idle);
                     self.with_idle_bucket(&contract, |bucket| {
                         bucket.idle_used = bucket.idle_used.saturating_add(bytes as u64);
                     });
@@ -1768,6 +1789,85 @@ mod tests {
         open_idle_share(&budget, &clock);
     }
 
+    /// A busy chat room's leg on a default peer.
+    const ROOM_LEG: usize = 48_000;
+
+    /// When idle legs of `ROOM_LEG` bytes start in a minute on a default peer,
+    /// one always waiting, while other traffic sends `other_bps` from
+    /// `others_from` on. Each leg takes 5% more on the wire than it was
+    /// charged, as packet headers do.
+    fn room_leg_starts(other_bps: u64, others_from: Duration) -> Vec<Duration> {
+        let (budget, clock, sent) = idle_budget(crate::config::DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT);
+        let room = cid(1);
+        sink_into_debt(&budget, &room);
+        let step = Duration::from_millis(10);
+        let (mut elapsed, mut starts) = (Duration::ZERO, Vec::new());
+        while elapsed < Duration::from_secs(60) {
+            if let Some(claim) = idle_claim(&budget, &room, ROOM_LEG) {
+                claim.commit_wire_bytes(ROOM_LEG);
+                sent.fetch_add(ROOM_LEG as u64 * 105 / 100, Ordering::Relaxed);
+                starts.push(elapsed);
+            }
+            if elapsed >= others_from {
+                sent.fetch_add(other_bps / 100, Ordering::Relaxed);
+            }
+            clock.advance_time(step);
+            elapsed += step;
+        }
+        starts
+    }
+
+    /// The share's own legs do not count as the other traffic it yields to.
+    /// When they did, it closed for two seconds after every two it was used,
+    /// so a round of sends to many peers took twice as long.
+    /// FALSIFY: in `uplink_busy_for`, do not subtract `own_bytes`.
+    #[test]
+    fn idle_legs_alone_never_make_the_uplink_busy() {
+        let starts = room_leg_starts(0, Duration::ZERO);
+        let share = 500_000 * 60;
+        let bytes = starts.len() * ROOM_LEG;
+        assert!(bytes >= share * 9 / 10, "only {bytes} of {share} bytes");
+        assert!(bytes <= share + ROOM_LEG, "{bytes} of {share} bytes");
+        // 48 KB at 500 KB/s, rounded up to the 10 ms step.
+        let longest = starts.windows(2).map(|w| w[1] - w[0]).max();
+        assert!(longest <= Some(Duration::from_millis(110)), "{longest:?}");
+    }
+
+    /// Other traffic that begins while the share is in use counts in full: a
+    /// little under half the cap leaves the share open, half the cap closes it
+    /// within one measurement window and for as long as it lasts.
+    #[test]
+    fn other_traffic_still_closes_the_share_while_it_is_in_use() {
+        let begins = Duration::from_secs(30);
+        let alone = room_leg_starts(0, begins);
+        assert!(room_leg_starts(450_000, begins).len() >= alone.len() * 9 / 10);
+        let yields = room_leg_starts(500_000, begins);
+        let last = yields.last().expect("open before the other traffic");
+        assert!(*last >= Duration::from_secs(29), "{last:?}");
+        assert!(*last <= begins + 2 * UPLINK_WINDOW, "{last:?}");
+    }
+
+    /// After a pause in which the node sent less than a busy window's worth in
+    /// total, no part of it can have been busy, so the next update goes at
+    /// once instead of waiting for a new measurement.
+    /// FALSIFY: in `uplink_busy_for`, call every window older than
+    /// `UPLINK_WINDOW_MAX` busy.
+    #[test]
+    fn the_share_is_open_at_once_after_a_quiet_pause() {
+        let (budget, clock, sent) = idle_budget(RELAY_CAP);
+        let busy_window = 2 * 50_000;
+        open_idle_share(&budget, &clock);
+
+        clock.advance_time(Duration::from_secs(600));
+        sent.fetch_add(busy_window - 1, Ordering::Relaxed);
+        assert_eq!(budget.idle_check(), IdleCheck::Open);
+
+        // One byte more could all have been sent just now.
+        clock.advance_time(Duration::from_secs(600));
+        sent.fetch_add(busy_window, Ordering::Relaxed);
+        open_idle_share(&budget, &clock);
+    }
+
     /// One idle leg at a time: the slot outlives the commit, and is free again
     /// when dropped.
     #[test]
@@ -1787,7 +1887,6 @@ mod tests {
             assert!(idle_claim(&budget, &b, RELAY_LEG).is_none());
         }
         drop(slot);
-        open_idle_share(&budget, &clock);
         assert!(idle_claim(&budget, &b, RELAY_LEG).is_some());
     }
 
