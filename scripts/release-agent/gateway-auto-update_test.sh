@@ -804,7 +804,7 @@ rm -f "$E2E/deployed"
 # `|| rc=$?`: sourcing the script turned on errexit in this shell.
 rc=0
 (
-    # shellcheck disable=SC2317  # exported, for the script to ignore
+    # shellcheck disable=SC2317,SC2329  # exported, for the script to ignore
     release_verifier_sha256() { echo "$PIN_SHA"; }
     export -f release_verifier_sha256
     # shellcheck disable=SC2030,SC2031  # PATH here is the parent shell's, as intended
