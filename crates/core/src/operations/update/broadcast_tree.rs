@@ -265,6 +265,9 @@ struct ConnectedCohost {
     pub_key: TransportPublicKey,
     addr: Option<SocketAddr>,
     supports_plumtree: bool,
+    /// Not a leaf this node serves: only a ring peer can supply updates from
+    /// the rest of the network (#7074).
+    in_ring: bool,
 }
 
 struct BroadcastTreeState {
@@ -1298,6 +1301,7 @@ impl BroadcastTreeManager {
                 .iter()
                 .filter(|c| {
                     c.pub_key != sender_pk
+                        && c.in_ring
                         && !state
                             .lazy_peers
                             .peek(&cid)
@@ -1345,10 +1349,11 @@ impl BroadcastTreeManager {
             let eager_now = post_cohosts
                 .iter()
                 .filter(|c| {
-                    !state
-                        .lazy_peers
-                        .peek(&cid)
-                        .is_some_and(|m| m.contains_key(&c.pub_key))
+                    c.in_ring
+                        && !state
+                            .lazy_peers
+                            .peek(&cid)
+                            .is_some_and(|m| m.contains_key(&c.pub_key))
                 })
                 .count();
             if !sender_still_hosts || eager_now < MIN_EAGER_PEERS {
@@ -2085,12 +2090,13 @@ fn connected_cohosts_for(
                 .connection_manager
                 .get_peer_by_pub_key(&pk)?;
             let addr = pkl.socket_addr();
-            let supports_plumtree =
-                addr.is_some_and(|a| op_manager.ring.connection_manager.supports_plumtree(a));
+            let connections = &op_manager.ring.connection_manager;
+            let supports_plumtree = addr.is_some_and(|a| connections.supports_plumtree(a));
             Some(ConnectedCohost {
                 pub_key: pk,
                 addr,
                 supports_plumtree,
+                in_ring: !addr.is_some_and(|a| connections.is_leaf(a)),
             })
         })
         .collect()
@@ -2796,6 +2802,34 @@ mod tests {
         assert!(eager_leaf.is_empty());
         assert_eq!(lazy_leaf.len(), 1);
         assert!(node.op_manager.broadcast_tree.is_peer_lazy(key.id(), &pk_a));
+    }
+
+    /// #7074: a leaf gets updates from this node but passes none on, so it does
+    /// not count as the eager co-host that must remain in the ring.
+    #[tokio::test(start_paused = true)]
+    async fn a_leaf_is_not_the_eager_cohost_that_a_prune_must_leave() {
+        let node = build_simple_node("pt-prune-leaf").await;
+        let key = make_contract_key(1);
+        host_locally(&node.op_manager, &key);
+        let (pk, addr, _) = add_connected_peer(
+            &node.op_manager,
+            28103,
+            0.1,
+            Some(crate::node::PLUMTREE_MIN_VERSION),
+        );
+        let leaf = TransportKeypair::new().public().clone();
+        let leaf_addr = "[2001:db8:7078::1]:28104".parse().unwrap();
+        let connections = &node.op_manager.ring.connection_manager;
+        connections.add_leaf(leaf_addr, leaf.clone()).unwrap();
+        connections.record_remote_version(leaf_addr, Some(crate::node::PLUMTREE_MIN_VERSION));
+        advertise_cohost(&node.op_manager, &pk, &key);
+        advertise_cohost(&node.op_manager, &leaf, &key);
+        assert_eq!(connected_cohosts_for(&node.op_manager, key.id()).len(), 2);
+
+        node.op_manager
+            .broadcast_tree
+            .handle_inbound_broadcast_prune(&node.op_manager, key, addr);
+        assert!(!node.op_manager.broadcast_tree.is_peer_lazy(key.id(), &pk));
     }
 
     #[tokio::test(start_paused = true)]

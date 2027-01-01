@@ -9193,8 +9193,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// Source-scrape pin: inline-on-event-loop send paths (both
-    /// connection-establishment interest/cache fan-out loops and both unicast
+    /// Source-scrape pin: inline-on-event-loop send paths (the three
+    /// connection-establishment interest/cache fan-out loops, one of them for
+    /// leaves (#7074), and both unicast
     /// NodeEvent handlers) must dispatch directly via
     /// `self.try_send_to_connected_peer` rather than looping back through
     /// `self.bridge.send(...).await` (deadlock, #4145) or
@@ -9207,9 +9208,9 @@ pub(crate) mod tests {
         let src = production_src();
         let direct_async = src.matches("self.try_send_to_connected_peer(").count();
         assert_eq!(
-            direct_async, 4,
-            "expected four inline-on-loop self.try_send_to_connected_peer(...) \
-             call sites (2 fan-out loops + 2 unicast handlers), found {direct_async}."
+            direct_async, 5,
+            "expected five inline-on-loop self.try_send_to_connected_peer(...) \
+             call sites (3 fan-out loops + 2 unicast handlers), found {direct_async}."
         );
         assert!(
             !src.contains("self.bridge.send("),

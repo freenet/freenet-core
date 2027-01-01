@@ -7355,6 +7355,200 @@ fn saturate_bridge_channel(mgr: &P2pConnManager) -> usize {
     filled
 }
 
+/// #7074: a gateway known by an IPv4 address serves an IPv6-only peer as a
+/// leaf. The peer can be found to deliver something to it, but no code that
+/// selects a ring peer sees it, and closing its connection ends the entry.
+#[tokio::test]
+async fn an_ipv6_only_peer_of_an_ipv4_gateway_becomes_a_leaf() {
+    let mut h = Harness::with_config("leaf-promotion", |config| {
+        config.own_addr = Some("192.0.2.174:31337".parse().unwrap());
+    })
+    .await;
+    let cm = h.mgr.bridge.op_manager.ring.connection_manager.clone();
+    let key = |_| crate::transport::TransportKeypair::new().public().clone();
+    let (leaf, leaf_key): (SocketAddr, _) = ("[2001:db8:7074::1]:9201".parse().unwrap(), key(0));
+    let (peer, peer_key): (SocketAddr, _) = ("198.51.100.174:9202".parse().unwrap(), key(1));
+    let _leaf_rx = insert_synthetic_connection(&mut h, leaf, 16);
+    let _peer_rx = insert_synthetic_connection(&mut h, peer, 16);
+    assert!(cm.try_register_transient(leaf, None));
+
+    for (addr, key) in [(leaf, &leaf_key), (peer, &peer_key)] {
+        for expected in [Promotion::Promoted, Promotion::AlreadyInRing] {
+            let promotion = h
+                .mgr
+                .promote_existing_connection(addr, key, None, &mut h.state)
+                .await;
+            assert_eq!(promotion, expected, "{addr}");
+        }
+        assert!(h.mgr.is_in_ring_for_this_conn(addr));
+    }
+
+    assert!(cm.is_leaf(leaf) && !cm.is_in_ring(leaf) && !cm.is_transient(leaf));
+    assert!(cm.is_in_ring(peer) && !cm.is_leaf(peer));
+    assert_eq!((cm.leaf_count(), cm.connection_count()), (1, 1));
+    let addr_of = |found: Option<PeerKeyLocation>| found.and_then(|p| p.socket_addr());
+    assert_eq!(addr_of(cm.get_peer_by_pub_key(&leaf_key)), Some(leaf));
+    assert_eq!(addr_of(cm.get_peer_by_addr(leaf)), Some(leaf));
+    assert_eq!(addr_of(cm.get_ring_peer_by_pub_key(&leaf_key)), None);
+    let no_skip = std::collections::HashSet::<SocketAddr>::new();
+    let candidates = cm.routing_candidates(Location::from_address(&leaf), None, &no_skip, false);
+    let candidates: Vec<_> = candidates.iter().filter_map(|p| p.socket_addr()).collect();
+    assert_eq!(candidates, [peer]);
+
+    h.mgr
+        .drop_connection_by_addr(
+            leaf,
+            &h.handshake,
+            crate::tracing::DisconnectReason::Explicit("test".into()),
+            &mut h.state,
+        )
+        .await;
+    assert_eq!((cm.leaf_count(), cm.connection_count()), (0, 1));
+    assert_eq!(addr_of(cm.get_peer_by_pub_key(&leaf_key)), None);
+}
+
+/// #7074: a gateway with no slot for another leaf keeps none of its connections
+/// in the leaf table: one it accepted stays outside as a transient, and one that
+/// would go straight to the ring is closed.
+#[tokio::test]
+async fn a_leaf_without_a_free_slot_is_refused_at_promotion() {
+    let mut h = Harness::with_config("leaf-refused", |config| {
+        config.own_addr = Some("192.0.2.175:31337".parse().unwrap());
+    })
+    .await;
+    let cm = h.mgr.bridge.op_manager.ring.connection_manager.clone();
+    let leaf = |host: u16| SocketAddr::from(([0x2001, 0xdb8, 0x7075, 0, 0, 0, 0, host], 9203));
+    let held = (100..)
+        .take_while(|host| cm.add_leaf(leaf(*host), key()).is_ok())
+        .count();
+    assert!(held > 0);
+
+    let _rx = insert_synthetic_connection(&mut h, leaf(1), 16);
+    let promotion = h
+        .mgr
+        .promote_existing_connection(leaf(1), &key(), None, &mut h.state)
+        .await;
+    assert_eq!(promotion, Promotion::Refused);
+    assert!(cm.is_transient(leaf(1)) && !cm.is_leaf(leaf(1)));
+
+    h.use_addr(leaf(2));
+    h.mgr
+        .handle_successful_connection(
+            Some(PeerKeyLocation::new(key(), leaf(2))),
+            Box::new(IdleConnection::new(leaf(2))),
+            &mut h.state,
+            None,
+            false,
+            &h.handshake,
+            IdentitySource::Claimed,
+            None,
+        )
+        .await
+        .expect("handle_successful_connection");
+    assert!(!h.mgr.connections.contains_key(&leaf(2)), "closed");
+    assert_eq!((cm.leaf_count(), cm.connection_count()), (held, 0));
+}
+
+/// #7074: a leaf that reconnects from another IPv6 address takes the place of
+/// its old connection once that is quiet. One that returns over IPv4 does not
+/// get into the ring that way: only an accepted CONNECT puts it there.
+#[tokio::test]
+async fn a_returning_leaf_takes_its_old_place_only_as_a_leaf() {
+    let mut h = Harness::with_config("leaf-returns", |config| {
+        config.own_addr = Some("192.0.2.177:31337".parse().unwrap());
+    })
+    .await;
+    let cm = h.mgr.bridge.op_manager.ring.connection_manager.clone();
+    for (old, new) in [
+        ("[2001:db8:7077::1]:9204", "[2001:db8:7077::2]:9204"),
+        ("[2001:db8:7077::3]:9204", "198.51.100.177:9204"),
+    ] {
+        let (old, new): (SocketAddr, SocketAddr) = (old.parse().unwrap(), new.parse().unwrap());
+        let leaf_key = key();
+        let clock = h.dial_with_receipt(old, &leaf_key).await;
+        assert!(cm.is_leaf(old));
+        h.accept(new).await;
+        h.try_connect_request(new, PeerKeyLocation::with_unknown_addr(leaf_key.clone()))
+            .await;
+        assert_eq!(h.pending_on(new), Some(false));
+
+        clock.go_quiet(identity::HOLD_WINDOW + Duration::from_secs(1));
+        let handshake = h.handshake.clone();
+        h.mgr.retry_pending_claims(&handshake, &mut h.state).await;
+        assert!(!h.mgr.connections.contains_key(&old) && !cm.is_leaf(old));
+        assert_eq!(h.mgr.connections[&new].pub_key(), Some(&leaf_key));
+        assert_eq!(cm.is_leaf(new), new.is_ipv6(), "{new}");
+        assert!(!cm.is_in_ring(new), "{new}");
+    }
+}
+
+/// #7074: a leaf checks IPv4 by a handshake with a gateway that it is connected
+/// to over IPv6, even if the last dial there failed a moment ago. The check
+/// leaves the IPv6 connection alone, also one that has been quiet so long that
+/// another connection of the gateway would replace it, and never enters the ring.
+#[tokio::test]
+async fn a_leafs_ipv4_check_runs_beside_its_connection() {
+    let v4: SocketAddr = "203.0.113.176:31337".parse().unwrap();
+    let v6: SocketAddr = "[2001:db8:7076::1]:31337".parse().unwrap();
+    let gw_key = key();
+    let gateway = PeerKeyLocation::new(gw_key.clone(), v4);
+    let configured = gateway.clone();
+    let mut h = Harness::build(
+        "leaf-ipv4-check",
+        |config| {
+            let location = Location::from_address(&v4);
+            config.gateways = vec![
+                crate::node::InitPeerNode::new(configured, location).with_other_addresses(vec![v6]),
+            ];
+        },
+        false,
+    )
+    .await;
+    let cm = h.mgr.bridge.op_manager.ring.connection_manager.clone();
+    let clock = h.dial_with_receipt(v6, &gw_key).await;
+    assert!(cm.is_leaf_node());
+    clock.go_quiet(identity::HOLD_WINDOW + Duration::from_secs(1));
+    h.state.peer_backoff.record_failure(v4);
+    assert!(h.state.peer_backoff.is_in_backoff(v4));
+    while h.handshake_rx.try_recv().is_ok() {}
+
+    let tx = Transaction::new::<ConnectMsg>();
+    let (callback, mut result) = mpsc::channel(1);
+    h.mgr
+        .probe_gateway_version(
+            gateway.clone(),
+            tx,
+            Box::new(callback),
+            &h.handshake,
+            &mut h.state,
+        )
+        .await
+        .expect("probe_gateway_version");
+    match h.handshake_rx.try_recv() {
+        Ok(HandshakeCommand::Connect {
+            peer, transient, ..
+        }) => assert_eq!((peer.socket_addr(), transient), (Some(v4), true)),
+        other => panic!("expected a dial over IPv4, got {other:?}"),
+    }
+
+    h.establish(v4, Some(gateway), true).await;
+    assert!(matches!(result.try_recv(), Ok(Ok((addr, _))) if addr == v4));
+    let handshake = h.handshake.clone();
+    h.mgr.retry_pending_claims(&handshake, &mut h.state).await;
+    assert_eq!(h.mgr.connections[&v4].pub_key(), None);
+    assert_eq!(h.pending_on(v4), None);
+    assert!(h.mgr.connections.contains_key(&v6));
+
+    assert!(
+        h.mgr
+            .drop_probe_gateway_link(v4, &mut h.state, &handshake)
+            .await
+    );
+    assert!(!h.mgr.connections.contains_key(&v4));
+    assert_eq!(cm.leaf_gateway_connections(), [v6]);
+    assert_eq!(h.ring_addr_of(&gw_key), Some(v6));
+}
+
 /// Regression test (Fix 1a): on-loop `handle_send_interest_message` and
 /// `handle_send_net_message` must dispatch directly to `self.connections`
 /// without looping through `ev_listener_tx`, so a saturated bridge channel

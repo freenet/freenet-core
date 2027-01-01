@@ -166,6 +166,9 @@ pub(crate) struct RecoveryInputs {
     /// The requester's ring location, `None` if the requester is not a
     /// connected ring peer.
     pub requester_location: Option<Option<Location>>,
+    /// Whether the requester is a leaf this node serves (#7074). A leaf is
+    /// never keyward of a ring peer, wherever its address would place it.
+    pub requester_is_leaf: bool,
     /// Whether the requester advertises hosting the contract
     /// (`NeighborHostingManager::neighbors_with_contract_id`).
     pub requester_advertises: bool,
@@ -187,6 +190,9 @@ pub(crate) fn decide(inputs: &RecoveryInputs) -> Result<(), SkipReason> {
     };
     if !inputs.requester_advertises {
         return Err(SkipReason::RequesterNotAdvertising);
+    }
+    if inputs.requester_is_leaf {
+        return Ok(());
     }
     let (Some(own), Some(requester)) = (inputs.own_location, requester_location) else {
         return Err(SkipReason::LocationUnknown);
@@ -372,6 +378,7 @@ mod tests {
         RecoveryInputs {
             own_location: Some(Location::new(own)),
             requester_location: Some(Some(Location::new(requester))),
+            requester_is_leaf: false,
             requester_advertises: true,
             banned: false,
             contract_location: Location::new(key),
@@ -391,6 +398,15 @@ mod tests {
             decide(&inputs(0.90, 0.51, 0.50)),
             Err(SkipReason::NotKeyward)
         );
+    }
+
+    #[test]
+    fn a_leaf_is_recovered_wherever_its_address_would_place_it() {
+        let mut i = inputs(0.90, 0.51, 0.50);
+        i.requester_is_leaf = true;
+        assert_eq!(decide(&i), Ok(()));
+        i.requester_advertises = false;
+        assert_eq!(decide(&i), Err(SkipReason::RequesterNotAdvertising));
     }
 
     #[test]

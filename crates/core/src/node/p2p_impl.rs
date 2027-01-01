@@ -704,6 +704,8 @@ impl NodeP2P {
                 lattice_predecessor_distance: pred,
                 lattice_probes_issued: probes_issued,
                 lattice_probe_improvements: probe_improvements,
+                leaves_served: cm.leaf_count() as u32,
+                is_leaf: cm.is_leaf_node(),
             }
         }));
 

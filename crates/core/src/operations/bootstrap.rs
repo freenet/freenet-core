@@ -10,7 +10,7 @@
 //! selection core out of GET so PUT, UPDATE, and SUBSCRIBE reuse exactly the
 //! same rule at their own decision points (#4365).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -18,7 +18,7 @@ use parking_lot::Mutex;
 use tokio::time::Instant;
 
 use crate::node::OpManager;
-use crate::ring::PeerKeyLocation;
+use crate::ring::{ConnectionManager, PeerKeyLocation, leaves::RingLinks};
 use crate::transport::{TransportPublicKey, normalize_mapped_addr};
 
 /// Pure selection core for the bootstrap gateway fallback (#4361).
@@ -102,9 +102,11 @@ pub(crate) fn bootstrap_gateway_target(
 ) -> Option<(PeerKeyLocation, SocketAddr)> {
     // One address per gateway, the one a CONNECT would dial now: once a dial to
     // it fails, the gateway's next address stands here instead (#3666).
-    let gateways = op_manager
-        .gateway_dials
-        .one_address_each(&op_manager.configured_gateways, |_| false);
+    let gateways = op_manager.gateway_dials.to_dial(
+        &op_manager.ring.connection_manager,
+        &op_manager.configured_gateways,
+        |_| false,
+    );
     select_bootstrap_gateway(
         op_manager.ring.connection_manager.connection_count(),
         &gateways,
@@ -172,6 +174,9 @@ struct AddressTurns {
     by_addr: HashMap<SocketAddr, i64>,
     lowest: i64,
     highest: i64,
+    /// Addresses whose last dial failed. One that was only refused locally (by
+    /// its redial backoff, say) is not added: that says nothing about the path.
+    failed: HashSet<SocketAddr>,
 }
 
 impl GatewayDials {
@@ -230,6 +235,48 @@ impl GatewayDials {
         chosen.into_iter().map(|i| gateways[i].clone()).collect()
     }
 
+    /// [`Self::one_address_each`] of the addresses this node may use now.
+    ///
+    /// At some addresses a gateway serves this node only as a leaf, outside the
+    /// ring (`ring::leaves`, #7074). Those are for a node without working IPv4:
+    /// they are left out until the last dial to every other gateway address
+    /// failed, and while the node is in the ring. Once it is a leaf it uses
+    /// only those, so that it is never half in the ring;
+    /// `Ring::leaf_links_to_drop` looks for a way back. A gateway is never a
+    /// leaf.
+    pub(crate) fn to_dial(
+        &self,
+        connections: &ConnectionManager,
+        gateways: &[PeerKeyLocation],
+        in_use: impl Fn(SocketAddr) -> bool,
+    ) -> Vec<PeerKeyLocation> {
+        let links = connections.ring_links();
+        let others_failed = links == RingLinks::None && !connections.is_gateway() && {
+            let turns = self.turns.lock();
+            gateways
+                .iter()
+                .filter_map(|gw| gw.socket_addr())
+                .filter(|addr| !connections.is_leaf_gateway_addr(*addr))
+                .all(|addr| turns.failed.contains(&normalize_mapped_addr(addr)))
+        };
+        let usable: Vec<PeerKeyLocation> = gateways
+            .iter()
+            .filter(|gw| {
+                gw.socket_addr().is_none_or(|addr| {
+                    let as_leaf = connections.is_leaf_gateway_addr(addr);
+                    in_use(addr)
+                        || match links {
+                            RingLinks::None => !as_leaf || others_failed,
+                            RingLinks::Leaf => as_leaf,
+                            RingLinks::Ring => !as_leaf,
+                        }
+                })
+            })
+            .cloned()
+            .collect();
+        self.one_address_each(&usable, in_use)
+    }
+
     /// A dial to `addr` failed or was refused by its redial backoff: the
     /// gateway's other addresses, if it has any, come first now. Ignored unless
     /// `addr` is a configured gateway's.
@@ -256,6 +303,7 @@ impl GatewayDials {
             turns.lowest -= 1;
             let turn = turns.lowest;
             turns.by_addr.insert(addr, turn);
+            turns.failed.remove(&addr);
         }
     }
 
@@ -275,6 +323,10 @@ impl GatewayDials {
     pub(crate) fn record_failure(&self, addr: SocketAddr) {
         self.set(addr, Some(Instant::now()));
         self.try_others_first(addr);
+        let addr = normalize_mapped_addr(addr);
+        if self.failed_at.lock().contains_key(&addr) {
+            self.turns.lock().failed.insert(addr);
+        }
     }
 
     /// Forget every failure. Called when any connection is established, to a

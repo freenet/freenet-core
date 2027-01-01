@@ -1735,6 +1735,16 @@ impl SimNat {
     }
 }
 
+/// The address families of a simulated host ([`SimNetwork::new_with_families`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimFamily {
+    V4,
+    V6,
+    /// Both; the node is bound to, and known to the simulation by, its IPv4
+    /// address.
+    Dual,
+}
+
 /// A simulated in-memory network topology.
 pub struct SimNetwork {
     name: String,
@@ -1971,6 +1981,9 @@ pub struct SimNetwork {
     /// With them, every node (gateways included) gets an address of its own
     /// ([`Self::sim_ip`]) rather than `[::1]`.
     nat: Option<SimNat>,
+    /// The address families of the regular nodes, for a network where the two
+    /// families are separate; `None` elsewhere.
+    families: Option<Vec<SimFamily>>,
 }
 
 impl SimNetwork {
@@ -2008,6 +2021,7 @@ impl SimNetwork {
             max_connections,
             min_connections,
             seed,
+            None,
             None,
             None,
             None,
@@ -2054,6 +2068,7 @@ impl SimNetwork {
             seed,
             None,
             Some(ports),
+            None,
             None,
         )
         .await
@@ -2102,6 +2117,7 @@ impl SimNetwork {
             Some(all_ports),
             Some(node_ports),
             None,
+            None,
         )
         .await
     }
@@ -2119,6 +2135,7 @@ impl SimNetwork {
         gateway_port_override: Option<Vec<u16>>,
         node_port_override: Option<Vec<u16>>,
         nat: Option<SimNat>,
+        families: Option<Vec<SimFamily>>,
     ) -> Self {
         assert!(nodes > 0);
         debug_assert!(
@@ -2208,6 +2225,7 @@ impl SimNetwork {
             udp_intro_delay: None,
             quic_endpoint_probe: None,
             nat,
+            families,
         };
         net.config_gateways(
             gateways
@@ -2221,7 +2239,10 @@ impl SimNetwork {
         // Users can call with_fault_injection() to customize
         net.init_default_fault_injection();
         #[cfg(any(test, feature = "testing"))]
-        net.install_nat();
+        {
+            net.install_nat();
+            net.install_families();
+        }
 
         net
     }
@@ -2257,24 +2278,144 @@ impl SimNetwork {
             None,
             None,
             Some(nat),
+            None,
         )
         .await
     }
 
-    /// The IP of node `node_no` (gateways first): `[::1]`, or with NATs a
-    /// ULA address of its own, `fd00:<network tag>:<node_no + 1>::1`. The
-    /// node number is in the third segment because `Location::from_address`
-    /// reads only the first three, so each node keeps a location of its own.
-    fn sim_ip(&self, node_no: usize) -> Ipv6Addr {
+    /// Like [`new`](Self::new), on addresses that the code treats as public,
+    /// where IPv4 and IPv6 are separate networks as on the internet (#7074).
+    /// Gateways have both families; `families` gives those of each regular
+    /// node, and their number.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_with_families(
+        name: &str,
+        gateways: usize,
+        ring_max_htl: usize,
+        rnd_if_htl_above: usize,
+        max_connections: usize,
+        min_connections: usize,
+        seed: u64,
+        families: Vec<SimFamily>,
+    ) -> Self {
+        Self::new_inner(
+            name,
+            gateways,
+            families.len(),
+            ring_max_htl,
+            rnd_if_htl_above,
+            max_connections,
+            min_connections,
+            seed,
+            None,
+            None,
+            None,
+            Some(families),
+        )
+        .await
+    }
+
+    /// The families of node `node_no` (gateways first) in such a network.
+    fn family(&self, node_no: usize) -> Option<SimFamily> {
+        let families = self.families.as_ref()?;
+        Some(match node_no.checked_sub(self.number_of_gateways) {
+            Some(regular) => families[regular],
+            None => SimFamily::Dual,
+        })
+    }
+
+    /// The IPv6 address of node `node_no` in such a network, with a location
+    /// of its own: `2001:db8:<node_no + 1>::1`.
+    fn family_ipv6(node_no: usize) -> Ipv6Addr {
+        let index = u16::try_from(node_no + 1).expect("fewer than 65535 nodes");
+        Ipv6Addr::new(0x2001, 0xdb8, index, 0, 0, 0, 0, 1)
+    }
+
+    /// The second address of a node that has both families.
+    fn second_address(&self, node_no: usize, first: SocketAddr) -> Option<SocketAddr> {
+        (self.family(node_no) == Some(SimFamily::Dual))
+            .then(|| (Self::family_ipv6(node_no), first.port()).into())
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    fn install_families(&self) {
+        if self.families.is_none() {
+            return;
+        }
+        crate::transport::in_memory_socket::set_network_address_families(
+            &self.name,
+            self.second_addresses(),
+        );
+    }
+
+    /// The second address of each node that has both families, by its first.
+    #[cfg(any(test, feature = "testing"))]
+    fn second_addresses(&self) -> HashMap<SocketAddr, SocketAddr> {
+        let labels = (0..self.number_of_gateways)
+            .map(|n| NodeLabel::gateway(&self.name, n))
+            .chain(self.nodes.iter().map(|(_, label)| label.clone()));
+        labels
+            .enumerate()
+            .filter_map(|(node_no, label)| {
+                let first = self.node_addresses[&label];
+                Some((first, self.second_address(node_no, first)?))
+            })
+            .collect()
+    }
+
+    /// Cuts `label`, which has both families, off from every other node for the
+    /// first `lasting` of the run: its IPv4 address, its IPv6 one or both.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_family_cut(
+        &mut self,
+        label: &NodeLabel,
+        family: SimFamily,
+        lasting: Duration,
+    ) -> &mut Self {
+        let second = self.second_addresses();
+        let ipv4 = self.node_addresses[label];
+        let ipv6 = second[&ipv4];
+        let own: HashSet<SocketAddr> = match family {
+            SimFamily::V4 => [ipv4].into(),
+            SimFamily::V6 => [ipv6].into(),
+            SimFamily::Dual => [ipv4, ipv6].into(),
+        };
+        let others: HashSet<SocketAddr> = self
+            .node_addresses
+            .values()
+            .chain(second.values())
+            .copied()
+            .filter(|addr| ![ipv4, ipv6].contains(addr))
+            .collect();
+        let cut = crate::simulation::Partition::new(own, others).with_duration(0, lasting);
+        self.with_fault_injection(FaultConfig::builder().partition(cut).build());
+        self
+    }
+
+    /// The IP of node `node_no` (gateways first): `[::1]`; with NATs a
+    /// ULA address of its own, `fd00:<network tag>:<node_no + 1>::1`; with
+    /// separate families its IPv4 address `11.0.<node_no + 1>.1`, or
+    /// [`Self::family_ipv6`] if it has none. The node number is in a segment
+    /// that `Location::from_address` reads, so each node keeps a location of
+    /// its own.
+    fn sim_ip(&self, node_no: usize) -> std::net::IpAddr {
+        match self.family(node_no) {
+            Some(SimFamily::V6) => return Self::family_ipv6(node_no).into(),
+            Some(SimFamily::V4 | SimFamily::Dual) => {
+                let index = u8::try_from(node_no + 1).expect("fewer than 255 nodes");
+                return std::net::Ipv4Addr::new(11, 0, index, 1).into();
+            }
+            None => {}
+        }
         if self.nat.is_some() {
             let tag = self
                 .name
                 .bytes()
                 .fold(0u16, |h, b| h.wrapping_mul(31).wrapping_add(u16::from(b)));
             let index = u16::try_from(node_no + 1).expect("fewer than 65535 nodes");
-            return Ipv6Addr::new(0xfd00, tag, index, 0, 0, 0, 0, 1);
+            return Ipv6Addr::new(0xfd00, tag, index, 0, 0, 0, 0, 1).into();
         }
-        Ipv6Addr::LOCALHOST
+        Ipv6Addr::LOCALHOST.into()
     }
 
     /// Puts each regular node behind its NAT ([`Self::new_with_nat`]).
@@ -2286,10 +2427,7 @@ impl SimNetwork {
         let nats: Vec<_> = (0..self.number_of_nodes)
             .map(|i| {
                 let node_no = self.number_of_gateways + i;
-                (
-                    std::net::IpAddr::V6(self.sim_ip(node_no)),
-                    nat.classes[i % nat.classes.len()],
-                )
+                (self.sim_ip(node_no), nat.classes[i % nat.classes.len()])
             })
             .collect();
         crate::transport::in_memory_socket::set_network_nat(
@@ -4435,7 +4573,7 @@ impl SimNetwork {
             config.native_connect_override = Some(SIM_NATIVE_CONNECT_PERCENT);
             config.native_gateway_join_override = Some(SIM_NATIVE_GATEWAY_JOIN_PERCENT);
             config.key_pair = keypair;
-            config.network_listener_ip = ip.into();
+            config.network_listener_ip = ip;
             config.network_listener_port = port;
             config.with_own_addr(addr);
             config
@@ -4558,19 +4696,25 @@ impl SimNetwork {
             // Pinned like the gateway site above: the release's native shares.
             config.native_connect_override = Some(SIM_NATIVE_CONNECT_PERCENT);
             config.native_gateway_join_override = Some(SIM_NATIVE_GATEWAY_JOIN_PERCENT);
-            for GatewayConfig {
-                peer_key_location,
-                location,
-                ..
-            } in &gateways
+            for (
+                gateway_no,
+                GatewayConfig {
+                    peer_key_location,
+                    location,
+                    ..
+                },
+            ) in gateways.iter().enumerate()
             {
                 // Marked by default (`SIM_GATEWAYS_MARKED_NATIVE`): a default
                 // joiner tries a native gateway join first.
                 // `with_unmarked_gateways` runs today's published index, which
                 // marks no gateway.
+                let gateway_addr = peer_key_location.socket_addr();
+                let second = gateway_addr.and_then(|addr| self.second_address(gateway_no, addr));
                 config.add_gateway(
                     InitPeerNode::new(peer_key_location.clone(), *location)
-                        .with_native(SIM_GATEWAYS_MARKED_NATIVE),
+                        .with_native(SIM_GATEWAYS_MARKED_NATIVE)
+                        .with_other_addresses(second.into_iter().collect()),
                 );
             }
             // Use an explicit per-node port when the test requested specific
@@ -4589,7 +4733,7 @@ impl SimNetwork {
             // This ensures the stored location matches what other peers compute when looking at our address.
             let location = Location::from_address(&addr);
             config.network_listener_port = port;
-            config.network_listener_ip = ip.into();
+            config.network_listener_ip = ip;
             config.key_pair = crate::transport::TransportKeypair::new();
             config.with_own_addr(addr);
             config
@@ -8391,6 +8535,8 @@ impl Drop for SimNetwork {
         clear_network_address_mappings(&self.name);
         #[cfg(any(test, feature = "testing"))]
         crate::transport::in_memory_socket::clear_network_nat(&self.name);
+        #[cfg(any(test, feature = "testing"))]
+        crate::transport::in_memory_socket::clear_network_address_families(&self.name);
 
         // Remove only THIS network's callbacks. Clearing a process-global slot
         // here turned off crash enforcement for every other simulation still

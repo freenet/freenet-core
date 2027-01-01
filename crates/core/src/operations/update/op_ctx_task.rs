@@ -184,6 +184,31 @@ impl std::fmt::Debug for DriverOutcome {
     }
 }
 
+/// The first of `advertised`, neighbours that say they host `key`, to send a
+/// client's update to: a ring peer, so never a leaf (#7074), and not
+/// `sender_addr`.
+pub(crate) fn advertised_update_target(
+    op_manager: &OpManager,
+    key: &ContractKey,
+    advertised: &[crate::transport::TransportPublicKey],
+    sender_addr: SocketAddr,
+) -> Option<PeerKeyLocation> {
+    advertised.iter().find_map(|pub_key| {
+        let peer = op_manager
+            .ring
+            .connection_manager
+            .get_ring_peer_by_pub_key(pub_key);
+        if peer.is_none() {
+            tracing::debug!(
+                %key,
+                peer = %pub_key,
+                "update: proximity cache neighbor not connected, trying next"
+            );
+        }
+        peer.filter(|peer| peer.socket_addr() != Some(sender_addr))
+    })
+}
+
 async fn drive_client_update(
     op_manager: &OpManager,
     client_tx: Transaction,
@@ -210,35 +235,9 @@ async fn drive_client_update(
 
     let proximity_neighbors: Vec<_> = op_manager.neighbor_hosting.neighbors_with_contract(&key);
 
-    let mut target_from_proximity: Option<PeerKeyLocation> = None;
-    for pub_key in &proximity_neighbors {
-        match op_manager
-            .ring
-            .connection_manager
-            .get_peer_by_pub_key(pub_key)
-        {
-            Some(peer) => {
-                if peer
-                    .socket_addr()
-                    .map(|a| a == sender_addr)
-                    .unwrap_or(false)
-                {
-                    continue;
-                }
-                target_from_proximity = Some(peer);
-                break;
-            }
-            None => {
-                tracing::debug!(
-                    %key,
-                    peer = %pub_key,
-                    "update: proximity cache neighbor not connected, trying next"
-                );
-            }
-        }
-    }
-
-    let target = if let Some(proximity_neighbor) = target_from_proximity {
+    let target = if let Some(proximity_neighbor) =
+        advertised_update_target(op_manager, &key, &proximity_neighbors, sender_addr)
+    {
         tracing::debug!(
             %key,
             target = ?proximity_neighbor.socket_addr(),

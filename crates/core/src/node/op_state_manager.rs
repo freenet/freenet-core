@@ -1775,6 +1775,15 @@ impl OpManager {
         if subscribers.is_empty() {
             return false;
         }
+        // A leaf is never anyone's upstream, so it depends on us wherever its
+        // address would place it (#7074).
+        let connections = &self.ring.connection_manager;
+        if subscribers
+            .iter()
+            .any(|peer| connections.is_leaf_key(&peer.0))
+        {
+            return true;
+        }
         let contract_location = Location::from(contract);
         let my_distance: Distance = my_location.distance(contract_location);
         // A subscriber we can't currently resolve to a connected location (it
@@ -4228,6 +4237,101 @@ mod tests {
             },
         );
         op_manager.neighbor_hosting.contracts_for_peer(hub)
+    }
+
+    /// #7074: a leaf announces to its gateway what it hosts, but is not chosen to
+    /// send a request to, even when it is closest to the contract. It does get
+    /// the heartbeat that repairs lost updates. A ring peer gets both.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_leaf_hosting_a_contract_is_no_target_for_requests() {
+        let (op_manager, _guards) =
+            build_reroot_test_op_manager_with_max_connections("7074-leaf-host", None).await;
+        let connections = &op_manager.ring.connection_manager;
+        let leaf: std::net::SocketAddr = "[2001:db8:7074:2::1]:1".parse().unwrap();
+        let peer: std::net::SocketAddr = "198.51.100.2:1".parse().unwrap();
+        for (addr, seed, is_leaf) in [(leaf, 0x73, true), (peer, 0x74, false)] {
+            let location = crate::ring::Location::from_address(&addr);
+            let host = crate::transport::TransportKeypair::new().public().clone();
+            // A contract that the host is closer to than this node is.
+            let own = std::net::SocketAddr::from(([192, 0, 2, 74], 31337));
+            connections.set_own_addr_local_for_test(own);
+            let own = crate::ring::Location::from_address(&own);
+            let key = (0..=u8::MAX)
+                .map(|n| {
+                    ContractKey::from_id_and_code(
+                        ContractInstanceId::new([n.wrapping_add(seed); 32]),
+                        freenet_stdlib::prelude::CodeHash::new([n; 32]),
+                    )
+                })
+                .find(|key| {
+                    let at = crate::ring::Location::from(key);
+                    location.distance(at) < own.distance(at)
+                })
+                .unwrap();
+            if is_leaf {
+                connections.add_leaf(addr, host.clone()).unwrap();
+            } else {
+                assert!(connections.add_connection(location, addr, host.clone(), false));
+            }
+            register_hub_cohosting(&op_manager, &host, &[*key.id()]);
+            let advertised = op_manager.neighbor_hosting.neighbors_with_contract(&key);
+            assert_eq!(advertised, std::slice::from_ref(&host));
+
+            let sender = std::net::SocketAddr::from(([192, 0, 2, 75], 1));
+            let chosen = [
+                crate::operations::consult_advertised_hosts(&op_manager, key.id(), 3, |_| false)
+                    .pop()
+                    .map(|(peer, _)| peer),
+                op_manager
+                    .ring
+                    .most_keyward_hosting_neighbor(key.id(), &advertised),
+                crate::operations::update::op_ctx_task::advertised_update_target(
+                    &op_manager,
+                    &key,
+                    &advertised,
+                    sender,
+                ),
+            ]
+            .map(|peer| peer.and_then(|peer| peer.socket_addr()));
+            assert_eq!(chosen, [(!is_leaf).then_some(addr); 3]);
+            assert!(connections.is_heartbeat_peer(addr, &host));
+            assert!(connections.heartbeat_peers().contains(&(addr, host)));
+        }
+    }
+
+    /// #7074: a leaf depends on its gateway for updates wherever its address
+    /// would place it on the ring, so its subscription always keeps the
+    /// gateway subscribed. A ring peer's does only when it is farther out.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_leaf_counts_as_a_farther_subscriber_at_any_location() {
+        let (op_manager, _guards) =
+            build_reroot_test_op_manager_with_max_connections("7074-leaf-demand", None).await;
+        let connections = &op_manager.ring.connection_manager;
+        let leaf: std::net::SocketAddr = "[2001:db8:7074:1::1]:1".parse().unwrap();
+        let peer: std::net::SocketAddr = "198.51.100.1:1".parse().unwrap();
+        for (addr, seed, is_leaf) in [(leaf, 0x71, true), (peer, 0x72, false)] {
+            let key = reroot_contract_key(seed);
+            let subscriber = crate::transport::TransportKeypair::new().public().clone();
+            // This node is at the key itself, so no peer is closer; then
+            // opposite it, so every peer is.
+            let at_key = crate::ring::Location::from(&key);
+            let opposite = crate::ring::Location::new((at_key.as_f64() + 0.5) % 1.0);
+            if is_leaf {
+                connections.add_leaf(addr, subscriber.clone()).unwrap();
+            } else {
+                let location = crate::ring::Location::from_address(&addr);
+                assert!(connections.add_connection(location, addr, subscriber.clone(), false));
+            }
+            assert!(!op_manager.has_farther_downstream_subscriber(&key, at_key));
+            op_manager
+                .ring
+                .add_downstream_subscriber(&key, crate::ring::PeerKey(subscriber));
+            assert!(op_manager.has_farther_downstream_subscriber(&key, at_key));
+            assert_eq!(
+                op_manager.has_farther_downstream_subscriber(&key, opposite),
+                is_leaf
+            );
+        }
     }
 
     /// Shared fixture for the #5147 target-list tests: an op-manager whose

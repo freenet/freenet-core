@@ -182,14 +182,21 @@ impl P2pConnManager {
             Some(*addr) != exclude
                 && entry.promoted
                 && entry.pub_key() == Some(key)
-                && self.ring_key_at(*addr).as_ref() == Some(key)
+                && (self.ring_key_at(*addr).as_ref() == Some(key)
+                    || self
+                        .bridge
+                        .op_manager
+                        .ring
+                        .connection_manager
+                        .is_leaf(*addr))
         })
     }
 
     /// Whether the currently-open `ConnectionEntry` at `addr` itself has been
     /// promoted into the ring and is still present in `connections_by_location`.
     /// Distinguishes a live ring connection from an unpromoted transport
-    /// sitting over a pre-existing ghost at `addr` (#6686).
+    /// sitting over a pre-existing ghost at `addr` (#6686). Also true for the
+    /// connection of a leaf, which is promoted into the leaf table (#7074).
     pub(super) fn is_in_ring_for_this_conn(&self, addr: SocketAddr) -> bool {
         self.connections.get(&addr).is_some_and(|e| e.promoted)
             && self
@@ -197,7 +204,7 @@ impl P2pConnManager {
                 .op_manager
                 .ring
                 .connection_manager
-                .is_in_ring(addr)
+                .is_in_ring_or_leaf(addr)
     }
 
     /// Record a same-key relocation over a ghost at `addr`, excluding
@@ -348,7 +355,16 @@ impl P2pConnManager {
         state: &mut EventListenerState,
     ) {
         TRANSPORT_METRICS.record_conn_identity(quiet, ConnIdentity::QuietHolderReplaced);
-        if self.is_in_ring_for_this_conn(quiet) && self.ring_key_at(quiet).as_ref() == Some(key) {
+        let cm = &self.bridge.op_manager.ring.connection_manager;
+        // A leaf's place is taken only by a leaf: one that returns over IPv4
+        // enters the ring by a CONNECT like any other node (#7074).
+        let same_place = if cm.is_leaf(quiet) {
+            identity::pending_claimant(&self.connections, Some(quiet), key)
+                .is_some_and(|(claimant, _)| cm.serves_as_leaf(claimant))
+        } else {
+            self.ring_key_at(quiet).as_ref() == Some(key)
+        };
+        if same_place && self.is_in_ring_for_this_conn(quiet) {
             identity::promote_newest_claim(&mut self.connections, key);
         }
         tracing::info!(
@@ -591,8 +607,9 @@ impl P2pConnManager {
     /// already closed (caller cancelled), this node is a gateway, `gateway` has
     /// no socket address, the gateway is already in the ring or has a pending
     /// ring reservation, an open transport already exists (by address or public
-    /// key), a native upgrade is held (`held_native`), or a dial is already in
-    /// flight (the existing dial will run the transport handshake on its own).
+    /// key, except as [`Self::may_dial_beside_leaf_link`] allows), a native
+    /// upgrade is held (`held_native`), or a dial is already in flight (the
+    /// existing dial will run the transport handshake on its own).
     pub(super) async fn probe_gateway_version(
         &mut self,
         gateway: PeerKeyLocation,
@@ -618,7 +635,7 @@ impl P2pConnManager {
             || self.connections.contains_key(&addr)
             || self
                 .connection_entry_by_pub_key(gateway.pub_key())
-                .is_some()
+                .is_some_and(|(held, _)| !self.may_dial_beside_leaf_link(held, addr))
             || self.held_native.contains_key(&addr)
             || has_in_flight_dial(state, &addr)
             || state.awaiting_connection_txs.contains_key(&addr)
@@ -907,6 +924,9 @@ impl P2pConnManager {
         };
         let key = key.clone();
         let connection_manager = &self.bridge.op_manager.ring.connection_manager;
+        if connection_manager.serves_as_leaf(peer_addr) {
+            return self.promote_leaf(peer_addr, &key).await;
+        }
         // Read, not removed: the connection keeps its transient slot unless
         // the ring takes it (`add_connection` removes the entry), so a
         // promotion refused at the cap leaves it counted. Read before
@@ -1102,6 +1122,53 @@ impl P2pConnManager {
         Promotion::AlreadyInRing
     }
 
+    /// Promote the connection of an IPv6-only peer: it becomes a leaf of this
+    /// gateway instead of a ring connection (#7074).
+    async fn promote_leaf(&mut self, peer_addr: SocketAddr, key: &TransportPublicKey) -> Promotion {
+        let op_manager = self.bridge.op_manager.clone();
+        let connection_manager = &op_manager.ring.connection_manager;
+        let already_promoted = self.is_in_ring_for_this_conn(peer_addr);
+        let new = match connection_manager.add_leaf(peer_addr, key.clone()) {
+            Ok(new) => new,
+            Err(refusal) => {
+                tracing::info!(%peer_addr, ?refusal, "No room for another IPv6-only peer");
+                self.count_refused_promotion(peer_addr);
+                return Promotion::Refused;
+            }
+        };
+        if already_promoted && !new {
+            return Promotion::AlreadyInRing;
+        }
+        if let Some(entry) = self.connections.get_mut(&peer_addr) {
+            entry.promoted = true;
+        }
+        tracing::info!(
+            %peer_addr,
+            leaves = connection_manager.leaf_count(),
+            "Serving an IPv6-only peer as a leaf"
+        );
+        // No location: a leaf has none in the ring.
+        crate::node::network_status::record_peer_connected(
+            peer_addr,
+            None,
+            Some(PeerKeyLocation::new(key.clone(), peer_addr)),
+        );
+        for (target, msg) in op_manager.on_ring_connection_established(peer_addr, key) {
+            match self.try_send_to_connected_peer(target, msg).await {
+                DirectSendOutcome::Sent | DirectSendOutcome::NotConnected => {}
+                outcome @ (DirectSendOutcome::ChannelFull | DirectSendOutcome::ChannelClosed) => {
+                    tracing::warn!(
+                        %peer_addr,
+                        ?outcome,
+                        "Failed to send interest/cache data to a new leaf \
+                         (will re-sync via periodic InterestSync/renewal)"
+                    );
+                }
+            }
+        }
+        Promotion::Promoted
+    }
+
     /// A connection the ring refused stays open outside it, so it must hold a
     /// transient slot like any other such connection. One with no entry (it
     /// never had one) is registered and held here; when the budget or its
@@ -1127,6 +1194,20 @@ impl P2pConnManager {
         self.connections.contains_key(&peer_addr)
             && !cm.is_transient(peer_addr)
             && !self.is_in_ring_for_this_conn(peer_addr)
+    }
+
+    /// Whether a transient dial may go to `addr` although the gateway there
+    /// already has a connection, at `held`. Only when that connection serves
+    /// this node as a leaf, over IPv6, and `addr` is the gateway's address in
+    /// the ring: reusing the connection would not show whether IPv4 works
+    /// again (#7074). The new connection stays without an identity, since the
+    /// other one holds the key.
+    fn may_dial_beside_leaf_link(&self, held: SocketAddr, addr: SocketAddr) -> bool {
+        let cm = &self.bridge.op_manager.ring.connection_manager;
+        cm.is_leaf_gateway_addr(held)
+            && !addr.ip().is_unspecified()
+            && !cm.is_leaf_gateway_addr(addr)
+            && !self.connections.contains_key(&addr)
     }
 
     // `origin` is telemetry carried alongside the dial; bundling it with the
@@ -1179,7 +1260,15 @@ impl P2pConnManager {
         // - self.connections is keyed by the actual TCP source port (ephemeral port)
         // By looking up via pub_key (populated when we receive the first message from this
         // peer), we can find the correct connection entry regardless of address mismatch.
-        if let Some((existing_addr, _)) = self.connection_entry_by_pub_key(peer.pub_key()) {
+        let mut existing = self
+            .connection_entry_by_pub_key(peer.pub_key())
+            .map(|(addr, _)| addr);
+        let beside_leaf_link = transient
+            && existing.is_some_and(|held| self.may_dial_beside_leaf_link(held, peer_addr));
+        if beside_leaf_link {
+            existing = None;
+        }
+        if let Some(existing_addr) = existing {
             if existing_addr != peer_addr {
                 tracing::debug!(
                     tx = %tx,
@@ -1217,7 +1306,8 @@ impl P2pConnManager {
                     "Outgoing connection to peer blocked by local policy"
                 );
                 // The policy names addresses, so the gateway's other address is
-                // still allowed (#3666).
+                // still allowed (#3666), but not one that makes this node a
+                // leaf: a blocked address is not a failed one (#7074).
                 self.bridge
                     .op_manager
                     .gateway_dials
@@ -1374,7 +1464,12 @@ impl P2pConnManager {
         // 2. Backoff only blocks NEW outbound connection attempts
         // NOTE: Backoff runs before the max_connections pre-flight check
         // to avoid unnecessary work when the peer is in backoff.
-        if !peer_addr.ip().is_unspecified() && state.peer_backoff.is_in_backoff(peer_addr) {
+        // Nor does it apply to a leaf's checks of IPv4, which have a schedule of
+        // their own (`ring::leaves::Ipv4Checks`).
+        if !peer_addr.ip().is_unspecified()
+            && !beside_leaf_link
+            && state.peer_backoff.is_in_backoff(peer_addr)
+        {
             let remaining = state
                 .peer_backoff
                 .remaining_backoff(peer_addr)
@@ -3282,14 +3377,16 @@ impl P2pConnManager {
         // until the holder closes or goes quiet (`release_identity` then
         // binds it, and promotes it when this connection would have been
         // promoted now).
-        let promote_on_bind = !is_transient;
+        // A version probe's connection never waits for the key: it is closed
+        // after the handshake, and must not take the place of the connection
+        // that serves this node as a leaf (#7074).
+        let pending_claim = (!was_probe_only).then_some(!is_transient);
         // Whether another connection holds the key, so this one is not bound
         // under it now.
         let mut held_back = false;
         let peer_id = match peer_id {
             Some(peer) => {
-                let outcome =
-                    self.bind_identity(peer_addr, peer.pub_key(), source, Some(promote_on_bind));
+                let outcome = self.bind_identity(peer_addr, peer.pub_key(), source, pending_claim);
                 match outcome {
                     BindOutcome::Bound => {
                         let kind = match source {
@@ -3316,6 +3413,10 @@ impl P2pConnManager {
                     // The quiet holder is replaced; its release binds the newest
                     // pending claim of the key (normally this one) and promotes
                     // it, so nothing is left to promote here.
+                    BindOutcome::HeldByQuiet(_) if was_probe_only => {
+                        held_back = true;
+                        None
+                    }
                     BindOutcome::HeldByQuiet(quiet) => {
                         held_back = true;
                         self.replace_quiet_holder(quiet, peer.pub_key(), handshake_commands, state)
@@ -3503,6 +3604,26 @@ impl P2pConnManager {
                 let peer = peer_id
                     .as_ref()
                     .expect("promote_to_ring requires known peer_id");
+                if connection_manager.serves_as_leaf(peer_addr) {
+                    let key = peer.pub_key().clone();
+                    match self.promote_leaf(peer_addr, &key).await {
+                        Promotion::Promoted => self.tell_transport_peer_identity(peer_addr, &key),
+                        Promotion::AlreadyInRing => {}
+                        // Closed at once, as when the ring is at its cap below.
+                        Promotion::Refused => {
+                            crate::node::network_status::record_peer_disconnected(peer_addr);
+                            self.drop_connection_by_addr(
+                                peer_addr,
+                                handshake_commands,
+                                crate::tracing::DisconnectReason::ConnectionLimitReached,
+                                state,
+                            )
+                            .await;
+                        }
+                    }
+                    self.flush_deferred_ready_state(broadcast_ready).await;
+                    return Ok(());
+                }
                 let loc = pending_loc.unwrap_or_else(|| Location::from_address(&peer_addr));
                 tracing::info!(
                     %peer_addr,

@@ -3065,6 +3065,7 @@ pub(crate) fn stranded_recovery_inputs(
     let inputs = crate::ring::stranded_recovery::RecoveryInputs {
         own_location: op_manager.ring.connection_manager.own_location().location(),
         requester_location: requester.as_ref().map(|peer| peer.location()),
+        requester_is_leaf: op_manager.ring.connection_manager.is_leaf(upstream_addr),
         requester_advertises,
         banned: op_manager.ring.contract_ban_list.is_banned(&instance_id),
         contract_location: crate::ring::Location::from(&instance_id),

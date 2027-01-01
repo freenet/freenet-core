@@ -21,6 +21,30 @@ WHEN calculating contract location:
   → Result MUST be in [0.0, 1.0] range
 ```
 
+### Leaves: IPv6-only nodes (#7074)
+
+```
+The ring knows a peer by one address, IPv4 if it has one. A node without
+working IPv4 is served by dual-stack gateways as a LEAF (ring/leaves.rs).
+
+WHEN choosing a peer to send a request to (next hop, upstream, host):
+  → NEVER a leaf. Read connections_by_location, or look a key up with
+    get_ring_peer_by_pub_key. get_peer_by_pub_key and get_peer_by_addr also
+    find leaves: use them only to deliver something to a peer, or to fetch a
+    state from the peer that just announced it.
+WHEN doing something for every peer that gets updates (interest heartbeat):
+  → Include the leaves, or a lost message to one is never repaired.
+WHEN comparing a peer's distance to a key with this node's:
+  → A leaf always counts as farther (is_leaf / is_leaf_key).
+WHEN dialling a configured gateway:
+  → Take the addresses from GatewayDials::to_dial. It allows a gateway's IPv6
+    address only when the last dial to every IPv4 one failed. A new leaf checks
+    IPv4 at once and then at growing intervals, up to ten minutes (Ipv4Checks).
+    So a node that only tried IPv6 first is a leaf for seconds, and one whose
+    IPv4 comes back after a long outage until its next check.
+A leaf (is_leaf_node) is never root, and seeks no neighbours in the ring.
+```
+
 ### Connection Management
 
 ```
@@ -716,7 +740,7 @@ CORRECT:
 ```
 
 **Audit targets:**
-- All `prune_connection` / `drop_connection` call sites — verify all related maps are cleaned up; live transport teardown routes through `prune_connection_for_teardown` (`connection_lifecycle.rs`), which delegates unpromoted transports (`!entry.promoted`) sitting over a pre-existing ghost to `Ring::prune_unpromoted_transport` so only the transport's own address-keyed state (dashboard, transient slot, readiness mark, silence record, tracked txs) is cleaned up while the ghost stays intact for `ghost_sweep` under its real key; lifecycle checks on an open transport must distinguish `is_in_ring_for_this_conn` (`entry.promoted && cm.is_in_ring`) from raw `cm.is_in_ring`
+- All `prune_connection` / `drop_connection` call sites — verify all related maps are cleaned up; live transport teardown routes through `prune_connection_for_teardown` (`connection_lifecycle.rs`), which delegates unpromoted transports (`!entry.promoted`) sitting over a pre-existing ghost to `Ring::prune_unpromoted_transport` so only the transport's own address-keyed state (dashboard, transient slot, readiness mark, silence record, tracked txs) is cleaned up while the ghost stays intact for `ghost_sweep` under its real key; lifecycle checks on an open transport must distinguish `is_in_ring_for_this_conn` (`entry.promoted && cm.is_in_ring_or_leaf`, so also true for a promoted leaf) from raw `cm.is_in_ring`, which does not see leaves; a leaf has no `connections_by_location` entry, and `ConnectionManager::prune_connection` removes it from the leaf table (`ring/leaves.rs`, #7074)
 - `remove_ghost`, `release_failed_dial` and `replace_ring_entry_at` (`p2p_protoc/ghost_sweep.rs`, #6666, #6686) — the paths that remove a ring entry with no transport (`replace_ring_entry_at`, called from `handle_successful_connection` and `promote_existing_connection`, calls `prune_ghost` directly and skips the `GhostBlocker` checks by design because the arriving connection owns the address): verify `remove_ghost` still goes through `Ring::prune_connection` plus inline orphaned-transaction wake, unready broadcast, and peer-state forget; verify `replace_ring_entry_at` goes through `Ring::prune_replaced_ghost` (preserving the arriving transport's transient slot, dashboard entry, and per-address wire byte totals), wakes orphaned transactions inline, defers `became_unready` across promotion (suppressing a net-zero flap and flushing via `flush_deferred_ready_state` on refusal), and keeps the old key's neighbour state only when bound to an open transport elsewhere (`KeyBound`); and verify every path acts on the exact address only and every `GhostBlocker` still ends on its own
 - All `retain()` / sweep loops: verify exemption conditions are bounded (TTL, absolute age, or a lifecycle event)
 - `ConnectionManager` fields — verify each map has a documented cleanup owner

@@ -2644,6 +2644,7 @@ mod tests {
             public_key_path: key_path,
             location: None,
             native: true,
+            ipv6: None,
         }];
         let mut node_config = crate::node::NodeConfig::new(config)
             .await

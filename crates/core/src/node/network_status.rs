@@ -200,6 +200,10 @@ pub struct RingStatsSnapshot {
     /// lattice and the improvement rate falls toward zero.
     pub lattice_probes_issued: u64,
     pub lattice_probe_improvements: u64,
+    /// IPv6-only nodes this gateway serves outside the ring, and whether this
+    /// node is such a leaf itself (#7074).
+    pub leaves_served: u32,
+    pub is_leaf: bool,
 }
 
 /// The scalars this module owns directly, for the OTel metrics callbacks.

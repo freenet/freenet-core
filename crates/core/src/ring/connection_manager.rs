@@ -41,6 +41,7 @@ use crate::operations::put::stream_admission::Source as TransientSource;
 use crate::topology::{Limits, TopologyManager};
 use crate::util::backoff::{ExponentialBackoff, TrackedBackoff};
 
+use super::leaves::{LeafRefusal, LeafTable, RingLinks, is_leaf_pair};
 use super::*;
 
 #[derive(Clone)]
@@ -802,6 +803,10 @@ pub(crate) struct ConnectionManager {
     pub(super) location_for_peer: Arc<RwLock<BTreeMap<SocketAddr, Location>>>,
     pub(super) topology_manager: Arc<RwLock<TopologyManager>>,
     connections_by_location: Arc<RwLock<BTreeMap<Location, Vec<Connection>>>>,
+    /// IPv6-only peers this gateway serves without them being in the ring
+    /// (#7074, see [`super::leaves`]). Its lock is never held while another is
+    /// taken. Entries end with their connection, in `prune_connection`.
+    leaves: Arc<LeafTable>,
     /// Interim connections ongoing handshake or successfully open connections
     /// Is important to keep track of this so no more connections are accepted prematurely.
     own_location: Arc<AtomicU64>,
@@ -923,6 +928,9 @@ pub(crate) struct ConnectionManager {
     /// key). Used by `apply_observed_address` to reject peer-reported external
     /// addresses that collide with a configured remote gateway.
     remote_gateway_addrs: Arc<HashSet<SocketAddr>>,
+    /// The configured gateways' addresses at which they would serve this node
+    /// as a leaf ([`super::leaves::leaf_addresses`]).
+    leaf_gateway_addrs: Arc<HashSet<SocketAddr>>,
     transient_in_use: Arc<AtomicUsize>,
     transient_budget: usize,
     /// Transient entries per source (IPv4 address or IPv6 /64), each at most
@@ -1160,6 +1168,14 @@ impl ConnectionManager {
                 .map(crate::transport::normalize_mapped_addr)
                 .collect(),
         );
+        cm.leaf_gateway_addrs = Arc::new(super::leaves::leaf_addresses(
+            config.gateways.iter().map(|gw| {
+                gw.peers()
+                    .filter_map(|gw| gw.socket_addr())
+                    .map(crate::transport::normalize_mapped_addr)
+                    .collect()
+            }),
+        ));
         cm.broadcast_target_list_floor_override = config.broadcast_target_list_floor_override;
         cm.anti_entropy_digest_floor_override = config.anti_entropy_digest_floor_override;
         cm.hash_before_stream_floor_override = config.hash_before_stream_floor_override;
@@ -1191,6 +1207,7 @@ impl ConnectionManager {
 
         Self {
             connections_by_location: Arc::new(RwLock::new(BTreeMap::new())),
+            leaves: Arc::new(LeafTable::new(max_connections)),
             location_for_peer: Arc::new(RwLock::new(BTreeMap::new())),
             pending_reservations: Arc::new(RwLock::new(BTreeMap::new())),
             unreachable_joiners: Arc::new(Mutex::new(UnreachableJoiners::default())),
@@ -1227,6 +1244,7 @@ impl ConnectionManager {
             transient_connections: Arc::new(crate::util::compact_dashmap()),
             open_transports: Arc::new(crate::util::CompactDashSet::new()),
             remote_gateway_addrs: Arc::new(HashSet::new()),
+            leaf_gateway_addrs: Arc::new(HashSet::new()),
             transient_in_use: Arc::new(AtomicUsize::new(0)),
             transient_budget,
             transient_per_source: Arc::new(crate::util::compact_dashmap()),
@@ -2714,7 +2732,8 @@ impl ConnectionManager {
         }
     }
 
-    /// Look up a PeerKeyLocation by socket address from connections_by_location or transient connections.
+    /// Look up a PeerKeyLocation by socket address from connections_by_location,
+    /// or among the leaves this gateway serves.
     pub fn get_peer_by_addr(&self, addr: SocketAddr) -> Option<PeerKeyLocation> {
         // Phase 1: Check connections by location (direct address match).
         // We release the connections_by_location lock before phase 2 to
@@ -2736,6 +2755,9 @@ impl ConnectionManager {
         // connections_by_location — this respects the documented lock ordering
         // (location_for_peer → connections_by_location) and avoids deadlock with
         // prune_connection which acquires them in the same order with write locks.
+        if let Some(leaf) = self.leaves.get(addr) {
+            return Some(leaf);
+        }
         let location = *self.location_for_peer.read().get(&addr)?;
         // Materialize the resolved PeerKeyLocation under the read lock, then
         // drop the guard before emitting tracing (clippy:
@@ -2781,12 +2803,23 @@ impl ConnectionManager {
         drop(connections);
 
         // Transient connections don't have full PeerKeyLocation info
-        None
+        self.leaves.get(addr)
     }
 
-    /// Look up a PeerKeyLocation by public key from connections_by_location.
-    /// Used for finding connected peers when we only have their public key (e.g., from interest manager).
+    /// Look up a connected peer by public key, to deliver something to it (e.g.
+    /// from the interest manager): a ring peer, or a leaf this gateway serves.
+    /// To choose a peer that requests are sent to, use
+    /// [`Self::get_ring_peer_by_pub_key`].
     pub fn get_peer_by_pub_key(
+        &self,
+        pub_key: &crate::transport::TransportPublicKey,
+    ) -> Option<PeerKeyLocation> {
+        self.get_ring_peer_by_pub_key(pub_key)
+            .or_else(|| self.leaves.get_by_key(pub_key))
+    }
+
+    /// Look up a ring peer by public key. Never returns a leaf (#7074).
+    pub(crate) fn get_ring_peer_by_pub_key(
         &self,
         pub_key: &crate::transport::TransportPublicKey,
     ) -> Option<PeerKeyLocation> {
@@ -2803,6 +2836,131 @@ impl ConnectionManager {
 
     pub fn is_gateway(&self) -> bool {
         self.is_gateway
+    }
+
+    /// How this node takes part in the network now. Read from the connections,
+    /// so that it cannot disagree with them.
+    pub(crate) fn ring_links(&self) -> RingLinks {
+        let mut links = RingLinks::None;
+        for conn in self.connections_by_location.read().values().flatten() {
+            let to_leaf_addr = conn
+                .location
+                .socket_addr()
+                .is_some_and(|addr| self.is_leaf_gateway_addr(addr));
+            if self.is_gateway || !to_leaf_addr {
+                return RingLinks::Ring;
+            }
+            links = RingLinks::Leaf;
+        }
+        links
+    }
+
+    /// Whether this node is a leaf of the gateways it is connected to: it has
+    /// no place in the ring, so it is nobody's root or next hop (#7074).
+    pub(crate) fn is_leaf_node(&self) -> bool {
+        !self.leaf_gateway_addrs.is_empty() && self.ring_links() == RingLinks::Leaf
+    }
+
+    /// Whether `addr` is an address at which a configured gateway would serve
+    /// this node as a leaf.
+    pub(crate) fn is_leaf_gateway_addr(&self, addr: SocketAddr) -> bool {
+        self.leaf_gateway_addrs
+            .contains(&crate::transport::normalize_mapped_addr(addr))
+    }
+
+    /// The ring connections that go to such an address.
+    pub(crate) fn leaf_gateway_connections(&self) -> Vec<SocketAddr> {
+        self.connections_by_location
+            .read()
+            .values()
+            .flatten()
+            .filter_map(|conn| conn.location.socket_addr())
+            .filter(|addr| self.is_leaf_gateway_addr(*addr))
+            .collect()
+    }
+
+    /// Whether this node would serve a peer at `addr` as a leaf rather than
+    /// take it into the ring. Only gateways serve leaves (#7074).
+    pub(crate) fn serves_as_leaf(&self, addr: SocketAddr) -> bool {
+        self.is_gateway
+            && self
+                .get_own_addr()
+                .is_some_and(|own| is_leaf_pair(own, addr))
+    }
+
+    /// Whether a leaf at `addr` could be added now.
+    pub(crate) fn has_room_for_leaf(&self, addr: SocketAddr) -> Result<(), LeafRefusal> {
+        self.leaves.has_room_for(addr)
+    }
+
+    /// Serve the peer `key` at `addr` as a leaf, giving back the transient slot
+    /// and any reservation it held. Returns whether it is new at that address.
+    pub(crate) fn add_leaf(
+        &self,
+        addr: SocketAddr,
+        key: TransportPublicKey,
+    ) -> Result<bool, LeafRefusal> {
+        let added = self.leaves.insert(addr, key)?;
+        self.prune_in_transit_connection(addr);
+        self.drop_transient(addr);
+        if added {
+            self.connected_since.write().insert(addr, Instant::now());
+        }
+        Ok(added)
+    }
+
+    /// Whether the peer at `addr` is a leaf this node serves.
+    pub(crate) fn is_leaf(&self, addr: SocketAddr) -> bool {
+        self.leaves.get(addr).is_some()
+    }
+
+    /// Whether the peer `key` is a leaf this node serves.
+    pub(crate) fn is_leaf_key(&self, key: &TransportPublicKey) -> bool {
+        self.leaves.get_by_key(key).is_some()
+    }
+
+    /// Whether the peer at `addr` is in the ring or a leaf this node serves,
+    /// so its open connection is in use.
+    pub(crate) fn is_in_ring_or_leaf(&self, addr: SocketAddr) -> bool {
+        self.is_in_ring(addr) || self.is_leaf(addr)
+    }
+
+    /// The peers this node compares contract states and hosting announcements
+    /// with at intervals, to repair what a lost message left behind: everyone
+    /// it sends updates to, so the ring and the leaves it serves (#7074).
+    pub(crate) fn heartbeat_peers(&self) -> Vec<(SocketAddr, TransportPublicKey)> {
+        let mut seen = HashSet::new();
+        let ring: Vec<_> = self
+            .connections_by_location
+            .read()
+            .values()
+            .flatten()
+            .map(|conn| conn.location.clone())
+            .collect();
+        ring.into_iter()
+            .chain(self.leaves.all())
+            .filter_map(|peer| Some((peer.socket_addr()?, peer.pub_key().clone())))
+            .filter(|(addr, _)| seen.insert(*addr))
+            .collect()
+    }
+
+    /// Whether the peer `key` is still at `addr` and one of
+    /// [`Self::heartbeat_peers`].
+    pub(crate) fn is_heartbeat_peer(&self, addr: SocketAddr, key: &TransportPublicKey) -> bool {
+        self.is_in_ring_or_leaf(addr)
+            && self
+                .get_peer_by_addr(addr)
+                .is_some_and(|peer| peer.pub_key() == key)
+    }
+
+    /// How many requests to be served as a leaf found no free slot.
+    pub(crate) fn leaves_refused(&self) -> u64 {
+        self.leaves.refused()
+    }
+
+    /// How many leaves this node serves.
+    pub(crate) fn leaf_count(&self) -> usize {
+        self.leaves.len()
     }
 
     /// Attempts to register a transient connection, enforcing the configured budget.
@@ -3300,7 +3458,9 @@ impl ConnectionManager {
     ///    no public address is known; once a public address is known, private or
     ///    CGNAT observations are ignored. All-LAN, loopback, and CGNAT-only
     ///    networks still adopt their observed address, and upgrade to a public
-    ///    address if one later arrives.
+    ///    address if one later arrives. In the same way a public IPv4 address
+    ///    replaces an IPv6 one if gateways serve IPv6-only nodes as leaves
+    ///    (#7074).
     /// 4. **No location drift while connected (#6515)**: once `own_addr` is
     ///    observed, a same-tier observation with a different IP (or loopback port
     ///    with a different location) is ignored while active ring connections
@@ -3407,7 +3567,10 @@ impl ConnectionManager {
                 if prev_public && !new_public {
                     return ObservedAddrOutcome::Ignored;
                 }
-                let is_upgrade = !prev_public && new_public;
+                // Where gateways serve IPv6-only nodes as leaves, the ring
+                // knows peers by IPv4, so that address is the better one.
+                let leaves_ipv6 = !self.leaf_gateway_addrs.is_empty() && is_leaf_pair(addr, prev);
+                let is_upgrade = (!prev_public && new_public) || leaves_ipv6;
                 let same_ip_same_location =
                     prev.ip() == addr.ip() && Location::from_address(&prev) == new_location;
 
@@ -3972,6 +4135,11 @@ impl ConnectionManager {
                 connection_type,
                 "Pruning connection from ring topology"
             );
+        }
+
+        if is_alive && self.leaves.remove(addr).is_some() {
+            self.forget_pruned_peer(addr);
+            return Some(Location::from_address(&addr));
         }
 
         let mut locations_for_peer = self.location_for_peer.write();
@@ -5709,6 +5877,75 @@ mod tests {
             Duration::from_secs(60),
             0,
         )
+    }
+
+    /// #7074: a node uses the IPv6 address of a gateway that also has IPv4 only
+    /// once IPv4 has failed, is a leaf while it has no other connection, and
+    /// goes back to IPv4 when it can. A gateway never becomes a leaf.
+    #[test]
+    fn a_node_is_a_leaf_only_while_ipv4_fails() {
+        use crate::operations::bootstrap::GatewayDials;
+        let v4: SocketAddr = "203.0.113.1:31337".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8:1::1]:31337".parse().unwrap();
+        let peer: SocketAddr = "198.51.100.7:4000".parse().unwrap();
+        let own_v4: SocketAddr = "192.0.2.99:4001".parse().unwrap();
+        let own_v6: SocketAddr = "[2001:db8:2::1]:4001".parse().unwrap();
+        let key = || TransportKeypair::new().public().clone();
+        let gw_key = key();
+        let gateways = [v4, v6].map(|addr| PeerKeyLocation::new(gw_key.clone(), addr));
+        let add = |cm: &ConnectionManager, addr: SocketAddr, key: TransportPublicKey| {
+            cm.add_connection(Location::from_address(&addr), addr, key, false);
+        };
+        let next = |dials: &GatewayDials, cm: &ConnectionManager| {
+            let gateways = dials.to_dial(cm, &gateways, |_| false);
+            assert_eq!(gateways.len(), 1);
+            gateways[0].socket_addr().unwrap()
+        };
+
+        let mut cm = make_connection_manager(None, 1, 10, false);
+        cm.leaf_gateway_addrs = Arc::new([v6].into_iter().collect());
+        let dials = GatewayDials::new(&gateways, &key());
+        assert_eq!(cm.ring_links(), RingLinks::None);
+        assert_eq!(next(&dials, &cm), v4);
+        dials.try_others_first(v4);
+        assert_eq!(next(&dials, &cm), v4, "refused locally, not failed");
+        dials.record_failure(v4);
+        assert_eq!(next(&dials, &cm), v6, "IPv4 failed");
+
+        add(&cm, v6, gw_key.clone());
+        dials.record_connected(v6);
+        observe(&cm, own_v6);
+        assert!(cm.is_leaf_node());
+        assert_eq!(next(&dials, &cm), v6);
+        let time = crate::util::time_source::InstantTimeSrc::new();
+        let cached = |cm: &ConnectionManager| {
+            crate::ring::peer_cache::PeerCache::snapshot_from(cm, &time)
+                .peers
+                .len()
+        };
+        assert_eq!(cached(&cm), 0, "it tries IPv4 first after a restart");
+
+        add(&cm, peer, key());
+        assert_eq!(cm.ring_links(), RingLinks::Ring);
+        assert_eq!(next(&dials, &cm), v4, "no IPv6 while in the ring");
+        assert_eq!(cm.leaf_gateway_connections(), [v6]);
+        assert_eq!(cached(&cm), 1);
+        observe(&cm, own_v4);
+        assert_eq!(cm.get_own_addr(), Some(own_v4), "known by IPv4 from now on");
+        observe(&cm, own_v6);
+        assert_eq!(cm.get_own_addr(), Some(own_v4));
+
+        for addr in [v6, peer] {
+            cm.prune_alive_connection(addr);
+        }
+        dials.record_connected(v4);
+        assert_eq!(next(&dials, &cm), v4, "IPv4 works again");
+
+        let mut gateway = make_connection_manager(Some(own_v4), 1, 10, true);
+        gateway.leaf_gateway_addrs = cm.leaf_gateway_addrs.clone();
+        let dials = GatewayDials::new(&gateways, &key());
+        dials.record_failure(v4);
+        assert_eq!(next(&dials, &gateway), v4);
     }
 
     /// `transient_gateway_count` counts only transients at configured remote

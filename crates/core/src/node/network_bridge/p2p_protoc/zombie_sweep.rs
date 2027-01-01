@@ -705,7 +705,7 @@ pub(super) fn plan_sweep(
             // exempt as `in_ring`: an unpromoted transport sitting over a
             // pre-existing ghost must remain zombie-collectible so `ghost_sweep`
             // and `zombie_sweep` cannot mutually block each other (#6686).
-            let in_ring = entry.promoted && connection_manager.is_in_ring(*addr);
+            let in_ring = entry.promoted && connection_manager.is_in_ring_or_leaf(*addr);
             let has_pending = in_ring || connection_manager.has_fresh_pending_reservation(*addr);
             let verdict = zombie_verdict(
                 TransportActivity { age, idle },
