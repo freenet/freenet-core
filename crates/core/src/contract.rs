@@ -1242,7 +1242,8 @@ pub(crate) fn delegate_interest_batch_release_closure(
 /// first means no release can run against this hold before its increment.
 ///
 /// Returns `false` if this node already held the pair's obligation (a boot-time
-/// restore and a live subscribe raced, #5493). Both halves of THIS subscribe's
+/// restore and a live subscribe raced, #5493, or two hosted users' runs of one
+/// delegate subscribed to the same contract at once). Both halves of THIS subscribe's
 /// demand are then given back, since the existing hold already accounts for
 /// the pair.
 pub(crate) fn record_delegate_demand(
@@ -2378,7 +2379,8 @@ where
         // nothing parks them, and it shares the
         // `MAX_NETWORK_CONTRACT_OPS_PER_PARK` budget with the parked ops so the
         // documented node-wide ceiling of MAX_PARKED_DELEGATES (64) x 4 = 256
-        // is a statement about ALL delegate-originated network work.
+        // (MAX_PARKED_RUNS (256) x 4 = 1024 on a hosted node) is a statement
+        // about ALL delegate-originated network work.
         //
         // Declaring it here — inside the loop, as the first version of this fix
         // did — reset it on every iteration and made the real ceiling 100x the
@@ -3964,13 +3966,16 @@ where
                         //
                         // NOT INHERITABLE BY #5542 — read this before reusing
                         // the machinery. The fallback is defensible HERE
-                        // because both inline waits are self-inflicted on the
-                        // user's own node and bounded by the prompt timeout
-                        // (60s) or the related fetch (10s). It is NOT
-                        // defensible for a delegate GET/SUBSCRIBE that reaches
-                        // the network: "inline" there means a sub-op GET on the
-                        // serial loop for up to SUB_OP_FETCH_TIMEOUT (120s),
-                        // reachable by any delegate once 64 others are parked.
+                        // because the inline prompt (up to 60s) is
+                        // self-inflicted on the user's own node, and the
+                        // related fetch is bounded at 10s. On a hosted node
+                        // the loop is everybody's, so a hosted user's prompt
+                        // is not waited for here (see below); the 10s fetch
+                        // still is. It is NOT defensible for a delegate
+                        // GET/SUBSCRIBE that reaches the network: "inline"
+                        // there means a sub-op GET on the serial loop for up
+                        // to SUB_OP_FETCH_TIMEOUT (120s), reachable by any
+                        // delegate once the parks are used up.
                         // #5542 must REFUSE with an error on park exhaustion,
                         // never fall back inline.
                         let continuation = *continuation;
@@ -4039,7 +4044,8 @@ where
                     tracing::warn!(
                         delegate_key = %delegate_key,
                         request_id = request.request_id,
-                        "A hosted user's prompt was not shown: no delegate park was                          available, and waiting for it here would hold up every user"
+                        "A hosted user's prompt was not shown: no delegate park was \
+                         available, and waiting for it here would hold up every user"
                     );
                     inbound_responses.push(delegate_park::unanswered_prompt(request.request_id));
                 }
@@ -7303,10 +7309,10 @@ async fn send_delegate_response<CH>(
 /// `MAX_PARKED_DELEGATES` (64) victims, or `MAX_PARKED_RUNS` (256) on a hosted
 /// node, and one force-resume costs up to
 /// `1 + MAX_PENDING_PER_DELEGATE + MAX_PENDING_NOTIFICATION_CONTRACTS` (25)
-/// delegate runs, so this loop could execute **1600 WASM delegate runs** in a
-/// single pass with no fair-queue interleaving and no yield — every
+/// delegate runs, so this loop could execute **1600 WASM delegate runs** (6400
+/// on a hosted node) in a single pass with no fair-queue interleaving and no yield — every
 /// GET/PUT/UPDATE/subscribe on the node waiting behind it. The triggering
-/// condition is 64 parked delegates whose off-loop tasks are wedged, which is
+/// condition is every park's off-loop task being wedged, which is
 /// exactly what this backstop exists for. `handle_delegate_resume` returns its
 /// run count *specifically* so a caller can spend it, and its rustdoc says an
 /// unaccounted drain "could do many of them before the fair queue got a single
@@ -7539,8 +7545,9 @@ where
         //
         // Give it back directly rather than recording a hold and installing the
         // notification hook. Absorbing would keep a live network subscription,
-        // which is tempting, but per-delegate exclusion queues an
-        // `UnregisterDelegate` BEHIND the park, so by the time a late resume
+        // which is tempting, but an `UnregisterDelegate` queues BEHIND the
+        // park (on a hosted node one from the same user, and there it removes
+        // nothing shared), so by the time a late resume
         // arrives the delegate may already be gone — and installing its hook
         // then resurrects a subscription for a delegate that no longer exists.
         //
@@ -16572,7 +16579,7 @@ mod hol_4391_tests {
         let _guard = TEST_GUARD.lock().await;
         let key = delegate_key_n(0x6D);
         let (mut handler, mut park, gate, _observations, mut answers) =
-            hop_harness(vec![(key.clone(), vec![app_out(b"done")])], 0).await;
+            hop_harness(vec![(key.clone(), vec![app_out(b"done")])], 0, None).await;
         let prompter = Arc::new(crate::contract::user_input::AutoApprovePrompter);
         let mut answer = answers.pop().expect("one client");
         let snap = SnapshotOnWake::new(&gate, &key);
@@ -16595,6 +16602,7 @@ mod hol_4391_tests {
     async fn hop_harness(
         units: Vec<(DelegateKey, Vec<OutboundDelegateMsg>)>,
         script_writes: usize,
+        user: Option<&UserSecretContext>,
     ) -> (
         MockWasmContractHandler,
         delegate_park::DelegateParkCtx,
@@ -16623,7 +16631,8 @@ mod hol_4391_tests {
         park.set_gate(gate.clone());
         let mut answers = Vec::new();
         for (i, (key, first)) in units.into_iter().enumerate() {
-            let (unit, rx) = unit_for(&key, 1000 + i as u64, first);
+            let (mut unit, rx) = unit_for(&key, 1000 + i as u64, first);
+            unit.user_context = user.cloned();
             gate.hand_off_for_test(unit);
             answers.push(rx);
         }
@@ -16636,12 +16645,18 @@ mod hol_4391_tests {
     /// and counted, D is never entered in between, and D's continuation reads
     /// the context D's own first leg left.
     ///
-    /// FALSIFY: remove the `is_mid_hop(&target_key)` check from the hop (D is
+    /// FALSIFY: remove the `is_mid_hop(&target_run)` check from the hop (D is
     /// entered with T's message and D's continuation reads "clobbered"); or
-    /// do not register D with `enter_hop_unit` (same).
+    /// do not register D with `enter_hop_unit` (same); or drop the user from
+    /// the key of either (the hosted case fails).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_nested_hop_back_into_its_suspended_caller_is_dropped_and_counted() {
         let _guard = TEST_GUARD.lock().await;
+        nested_hop_back_is_dropped(None).await;
+        nested_hop_back_is_dropped(Some(&UserSecretContext::from_token(b"nested-hop"))).await;
+    }
+
+    async fn nested_hop_back_is_dropped(user: Option<&UserSecretContext>) {
         let d = delegate_key_n(0x71);
         let t = delegate_key_n(0x72);
         let (mut handler, mut park, gate, observations, answers) = hop_harness(
@@ -16650,6 +16665,7 @@ mod hol_4391_tests {
                 (t.clone(), vec![send_to(&d, &t)]),
             ],
             8,
+            user,
         )
         .await;
         // D's first leg (made by the lane) left this context.
@@ -16658,7 +16674,7 @@ mod hol_4391_tests {
             .delegate_contexts
             .lock()
             .unwrap()
-            .insert((d.clone(), None), b"d1".to_vec());
+            .insert((d.clone(), user.map(|u| *u.user_id())), b"d1".to_vec());
         let prompter = Arc::new(crate::contract::user_input::AutoApprovePrompter);
         let (_claim, unit) = gate.take_next_unit().expect("D's unit first");
         assert_eq!(unit.key, d);
@@ -16703,6 +16719,62 @@ mod hol_4391_tests {
         }
     }
 
+    /// The loop claims a hosted user's delegate as that user, in the
+    /// `DelegateRequest` arm and on a resume: so a round-trip the lane handed
+    /// over for the same delegate and user is run first. A claim for the
+    /// delegate alone would not see it, nor keep the lane out of that user's
+    /// round-trip.
+    ///
+    /// FALSIFY: claim `RunKey::node_local` in the `DelegateRequest` arm, or in
+    /// `handle_delegate_resume`; the unit is still pending afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_loop_claims_a_hosted_users_delegate_as_that_user() {
+        let _guard = TEST_GUARD.lock().await;
+        let key = delegate_key_n(0x76);
+        let user = UserSecretContext::from_token(b"claimed-as-user");
+        let prompter = Arc::new(crate::contract::user_input::AutoApprovePrompter);
+        for resume in [false, true] {
+            let (mut handler, mut park, gate, _observations, answers) =
+                hop_harness(vec![(key.clone(), vec![app_out(b"unit")])], 0, Some(&user)).await;
+            if resume {
+                // For a park that has already ended: the claim comes first.
+                let resume = delegate_park::DelegateResume {
+                    run: RunKey::new(&key, Some(&user)),
+                    epoch: 0,
+                    cause: delegate_park::ResumeCause::Completed,
+                    inbound: Vec::new(),
+                    upserts: Vec::new(),
+                    unresolved_upserts: Vec::new(),
+                    contract_ops: Vec::new(),
+                    unresolved_contract_ops: Vec::new(),
+                };
+                handle_delegate_resume(&mut handler, &mut park, &prompter, resume).await;
+            } else {
+                let (responder, _answer) = tokio::sync::oneshot::channel();
+                let id = handler.channel().insert_waiting_response(1, responder);
+                handle_contract_event(
+                    &mut handler,
+                    id,
+                    hosted_delegate_event(&key, &user),
+                    &prompter,
+                    None,
+                    Some(&mut park),
+                )
+                .await
+                .expect("handled");
+            }
+            assert_eq!(
+                gate.pending_units(),
+                0,
+                "the user's handed-over round-trip must run first (resume: {resume})"
+            );
+            for answer in answers {
+                let (_, response) = answer.await.expect("answered");
+                assert_eq!(app_payloads(&response), vec![b"unit".to_vec()]);
+            }
+        }
+    }
+
     /// Nesting stops at ONE level: inside the hop's nested run of T's unit, a
     /// hop from T to X, which has its own pending unit, is dropped and counted
     /// rather than nesting again; X's unit stays pending for the loop.
@@ -16722,6 +16794,7 @@ mod hol_4391_tests {
                 (x.clone(), vec![app_out(b"x")]),
             ],
             8,
+            None,
         )
         .await;
         let prompter = Arc::new(crate::contract::user_input::AutoApprovePrompter);
@@ -20206,6 +20279,69 @@ mod hol_4391_tests {
         handle.abort();
     }
 
+    /// The hop's exclusion is per hosted user: while the target is parked for
+    /// user A, a message sent by A's run is dropped, and one sent by B's run is
+    /// delivered to the target, running as B.
+    ///
+    /// FALSIFY: build the hop's `target_run` with `RunKey::node_local` (A's
+    /// message enters the parked target); or make `RunKey::new` ignore its user
+    /// (B's message is dropped).
+    #[tokio::test]
+    async fn a_hop_is_dropped_only_for_the_user_whose_target_is_parked() {
+        let _guard = TEST_GUARD.lock().await;
+        let (mut handler, _send) = build_handler(vec![]).await;
+        let script = handler.runtime_mut().delegate_script.clone();
+        let observations = handler.runtime_mut().delegate_observations.clone();
+        let target = delegate_key_n(0x77);
+        let caller = delegate_key_n(0x78);
+        let a = UserSecretContext::from_token(b"hop-user-a");
+        let b = UserSecretContext::from_token(b"hop-user-b");
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut park = delegate_park::DelegateParkCtx::new(tx);
+        assert!(matches!(
+            park.park(
+                RunKey::new(&target, Some(&a)),
+                parked_continuation(),
+                delegate_park::ByteCount::default()
+            ),
+            delegate_park::ParkAdmission::Admitted { .. }
+        ));
+        let prompter = Arc::new(crate::contract::user_input::AutoApprovePrompter);
+        for (i, (user, dropped, delivered)) in [(&a, 1, vec![]), (&b, 1, vec![Some(*b.user_id())])]
+            .into_iter()
+            .enumerate()
+        {
+            script
+                .lock()
+                .unwrap()
+                .push_back(vec![send_to(&target, &caller)].into());
+            let (responder, _answer) = tokio::sync::oneshot::channel();
+            let id = handler
+                .channel()
+                .insert_waiting_response(1 + i as u64, responder);
+            handle_contract_event(
+                &mut handler,
+                id,
+                hosted_delegate_event(&caller, user),
+                &prompter,
+                None,
+                Some(&mut park),
+            )
+            .await
+            .expect("handled");
+            let target_runs: Vec<_> = observations
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|o| o.delegate_key == target)
+                .map(|o| o.secret_user)
+                .collect();
+            assert_eq!(target_runs, delivered, "target runs after caller run {i}");
+            assert_eq!(park.dropped_hops(), dropped, "after caller run {i}");
+        }
+    }
+
     /// A contract notification for `key`, as the executor's fan-out builds it.
     fn notification_for(key: &DelegateKey) -> executor::DelegateNotification {
         executor::DelegateNotification {
@@ -21348,7 +21484,8 @@ mod hol_4391_tests {
         let expected_b = (key.clone(), Some(uid_b), b"b-during-park".to_vec());
         assert!(
             stored.len() == 2 && stored.contains(&expected_a) && stored.contains(&expected_b),
-            "each run must write its own user's entry and nothing else; got {}              entries, A's present: {}, B's present: {}, no-user entry present: {}",
+            "each run must write its own user's entry and nothing else; got {} \
+             entries, A's present: {}, B's present: {}, no-user entry present: {}",
             stored.len(),
             stored.contains(&expected_a),
             stored.contains(&expected_b),

@@ -172,7 +172,8 @@ pub(super) const MAX_PARKED_DELEGATES: usize = 64;
 /// with the delegates registered, and [`MAX_PARKED_DELEGATES`] is too few. It is
 /// largest when many users arrive at once, as after a failover, each usually
 /// waiting a few hundredths of a second for a subscribe. What parks may hold is
-/// bounded separately, in bytes, by [`parked_budget_for`]; this bounds the
+/// bounded separately, in bytes, by [`parked_budget_for`] (except the results
+/// of network GETs still in flight, #5551); this bounds the
 /// off-loop tasks, and with [`MAX_NETWORK_CONTRACT_OPS_PER_PARK`] the network
 /// operations they run (1024).
 pub(super) const MAX_PARKED_RUNS: usize = 256;
@@ -189,6 +190,11 @@ pub(super) const MAX_PARKED_PER_HOSTED_USER: usize = 16;
 /// that one user's large requests cannot use up what everybody's parks need.
 /// Half, so that a park whose upserts reserve the most they can
 /// ([`upsert_fetch_allowance`], a quarter of the budget in all) still fits.
+///
+/// The cost: an upsert refused a park runs inline on the contract loop, and a
+/// user with several delegates writing at once gets there after about two such
+/// parks, not four. That is their own write waiting up to 10 s on a missing
+/// related contract; without the share they would push everybody's writes there.
 const HOSTED_USER_BUDGET_DIVISOR: usize = 2;
 
 /// Cap on client requests queued behind a single park, and so per delegate and
@@ -2147,7 +2153,8 @@ impl DelegateParkCtx {
         // Keeping the newtype all the way to here is what makes a wrapping `+`
         // on contract-supplied lengths impossible rather than merely absent.
         let bytes = (continuation_bytes(&continuation) + task_bytes).get();
-        let over_bytes = bytes > self.bytes_left_for(key.user());
+        let bytes_left = self.bytes_left_for(key.user());
+        let over_bytes = bytes > bytes_left;
         let slots_full = self.park_slots_full(key.user());
         if slots_full || self.parked.contains_key(&key) || over_bytes {
             tracing::warn!(
@@ -2165,6 +2172,9 @@ impl DelegateParkCtx {
                 // actually holds, and an operator seeing more inline fallback
                 // on a small VPS has to be able to find out why from one line.
                 byte_limit = self.budget,
+                // Less than `byte_limit - parked_bytes` when a hosted user's
+                // own share is what ran out.
+                bytes_left,
                 host_ram = self.host_ram,
                 over_bytes,
                 already_parked = self.parked.contains_key(&key),
