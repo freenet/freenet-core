@@ -223,14 +223,17 @@ pub(crate) const SMALL_LEG_RATE_BYTES_PER_SEC: f64 = 512.0;
 /// keep legs waiting get equal bytes, so one with 600 KB legs gets one turn for
 /// about twelve of one with 50 KB legs. A leg is never split, so a contract may
 /// still wait for one maximum-size leg of each other contract in debt, and
-/// after such a leg of its own until the others have caught up.
+/// after such a leg of its own until the others have caught up. Contracts that
+/// fall into debt meanwhile go first too, but each must spend its whole burst
+/// to get there.
 pub(crate) const IDLE_UPLINK_SHARE: f64 = 0.5;
 
 /// A leg counts as at least this share of the idle rate for the time it held
 /// the idle slot, whatever it sent. Others wait meanwhile, so without this a
 /// contract whose legs are slow and send little or nothing (an offer that times
 /// out, a peer that stops reading) would keep the turn for as long as it had
-/// legs. Low enough that a leg at an ordinary speed counts as its bytes only.
+/// legs. Low enough that most legs count as their bytes only: at the default
+/// 1 MB/s cap, a 50 KB leg that holds the slot for up to a second.
 const IDLE_HOLD_CHARGE_SHARE: f64 = 0.1;
 
 /// Upload cap assumed for the idle share on a node without a total cap: the

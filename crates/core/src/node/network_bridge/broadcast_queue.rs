@@ -1438,8 +1438,9 @@ mod queue {
         /// Yields to any entry of EITHER lane that may be sent within its own
         /// contract's budget. Otherwise the turn goes to the contract that
         /// has used the fewest bytes of the idle share
-        /// ([`IdleCandidacy::InDebt`]), oldest entry first, over both lanes: if that entry is in the other lane, that lane's drain takes
-        /// it at its next poll. `has_permit` says whether a lane could start a
+        /// ([`IdleCandidacy::InDebt`]), oldest entry first, over both lanes:
+        /// if that entry is in the other lane, that lane's drain takes it at
+        /// its next poll. `has_permit` says whether a lane could start a
         /// send now; a lane that could not does not hold the turn, so the
         /// drain does not wait for a permit with an idle entry in hand (unless
         /// a parked send takes the last one just then).
