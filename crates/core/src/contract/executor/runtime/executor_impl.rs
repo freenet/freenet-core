@@ -528,17 +528,11 @@ where
         // disk accounting, or `init_tracker`. Non-`MissingContract` storage
         // errors are propagated immediately so an inconclusive read can never
         // arm new-contract rollback against an already-hosted contract.
-        let is_new_contract = match self.state_store.get(&key).await {
-            Ok(_) => false,
-            Err(StateStoreError::MissingContract(_)) => true,
-            Err(
-                err @ (StateStoreError::Any(_)
-                | StateStoreError::StateTooLarge { .. }
-                | StateStoreError::ParametersTooLarge { .. }),
-            ) => {
-                return Err(ExecutorError::other(err));
-            }
-        };
+        let is_new_contract = !self
+            .state_store
+            .exists(&key)
+            .await
+            .map_err(ExecutorError::other)?;
 
         // A delta cannot initialize a contract that has no persisted state yet.
         // Reject before storing code or starting initialization so we neither
@@ -3316,7 +3310,7 @@ where
                 let id = *id;
                 async move {
                     if let Some(full_key) = this.bridged_lookup_key(&id) {
-                        if this.state_store.get(&full_key).await.is_ok() {
+                        if this.state_store.exists(&full_key).await.unwrap_or(false) {
                             return (id, Ok(None));
                         }
                     }

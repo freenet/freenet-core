@@ -216,6 +216,13 @@ pub trait StateStorage {
         &self,
         key: &ContractKey,
     ) -> impl Future<Output = Result<Option<WrappedState>, Self::Error>> + Send;
+    /// Check whether contract state exists without cloning or decoding the blob.
+    fn exists(&self, key: &ContractKey) -> impl Future<Output = Result<bool, Self::Error>> + Send
+    where
+        Self: Sync,
+    {
+        async move { Ok(self.get(key).await?.is_some()) }
+    }
     fn get_params<'a>(
         &'a self,
         key: &'a ContractKey,
@@ -416,12 +423,8 @@ where
             true
         };
 
-        if cache_miss {
-            self.store
-                .get(key)
-                .await
-                .map_err(Into::into)?
-                .ok_or_else(|| StateStoreError::MissingContract(*key))?;
+        if cache_miss && !self.store.exists(key).await.map_err(Into::into)? {
+            return Err(StateStoreError::MissingContract(*key));
         }
 
         // Persist first, then cache. If persist fails, the cache must not
@@ -536,7 +539,21 @@ where
             }
         }
         let r = self.store.get(key).await.map_err(Into::into)?;
-        r.ok_or_else(|| StateStoreError::MissingContract(*key))
+        let state = r.ok_or_else(|| StateStoreError::MissingContract(*key))?;
+        if let Some(cache) = &self.state_mem_cache {
+            cache.insert(*key, state.clone());
+        }
+        Ok(state)
+    }
+
+    /// Check whether contract state is stored without cloning or loading the full state blob.
+    pub async fn exists(&self, key: &ContractKey) -> Result<bool, StateStoreError> {
+        if let Some(cache) = &self.state_mem_cache {
+            if cache.contains_key(key) {
+                return Ok(true);
+            }
+        }
+        Ok(self.store.exists(key).await.map_err(Into::into)?)
     }
 
     /// Delete a contract's persisted state and parameters and drop it from
@@ -1572,5 +1589,72 @@ mod tests {
             .expect("re-store of already-stored params must not be bounded");
         assert_eq!(store.get(&key).await.unwrap(), make_test_state(&[3]));
         assert_eq!(store.get_params(&key).await.unwrap(), Some(params));
+    }
+
+    // ============ Cache population on miss (issue #5031) ============
+
+    /// A cold `get()` that hits backing storage must populate `state_mem_cache`
+    /// so repeated reads (and subsequent `update()` existence checks) do not
+    /// re-read from disk.
+    #[tokio::test]
+    async fn get_populates_mem_cache_on_miss() {
+        let mock_storage = MockStateStorage::new();
+        let key = make_test_key();
+        let state = make_test_state(&[1, 2, 3, 4]);
+        let params = Parameters::from(vec![5, 6, 7, 8]);
+        mock_storage.seed_state(key, state.clone());
+        mock_storage.seed_params(key, params);
+
+        let mut store = StateStore::new(mock_storage.clone(), 10_000).unwrap();
+
+        // First read misses moka and loads from backing storage once.
+        assert_eq!(store.get(&key).await.unwrap(), state);
+        assert_eq!(mock_storage.get_count(), 1);
+
+        // Subsequent reads and update() must hit the warmed moka cache.
+        assert_eq!(store.get(&key).await.unwrap(), state);
+        assert_eq!(store.get(&key).await.unwrap(), state);
+        assert_eq!(
+            mock_storage.get_count(),
+            1,
+            "repeated get() after cold miss should hit state_mem_cache"
+        );
+
+        let updated = make_test_state(&[9, 8, 7]);
+        store.update(&key, updated.clone()).await.unwrap();
+        assert_eq!(
+            mock_storage.get_count(),
+            1,
+            "update() after get() should see warmed state_mem_cache"
+        );
+        assert_eq!(store.get(&key).await.unwrap(), updated);
+        assert_eq!(mock_storage.get_count(), 1);
+    }
+
+    /// `exists()` returns `false` for absent keys, avoids loading/cloning when
+    /// warmed in `state_mem_cache`, and reflects deletions.
+    #[tokio::test]
+    async fn exists_checks_cache_and_storage() {
+        let mock_storage = MockStateStorage::new();
+        let key = make_test_key();
+        let state = make_test_state(&[4, 5, 6]);
+        let store = StateStore::new(mock_storage.clone(), 10_000).unwrap();
+
+        assert!(!store.exists(&key).await.unwrap());
+        assert_eq!(mock_storage.get_count(), 1);
+
+        mock_storage.seed_state(key, state.clone());
+        assert!(store.exists(&key).await.unwrap());
+        assert_eq!(mock_storage.get_count(), 2);
+
+        // Cold `get` warms moka, so repeated `exists` skips backing storage.
+        assert_eq!(store.get(&key).await.unwrap(), state);
+        assert_eq!(mock_storage.get_count(), 3);
+        assert!(store.exists(&key).await.unwrap());
+        assert_eq!(mock_storage.get_count(), 3);
+
+        store.delete(&key).await.unwrap();
+        assert!(!store.exists(&key).await.unwrap());
+        assert_eq!(mock_storage.get_count(), 4);
     }
 }

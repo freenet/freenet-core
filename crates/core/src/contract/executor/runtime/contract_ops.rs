@@ -428,7 +428,7 @@ impl Executor<Runtime> {
         let Some(full_key) = self.lookup_key(id) else {
             return false;
         };
-        self.state_store.get(&full_key).await.is_ok()
+        self.state_store.exists(&full_key).await.unwrap_or(false)
     }
 
     /// Verify and store a contract with depth=1 related contract resolution.
@@ -458,17 +458,11 @@ impl Executor<Runtime> {
         // or disk accounting, so failure on an already-hosted contract (for
         // example a re-store via `get_updated_state` or a transient storage
         // error) never deletes a live contract's index or `.wasm` blob.
-        let is_new_contract = match self.state_store.get(&key).await {
-            Ok(_) => false,
-            Err(StateStoreError::MissingContract(_)) => true,
-            Err(
-                err @ (StateStoreError::Any(_)
-                | StateStoreError::StateTooLarge { .. }
-                | StateStoreError::ParametersTooLarge { .. }),
-            ) => {
-                return Err(ExecutorError::other(err));
-            }
-        };
+        let is_new_contract = !self
+            .state_store
+            .exists(&key)
+            .await
+            .map_err(ExecutorError::other)?;
         // Parameter size bound for a contract new to this node (see
         // `bridged_upsert_contract_state_inner`). Rejected before any code,
         // state or parameters are stored.
