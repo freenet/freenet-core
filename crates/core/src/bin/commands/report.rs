@@ -1925,7 +1925,7 @@ fn extract_timestamp(line: &str) -> Option<String> {
     }
 
     // Check if it starts with a valid timestamp format
-    let potential = &remaining[..std::cmp::min(30, remaining.len())];
+    let potential = &remaining[..remaining.floor_char_boundary(30)];
     if potential.len() >= 19
         && potential.chars().nth(4) == Some('-')
         && potential.chars().nth(7) == Some('-')
@@ -2830,6 +2830,34 @@ mod tests {
         let result = extract_timestamp(line);
         assert!(result.is_some());
         assert!(result.unwrap().ends_with('Z'));
+    }
+
+    #[test]
+    fn test_extract_timestamp_multibyte_char_across_scan_limit() {
+        // Each line has a multi-byte character spanning byte 30, where the scan stops.
+        let no_timestamp = format!("{}\u{65e5} refused", "x".repeat(29));
+        let short_timestamp = "2025-12-26T17:28:28Z \u{e9}\u{65e5}\u{672c}\u{8a9e}";
+        for (line, expected) in [
+            (no_timestamp.as_str(), None),
+            (short_timestamp, Some("2025-12-26T17:28:28Z".to_string())),
+        ] {
+            assert!(!line.is_char_boundary(30), "{line:?}");
+            assert_eq!(extract_timestamp(line), expected, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn test_read_log_file_keeps_localized_continuation_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("freenet.log");
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        let localized = format!("{}\u{65e5}\u{672c}\u{8a9e}", "x".repeat(29));
+        let log = format!("{now} ERROR freenet: failed\n{localized}");
+        fs::write(&log_path, &log).unwrap();
+
+        let (content, _) = read_log_file(&log_path, &mut LogProblems::default());
+
+        assert_eq!(content, Some(log));
     }
 
     #[test]
