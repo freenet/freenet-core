@@ -5,6 +5,10 @@ name: Claude PR Rule Review
 # commit status to failure. That status is advisory: the ruleset's required
 # check is the JOB "Claude Rule Review", which stays green.
 #
+# The comment is short by design: the verdict, the names of the rules checked,
+# and the list of any warnings. The post step builds it and drops what the model
+# wrote outside that list, whether or not the model followed the prompt.
+#
 # Enforcement layers (defense-in-depth):
 # 1. Agent rules (.claude/rules/testing.md) — make agents write better code
 # 2. Rule Lint (ci.yml grep) — hard-fail on banned patterns + missing tests
@@ -16,10 +20,11 @@ name: Claude PR Rule Review
 # When the reviewer cannot run (#5628): the review step is continue-on-error and
 # only the JOB is required, so a broken reviewer never blocks merge. But a PR
 # that was not reviewed must not look like one that was. Every way of not
-# running (step failed, unreadable execution file, no report, a final error
-# result) sets `rule-review/warnings` to FAILURE ("did not run"), replaces any
-# stale sticky comment, and, if the run ended within about a turn or left nothing
-# readable (an outage PR content is unlikely to cause), opens one tracking issue that the
+# running (step failed, unreadable execution file, no report, a report whose
+# warning count is missing or contradicts its list, a final error result) sets
+# `rule-review/warnings` to FAILURE ("did not run"), replaces any stale sticky
+# comment, and, if the run ended within about a turn or left nothing readable
+# (an outage PR content is unlikely to cause), opens one tracking issue that the
 # next completed review closes. Dedup is by creator + marker and is not atomic:
 # every run that starts before the first issue exists can open its own (the next
 # completed review closes them all), and a flaky reviewer opens and closes it
@@ -582,9 +587,12 @@ jobs:
                list, and commit summaries)
             3. Check each changed file against the applicable rules; use `Read`/`Glob`/
                `Grep` on the base tree when you need surrounding context
-            4. Report findings grouped by severity
+            4. Report the warnings
 
-            ## Severity Levels
+            ## What to Report
+
+            Report WARNING-level findings only. Leave out style suggestions, minor
+            remarks, and notes on what you checked and found in order.
 
             **WARNING** — Issues that BLOCK merge (must fix or get review-override label):
             - `.unwrap()` in new production code (not tests)
@@ -602,41 +610,25 @@ jobs:
             - **Stale documentation**: if code changes invalidate existing docs/rules
               in .claude/rules/ or AGENTS.md, flag as WARNING
 
-            **INFO** — Style suggestions and minor improvements:
-            - Missing doc comments on new public APIs
-            - Catch-all `_ =>` in exhaustive matches
-
             ## Output Format
 
-            Return your findings as markdown. If there are NO findings, say so briefly.
-
-            Use this format:
-
-            ### Rule Review: [summary]
-
-            **Rules checked:** [list of rule files checked]
-            **Files reviewed:** [count]
+            Use exactly this format, with one list item per warning:
 
             #### Warnings
-            - `file:line` — description (rule: X)
+            - `file:line`: what to change (rule: X)
 
-            #### Info
-            - `file:line` — description (rule: X)
+            For each warning, name the rule and say what to change to satisfy it, in
+            one to three sentences. Do not summarize the PR, and do not describe what
+            it fixes or prevents or how the code behaved before it.
 
-            If there are no findings at any severity level, output:
-
-            ### Rule Review: No issues found
-
-            **Rules checked:** [list]
-            **Files reviewed:** [count]
-
-            No rule violations detected.
+            If there are no warnings, write only "No warnings" and the count below.
+            Only the Warnings section is posted; any other text is dropped.
 
             ## CRITICAL: Structured Warning Count
 
             At the very end of your response, you MUST output exactly this HTML comment
-            with the count of WARNING-level findings (not INFO). This is machine-parsed
-            to determine whether to block merge:
+            with the count of WARNING-level findings. This is machine-parsed, and a
+            report without it counts as no review:
 
             <!-- warning-count: N -->
 
@@ -832,11 +824,11 @@ jobs:
               }
             }, 'error');
 
-            // EVERY way of not running (step failed, unreadable file, no report, a
-            // final error result) goes through here, so each one: sets the red
-            // status first (the primary signal), replaces any stale sticky review
-            // comment (so an old "No issues found" cannot sit beside a red status),
-            // and reports the outage.
+            // EVERY way of not running (step failed, unreadable file, no report, no
+            // usable warning count, a final error result) goes through here, so each
+            // one: sets the red status first (the primary signal), replaces any stale
+            // sticky review comment (so an old "No warnings" cannot sit beside a red
+            // status), and reports the outage.
             const notReviewedBody = marker + '\n' +
               '### Claude Rule Review: Failed to run\n\n' +
               'The Claude rule review did not complete, so this PR was **not reviewed**. ' +
@@ -905,29 +897,53 @@ jobs:
               return;
             }
 
-            // Count WARNING-level findings using structured marker (reliable)
-            // with regex fallback (best-effort if LLM doesn't emit marker)
-            const noIssues = /no\s+(issues?|rule\s+violations?)\s+(found|detected)/i.test(report);
-            let warningCount = 0;
+            // The LAST marker <!-- warning-count: N --> is the verdict (a warning may
+            // quote one). Without it there is none, and the comment would not show
+            // the text that says otherwise, so never guess one from the prose.
+            const markerMatch = [...report.matchAll(/<!--\s*warning-count:\s*(\d+)\s*-->/g)].pop();
+            if (!markerMatch) {
+              await reportNotRun(NOT_RUN_TEXT, { detail: 'the report has no warning-count marker', systemic: false });
+              return;
+            }
+            const warningCount = parseInt(markerMatch[1], 10);
 
-            // Primary: parse structured marker <!-- warning-count: N -->
-            const markerMatch = report.match(/<!--\s*warning-count:\s*(\d+)\s*-->/);
-            if (markerMatch) {
-              warningCount = parseInt(markerMatch[1], 10);
-            } else if (!noIssues) {
-              // Fallback: count bullet items in the Warnings section only
-              const warningSection = report.match(/####\s+Warning[s]?\s*\n([\s\S]*?)(?=####|$)/i);
-              if (warningSection) {
-                // Count any markdown list items (flexible: handles em-dash, hyphen, etc.)
-                warningCount = (warningSection[1].match(/^-\s+/gm) || []).length;
+            // The list under the Warnings heading: items, their continuation lines
+            // and code blocks. It is the only model text that is ever posted, so a
+            // paragraph or another section after the list is left out.
+            const kept = [];
+            let inWarnings = false;
+            let inCode = false;
+            let afterText = false;
+            for (const line of report.slice(0, markerMatch.index).split(/\r?\n/)) {
+              const fence = /^\s*(```|~~~)/.test(line);
+              if (!inCode && /^(#{1,6}\s|\*\*[^*]+\*\*:?\s*$)/.test(line)) {
+                inWarnings = /^\W*Warnings?\b/i.test(line);
+                afterText = false;
+              } else if (inWarnings && !inCode && /^(none|no warnings)( found)?\.?\s*$/i.test(line)) {
+                inWarnings = false;
+              } else if (inWarnings) {
+                const item = /^([-*+]|\d+[.)])\s/.test(line);
+                const more = kept.length > 0 && (inCode || fence || afterText || /^(\s|$)/.test(line));
+                if (item || more) kept.push(line);
+                afterText = (item || more) && line.trim() !== '' && !fence;
               }
+              if (fence) inCode = !inCode;
+            }
+            const warningList = kept.join('\n').trim();
+            if (warningCount === 0 && warningList) {
+              await reportNotRun(NOT_RUN_TEXT, { detail: 'the report lists warnings but counts none', systemic: false });
+              return;
             }
             const hasWarnings = warningCount > 0;
 
-            const statusSuffix = hasWarnings
-              ? ` ⚠️ ${warningCount} warning(s) — fix or add \`review-override\` label`
-              : '';
-            const body = report + '\n\n---\n*Rule review against `.claude/rules/`. WARNING findings turn the `rule-review/warnings` status red.' + statusSuffix + '*';
+            const warningText = warningList ||
+              'The reviewer counted warnings but did not list them in the expected form. ' +
+              'To run it again, add the `claude-review` label (remove it first if it is already there).';
+            const body = `### Rule Review: ${hasWarnings ? `${warningCount} warning(s)` : 'No warnings'}\n\n` +
+              '**Rules checked:** ' + '${{ steps.rules.outputs.rule_names }}'.split(' ').join(', ') + '\n\n' +
+              (hasWarnings ? `#### Warnings\n${warningText}\n\n` : '') +
+              '---\n*Rule review against `.claude/rules/`. Only warnings are listed; they turn the `rule-review/warnings` status red.' +
+              (hasWarnings ? ' Fix them or add the `review-override` label.' : '') + '*';
 
             // Set commit status based on warnings. Status first: it is the primary
             // signal, and an API error posting the comment must not lose it.
