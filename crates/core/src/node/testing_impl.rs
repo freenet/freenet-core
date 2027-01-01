@@ -2342,30 +2342,52 @@ impl SimNetwork {
         if self.families.is_none() {
             return;
         }
+        crate::transport::in_memory_socket::set_network_address_families(
+            &self.name,
+            self.second_addresses(),
+        );
+    }
+
+    /// The second address of each node that has both families, by its first.
+    #[cfg(any(test, feature = "testing"))]
+    fn second_addresses(&self) -> HashMap<SocketAddr, SocketAddr> {
         let labels = (0..self.number_of_gateways)
             .map(|n| NodeLabel::gateway(&self.name, n))
             .chain(self.nodes.iter().map(|(_, label)| label.clone()));
-        let second = labels.enumerate().filter_map(|(node_no, label)| {
-            let first = self.node_addresses[&label];
-            Some((first, self.second_address(node_no, first)?))
-        });
-        crate::transport::in_memory_socket::set_network_address_families(&self.name, second);
+        labels
+            .enumerate()
+            .filter_map(|(node_no, label)| {
+                let first = self.node_addresses[&label];
+                Some((first, self.second_address(node_no, first)?))
+            })
+            .collect()
     }
 
-    /// Cuts the IPv4 address of `label` off from every other node for the
-    /// first `lasting` of the run. Its IPv6 address, if any, keeps working.
+    /// Cuts `label`, which has both families, off from every other node for the
+    /// first `lasting` of the run: its IPv4 address, its IPv6 one or both.
     #[cfg(any(test, feature = "testing"))]
-    pub fn with_ipv4_cut(&mut self, label: &NodeLabel, lasting: Duration) -> &mut Self {
-        let own = self.node_addresses[label];
-        assert!(own.is_ipv4(), "{label} has no IPv4 address");
+    pub fn with_family_cut(
+        &mut self,
+        label: &NodeLabel,
+        family: SimFamily,
+        lasting: Duration,
+    ) -> &mut Self {
+        let second = self.second_addresses();
+        let ipv4 = self.node_addresses[label];
+        let ipv6 = second[&ipv4];
+        let own: HashSet<SocketAddr> = match family {
+            SimFamily::V4 => [ipv4].into(),
+            SimFamily::V6 => [ipv6].into(),
+            SimFamily::Dual => [ipv4, ipv6].into(),
+        };
         let others: HashSet<SocketAddr> = self
             .node_addresses
             .values()
+            .chain(second.values())
             .copied()
-            .filter(|addr| *addr != own)
+            .filter(|addr| ![ipv4, ipv6].contains(addr))
             .collect();
-        let cut = crate::simulation::Partition::new([own].into_iter().collect(), others)
-            .with_duration(0, lasting);
+        let cut = crate::simulation::Partition::new(own, others).with_duration(0, lasting);
         self.with_fault_injection(FaultConfig::builder().partition(cut).build());
         self
     }

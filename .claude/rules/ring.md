@@ -30,12 +30,17 @@ working IPv4 is served by dual-stack gateways as a LEAF (ring/leaves.rs).
 WHEN choosing a peer to send a request to (next hop, upstream, host):
   → NEVER a leaf. Read connections_by_location, or look a key up with
     get_ring_peer_by_pub_key. get_peer_by_pub_key and get_peer_by_addr also
-    find leaves: use them only to deliver something to a peer.
+    find leaves: use them only to deliver something to a peer, or to fetch a
+    state from the peer that just announced it.
+WHEN doing something for every peer that gets updates (interest heartbeat):
+  → Include the leaves, or a lost message to one is never repaired.
 WHEN comparing a peer's distance to a key with this node's:
   → A leaf always counts as farther (is_leaf / is_leaf_key).
 WHEN dialling a configured gateway:
   → Take the addresses from GatewayDials::to_dial. It allows a gateway's IPv6
-    address only when IPv4 has failed, so nobody becomes a leaf needlessly.
+    address only when the last dial to every IPv4 one failed. A new leaf checks
+    IPv4 at once and then at growing intervals (Ipv4Checks), so a node with
+    working IPv4 is a leaf for seconds at most.
 A leaf (is_leaf_node) is never root, and seeks no neighbours in the ring.
 ```
 

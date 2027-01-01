@@ -96,10 +96,6 @@ pub(crate) mod delta_incompat;
 /// Shadow-mode detector for repairs that never converge (see the module docs).
 pub(crate) mod futile_repair;
 
-/// How often a node that is a leaf looks whether a gateway now answers over
-/// IPv4, so that it can join the ring (#7074). Each look is one handshake.
-const LEAF_IPV4_RETRY: Duration = Duration::from_secs(10 * 60);
-
 /// How often a peer probes a gateway for its version (#3677), unless its
 /// `NodeConfig` sets another interval.
 ///
@@ -1881,20 +1877,7 @@ impl Ring {
             // `neighbor_contracts` view for terminal GET/SUBSCRIBE lookups
             // (invariant 5) and Source-1 UPDATE fan-out, even a pure relay that
             // hosts nothing and has no interests.
-            let connections = ring.connection_manager.get_connections_by_location();
-            let peers: Vec<(std::net::SocketAddr, crate::transport::TransportPublicKey)> = {
-                let mut seen = HashSet::new();
-                connections
-                    .values()
-                    .flat_map(|conns| conns.iter())
-                    .filter_map(|conn| {
-                        conn.location
-                            .socket_addr()
-                            .map(|addr| (addr, conn.location.pub_key().clone()))
-                    })
-                    .filter(|(addr, _)| seen.insert(*addr))
-                    .collect()
-            };
+            let peers = ring.connection_manager.heartbeat_peers();
 
             if peers.is_empty() {
                 continue;
@@ -1917,7 +1900,7 @@ impl Ring {
                 // snapshotted at cycle start may have disconnected or been
                 // replaced (NAT port reuse / keypair restart) during an earlier
                 // `spread_delay` sleep.
-                let still_same_ring_peer = ring.connection_manager.is_in_ring(peer_addr)
+                let still_same_ring_peer = ring.connection_manager.is_in_ring_or_leaf(peer_addr)
                     && ring
                         .connection_manager
                         .get_peer_by_addr(peer_addr)
@@ -2570,6 +2553,7 @@ impl Ring {
             snapshot.ring_connections = Some(cm.connection_count() as u64);
             snapshot.transient_connections = Some(cm.transient_count() as u64);
             snapshot.leaves_served = Some(cm.leaf_count() as u64);
+            snapshot.leaves_refused_total = Some(cm.leaves_refused());
             snapshot.is_leaf = Some(u64::from(cm.is_leaf_node()));
             snapshot.transient_largest_source = Some(cm.transient_largest_source() as u64);
             snapshot.connections_to_gateways =
@@ -7024,52 +7008,42 @@ impl Ring {
 
     /// The connections to gateways that serve this node as a leaf and that it
     /// should close now (#7074): all of them once it is in the ring too, or once
-    /// a gateway answers over IPv4, so that it joins the ring instead. A leaf
-    /// looks for such a gateway every [`LEAF_IPV4_RETRY`]; `next_retry` keeps
-    /// the time.
+    /// a gateway answers over IPv4, so that it joins the ring instead. `checks`
+    /// says when a leaf looks for such a gateway.
     async fn leaf_links_to_drop(
         &self,
         op_manager: &OpManager,
-        next_retry: &mut Option<Instant>,
+        checks: &mut leaves::Ipv4Checks,
     ) -> Vec<SocketAddr> {
         let connections = &self.connection_manager;
         match connections.ring_links() {
             leaves::RingLinks::Ring => {
-                *next_retry = None;
-                connections.leaf_gateway_connections()
+                checks.stop();
+                return connections.leaf_gateway_connections();
             }
-            leaves::RingLinks::None => {
-                *next_retry = None;
-                Vec::new()
-            }
-            leaves::RingLinks::Leaf => {
-                let now = self.time_source.now();
-                let due = *next_retry.get_or_insert(now + LEAF_IPV4_RETRY);
-                if now < due {
-                    return Vec::new();
-                }
-                *next_retry = Some(now + LEAF_IPV4_RETRY);
-                let others: Vec<_> = op_manager
-                    .configured_gateways
-                    .iter()
-                    .filter(|gw| {
-                        gw.socket_addr()
-                            .is_some_and(|addr| !connections.is_leaf_gateway_addr(addr))
-                    })
-                    .collect();
-                if others.is_empty() {
-                    return Vec::new();
-                }
-                let gateway = others[GlobalRng::random_range(0..others.len())];
-                match crate::operations::connect::gateway_version_probe(gateway, op_manager).await {
-                    Ok(true) => {
-                        tracing::info!(%gateway, "IPv4 works again; leaving leaf mode to join the ring");
-                        connections.leaf_gateway_connections()
-                    }
-                    Ok(false) | Err(_) => Vec::new(),
-                }
-            }
+            // Keeps its place in `checks`, so that a leaf whose link fails now
+            // and then still gets to the next one.
+            leaves::RingLinks::None => return Vec::new(),
+            leaves::RingLinks::Leaf => {}
         }
+        if !checks.take_due(self.time_source.now()) {
+            return Vec::new();
+        }
+        // Every gateway with IPv4, since one of them may be down.
+        let probes = op_manager
+            .configured_gateways
+            .iter()
+            .filter(|gw| {
+                gw.socket_addr()
+                    .is_some_and(|addr| addr.ip().to_canonical().is_ipv4())
+            })
+            .map(|gw| crate::operations::connect::gateway_version_probe(gw, op_manager));
+        let answers = futures::future::join_all(probes).await;
+        if !answers.into_iter().any(|answer| matches!(answer, Ok(true))) {
+            return Vec::new();
+        }
+        tracing::info!("IPv4 works again; leaving leaf mode to join the ring");
+        connections.leaf_gateway_connections()
     }
 
     async fn connection_maintenance(
@@ -7242,7 +7216,7 @@ impl Ring {
         // Adaptive fast-tick backoff: increase the fast-tick interval when
         // connection count stops growing, to avoid hammering the network
         // with CONNECTs indefinitely (#3578).
-        let mut next_ipv4_retry: Option<Instant> = None;
+        let mut ipv4_checks = leaves::Ipv4Checks::default();
         let mut last_conn_count: usize = 0;
         let mut no_progress_ticks: u32 = 0;
         // After this many consecutive no-progress ticks, start doubling
@@ -7627,10 +7601,7 @@ impl Ring {
                     self.time_source.now() + Duration::from_secs_f64(jittered_secs.max(1.0));
             }
 
-            for addr in self
-                .leaf_links_to_drop(&op_manager, &mut next_ipv4_retry)
-                .await
-            {
+            for addr in self.leaf_links_to_drop(&op_manager, &mut ipv4_checks).await {
                 notifier
                     .notifications_sender
                     .send(Either::Right(crate::message::NodeEvent::DropConnection(

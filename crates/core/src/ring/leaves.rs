@@ -12,11 +12,15 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use parking_lot::RwLock;
+use tokio::time::Instant;
 
 use super::PeerKeyLocation;
 use super::connection_manager::{JoinerSource, is_non_global_observed_ip};
+use crate::config::GlobalRng;
 use crate::transport::TransportPublicKey;
 
 /// Leaf slots as a divisor of `max_connections`: 50 on a gateway with the
@@ -54,6 +58,39 @@ pub(crate) enum RingLinks {
     Ring,
 }
 
+/// The wait after a leaf's first check whether IPv4 works; it doubles after each
+/// further one, up to [`IPV4_CHECK_MAX_WAIT`].
+const IPV4_CHECK_FIRST_WAIT: Duration = Duration::from_secs(30);
+pub(crate) const IPV4_CHECK_MAX_WAIT: Duration = Duration::from_secs(10 * 60);
+
+/// When a leaf looks whether a gateway answers over IPv4, so that it can join
+/// the ring. The first check is due at once: after an outage of both families
+/// IPv6 may merely have been tried first.
+#[derive(Debug, Default)]
+pub(super) struct Ipv4Checks {
+    /// When the next one is due, and the wait after that.
+    next: Option<(Instant, Duration)>,
+}
+
+impl Ipv4Checks {
+    /// Whether a check is due at `now`. If so, schedules the next.
+    pub(super) fn take_due(&mut self, now: Instant) -> bool {
+        let (due, wait) = self.next.unwrap_or((now, IPV4_CHECK_FIRST_WAIT));
+        if now < due {
+            return false;
+        }
+        // Spread out, since an outage makes many leaves at the same time.
+        let jittered = wait.mul_f64(GlobalRng::random_range(0.8..1.2));
+        self.next = Some((now + jittered, (wait * 2).min(IPV4_CHECK_MAX_WAIT)));
+        true
+    }
+
+    /// The node is in the ring: start over if it ever becomes a leaf again.
+    pub(super) fn stop(&mut self) {
+        self.next = None;
+    }
+}
+
 /// The addresses at which a gateway would serve this node as a leaf: the IPv6
 /// ones of each gateway that has an IPv4 one too. `gateways` gives the
 /// addresses of one gateway at a time.
@@ -89,6 +126,8 @@ pub(super) struct LeafTable {
     by_addr: RwLock<BTreeMap<SocketAddr, PeerKeyLocation>>,
     max: usize,
     max_per_source: usize,
+    /// Requests to be served as a leaf that found no free slot.
+    refused: AtomicU64,
 }
 
 impl LeafTable {
@@ -98,6 +137,7 @@ impl LeafTable {
             by_addr: RwLock::default(),
             max,
             max_per_source: (max / LEAF_SOURCE_DIVISOR).max(MIN_LEAVES_PER_SOURCE),
+            refused: AtomicU64::new(0),
         }
     }
 
@@ -123,9 +163,22 @@ impl LeafTable {
         Ok(())
     }
 
-    /// Whether [`Self::insert`] would take a leaf at `addr` now.
+    /// Whether [`Self::insert`] would take a leaf at `addr` now, asked for a
+    /// request to be served as one. Counts a refusal.
     pub(super) fn has_room_for(&self, addr: SocketAddr) -> Result<(), LeafRefusal> {
-        self.check(&self.by_addr.read(), addr)
+        let room = self.check(&self.by_addr.read(), addr);
+        if room.is_err() {
+            self.refused.fetch_add(1, Ordering::Relaxed);
+        }
+        room
+    }
+
+    pub(super) fn refused(&self) -> u64 {
+        self.refused.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn all(&self) -> Vec<PeerKeyLocation> {
+        self.by_addr.read().values().cloned().collect()
     }
 
     /// Take the leaf `key` at `addr`, replacing whichever leaf was there.
@@ -226,7 +279,9 @@ mod tests {
             assert_eq!(table.insert(v6(0, host), key()), Ok(true));
         }
         assert_eq!(table.insert(v6(0, 6), key()), Err(LeafRefusal::SourceShare));
+        assert_eq!(table.refused(), 0);
         assert_eq!(table.has_room_for(v6(0, 6)), Err(LeafRefusal::SourceShare));
+        assert_eq!(table.refused(), 1);
         for net in 1..45 {
             assert_eq!(table.insert(v6(net, 0), key()), Ok(true));
         }
@@ -236,6 +291,24 @@ mod tests {
         assert_eq!(table.insert(v6(1, 0), key()), Ok(true));
         assert!(table.remove(v6(1, 0)).is_some());
         assert_eq!(table.insert(v6(99, 0), key()), Ok(true));
+    }
+
+    /// At once, then after 30 s, doubling to ten minutes (each within 20%), and
+    /// from the start again once the node has been in the ring.
+    #[test]
+    fn a_leaf_checks_ipv4_at_once_and_then_ever_less_often() {
+        let _rng = GlobalRng::seed_guard(0x7074);
+        let mut checks = Ipv4Checks::default();
+        let mut now = Instant::now();
+        assert!(checks.take_due(now));
+        for wait in [30, 60, 120, 240, 480, 600, 600] {
+            let wait = Duration::from_secs(wait);
+            assert!(!checks.take_due(now + wait.mul_f64(0.79)), "{wait:?}");
+            now += wait.mul_f64(1.21);
+            assert!(checks.take_due(now), "{wait:?}");
+        }
+        checks.stop();
+        assert!(checks.take_due(now));
     }
 
     #[test]

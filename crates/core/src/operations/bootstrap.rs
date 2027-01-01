@@ -10,7 +10,7 @@
 //! selection core out of GET so PUT, UPDATE, and SUBSCRIBE reuse exactly the
 //! same rule at their own decision points (#4365).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -174,6 +174,9 @@ struct AddressTurns {
     by_addr: HashMap<SocketAddr, i64>,
     lowest: i64,
     highest: i64,
+    /// Addresses whose last dial failed. One that was only refused locally (by
+    /// its redial backoff, say) is not added: that says nothing about the path.
+    failed: HashSet<SocketAddr>,
 }
 
 impl GatewayDials {
@@ -254,10 +257,7 @@ impl GatewayDials {
                 .iter()
                 .filter_map(|gw| gw.socket_addr())
                 .filter(|addr| !connections.is_leaf_gateway_addr(*addr))
-                .all(|addr| {
-                    let turn = turns.by_addr.get(&normalize_mapped_addr(addr));
-                    turn.is_some_and(|turn| *turn > 0)
-                })
+                .all(|addr| turns.failed.contains(&normalize_mapped_addr(addr)))
         };
         let usable: Vec<PeerKeyLocation> = gateways
             .iter()
@@ -303,6 +303,7 @@ impl GatewayDials {
             turns.lowest -= 1;
             let turn = turns.lowest;
             turns.by_addr.insert(addr, turn);
+            turns.failed.remove(&addr);
         }
     }
 
@@ -322,6 +323,10 @@ impl GatewayDials {
     pub(crate) fn record_failure(&self, addr: SocketAddr) {
         self.set(addr, Some(Instant::now()));
         self.try_others_first(addr);
+        let addr = normalize_mapped_addr(addr);
+        if self.failed_at.lock().contains_key(&addr) {
+            self.turns.lock().failed.insert(addr);
+        }
     }
 
     /// Forget every failure. Called when any connection is established, to a

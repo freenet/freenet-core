@@ -355,7 +355,15 @@ impl P2pConnManager {
         state: &mut EventListenerState,
     ) {
         TRANSPORT_METRICS.record_conn_identity(quiet, ConnIdentity::QuietHolderReplaced);
-        if self.is_in_ring_for_this_conn(quiet) && self.ring_key_at(quiet).as_ref() == Some(key) {
+        let is_leaf = self
+            .bridge
+            .op_manager
+            .ring
+            .connection_manager
+            .is_leaf(quiet);
+        if self.is_in_ring_for_this_conn(quiet)
+            && (is_leaf || self.ring_key_at(quiet).as_ref() == Some(key))
+        {
             identity::promote_newest_claim(&mut self.connections, key);
         }
         tracing::info!(
@@ -1251,10 +1259,14 @@ impl P2pConnManager {
         // - self.connections is keyed by the actual TCP source port (ephemeral port)
         // By looking up via pub_key (populated when we receive the first message from this
         // peer), we can find the correct connection entry regardless of address mismatch.
-        let existing = self
+        let mut existing = self
             .connection_entry_by_pub_key(peer.pub_key())
-            .map(|(addr, _)| addr)
-            .filter(|held| !(transient && self.may_dial_beside_leaf_link(*held, peer_addr)));
+            .map(|(addr, _)| addr);
+        let beside_leaf_link = transient
+            && existing.is_some_and(|held| self.may_dial_beside_leaf_link(held, peer_addr));
+        if beside_leaf_link {
+            existing = None;
+        }
         if let Some(existing_addr) = existing {
             if existing_addr != peer_addr {
                 tracing::debug!(
@@ -1450,7 +1462,12 @@ impl P2pConnManager {
         // 2. Backoff only blocks NEW outbound connection attempts
         // NOTE: Backoff runs before the max_connections pre-flight check
         // to avoid unnecessary work when the peer is in backoff.
-        if !peer_addr.ip().is_unspecified() && state.peer_backoff.is_in_backoff(peer_addr) {
+        // Nor does it apply to a leaf's checks of IPv4, which have a schedule of
+        // their own (`ring::leaves::Ipv4Checks`).
+        if !peer_addr.ip().is_unspecified()
+            && !beside_leaf_link
+            && state.peer_backoff.is_in_backoff(peer_addr)
+        {
             let remaining = state
                 .peer_backoff
                 .remaining_backoff(peer_addr)
@@ -3358,14 +3375,16 @@ impl P2pConnManager {
         // until the holder closes or goes quiet (`release_identity` then
         // binds it, and promotes it when this connection would have been
         // promoted now).
-        let promote_on_bind = !is_transient;
+        // A version probe's connection never waits for the key: it is closed
+        // after the handshake, and must not take the place of the connection
+        // that serves this node as a leaf (#7074).
+        let pending_claim = (!was_probe_only).then_some(!is_transient);
         // Whether another connection holds the key, so this one is not bound
         // under it now.
         let mut held_back = false;
         let peer_id = match peer_id {
             Some(peer) => {
-                let outcome =
-                    self.bind_identity(peer_addr, peer.pub_key(), source, Some(promote_on_bind));
+                let outcome = self.bind_identity(peer_addr, peer.pub_key(), source, pending_claim);
                 match outcome {
                     BindOutcome::Bound => {
                         let kind = match source {
@@ -3392,6 +3411,10 @@ impl P2pConnManager {
                     // The quiet holder is replaced; its release binds the newest
                     // pending claim of the key (normally this one) and promotes
                     // it, so nothing is left to promote here.
+                    BindOutcome::HeldByQuiet(_) if was_probe_only => {
+                        held_back = true;
+                        None
+                    }
                     BindOutcome::HeldByQuiet(quiet) => {
                         held_back = true;
                         self.replace_quiet_holder(quiet, peer.pub_key(), handshake_commands, state)

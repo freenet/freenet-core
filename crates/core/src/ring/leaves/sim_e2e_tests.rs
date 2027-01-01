@@ -94,11 +94,12 @@ fn ipv6_only_nodes_use_the_network_through_the_gateway() {
     }
     // Every five minutes: the last ones come after more than one lease.
     const INTERVAL: Duration = Duration::from_secs(300);
-    const UPDATES: u8 = 5;
+    const UPDATES: u8 = 6;
     assert!(INTERVAL * u32::from(UPDATES) > SUBSCRIPTION_LEASE_DURATION * 2);
     for n in 2..2 + UPDATES {
         operations.push(ScheduledOperation::new(
-            nodes[1].clone(),
+            // A ring node and a leaf in turn.
+            nodes[if n % 2 == 0 { 1 } else { 4 }].clone(),
             SimOperation::Update {
                 key,
                 data: SimOperation::create_crdt_state(u64::from(n), n),
@@ -127,30 +128,43 @@ fn ipv6_only_nodes_use_the_network_through_the_gateway() {
         assert!(!peers.is_empty(), "{label} is in the ring");
         assert!(peers.iter().all(|a| a.is_ipv4()), "{label}: {peers:?}");
     }
-    for leaf in &nodes[4..] {
-        let state = result.node_storages[leaf].get_stored_state(&key);
+    // The publisher, which subscribed too, gets what the leaf wrote.
+    for node in nodes[4..].iter().chain([&nodes[0]]) {
+        let state = result.node_storages[node].get_stored_state(&key);
         let state = state.map(|state| state.as_ref().to_vec());
         assert_eq!(
             state.as_ref(),
             Some(&last_state),
-            "{leaf} has the last update"
+            "{node} has the last update"
         );
     }
 }
 
-/// A node with both families whose IPv4 is down becomes a leaf, and joins the
-/// ring once IPv4 works again.
+/// A node with both families is a leaf only while its IPv4 is down. Once IPv4
+/// works it is in the ring, and soon after a short outage, also if both families
+/// were down, so that IPv6 may have been tried first when they came back.
 #[test_log::test]
-fn a_leaf_joins_the_ring_when_ipv4_works_again() {
+fn a_dual_stack_node_is_a_leaf_only_while_ipv4_is_down() {
     use SimFamily::{Dual, V4};
-    const CUT: Duration = Duration::from_secs(15 * 60);
-    for (name, wait, expect_leaf) in [
-        ("ipv4-cut", CUT / 2, true),
-        ("ipv4-back", CUT + super::super::LEAF_IPV4_RETRY * 2, false),
+    const MIN: Duration = Duration::from_secs(60);
+    for (name, cut, lasting, wait, expect_leaf) in [
+        ("ipv4-cut", V4, MIN * 15, MIN * 8, true),
+        (
+            "ipv4-back",
+            V4,
+            MIN * 15,
+            MIN * 17 + super::IPV4_CHECK_MAX_WAIT,
+            false,
+        ),
+        ("ipv4-blip-20", V4, MIN / 3, MIN * 4, false),
+        ("ipv4-blip-60", V4, MIN, MIN * 5, false),
+        ("outage-60", Dual, MIN, MIN * 6, false),
+        ("outage-120", Dual, MIN * 2, MIN * 7, false),
+        ("outage-180", Dual, MIN * 3, MIN * 8, false),
     ] {
         let mut sim = network(name, &[V4, V4, Dual]);
         let node = NodeLabel::node(name, 3);
-        sim.with_ipv4_cut(&node, CUT);
+        sim.with_family_cut(&node, cut, lasting);
         let limit = wait + Duration::from_secs(600);
         let result = sim.run_controlled_simulation(0x7074, Vec::new(), limit, wait);
         assert!(
@@ -168,5 +182,31 @@ fn a_leaf_joins_the_ring_when_ipv4_works_again() {
             peers.iter().all(|a| a.is_ipv4() != expect_leaf),
             "[{name}] {peers:?}"
         );
+    }
+}
+
+/// A node with both families that the gateway refuses as a leaf, for want of a
+/// slot, goes back to IPv4. It used to keep dialling IPv6 for good.
+#[test_log::test]
+fn a_dual_stack_node_refused_as_a_leaf_returns_to_ipv4() {
+    use SimFamily::{Dual, V4, V6};
+    for (name, minutes) in [("full-60", 1), ("full-120", 2), ("full-180", 3)] {
+        // The gateway has two leaf slots.
+        let mut sim = network(name, &[V4, V4, V6, V6, Dual]);
+        let node = NodeLabel::node(name, 5);
+        sim.with_family_cut(&node, Dual, Duration::from_secs(60 * minutes));
+        let wait = Duration::from_secs(60 * (minutes + 12));
+        let limit = wait + Duration::from_secs(600);
+        let result = sim.run_controlled_simulation(0x7074, Vec::new(), limit, wait);
+        assert!(
+            result.turmoil_result.is_ok(),
+            "[{name}] {:?}",
+            result.turmoil_result
+        );
+        let gateway = &result.node_rings[&NodeLabel::gateway(name, 0)];
+        assert_eq!(gateway.connection_manager.leaf_count(), 2, "[{name}]");
+        let peers = ring_peers(&result, &node);
+        assert!(!peers.is_empty(), "[{name}] back in the network");
+        assert!(peers.iter().all(|a| a.is_ipv4()), "[{name}] {peers:?}");
     }
 }

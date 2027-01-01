@@ -2974,6 +2974,20 @@ async fn join_ring_request_inner(
             .connection_manager
             .increment_connect_jitter_failures(Instant::now());
     }
+    // The gateway did not take this node as a leaf (it may have no free slot),
+    // so IPv4 is tried next, even if it failed before. Closing the link frees
+    // the slot if the gateway did take it and only its answer was lost (#7074).
+    let connections = &op_manager.ring.connection_manager;
+    if connections.is_leaf_gateway_addr(gateway_addr) && !connections.is_in_ring(gateway_addr) {
+        op_manager.gateway_dials.try_others_first(gateway_addr);
+        let drop_link = NodeEvent::DropConnection(
+            gateway_addr,
+            crate::tracing::DisconnectReason::Explicit("not_served_as_leaf".into()),
+        );
+        if let Err(error) = op_manager.notify_node_event(drop_link).await {
+            tracing::debug!(%error, %gateway_addr, "connect: could not close the link");
+        }
+    }
     connected
 }
 

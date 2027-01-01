@@ -2925,6 +2925,30 @@ impl ConnectionManager {
         self.is_in_ring(addr) || self.is_leaf(addr)
     }
 
+    /// The peers this node compares contract states and hosting announcements
+    /// with at intervals, to repair what a lost message left behind: everyone
+    /// it sends updates to, so the ring and the leaves it serves (#7074).
+    pub(crate) fn heartbeat_peers(&self) -> Vec<(SocketAddr, TransportPublicKey)> {
+        let mut seen = HashSet::new();
+        let ring: Vec<_> = self
+            .connections_by_location
+            .read()
+            .values()
+            .flatten()
+            .map(|conn| conn.location.clone())
+            .collect();
+        ring.into_iter()
+            .chain(self.leaves.all())
+            .filter_map(|peer| Some((peer.socket_addr()?, peer.pub_key().clone())))
+            .filter(|(addr, _)| seen.insert(*addr))
+            .collect()
+    }
+
+    /// How many requests to be served as a leaf found no free slot.
+    pub(crate) fn leaves_refused(&self) -> u64 {
+        self.leaves.refused()
+    }
+
     /// How many leaves this node serves.
     pub(crate) fn leaf_count(&self) -> usize {
         self.leaves.len()

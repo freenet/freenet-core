@@ -1178,10 +1178,11 @@ pub(crate) struct RouterSnapshotInfo {
     /// populates them.
     pub ring_connections: Option<u64>,
     pub transient_connections: Option<u64>,
-    /// IPv6-only nodes this gateway serves as leaves, and whether this node is
-    /// one (1) or not (0) (#7074). They say how many users need more than the
-    /// gateways to connect to.
+    /// IPv6-only nodes this gateway serves as leaves, requests it refused for
+    /// want of a slot, and whether this node is a leaf (1) or not (0) (#7074).
+    /// They say how many users need more than the gateways to connect to.
     pub leaves_served: Option<u64>,
+    pub leaves_refused_total: Option<u64>,
     pub is_leaf: Option<u64>,
     /// Gauge: the most transient slots any one source (IPv4 address or IPv6
     /// /64) holds now, against its share of the budget.
@@ -4529,6 +4530,7 @@ impl Router {
             ring_connections: None,
             transient_connections: None,
             leaves_served: None,
+            leaves_refused_total: None,
             is_leaf: None,
             transient_largest_source: None,
             connections_to_gateways: None,

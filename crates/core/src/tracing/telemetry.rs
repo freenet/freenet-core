@@ -4980,6 +4980,7 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     ("ring_connections", snapshot.ring_connections),
                     ("transient_connections", snapshot.transient_connections),
                     ("leaves_served", snapshot.leaves_served),
+                    ("leaves_refused_total", snapshot.leaves_refused_total),
                     ("is_leaf", snapshot.is_leaf),
                     (
                         "transient_largest_source",
@@ -6608,6 +6609,7 @@ mod tests {
         info.ring_connections = Some(21);
         info.transient_connections = Some(22);
         info.leaves_served = Some(7074);
+        info.leaves_refused_total = Some(7075);
         info.is_leaf = Some(1);
         info.transient_largest_source = Some(28);
         info.connections_to_gateways = Some(23);
@@ -6642,6 +6644,7 @@ mod tests {
             ("ring_connections", 21),
             ("transient_connections", 22),
             ("leaves_served", 7074),
+            ("leaves_refused_total", 7075),
             ("is_leaf", 1),
             ("transient_largest_source", 28),
             ("connections_to_gateways", 23),
