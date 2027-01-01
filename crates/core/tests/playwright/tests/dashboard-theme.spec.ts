@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Page } from "./fixtures";
 
 // Regression tests for OS-theme following on the local dashboard.
 //
@@ -225,10 +225,16 @@ test.describe("dashboard OS theme following", () => {
       const boom = () => {
         throw new Error("SecurityError: localStorage is disabled");
       };
+      // Everything throws except the stored update check: without it the page
+      // would call GitHub (see fixtures.ts), which this test is not about.
+      const getItem = (key: string) =>
+        key === "freenet-update-check"
+          ? JSON.stringify({ tag: "v0.0.0", checkedAt: Date.now() })
+          : boom();
       Object.defineProperty(window, "localStorage", {
         configurable: true,
         get() {
-          return { getItem: boom, setItem: boom, removeItem: boom };
+          return { getItem, setItem: boom, removeItem: boom };
         },
       });
     });

@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Page } from "./fixtures";
 
 // Browser tests for the layout of the Diagnostics tab (#6927): the short first
 // card, the folded "More counters" section, and the links that jump to each

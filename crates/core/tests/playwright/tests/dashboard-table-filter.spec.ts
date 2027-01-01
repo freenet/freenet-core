@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Page } from "./fixtures";
 
 // Regression tests for the local dashboard's long-table filter
 // (`home_page/assets/dashboard.js`).
