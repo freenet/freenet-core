@@ -284,9 +284,10 @@ removes the delegate itself, clearing every app's registrations. Output of a
 node-started run (notification, lifecycle, wake-up) reaches an attested
 registration only when the run serves its app (served_apps: the app whose
 run created the subscription, Background grant holders, the inherited
-origin); tokenless local clients receive all of it. On a hosted node a user's unregister removes only that
-user's push registrations, a client without a user token is refused, and no
-client can remove the delegate itself: an operator does that by running the
+origin); tokenless local clients receive all of it. On a hosted node a
+user's unregister removes only that user's push registrations (only the
+sending app's, if an app sent it), a client without a user token is refused,
+and no client can remove the delegate itself: an operator does that by running the
 node without hosted mode. Secrets are never removed by an unregister. An app
 that re-keys should unregister the old key from its own tab once its
 migration is done; that drops its binding, and the record goes once no app

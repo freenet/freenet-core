@@ -216,8 +216,9 @@ struct AppRegistration {
     /// The hosted user whose connection registered, or `None` outside hosted
     /// mode (a hosted node's client API serves only connections with a user
     /// token). A hosted user's `UnregisterDelegate` removes only that user's
-    /// registrations ([`remove_user_registrations`]); a `None` registration
-    /// goes only when its connection does.
+    /// registrations: those of the app that sent it
+    /// ([`remove_user_app_registrations`]), or all of them if it came from no
+    /// app ([`remove_user_registrations`]).
     ///
     /// Only the user's id, never the user's secret: routing needs to know whose
     /// registration this is, and nothing here runs a delegate.
@@ -662,46 +663,52 @@ pub(crate) fn remove_delegate(delegate_key: &DelegateKey) {
     }
 }
 
-/// Remove `user`'s registrations for `delegate_key`, leaving every other
-/// user's (a hosted user unregistered the delegate for themselves).
+/// Remove `user`'s registrations for `delegate_key`, whatever their app,
+/// leaving every other user's (a hosted user's connection with no app
+/// unregistered the delegate).
 pub(crate) fn remove_user_registrations(delegate_key: &DelegateKey, user: &UserId) {
-    let Some(mut apps) = DELEGATE_APPS.get_mut(delegate_key) else {
-        return;
-    };
-    let mut removed: Vec<ClientId> = Vec::new();
-    apps.retain(|a| {
-        let keep = a.user.as_ref() != Some(user);
-        if !keep {
-            removed.push(a.client_id);
-        }
-        keep
+    remove_registrations_where(delegate_key, |a| a.user.as_ref() == Some(user));
+}
+
+/// Remove the registrations `app` holds for `user` with `delegate_key`,
+/// leaving the user's other apps' and every other user's (a hosted user's app
+/// unregistered the delegate).
+pub(crate) fn remove_user_app_registrations(
+    delegate_key: &DelegateKey,
+    user: &UserId,
+    app: &ContractInstanceId,
+) {
+    remove_registrations_where(delegate_key, |a| {
+        a.user.as_ref() == Some(user) && a.app.as_ref() == Some(app)
     });
-    let now_empty = apps.is_empty();
-    drop(apps);
-    if now_empty {
-        DELEGATE_APPS.remove_if(delegate_key, |_, v| v.is_empty());
-    }
-    for client in removed {
-        decrement_client_count(client);
-    }
 }
 
 /// Remove `app`'s registrations for `delegate_key`, leaving every other
 /// app's (an app unregistered a delegate it does not own; see the
 /// `UnregisterDelegate` arm in `executor/runtime/delegates.rs`).
 pub(crate) fn remove_app_registrations(delegate_key: &DelegateKey, app: &ContractInstanceId) {
+    remove_registrations_where(delegate_key, |a| a.app.as_ref() == Some(app));
+}
+
+/// Remove the registrations for `delegate_key` that `remove` selects, freeing
+/// their clients' counts and dropping the delegate's entry if none is left.
+fn remove_registrations_where(
+    delegate_key: &DelegateKey,
+    remove: impl Fn(&AppRegistration) -> bool,
+) {
     let Some(mut apps) = DELEGATE_APPS.get_mut(delegate_key) else {
         return;
     };
     let mut removed: Vec<ClientId> = Vec::new();
     apps.retain(|a| {
-        let keep = a.app.as_ref() != Some(app);
+        let keep = !remove(a);
         if !keep {
             removed.push(a.client_id);
         }
         keep
     });
     let now_empty = apps.is_empty();
+    // `remove_if` locks the same shard, so the guard must go first.
     drop(apps);
     if now_empty {
         DELEGATE_APPS.remove_if(delegate_key, |_, v| v.is_empty());
@@ -2029,6 +2036,56 @@ mod tests {
         assert!(CLIENT_REGISTRATION_COUNTS.get(&ns.client(0)).is_none());
         assert!(CLIENT_REGISTRATION_COUNTS.get(&ns.client(1)).is_some());
         for n in 0..3 {
+            remove_client(ns.client(n));
+        }
+    }
+
+    /// `remove_user_app_registrations` removes a registration only if both the
+    /// user and the app match, and frees only that client's count.
+    ///
+    /// FALSIFY by matching on the user alone or on the app alone: the client
+    /// list differs.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn removing_one_users_app_leaves_their_other_apps_and_other_users() {
+        let ns = Namespace::new();
+        let dk = ns.key(0);
+        let ctx_u = UserSecretContext::from_token(b"registry-remove-user-app-u");
+        let ctx_v = UserSecretContext::from_token(b"registry-remove-user-app-v");
+        let (u, v) = (*ctx_u.user_id(), *ctx_v.user_id());
+        let app_a = ContractInstanceId::new([0xA3; 32]);
+        let app_b = ContractInstanceId::new([0xB3; 32]);
+        let mut receivers = Vec::new();
+        for (n, user, app) in [
+            (0, Some(u), Some(app_a)),
+            (1, Some(u), Some(app_b)),
+            (2, Some(u), None),
+            (3, Some(v), Some(app_a)),
+            (4, None, Some(app_a)),
+        ] {
+            let (tx, rx) = mpsc::channel::<HostNotification>(4);
+            receivers.push(rx);
+            assert!(register_app_for_user(
+                &dk,
+                ns.client(n),
+                AppIdentity::Local,
+                user,
+                app,
+                tx
+            ));
+        }
+
+        remove_user_app_registrations(&dk, &u, &app_a);
+        let left: Vec<ClientId> = DELEGATE_APPS
+            .get(&dk)
+            .expect("registrations are left")
+            .iter()
+            .map(|a| a.client_id)
+            .collect();
+        assert_eq!(left, (1..5).map(|n| ns.client(n)).collect::<Vec<_>>());
+        assert!(CLIENT_REGISTRATION_COUNTS.get(&ns.client(0)).is_none());
+        for n in 1..5 {
+            assert!(CLIENT_REGISTRATION_COUNTS.get(&ns.client(n)).is_some());
             remove_client(ns.client(n));
         }
     }

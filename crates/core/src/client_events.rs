@@ -2590,19 +2590,27 @@ async fn process_open_request(
                 )?;
                 // A hosted user unregisters a delegate only for themselves (the
                 // executor removed nothing), so only their own registrations
-                // go. `user_unregistering` is read from the same
-                // `user_context` the executor's branch is keyed on.
+                // go: those of the app that sent the request, or all of them if
+                // it came from no app. (A hosted node delivers no pushes yet,
+                // so nobody would notice a lost registration today.)
+                // `user_unregistering` is read from the same `user_context` the
+                // executor's branch is keyed on.
                 //
-                // An attested app's unregister clears only that app's own
-                // registrations: the executor never removes the delegate for
-                // it, and other apps may still use the delegate. Only a
-                // tokenless local client (the node owner's tools) removes the
-                // delegate, and clears every registration.
+                // Outside hosted mode too, an attested app's unregister clears
+                // only that app's own registrations: the executor never removes
+                // the delegate for it, and other apps may still use the
+                // delegate. Only a tokenless local client (the node owner's
+                // tools) removes the delegate, and clears every registration.
                 // `app_unregistering` is the same gated value the executor's
                 // decision reads.
                 if let Some(key) = &unregistered {
                     match (&user_unregistering, &app_unregistering) {
-                        (Some(user), _) => {
+                        (Some(user), Some(app)) => {
+                            crate::contract::delegate_app_registry::remove_user_app_registrations(
+                                key, user, app,
+                            )
+                        }
+                        (Some(user), None) => {
                             crate::contract::delegate_app_registry::remove_user_registrations(
                                 key, user,
                             )
