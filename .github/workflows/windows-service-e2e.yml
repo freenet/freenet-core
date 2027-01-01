@@ -19,6 +19,7 @@ on:
     paths:
       - ".github/workflows/windows-service-e2e.yml"
       - "scripts/windows-service-disable-e2e.ps1"
+      - "scripts/check-windows-crt-imports.sh"
       - "crates/core/src/config.rs"
       - "crates/core/src/config/report_redaction.rs"
       - "crates/core/src/bin/freenet.rs"
@@ -55,6 +56,9 @@ jobs:
       # Reported as a modified build, so the node does not update itself before
       # the script tells it to.
       FREENET_GIT_IS_DIRTY: "1"
+      # As in cross-compile.yml, which does not run on pull requests: this job
+      # shows that freenet.exe links and runs with the C runtime built in.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v7
         with:
@@ -72,6 +76,10 @@ jobs:
           # would get larger thread stacks than users have.
           RUST_MIN_STACK: 268435456
         run: cargo build --locked -p freenet --bin freenet --config 'profile.dev.package.freenet.debug-assertions=false'
+
+      - name: Assert freenet.exe does not need the Visual C++ runtime
+        shell: bash
+        run: bash scripts/check-windows-crt-imports.sh target/debug/freenet.exe
 
       - name: Service commands, update and uninstall
         shell: pwsh
