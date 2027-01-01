@@ -616,7 +616,7 @@ mod tests {
         .expect("website publish --timeout 120 should parse");
         match config.sub_command {
             SubCommand::Website { command } => match command {
-                WebsiteCommand::Publish { timeout, .. } => assert_eq!(timeout, Some(120)),
+                WebsiteCommand::Publish { timeout, .. } => assert_eq!(timeout.timeout, Some(120)),
                 _ => panic!("expected Publish website command"),
             },
             _ => panic!("expected Website subcommand"),
@@ -639,7 +639,8 @@ mod tests {
         .expect("website update --timeout 120 should parse");
         match config.sub_command {
             SubCommand::Website { command } => match command {
-                WebsiteCommand::Update { timeout, .. } => assert_eq!(timeout, Some(120)),
+                // `update` is another name for `publish`.
+                WebsiteCommand::Publish { timeout, .. } => assert_eq!(timeout.timeout, Some(120)),
                 _ => panic!("expected Update website command"),
             },
             _ => panic!("expected Website subcommand"),

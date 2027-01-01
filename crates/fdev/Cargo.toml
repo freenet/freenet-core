@@ -54,12 +54,17 @@ ciborium = "0.2"
 dirs = { workspace = true }
 ed25519-dalek = { version = "2", features = ["rand_core", "serde"] }
 hex = { workspace = true }
+# Signs what the web container contract checks, so it must know the same
+# algorithms: keep the version and features equal to contracts/web-container.
+freenet-crypto = { version = "=0.1.1", features = ["slh-dsa"] }
+blake3 = { workspace = true }
 
 # internal
 freenet = { path = "../core", version = "1.0.3", features = ["testing"] }
 freenet-stdlib = { workspace = true }
 
 [dev-dependencies]
+ed25519-dalek = { version = "2", features = ["digest", "hazmat"] }
 tempfile = { workspace = true }
 wat = { workspace = true }
 

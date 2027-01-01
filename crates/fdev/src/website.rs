@@ -1,5 +1,5 @@
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -22,15 +22,17 @@ use crate::commands::{
     ResponseTimeout, close_api_client, execute_command, resolve_response_timeout, start_api_client,
 };
 use crate::config::BaseConfig;
+use crate::web_container::{self, SiteKeys, WEB_CONTAINER_WASM, format};
 
-/// Pre-compiled website container contract WASM, embedded at build time.
+mod forward;
+mod key_file;
+
+use key_file::KeyFile;
+
+/// The contract of websites from before the shared web container
+/// ([`crate::web_container`]), built from `crates/website-contract`.
 ///
-/// This binary is committed at `crates/fdev/resources/website_contract.wasm` and is NOT
-/// recompiled when building fdev. If the contract source (`crates/website-contract/src/lib.rs`)
-/// changes, the WASM must be manually rebuilt and the updated binary committed. See
-/// `crates/website-contract/README.md` for the rebuild procedure.
-///
-/// Changing this binary changes all contract keys produced by `fdev website init`.
+/// Never replace it: its hash is part of the address of every such website.
 const WEBSITE_CONTRACT_WASM: &[u8] = include_bytes!("../resources/website_contract.wasm");
 
 /// Metadata for a website container state, serialized as CBOR.
@@ -43,78 +45,178 @@ struct WebContainerMetadata {
 
 #[derive(Subcommand, Clone)]
 pub enum WebsiteCommand {
-    /// Generate a new signing keypair for website publishing.
+    /// Create the keys, and so the address, of a new website.
     ///
     /// Keys are stored in ~/.config/freenet/website-keys/<name>.toml.
-    /// Each name produces a unique contract key (website address).
     Init {
-        /// Name for this website (e.g., "my-blog", "docs")
+        /// Name for this website (e.g., "my-blog", "docs"), or a path for the key
+        /// file (e.g., "./keys.toml")
         name: String,
     },
-    /// Publish a directory as a new website to Freenet
+    /// Publish a website to Freenet, or a new version of it
+    #[command(visible_alias = "update")]
     Publish {
-        /// Directory containing the website files (must contain index.html)
-        directory: PathBuf,
-        /// Name of the key to use (from `fdev website init <name>`)
-        #[arg(long, short)]
-        key: String,
-        /// Path to a custom contract WASM file (uses built-in contract by default)
-        #[arg(long)]
-        contract_wasm: Option<PathBuf>,
-        /// Maximum seconds to wait for the node's response before giving up.
-        /// Takes precedence over the `FDEV_RESPONSE_TIMEOUT` env var; when
-        /// neither is set the default of 300s applies. See issue #4102.
-        #[arg(long)]
-        timeout: Option<u64>,
+        /// Directory with the website's files, or a .tar.xz archive of them.
+        /// There must be an index.html at its root.
+        source: PathBuf,
+        #[command(flatten)]
+        site: SiteArgs,
+        #[command(flatten)]
+        timeout: TimeoutArg,
     },
-    /// Update an existing website with new content (publishes with a higher version)
-    Update {
-        /// Directory containing the updated website files
-        directory: PathBuf,
-        /// Name of the key to use (from `fdev website init <name>`)
-        #[arg(long, short)]
-        key: String,
-        /// Path to a custom contract WASM file (uses built-in contract by default)
-        #[arg(long)]
-        contract_wasm: Option<PathBuf>,
-        /// Maximum seconds to wait for the node's response before giving up.
-        /// Takes precedence over the `FDEV_RESPONSE_TIMEOUT` env var; when
-        /// neither is set the default of 300s applies. See issue #4102.
-        #[arg(long)]
-        timeout: Option<u64>,
+    /// Print the contract key that is the website's address
+    Address {
+        #[command(flatten)]
+        site: SiteArgs,
     },
-    /// List all website signing keys
+    /// List all website keys and their addresses
     List,
+    /// Give a website from an older fdev new keys that a quantum computer cannot
+    /// forge, and with them a new address.
+    ///
+    /// This only adds the new keys to the key file. Then run `publish`, which from
+    /// now on publishes at the new address, and `forward`.
+    Migrate {
+        /// Name of the key, or path of the key file
+        #[arg(long, short)]
+        key: String,
+    },
+    /// Replace a moved website's old address with pages that forward to the new one.
+    ///
+    /// Run it after `migrate` and `publish`. Each HTML page gets a forwarding page; one
+    /// that the new website does not have forwards to its start page. Links to other
+    /// files at the old address stop working.
+    Forward {
+        /// Name of the key, or path of the key file
+        #[arg(long, short)]
+        key: String,
+        /// The contract WASM of the old address (default: that of older fdev versions)
+        #[arg(long)]
+        contract_wasm: Option<PathBuf>,
+        /// Publish as the highest possible version, so that nodes that have the
+        /// forwarding pages never replace them, even if the old key is forged one
+        /// day. You can never change the old address again.
+        #[arg(long = "final")]
+        is_final: bool,
+        #[command(flatten)]
+        timeout: TimeoutArg,
+    },
+    /// Replace the keys that sign a website's releases. The address stays the same.
+    ///
+    /// The first keys, which the address is made from, are moved to a file of their
+    /// own. Keep that file offline: it is needed only for the next key change, and
+    /// whoever has it controls the website. The change takes effect with the next
+    /// `publish`.
+    ChangeKeys {
+        /// Name of the key, or path of the key file
+        #[arg(long, short)]
+        key: String,
+        /// Key file that still has the first keys, if they were moved away
+        #[arg(long)]
+        first_keys: Option<PathBuf>,
+    },
 }
 
-fn keys_dir() -> anyhow::Result<PathBuf> {
-    let config_dir = dirs::config_dir().context("Could not determine config directory")?;
-    Ok(config_dir.join("freenet").join("website-keys"))
+#[derive(clap::Args, Clone)]
+pub struct SiteArgs {
+    /// Name of the key (from `fdev website init <name>`), or path of the key file
+    #[arg(long, short)]
+    key: String,
+    /// Path to a custom contract WASM file (uses built-in contract by default)
+    #[arg(long)]
+    contract_wasm: Option<PathBuf>,
 }
 
-fn key_path_for_name(name: &str) -> anyhow::Result<PathBuf> {
-    Ok(keys_dir()?.join(format!("{name}.toml")))
+#[derive(clap::Args, Clone)]
+pub struct TimeoutArg {
+    /// Maximum seconds to wait for the node's response before giving up.
+    /// Takes precedence over the `FDEV_RESPONSE_TIMEOUT` env var; when
+    /// neither is set the default of 300s applies. See issue #4102.
+    #[arg(long)]
+    pub(crate) timeout: Option<u64>,
 }
 
-fn read_signing_key(name: &str) -> anyhow::Result<SigningKey> {
-    let path = key_path_for_name(name)?;
-    let config_str = fs::read_to_string(&path).with_context(|| {
-        format!(
-            "No key named '{}'. Run `fdev website init {}` first.",
-            name, name
-        )
-    })?;
-    let config: toml::Table = toml::from_str(&config_str)?;
-    let key_hex = config
-        .get("keys")
-        .and_then(|k| k.get("signing_key"))
-        .and_then(|v| v.as_str())
-        .context("Missing keys.signing_key in config")?;
-    let key_bytes = hex::decode(key_hex).context("Invalid hex in signing key")?;
-    let key_array: [u8; 32] = key_bytes
-        .try_into()
-        .map_err(|v: Vec<u8>| anyhow::anyhow!("Signing key must be 32 bytes, got {}", v.len()))?;
-    Ok(SigningKey::from_bytes(&key_array))
+pub async fn run(command: WebsiteCommand, base_config: BaseConfig) -> anyhow::Result<()> {
+    match command {
+        WebsiteCommand::Init { name } => init(name),
+        WebsiteCommand::Publish {
+            source,
+            site,
+            timeout,
+        } => publish(source, site, timeout, base_config).await,
+        WebsiteCommand::Address { site } => {
+            let site_contract =
+                Address::of(&KeyFile::load(&site.key)?)?.contract(site.contract_wasm.as_deref())?;
+            println!("{}", site_contract.key());
+            Ok(())
+        }
+        WebsiteCommand::List => list(),
+        WebsiteCommand::Migrate { key } => migrate(key),
+        WebsiteCommand::Forward {
+            key,
+            contract_wasm,
+            is_final,
+            timeout,
+        } => forward(key, contract_wasm, is_final, timeout, base_config).await,
+        WebsiteCommand::ChangeKeys { key, first_keys } => change_keys(key, first_keys),
+    }
+}
+
+/// What a website's address is made from, with the keys to sign for it.
+enum Address {
+    /// The shared web container.
+    Current(SiteKeys),
+    /// The contract of older fdev versions.
+    Old(SigningKey),
+}
+
+impl Address {
+    /// The address that `publish` uses: the new one if the file has both.
+    fn of(file: &KeyFile) -> anyhow::Result<Self> {
+        if let Some(keys) = file.site_keys()? {
+            return Ok(Self::Current(keys));
+        }
+        let old = file
+            .old_key()?
+            .with_context(|| format!("There are no website keys in {}", file.path.display()))?;
+        Ok(Self::Old(old))
+    }
+
+    fn contract(&self, custom_wasm: Option<&Path>) -> anyhow::Result<ContractContainer> {
+        let wasm = |built_in: &[u8]| match custom_wasm {
+            Some(path) => fs::read(path)
+                .with_context(|| format!("Failed to open contract WASM: {}", path.display())),
+            None => Ok(built_in.to_vec()),
+        };
+        Ok(match self {
+            Self::Current(keys) => {
+                web_container::contract(wasm(WEB_CONTAINER_WASM)?, &keys.site_id()?)
+            }
+            Self::Old(key) => old_contract(wasm(WEBSITE_CONTRACT_WASM)?, &key.verifying_key()),
+        })
+    }
+}
+
+/// The website's files as a `.tar.xz` that nodes will unpack.
+fn load_archive(source: &Path) -> anyhow::Result<Vec<u8>> {
+    if source.is_dir() {
+        return compress_directory(source);
+    }
+    let archive =
+        fs::read(source).with_context(|| format!("Failed to read {}", source.display()))?;
+    if !crate::commands::validate_webapp_archive(&archive, source)? {
+        anyhow::bail!(
+            "{} does not contain index.html. A website must have an index.html at its root.",
+            source.display()
+        );
+    }
+    Ok(archive)
+}
+
+fn compress(tar: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let mut encoder = XzEncoder::new(Vec::new(), 6);
+    encoder.write_all(tar)?;
+    Ok(encoder.finish()?)
 }
 
 fn compress_directory(dir: &Path) -> anyhow::Result<Vec<u8>> {
@@ -154,13 +256,7 @@ fn compress_directory(dir: &Path) -> anyhow::Result<Vec<u8>> {
         );
     }
 
-    // Compress with xz
-    let mut xz_buf = Vec::new();
-    {
-        let mut encoder = XzEncoder::new(&mut xz_buf, 6);
-        encoder.write_all(&tar_buf)?;
-        encoder.finish()?;
-    }
+    let xz_buf = compress(&tar_buf)?;
 
     println!(
         "Compressed {} -> {} bytes ({} files)",
@@ -481,27 +577,25 @@ fn walkdir(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-fn generate_version() -> anyhow::Result<u32> {
-    // Use unix timestamp (seconds since epoch) as the version.
-    //
-    // Second granularity — not minute granularity — is required (#4064): the
-    // website contract's update_state rejects any state whose version is not
-    // strictly greater than the current one. With minute granularity
-    // (unix_secs / 60), two republishes within the same wall-clock minute tie,
-    // and subscribed peers reject the broadcast with
-    // "New state version X must be higher than current version X", staying
-    // pinned to the old build. Seconds give each republish (>= 1s apart) a
-    // strictly higher version.
-    //
-    // This is backward-compatible with sites already published at minute
-    // granularity: seconds-since-epoch (~1.78e9) is strictly greater than any
-    // minute-granularity value (~2.96e7), so the first seconds-based republish
-    // always supersedes the old state. u32 holds seconds-since-epoch until 2106.
-    let secs = SystemTime::now()
+fn since_epoch() -> anyhow::Result<std::time::Duration> {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .context("System clock is before Unix epoch")?
-        .as_secs();
-    Ok(secs as u32)
+        .context("System clock is before Unix epoch")
+}
+
+/// The version of a release: milliseconds since the epoch, so that the later of
+/// two releases wins even when they are made in the same second.
+fn generate_version() -> anyhow::Result<u64> {
+    Ok(since_epoch()?.as_millis() as u64)
+}
+
+/// The version of a release at an address from before the shared web container.
+///
+/// Seconds, not minutes (#4064): that contract refuses a version that is not
+/// strictly higher, so of two releases in one minute the second was lost. A u32
+/// holds seconds since the epoch until 2106.
+fn generate_old_version() -> anyhow::Result<u32> {
+    Ok(since_epoch()?.as_secs() as u32)
 }
 
 fn sign_webapp(
@@ -606,69 +700,36 @@ fn large_site_warning(state_len: usize, dir: &Path) -> Option<String> {
     ))
 }
 
-fn load_contract_wasm(custom_path: Option<&Path>) -> anyhow::Result<Vec<u8>> {
-    match custom_path {
-        Some(path) => {
-            let mut buf = Vec::new();
-            File::open(path)
-                .with_context(|| format!("Failed to open contract WASM: {}", path.display()))?
-                .read_to_end(&mut buf)?;
-            Ok(buf)
-        }
-        None => Ok(WEBSITE_CONTRACT_WASM.to_vec()),
-    }
-}
-
-fn build_contract_key(wasm_bytes: &[u8], verifying_key: &VerifyingKey) -> ContractKey {
-    let code = ContractCode::from(wasm_bytes.to_vec());
+fn old_contract(wasm: Vec<u8>, verifying_key: &VerifyingKey) -> ContractContainer {
     let params = Parameters::from(verifying_key.to_bytes().to_vec());
-    let wrapped = WrappedContract::new(Arc::new(code), params);
-    let api_version = ContractWasmAPIVersion::V1(wrapped);
-    let container = ContractContainer::from(api_version);
-    container.key()
+    let wrapped = WrappedContract::new(Arc::new(ContractCode::from(wasm)), params);
+    ContractContainer::from(ContractWasmAPIVersion::V1(wrapped))
 }
 
-pub fn init(name: String) -> anyhow::Result<()> {
-    let mut key_bytes = [0u8; 32];
-    rand::fill(&mut key_bytes);
-    let signing_key = SigningKey::from_bytes(&key_bytes);
-    let verifying_key = signing_key.verifying_key();
+fn old_state(archive: Vec<u8>, version: u32, key: &SigningKey) -> anyhow::Result<Vec<u8>> {
+    let metadata = sign_webapp(&archive, version, key);
+    let mut metadata_bytes = Vec::new();
+    into_writer(&metadata, &mut metadata_bytes)
+        .map_err(|e| anyhow::anyhow!("Failed to serialize metadata: {}", e))?;
+    Ok(WebApp::from_compressed(metadata_bytes, archive)?.pack()?)
+}
 
-    let signing_hex = hex::encode(signing_key.to_bytes());
-    let verifying_hex = hex::encode(verifying_key.to_bytes());
-    let config =
-        format!("[keys]\nsigning_key = \"{signing_hex}\"\nverifying_key = \"{verifying_hex}\"\n");
+fn url(key: &ContractKey) -> String {
+    format!("http://127.0.0.1:7509/v1/contract/web/{key}/")
+}
 
-    let path = key_path_for_name(&name)?;
-
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    if path.exists() {
-        anyhow::bail!(
-            "Key '{}' already exists at {}. \
-             Remove it first if you want to generate a new keypair. \
-             WARNING: Losing your signing key means you can never update your website.",
-            name,
-            path.display()
-        );
-    }
-
-    fs::write(&path, &config)?;
-
-    // Show the contract key so the user knows their website URL
-    let wasm_bytes = WEBSITE_CONTRACT_WASM;
-    let key = build_contract_key(wasm_bytes, &verifying_key);
+fn init(name: String) -> anyhow::Result<()> {
+    let keys = SiteKeys::generate()?;
+    let key = Address::Current(keys.clone()).contract(None)?.key();
+    let file = KeyFile::create(&name, &keys)?;
 
     println!(
-        "Keypair '{}' generated and saved to: {}",
-        name,
-        path.display()
+        "Keys '{name}' generated and saved to: {}",
+        file.path.display()
     );
     println!();
     println!("Your website contract key: {key}");
-    println!("Website URL: http://127.0.0.1:7509/v1/contract/web/{key}/");
+    println!("Website URL: {}", url(&key));
     println!();
     println!("To publish:  fdev website publish ./my-site/ --key {name}");
     println!("To update:   fdev website update ./my-site/ --key {name}");
@@ -679,166 +740,318 @@ pub fn init(name: String) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn list() -> anyhow::Result<()> {
-    let dir = keys_dir()?;
-    if !dir.exists() {
+fn list() -> anyhow::Result<()> {
+    let names = KeyFile::names()?;
+    if names.is_empty() {
         println!("No website keys found. Run `fdev website init <name>` to create one.");
-        return Ok(());
     }
-    let mut found = false;
-    for entry in fs::read_dir(&dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("toml") {
-            let name = path.file_stem().unwrap_or_default().to_string_lossy();
-            // Try to read the key and compute the contract key
-            match read_signing_key(&name) {
-                Ok(signing_key) => {
-                    let verifying_key = signing_key.verifying_key();
-                    let key = build_contract_key(WEBSITE_CONTRACT_WASM, &verifying_key);
-                    println!("{name}  {key}");
-                }
-                Err(_) => {
-                    println!("{name}  (invalid key file)");
-                }
+    let line = |name: &str| -> anyhow::Result<String> {
+        let file = KeyFile::read(key_file::keys_dir()?.join(format!("{name}.toml")))?;
+        let address = Address::of(&file)?;
+        let key = address.contract(None)?.key();
+        Ok(match (&address, file.old_key()?) {
+            (Address::Current(_), Some(old)) => {
+                let old = Address::Old(old).contract(None)?.key();
+                format!("{name}  {key}  (old address: {old})")
             }
-            found = true;
-        }
-    }
-    if !found {
-        println!("No website keys found. Run `fdev website init <name>` to create one.");
+            (Address::Current(_), None) => format!("{name}  {key}"),
+            (Address::Old(_), _) => {
+                format!("{name}  {key}  (older format, see `fdev website migrate --help`)")
+            }
+        })
+    };
+    for name in names {
+        println!(
+            "{}",
+            line(&name).unwrap_or_else(|_| format!("{name}  (invalid key file)"))
+        );
     }
     Ok(())
 }
 
-pub async fn publish(
-    directory: PathBuf,
-    key_name: String,
-    contract_wasm: Option<PathBuf>,
-    timeout_secs: Option<u64>,
+async fn publish(
+    source: PathBuf,
+    site: SiteArgs,
+    timeout: TimeoutArg,
     base_config: BaseConfig,
 ) -> anyhow::Result<()> {
-    let signing_key = read_signing_key(&key_name)?;
-    let verifying_key = signing_key.verifying_key();
-    let wasm_bytes = load_contract_wasm(contract_wasm.as_deref())?;
-
-    // Compress website directory
-    let webapp_bytes = compress_directory(&directory)?;
-
-    // Sign
-    let version = generate_version()?;
-    let metadata = sign_webapp(&webapp_bytes, version, &signing_key);
-
-    // Serialize metadata
-    let mut metadata_bytes = Vec::new();
-    into_writer(&metadata, &mut metadata_bytes)
-        .map_err(|e| anyhow::anyhow!("Failed to serialize metadata: {}", e))?;
-
-    // Build contract
-    let params = Parameters::from(verifying_key.to_bytes().to_vec());
-    let code = ContractCode::from(wasm_bytes);
-    let wrapped = WrappedContract::new(Arc::new(code), params);
-    let api_version = ContractWasmAPIVersion::V1(wrapped);
-    let contract = ContractContainer::from(api_version);
-    let key = contract.key();
-
-    // Build WebApp state
-    let webapp = WebApp::from_compressed(metadata_bytes, webapp_bytes)?;
-    let state: State = webapp.pack()?.into();
+    let address = Address::of(&KeyFile::load(&site.key)?)?;
+    let contract = address.contract(site.contract_wasm.as_deref())?;
+    let archive = load_archive(&source)?;
+    let (version, state) = match &address {
+        Address::Current(keys) => {
+            let version = generate_version()?;
+            (version, keys.sign(version, &archive)?)
+        }
+        Address::Old(key) => {
+            eprintln!(
+                "Note: this website is signed only with Ed25519, which a quantum computer could \
+                 forge one day. To move it to a safer address, see `fdev website migrate --help`."
+            );
+            let version = generate_old_version()?;
+            (version.into(), old_state(archive, version, key)?)
+        }
+    };
 
     // Pre-flight size check: reject an oversized site here with a clear,
     // actionable error rather than letting the node reject it with an opaque
     // message (its state-size limit for ~50-64 MiB, or a cryptic chunk-count
     // stream-reassembly error for >64 MiB serialized) (#4653).
-    ensure_state_within_limit(state.as_ref().len(), &directory)?;
-    if let Some(warning) = large_site_warning(state.as_ref().len(), &directory) {
+    ensure_state_within_limit(state.len(), &source)?;
+    if let Some(warning) = large_site_warning(state.len(), &source) {
         eprintln!("{warning}");
     }
 
-    println!("Publishing website as contract {key} (version {version})");
-
-    let request = ContractRequest::Put {
-        contract,
-        state: state.to_vec().into(),
-        related_contracts: Default::default(),
-        subscribe: false,
-        blocking_subscribe: false,
-    }
-    .into();
-
-    let mut client = start_api_client(base_config).await?;
-    execute_command(request, &mut client).await?;
-
-    let timeout = resolve_response_timeout(timeout_secs);
-    let result = match tokio::time::timeout(timeout, client.recv()).await {
-        Ok(Ok(HostResponse::ContractResponse(ContractResponse::PutResponse {
-            key: response_key,
-        }))) => {
-            println!("Website published successfully!");
-            println!("URL: http://127.0.0.1:7509/v1/contract/web/{response_key}/");
-            Ok(())
-        }
-        Ok(Ok(HostResponse::ContractResponse(ContractResponse::UpdateResponse {
-            key: response_key,
-            ..
-        }))) => {
-            println!("Website updated successfully!");
-            println!("URL: http://127.0.0.1:7509/v1/contract/web/{response_key}/");
-            Ok(())
-        }
-        Ok(Ok(other)) => Err(anyhow::anyhow!("Unexpected response: {other}")),
-        Ok(Err(e)) => Err(anyhow::anyhow!("Failed to receive response: {e}")),
-        Err(_) => Err(ResponseTimeout {
-            target: format!("website contract {key}"),
-            timeout,
-        }
-        .into()),
-    };
-
-    close_api_client(&mut client).await;
+    println!(
+        "Publishing website as contract {} (version {version})",
+        contract.key()
+    );
+    let mut client = Client::connect(timeout, base_config).await?;
+    let result = client.publish(&address, contract, state).await;
+    client.close().await;
     result
 }
 
-pub async fn update(
-    directory: PathBuf,
-    key_name: String,
-    contract_wasm: Option<PathBuf>,
-    timeout_secs: Option<u64>,
+fn migrate(name: String) -> anyhow::Result<()> {
+    let mut file = KeyFile::load(&name)?;
+    if file.site_keys()?.is_some() {
+        anyhow::bail!("'{name}' already has the new keys. `fdev website list` shows its address.");
+    }
+    // Fails if there is no old key: then this is not a website's key file.
+    let _old = Address::of(&file)?;
+    let keys = SiteKeys::generate()?;
+    file.save_site_keys(&keys)?;
+    let key = Address::Current(keys).contract(None)?.key();
+
+    println!("New keys added to {}", file.path.display());
+    println!();
+    println!("Your new website contract key: {key}");
+    println!("New website URL: {}", url(&key));
+    println!();
+    println!("Next:");
+    println!("  1. Back up the key file again. A backup from before has only the old key.");
+    println!("  2. If your site is built with its address in it, build it with the new one.");
+    println!("  3. fdev website publish ./my-site/ --key {name}");
+    println!("  4. fdev website forward --key {name}");
+    Ok(())
+}
+
+async fn forward(
+    name: String,
+    old_wasm: Option<PathBuf>,
+    is_final: bool,
+    timeout: TimeoutArg,
     base_config: BaseConfig,
 ) -> anyhow::Result<()> {
-    // Update is the same as publish -- the node handles PUT vs UPDATE based on
-    // whether the contract already exists. The contract's update_state validates
-    // that the version is strictly increasing.
-    publish(
-        directory,
-        key_name,
-        contract_wasm,
-        timeout_secs,
-        base_config,
-    )
-    .await
+    let file = KeyFile::load(&name)?;
+    let (Some(old_key), Some(keys)) = (file.old_key()?, file.site_keys()?) else {
+        anyhow::bail!(
+            "'{name}' has only one address. Only a website that was moved with \
+             `fdev website migrate` can forward."
+        );
+    };
+    let site = keys.site_id()?;
+    let new_key = Address::Current(keys).contract(None)?.key();
+    let version = if is_final {
+        u32::MAX
+    } else {
+        generate_old_version()?
+    };
+
+    let mut client = Client::connect(timeout, base_config).await?;
+    let result = async {
+        // Never send visitors to an address that does not serve the website.
+        let new_state = client.get(&new_key).await.with_context(|| {
+            format!("The website is not at its new address, {new_key}. Publish it there first")
+        })?;
+        let new_site = format::Site::parse(&new_state)?;
+        new_site.verify(&site)?;
+        let old = Address::Old(old_key.clone());
+        let contract = old.contract(old_wasm.as_deref())?;
+        // With a wrong contract WASM this would publish at an address nobody visits.
+        let old_site = client.get(&contract.key()).await.with_context(|| {
+            format!(
+                "No website was found at the old address, {}. If another tool than fdev \
+                 published it, pass its contract with --contract-wasm",
+                contract.key()
+            )
+        })?;
+        let old_site = WebApp::try_from(old_site.as_slice())?.web;
+        let (archive, pages) = forward::forwarding_site(&old_site, new_site.archive, new_key.id())?;
+        let state = old_state(archive, version, &old_key)?;
+        println!(
+            "Publishing {pages} forwarding page(s) as contract {} (version {version})",
+            contract.key()
+        );
+        client.publish(&old, contract, state).await
+    }
+    .await;
+    client.close().await;
+    result
+}
+
+fn change_keys(name: String, first_keys: Option<PathBuf>) -> anyhow::Result<()> {
+    let mut file = KeyFile::load(&name)?;
+    let keys = file.site_keys()?.with_context(|| {
+        format!("'{name}' is in an older format. Run `fdev website migrate --key {name}` first.")
+    })?;
+    let first_path = if keys.has_first_seed() {
+        file.copy_first_keys()?
+    } else {
+        first_keys.unwrap_or_else(|| file.first_keys_path())
+    };
+    let first = KeyFile::read(first_path.clone())
+        .and_then(|f| f.site_keys()?.context("no website keys in it"))
+        .with_context(|| {
+            format!(
+                "Changing keys needs the first keys, and {} could not be used. \
+                 Pass the file that has them with --first-keys",
+                first_path.display()
+            )
+        })?;
+    let changed = keys.change(&first, since_epoch()?.as_secs() as u32)?;
+    file.save_site_keys(&changed)?;
+
+    println!("New signing keys saved to: {}", file.path.display());
+    println!("The first keys are in:     {}", first_path.display());
+    println!();
+    println!("Next:");
+    println!("  1. Publish the website again. Until then the replaced keys still work.");
+    println!("  2. Move the file with the first keys offline, and keep a copy. It is needed");
+    println!("     only to change keys again, and whoever has it controls the website.");
+    println!("  3. Back up the key file.");
+    Ok(())
+}
+
+/// A connection to the node with one time limit for each answer.
+struct Client {
+    api: freenet_stdlib::client_api::WebApi,
+    timeout: std::time::Duration,
+}
+
+impl Client {
+    async fn connect(timeout: TimeoutArg, config: BaseConfig) -> anyhow::Result<Self> {
+        Ok(Self {
+            api: start_api_client(config).await?,
+            timeout: resolve_response_timeout(timeout.timeout),
+        })
+    }
+
+    async fn close(mut self) {
+        close_api_client(&mut self.api).await;
+    }
+
+    async fn request(
+        &mut self,
+        request: ContractRequest<'static>,
+        key: &ContractKey,
+    ) -> anyhow::Result<HostResponse> {
+        execute_command(request.into(), &mut self.api).await?;
+        match tokio::time::timeout(self.timeout, self.api.recv()).await {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(e)) => Err(anyhow::anyhow!("Failed to receive response: {e}")),
+            Err(_) => Err(ResponseTimeout {
+                target: format!("website contract {key}"),
+                timeout: self.timeout,
+            }
+            .into()),
+        }
+    }
+
+    async fn get(&mut self, key: &ContractKey) -> anyhow::Result<Vec<u8>> {
+        let request = ContractRequest::Get {
+            key: *key.id(),
+            return_contract_code: false,
+            subscribe: false,
+            blocking_subscribe: false,
+        };
+        match self.request(request, key).await? {
+            HostResponse::ContractResponse(ContractResponse::GetResponse { state, .. }) => {
+                Ok(state.as_ref().to_vec())
+            }
+            HostResponse::ContractResponse(ContractResponse::NotFound { .. }) => {
+                anyhow::bail!("contract not found")
+            }
+            other => anyhow::bail!("Unexpected response: {other}"),
+        }
+    }
+
+    async fn publish(
+        &mut self,
+        address: &Address,
+        contract: ContractContainer,
+        state: Vec<u8>,
+    ) -> anyhow::Result<()> {
+        let key = contract.key();
+        let published = match address {
+            Address::Current(_) => {
+                let site = format::Site::parse(&state)?;
+                Some((site.rank(), site.metadata))
+            }
+            Address::Old(_) => None,
+        };
+        let request = ContractRequest::Put {
+            contract,
+            state: state.into(),
+            related_contracts: Default::default(),
+            subscribe: false,
+            blocking_subscribe: false,
+        };
+        // The node handles PUT vs UPDATE based on whether the contract already exists.
+        let done = match self.request(request, &key).await? {
+            HostResponse::ContractResponse(ContractResponse::PutResponse { .. }) => "published",
+            HostResponse::ContractResponse(ContractResponse::UpdateResponse { .. }) => "updated",
+            other => anyhow::bail!("Unexpected response: {other}"),
+        };
+        // The shared web container keeps the newer release and reports no error, so
+        // ask which one the node has now.
+        if let Some((rank, metadata)) = published {
+            match self.get(&key).await {
+                Ok(held) => ensure_published(&rank, &metadata, &held)?,
+                Err(e) => eprintln!("Warning: could not check that the release arrived: {e:#}"),
+            }
+        }
+        println!("Website {done} successfully!");
+        println!("URL: {}", url(&key));
+        Ok(())
+    }
+}
+
+/// Fails if the node holds a release that beats the one just published.
+fn ensure_published(
+    rank: &format::Rank,
+    published: &format::Metadata,
+    held: &[u8],
+) -> anyhow::Result<()> {
+    let held = format::Site::parse(held)?;
+    if held.rank() <= *rank {
+        return Ok(());
+    }
+    let held = held.metadata;
+    let (number, version) = (published.key_change_number(), published.version);
+    if held.key_change_number() > number {
+        anyhow::bail!(
+            "Not published: this website's keys were changed after this key file was made. \
+             Use the newest key file. If it is lost or stolen, make new keys with \
+             `fdev website change-keys` and the first keys."
+        );
+    }
+    anyhow::bail!(
+        "Not published: the network already has a newer release (version {}, this one is \
+         {version}). Another release was just made, or a clock is wrong.",
+        held.version
+    );
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+    use std::io::Read;
+
     use super::*;
 
-    /// Override the keys directory for testing by writing directly to a temp path
-    /// and calling the internal parsing logic.
-    fn read_key_from_path(path: &Path) -> anyhow::Result<SigningKey> {
-        let config_str = fs::read_to_string(path)
-            .with_context(|| format!("Failed to read key file: {}", path.display()))?;
-        let config: toml::Table = toml::from_str(&config_str)?;
-        let key_hex = config
-            .get("keys")
-            .and_then(|k| k.get("signing_key"))
-            .and_then(|v| v.as_str())
-            .context("Missing keys.signing_key in config")?;
-        let key_bytes = hex::decode(key_hex).context("Invalid hex in signing key")?;
-        let key_array: [u8; 32] = key_bytes.try_into().map_err(|v: Vec<u8>| {
-            anyhow::anyhow!("Signing key must be 32 bytes, got {}", v.len())
-        })?;
-        Ok(SigningKey::from_bytes(&key_array))
+    fn read_key_from_path(path: &Path) -> anyhow::Result<Address> {
+        Address::of(&KeyFile::read(path.to_path_buf())?)
     }
 
     #[test]
@@ -848,13 +1061,13 @@ mod tests {
 
         // Missing [keys] section entirely
         fs::write(&path, "[other]\nfoo = \"bar\"\n").unwrap();
-        let result = read_key_from_path(&path);
+        let result = read_key_from_path(&path).map(|_| ());
         assert!(result.is_err());
         assert!(
             result
                 .unwrap_err()
                 .to_string()
-                .contains("Missing keys.signing_key"),
+                .contains("There are no website keys"),
             "should report missing key, not panic"
         );
     }
@@ -866,7 +1079,7 @@ mod tests {
 
         // Has [keys] but no signing_key
         fs::write(&path, "[keys]\nverifying_key = \"abc\"\n").unwrap();
-        let result = read_key_from_path(&path);
+        let result = read_key_from_path(&path).map(|_| ());
         assert!(result.is_err());
         assert!(
             result
@@ -1185,15 +1398,15 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_version_is_seconds_since_epoch() {
-        // Regression for #4064: generate_version() must use second granularity,
+    fn test_generate_old_version_is_seconds_since_epoch() {
+        // Regression for #4064: generate_old_version() must use second granularity,
         // not minute granularity. Minute-granularity versions (unix_secs / 60)
         // tie whenever a publisher republishes within the same wall-clock minute,
         // and the website contract's strictly-increasing version check rejects
         // the tied broadcast on every subscribed peer, pinning them to the old
         // build. Second granularity gives each republish (>=1s apart) a strictly
         // higher version.
-        let version = generate_version().unwrap();
+        let version = generate_old_version().unwrap();
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -1214,7 +1427,7 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_version_exceeds_minute_granularity() {
+    fn test_generate_old_version_exceeds_minute_granularity() {
         // Backward-compatibility guard for #4064: sites already published with a
         // minute-granularity version must still be superseded by the first
         // seconds-based republish. Seconds-since-epoch (~1.78e9) is strictly
@@ -1225,7 +1438,7 @@ mod tests {
             .unwrap()
             .as_secs();
         let minute_version = (secs / 60) as u32;
-        let seconds_version = generate_version().unwrap();
+        let seconds_version = generate_old_version().unwrap();
         assert!(
             seconds_version > minute_version,
             "seconds version {seconds_version} must exceed the minute-granularity \
@@ -1247,8 +1460,101 @@ mod tests {
         );
         fs::write(&path, config).unwrap();
 
-        let result = read_key_from_path(&path);
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap().to_bytes(), signing_key.to_bytes());
+        assert_eq!(old_key_from_path(&path), signing_key.to_bytes());
+
+        // What the tools of River, and of Mail and Raven, write.
+        let base58 = bs58::encode(signing_key.to_bytes()).into_string();
+        for prefix in ["river:v1:sk:", ""] {
+            let config = format!("[keys]\nsigning_key = \"{prefix}{base58}\"\n");
+            fs::write(&path, config).unwrap();
+            assert_eq!(old_key_from_path(&path), signing_key.to_bytes());
+        }
+    }
+
+    fn old_key_from_path(path: &Path) -> [u8; 32] {
+        match read_key_from_path(path).unwrap() {
+            Address::Old(key) => key.to_bytes(),
+            Address::Current(_) => panic!("no new keys in this file"),
+        }
+    }
+
+    /// `fdev website migrate` and `change-keys` on a key file: the old key stays,
+    /// the address moves once and never again, and no secret is lost.
+    #[test]
+    fn migrating_and_changing_keys_keep_every_secret_and_the_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("site.toml");
+        let name = path.to_str().unwrap().to_string();
+        fs::write(
+            &path,
+            format!("[keys]\nsigning_key = \"{}\"\n", hex::encode([42u8; 32])),
+        )
+        .unwrap();
+        change_keys(name.clone(), None).expect_err("not migrated yet");
+
+        migrate(name.clone()).unwrap();
+        migrate(name.clone()).expect_err("already migrated");
+        let load = |path: &Path| KeyFile::read(path.to_path_buf()).unwrap();
+        let site = |path: &Path| load(path).site_keys().unwrap().unwrap();
+        let address = site(&path).site_id().unwrap();
+
+        let first_path = dir.path().join("site.first-keys.toml");
+        // Numbered with the time, so that starting again from the first keys gets a
+        // higher number than every change before.
+        let mut last = since_epoch().unwrap().as_secs() as u32 - 1;
+        for _ in 0..2 {
+            change_keys(name.clone(), None).unwrap();
+            assert!(site(&first_path).has_first_seed());
+            assert!(!site(&path).has_first_seed());
+            assert_eq!(site(&path).site_id().unwrap(), address);
+            let state = site(&path).sign(1, b"site").unwrap();
+            let metadata = format::Site::parse(&state).unwrap().metadata;
+            assert!(metadata.key_change_number() > last);
+            last = metadata.key_change_number();
+        }
+        let old = load(&path).old_key().unwrap().unwrap();
+        assert_eq!(old.to_bytes(), [42u8; 32]);
+        #[cfg(unix)]
+        for path in [&path, &first_path] {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // Another website's first keys are never overwritten.
+        let other = dir.path().join("other.toml");
+        init(other.to_str().unwrap().to_string()).unwrap();
+        let other_first = dir.path().join("other.first-keys.toml");
+        fs::copy(&first_path, &other_first).unwrap();
+        change_keys(other.to_str().unwrap().to_string(), None).expect_err("in the way");
+        assert!(site(&other).has_first_seed());
+        assert_eq!(
+            fs::read(&other_first).unwrap(),
+            fs::read(&first_path).unwrap()
+        );
+
+        // The first keys kept elsewhere, as advised.
+        let offline = dir.path().join("offline.toml");
+        fs::rename(&first_path, &offline).unwrap();
+        change_keys(name.clone(), None).expect_err("the first keys are away");
+        change_keys(name, Some(offline)).unwrap();
+    }
+
+    #[test]
+    fn a_release_that_lost_is_reported() {
+        let first = SiteKeys::generate().unwrap();
+        let release = |keys: &SiteKeys, version| keys.sign(version, b"site").unwrap();
+        let check = |mine: &[u8], held: &[u8]| {
+            let mine = format::Site::parse(mine).unwrap();
+            ensure_published(&mine.rank(), &mine.metadata, held).map_err(|e| e.to_string())
+        };
+        let mine = release(&first, 5);
+        check(&mine, &mine).unwrap();
+        // The node may not have applied it yet; that is not a loss.
+        check(&mine, &release(&first, 4)).unwrap();
+        let e = check(&mine, &release(&first, 6)).unwrap_err();
+        assert!(e.contains("newer release (version 6"), "{e}");
+        let e = check(&mine, &release(&first.change(&first, 0).unwrap(), 1)).unwrap_err();
+        assert!(e.contains("Use the newest key file"), "{e}");
     }
 }

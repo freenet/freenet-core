@@ -23,12 +23,12 @@
 //!   take. We drive `fdev` as a child process with a temp `XDG_CONFIG_HOME`,
 //!   so the signing key never touches the developer's real config dir.
 //! - Fixture WASM choice: we reuse the **prebuilt** website-container WASM that
-//!   ships embedded in `fdev` (`crates/fdev/resources/website_contract.wasm`).
+//!   ships embedded in `fdev` (`crates/fdev/resources/web_container.wasm`).
 //!   That keeps the test free of a `wasm32-unknown-unknown` build step and
 //!   makes the contract key deterministic per fdev version. The tradeoff (the
 //!   WASM is a committed binary that must be rebuilt by hand when its source
 //!   changes) is already accepted project-wide — see
-//!   `crates/website-contract/README.md`.
+//!   `contracts/web-container/README.md`.
 //! - The browser layer (`tests/playwright/`) is a thin Playwright project; the
 //!   Rust side passes it the ready-to-load shell URL via `FREENET_SHELL_URL`.
 //!

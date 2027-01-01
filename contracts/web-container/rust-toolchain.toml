@@ -1,0 +1,6 @@
+# Frozen: another compiler makes another WASM, and that moves every site. Do not
+# change it along with the repository's own rust-toolchain.toml.
+[toolchain]
+channel = "1.100.1"
+targets = ["wasm32-unknown-unknown"]
+profile = "minimal"

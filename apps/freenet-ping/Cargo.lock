@@ -1813,9 +1813,9 @@ dependencies = [
 
 [[package]]
 name = "freenet-crypto"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9680f59571d5f927664f1b6e9be10a4e51cb93dc0485206815b19f867dbe760d"
+checksum = "003ac2951e07052ce6db2b7409fbe1a8a8f27c333d19b5c7752136fc70cd6e63"
 dependencies = [
  "blake3",
  "ed25519-dalek",

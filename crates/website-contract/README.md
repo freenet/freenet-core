@@ -1,7 +1,11 @@
 # freenet-website-contract
 
-Freenet contract for hosting signed, versioned static websites. Used by `fdev website` to publish
-static sites to Freenet without writing any contract code.
+**Superseded by the shared web container, [`contracts/web-container`](../../contracts/web-container/README.md).**
+`fdev website init` no longer uses this contract. It stays, unchanged, for websites that were
+published with it: `fdev website publish` still updates them, and `fdev website migrate` and
+`forward` move them. Do not rebuild or replace the WASM.
+
+Freenet contract for hosting signed, versioned static websites.
 
 ## WASM Binary Management
 
@@ -10,27 +14,6 @@ into `fdev` at compile time via `include_bytes!`. It is NOT recompiled when buil
 
 This ensures all installations of the same fdev version produce identical contract keys for the
 same signing keypair.
-
-### When to rebuild
-
-If you change the contract source (`src/lib.rs`) or its dependencies, you must manually rebuild
-and commit the updated WASM:
-
-```bash
-cargo build -p freenet-website-contract \
-    --target wasm32-unknown-unknown \
-    --release \
-    --no-default-features \
-    --features freenet-main-contract,contract
-
-cp target/wasm32-unknown-unknown/release/freenet_website_contract.wasm \
-    crates/fdev/resources/website_contract.wasm
-```
-
-**Changing the WASM changes all contract keys.** Every user's `fdev website init` will produce a
-different contract key with the new WASM. Existing websites published with the old WASM will
-continue to work, but users cannot update them with a new fdev version unless they use
-`--contract-wasm` to specify the old WASM.
 
 ## Contract Design
 

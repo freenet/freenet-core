@@ -132,8 +132,10 @@ fn asset(rel: &str) -> Vec<u8> {
 /// answer, and in production it would silently turn isolation off at the probe.
 #[test]
 fn the_production_worker_accepts_a_small_real_contract() {
-    let code = asset("../fdev/resources/website_contract.wasm");
-    accepted_by_the_production_worker(&code).expect("accepted");
+    for name in ["website_contract.wasm", "web_container.wasm"] {
+        let code = asset(&format!("../fdev/resources/{name}"));
+        accepted_by_the_production_worker(&code).unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
 }
 
 /// Real artifacts under the default caps: a cap change that would refuse the

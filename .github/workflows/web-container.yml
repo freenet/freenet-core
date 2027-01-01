@@ -1,0 +1,38 @@
+name: Web Container WASM
+
+# Checks that the committed web_container.wasm is what contracts/web-container
+# builds to. Its hash is part of the address of every website, so it must be
+# possible to check what it does by reading the source.
+#
+# Path-filtered, so do NOT make it a required check: see the note in
+# playwright-shell.yml.
+
+on:
+  pull_request:
+    paths:
+      - 'contracts/web-container/**'
+      - 'crates/fdev/src/web_container/format.rs'
+      - 'crates/fdev/resources/web_container.wasm'
+      - 'scripts/build-web-container.sh'
+      - '.github/workflows/web-container.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  reproduce:
+    name: Web Container WASM
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      # Not the repository's toolchain: this contract keeps its own.
+      - name: Install the contract's toolchain
+        working-directory: contracts/web-container
+        run: rustup toolchain install
+      - name: Build and compare
+        run: scripts/build-web-container.sh --check
