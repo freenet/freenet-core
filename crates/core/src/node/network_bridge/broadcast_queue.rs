@@ -1437,8 +1437,8 @@ mod queue {
         ///
         /// Yields to any entry of EITHER lane that may be sent within its own
         /// contract's budget. Otherwise the turn goes to the contract that
-        /// used the idle share least recently, oldest entry first, over both
-        /// lanes: if that entry is in the other lane, that lane's drain takes
+        /// has used the fewest bytes of the idle share
+        /// ([`IdleCandidacy::InDebt`]), oldest entry first, over both lanes: if that entry is in the other lane, that lane's drain takes
         /// it at its next poll. `has_permit` says whether a lane could start a
         /// send now; a lane that could not does not hold the turn, so the
         /// drain does not wait for a permit with an idle entry in hand (unless
@@ -1478,13 +1478,13 @@ mod queue {
                         budget_burst,
                     ) {
                         IdleCandidacy::WithinBudget => return PopIdle::NotNow { wake_in: None },
-                        IdleCandidacy::InDebt { last_turn } => {
+                        IdleCandidacy::InDebt { idle_start } => {
                             if may_start
-                                && next.is_none_or(|(turn, oldest, _)| {
-                                    (last_turn, *seq) < (turn, oldest)
+                                && next.is_none_or(|(start, oldest, _)| {
+                                    (idle_start, *seq) < (start, oldest)
                                 })
                             {
-                                next = Some((last_turn, *seq, entry_lane));
+                                next = Some((idle_start, *seq, entry_lane));
                             }
                         }
                         IdleCandidacy::Serialized => {}
@@ -4300,13 +4300,24 @@ mod queue {
             }
 
             async fn enqueue(&self, key: ContractKey, port: u16, bytes: usize) {
+                self.enqueue_in(QueuedPayloadClass::Large, key, port, bytes)
+                    .await;
+            }
+
+            async fn enqueue_in(
+                &self,
+                lane: QueuedPayloadClass,
+                key: ContractKey,
+                port: u16,
+                bytes: usize,
+            ) {
                 let target = PeerKeyLocation::new(
                     crate::transport::TransportKeypair::new().public().clone(),
                     std::net::SocketAddr::from(([127, 0, 0, 1], port)),
                 );
                 self.queue
                     .enqueue_in_lane(
-                        QueuedPayloadClass::Large,
+                        lane,
                         key,
                         target,
                         WrappedState::new(vec![1u8; bytes]),
@@ -4323,6 +4334,24 @@ mod queue {
                     .await
                     .ok()
                     .flatten()
+            }
+
+            /// Legs of `a` and of `b` that start within `window`.
+            async fn legs_started(
+                &mut self,
+                window: Duration,
+                a: &ContractKey,
+                b: &ContractKey,
+            ) -> (usize, usize) {
+                let end = tokio::time::Instant::now() + window;
+                let (mut of_a, mut of_b) = (0, 0);
+                while let Ok(Some((key, _, _))) =
+                    tokio::time::timeout_at(end, self.started.recv()).await
+                {
+                    of_a += usize::from(key == *a);
+                    of_b += usize::from(key == *b);
+                }
+                (of_a, of_b)
             }
 
             async fn stop(self) {
@@ -4405,6 +4434,113 @@ mod queue {
                 }
             }
             assert_eq!(order, [1, 11, 2, 12, 3]);
+            rig.stop().await;
+        }
+
+        /// A busy chat room's leg and a large website's leg.
+        const ROOM_LEG: usize = 52_000;
+        const SITE_LEG: usize = 600_000;
+
+        /// Two contracts in debt, both with legs waiting all the time, get
+        /// about the same bytes of the idle uplink, whatever the size of their
+        /// legs. Taking turns per leg gave the larger one over 90% of them.
+        /// FALSIFY: charge every idle turn the same.
+        #[tokio::test(start_paused = true)]
+        #[serial_test::serial(broadcast_queue_depth_gauge)]
+        async fn idle_uplink_is_shared_by_bytes_not_by_legs() {
+            let mut rig = IdleRig::new();
+            let (room, site) = (contract(0xC6), contract(0xC7));
+            rig.sink_into_debt(&room);
+            rig.sink_into_debt(&site);
+            for port in 1..=20 {
+                rig.enqueue(site, port, SITE_LEG).await;
+            }
+            for port in 101..=300 {
+                rig.enqueue_in(QueuedPayloadClass::Small, room, port, ROOM_LEG)
+                    .await;
+            }
+            let (rooms, sites) = rig
+                .legs_started(Duration::from_secs(200), &room, &site)
+                .await;
+            assert!(rooms < 200 && sites < 20, "both must stay backlogged");
+            assert!(sites >= 3, "too few legs to judge: {rooms} and {sites}");
+            assert!(
+                (rooms * ROOM_LEG).abs_diff(sites * SITE_LEG) <= SITE_LEG + ROOM_LEG,
+                "{rooms} room legs and {sites} site legs are not equal shares"
+            );
+            rig.stop().await;
+        }
+
+        /// A contract whose legs are a hundred times larger still gets its
+        /// turn while the other always has a leg waiting: after its own last
+        /// leg's bytes, and no later.
+        #[tokio::test(start_paused = true)]
+        #[serial_test::serial(broadcast_queue_depth_gauge)]
+        async fn very_large_legs_still_get_idle_turns() {
+            let mut rig = IdleRig::new();
+            let (room, site) = (contract(0xC8), contract(0xC9));
+            rig.sink_into_debt(&room);
+            rig.sink_into_debt(&site);
+            for port in 1..=3 {
+                rig.enqueue(site, port, RELAY_LEG).await;
+            }
+            // Within the queue's depth, or the oldest would be evicted.
+            for port in 101..=300 {
+                rig.enqueue_in(QueuedPayloadClass::Small, room, port, ROOM_LEG)
+                    .await;
+            }
+            let (mut site_legs, mut rooms_between) = (0, Vec::new());
+            let mut rooms = 0;
+            while site_legs < 3 {
+                let (key, _, _) = rig
+                    .next_start(Duration::from_secs(120))
+                    .await
+                    .expect("an idle uplink must carry the next leg");
+                if key == site {
+                    site_legs += 1;
+                    rooms_between.push(std::mem::take(&mut rooms));
+                } else {
+                    rooms += 1;
+                }
+            }
+            let fair = RELAY_LEG / ROOM_LEG;
+            for between in &rooms_between[1..] {
+                assert!(
+                    (fair - 1..=fair + 2).contains(between),
+                    "{rooms_between:?} room legs before each site leg, expected about {fair}"
+                );
+            }
+            rig.stop().await;
+        }
+
+        /// A contract that sent nothing while another used the idle uplink has
+        /// saved up no credit: from its return on they share equally.
+        /// FALSIFY: in `idle_start`, leave out the clock.
+        #[tokio::test(start_paused = true)]
+        #[serial_test::serial(broadcast_queue_depth_gauge)]
+        async fn a_returning_contract_has_no_saved_idle_credit() {
+            let mut rig = IdleRig::new();
+            let (room, site) = (contract(0xCA), contract(0xCB));
+            rig.sink_into_debt(&room);
+            rig.sink_into_debt(&site);
+            for port in 1..=40 {
+                rig.enqueue(site, port, SITE_LEG).await;
+            }
+            let (_, alone) = rig
+                .legs_started(Duration::from_secs(200), &room, &site)
+                .await;
+            assert!(alone >= 8, "the site must get well ahead: {alone} legs");
+            for port in 101..=300 {
+                rig.enqueue_in(QueuedPayloadClass::Small, room, port, ROOM_LEG)
+                    .await;
+            }
+            let (rooms, sites) = rig
+                .legs_started(Duration::from_secs(150), &room, &site)
+                .await;
+            assert!(
+                (rooms * ROOM_LEG).abs_diff(sites * SITE_LEG) <= SITE_LEG + ROOM_LEG,
+                "{rooms} room legs and {sites} site legs are not equal shares"
+            );
             rig.stop().await;
         }
 

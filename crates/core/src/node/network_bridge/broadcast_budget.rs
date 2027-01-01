@@ -41,8 +41,9 @@
 //! - Idle share (#6854): while no other queued leg may be sent and the node has
 //!   recently sent less than half its upload cap, ONE leg at a time of a
 //!   contract in debt may still go, against a single node-wide allowance that
-//!   refills at [`IDLE_UPLINK_SHARE`] of the cap. Contracts take turns. Without
-//!   it a relay with an idle uplink sat on a 5 MB leg for about 20 minutes.
+//!   refills at [`IDLE_UPLINK_SHARE`] of the cap. Contracts share it equally by
+//!   bytes: the turn goes to the one that has used the fewest. Without the
+//!   share a relay with an idle uplink sat on a 5 MB leg for about 20 minutes.
 //!   The allowance is shared, so creating contracts does not enlarge it. A leg
 //!   to a slow reader stops counting as the one in progress after
 //!   `STREAM_PERMIT_HOLD`, so such legs can overlap; the allowance still bounds
@@ -216,9 +217,21 @@ pub(crate) const SMALL_LEG_RATE_BYTES_PER_SEC: f64 = 512.0;
 ///
 /// Besides bytes, an idle leg occupies one of the large lane's two permits for
 /// up to `STREAM_PERMIT_HOLD`, so large legs of contracts within their budget
-/// that arrive meanwhile share the other. Turns are per leg, not per byte: a
-/// contract may wait for a maximum-size leg of each other contract in debt.
+/// that arrive meanwhile share the other.
+///
+/// Turns are by bytes, not by leg (start-time fair queueing): contracts that
+/// keep legs waiting get equal bytes, so one with 600 KB legs gets one turn for
+/// about twelve of one with 50 KB legs. A leg is never split, so a contract may
+/// still wait for one maximum-size leg of each other contract in debt, and
+/// after such a leg of its own until the others have caught up.
 pub(crate) const IDLE_UPLINK_SHARE: f64 = 0.5;
+
+/// A leg counts as at least this share of the idle rate for the time it held
+/// the idle slot, whatever it sent. Others wait meanwhile, so without this a
+/// contract whose legs are slow and send little or nothing (an offer that times
+/// out, a peer that stops reading) would keep the turn for as long as it had
+/// legs. Low enough that a leg at an ordinary speed counts as its bytes only.
+const IDLE_HOLD_CHARGE_SHARE: f64 = 0.1;
 
 /// Upload cap assumed for the idle share on a node without a total cap: the
 /// default peer cap. Such a node's real uplink is unknown, so it lends what a
@@ -280,10 +293,10 @@ struct ContractBucket {
     /// from being pruned while a leg is outstanding.
     fast_in_flight: u32,
     paced: bool,
-    /// [`BroadcastBudget::idle_turn`] when this contract last used the idle
-    /// share, or when the bucket was created. The lowest goes next, so a new
-    /// contract queues behind those already waiting.
-    last_idle_turn: u64,
+    /// Where this contract stands in the idle share, in bytes: where its last
+    /// idle leg started, plus what that leg was charged. Read it through
+    /// [`Self::idle_start`].
+    idle_used: u64,
     /// Set when a sibling leg was parked on `InFlightSerialized` (`wake_in: None`).
     /// Cleared and signaled on the next `finish_claim` regardless of whether
     /// tokens stay positive or go negative, so parked lanes transition promptly
@@ -302,9 +315,17 @@ impl ContractBucket {
             small_tokens: SMALL_LEG_BURST_BYTES,
             fast_in_flight: 0,
             paced: false,
-            last_idle_turn: 0,
+            idle_used: 0,
             has_serialized_waiter: false,
         }
+    }
+
+    /// Where this contract's next idle leg starts; the lowest goes next. Never
+    /// behind `clock` ([`BroadcastBudget::idle_clock`]), so a contract that is
+    /// new or sent nothing for a while has saved up no turns. Nor is it ahead
+    /// of the clock by more than the charge for its own last leg.
+    fn idle_start(&self, clock: u64) -> u64 {
+        self.idle_used.max(clock)
     }
 
     fn refill(&mut self, now: Instant, rate_bps: f64, burst: f64) {
@@ -571,11 +592,28 @@ impl IdleShare {
 /// first: a peer that reads a stream slowly cannot keep the slot for longer.
 /// Time the send spends before its stream starts (negotiating an offer,
 /// waiting for a large-lane permit) comes on top.
-pub(crate) struct IdleSlot(Arc<BroadcastBudget>);
+pub(crate) struct IdleSlot {
+    budget: Arc<BroadcastBudget>,
+    contract: ContractInstanceId,
+    /// The leg's [`ContractBucket::idle_start`].
+    start: u64,
+    admitted: Instant,
+}
 
 impl Drop for IdleSlot {
     fn drop(&mut self) {
-        if let Some(idle) = &self.0.idle {
+        let budget = &self.budget;
+        let held = budget
+            .time_source
+            .now()
+            .saturating_duration_since(self.admitted);
+        let charge = held.as_secs_f64() * budget.idle_rate() * IDLE_HOLD_CHARGE_SHARE;
+        let at_least = self.start.saturating_add(charge as u64);
+        // Before the slot is free, so the next turn is chosen knowing this.
+        budget.with_idle_bucket(&self.contract, |bucket| {
+            bucket.idle_used = bucket.idle_used.max(at_least);
+        });
+        if let Some(idle) = &budget.idle {
             idle.lock().in_flight = false;
         }
     }
@@ -586,7 +624,8 @@ pub(crate) enum IdleCandidacy {
     /// May be sent within its contract's own budget.
     WithinBudget,
     /// Held back by its contract's debt.
-    InDebt { last_turn: u64 },
+    /// The lowest `idle_start` goes next.
+    InDebt { idle_start: u64 },
     /// Waits for another leg of its contract to settle.
     Serialized,
 }
@@ -626,7 +665,7 @@ enum ClaimTarget {
     Contract(ContractInstanceId),
     Overflow,
     /// Admitted through the idle share (#6854): charged to it alone.
-    Idle,
+    Idle(ContractInstanceId),
     Noop,
 }
 
@@ -648,8 +687,9 @@ pub(crate) struct BroadcastBudget {
     /// Lock order: a bucket's guard may be held while taking this lock, never
     /// the reverse.
     idle: Option<Mutex<IdleShare>>,
-    /// Legs admitted through the idle share so far.
-    idle_turn: AtomicU64,
+    /// How far the idle share has got, in bytes per contract using it: the
+    /// [`ContractBucket::idle_start`] of the last leg admitted. Never falls.
+    idle_clock: AtomicU64,
     #[cfg(test)]
     disabled: AtomicBool,
 }
@@ -692,7 +732,7 @@ impl BroadcastBudget {
             prune_at: AtomicUsize::new(PRUNE_AT),
             overflow_total: AtomicU64::new(0),
             idle: None,
-            idle_turn: AtomicU64::new(0),
+            idle_clock: AtomicU64::new(0),
             #[cfg(test)]
             disabled: AtomicBool::new(false),
         }
@@ -751,7 +791,7 @@ impl BroadcastBudget {
             match bucket.verdict(rate, burst, estimated_bytes) {
                 BudgetCheck::Ready => IdleCandidacy::WithinBudget,
                 BudgetCheck::Deferred { .. } => IdleCandidacy::InDebt {
-                    last_turn: bucket.last_idle_turn,
+                    idle_start: bucket.idle_start(self.idle_clock.load(Ordering::Relaxed)),
                 },
                 BudgetCheck::InFlightSerialized => IdleCandidacy::Serialized,
             }
@@ -778,29 +818,51 @@ impl BroadcastBudget {
         let (BudgetDecision::Deferred { .. }, Some(idle)) = (&decision, &self.idle) else {
             return decision;
         };
+        let now = self.time_source.now();
         {
-            let now = self.time_source.now();
             let mut idle = idle.lock();
             if idle.check(now, self.idle_rate()) != IdleCheck::Open {
                 return decision;
             }
             idle.in_flight = true;
         }
-        let turn = self.idle_turn.fetch_add(1, Ordering::Relaxed) + 1;
-        if let Some(mut bucket) = self.buckets.get_mut(contract) {
-            bucket.last_idle_turn = turn;
-        } else {
-            self.overflow.lock().last_idle_turn = turn;
-        }
+        // Only the holder of the idle slot, taken above, moves the clock.
+        let clock = self.idle_clock.load(Ordering::Relaxed);
+        let start = self
+            .with_idle_bucket(contract, |bucket| {
+                bucket.idle_used = bucket.idle_start(clock);
+                bucket.idle_used
+            })
+            .unwrap_or(clock);
+        self.idle_clock.store(start, Ordering::Relaxed);
         BudgetDecision::Ready(BudgetClaim {
             budget: Arc::clone(self),
-            target: ClaimTarget::Idle,
+            target: ClaimTarget::Idle(*contract),
             estimated_bytes,
             fast_path: false,
-            idle_slot: Some(IdleSlot(Arc::clone(self))),
+            idle_slot: Some(IdleSlot {
+                budget: Arc::clone(self),
+                contract: *contract,
+                start,
+                admitted: now,
+            }),
             notify_small: Arc::clone(notify_small),
             notify_large: Arc::clone(notify_large),
         })
+    }
+
+    /// Run `f` on the bucket that stands for `contract` in the idle share:
+    /// its own, or the shared one while the table is full. `None` if it has
+    /// neither (its bucket was pruned).
+    fn with_idle_bucket<R>(
+        &self,
+        contract: &ContractInstanceId,
+        f: impl FnOnce(&mut ContractBucket) -> R,
+    ) -> Option<R> {
+        if let Some(mut bucket) = self.buckets.get_mut(contract) {
+            return Some(f(&mut bucket));
+        }
+        (self.buckets.len() >= MAX_TRACKED).then(|| f(&mut self.overflow.lock()))
     }
 
     /// Wire the node's live `GlobalBandwidthManager` so per-contract ceilings
@@ -982,10 +1044,7 @@ impl BroadcastBudget {
         let mut bucket = self
             .buckets
             .entry(*contract)
-            .or_insert_with(|| ContractBucket {
-                last_idle_turn: self.idle_turn.load(Ordering::Relaxed),
-                ..ContractBucket::new(burst, now)
-            });
+            .or_insert_with(|| ContractBucket::new(burst, now));
         match bucket.check_state(now, rate, burst, estimated_bytes) {
             BudgetCheck::Ready => {
                 let fast_path = bucket.is_fast_path();
@@ -1036,7 +1095,7 @@ impl BroadcastBudget {
                     estimated_bytes,
                     wire_bytes,
                 ),
-                ClaimTarget::Idle | ClaimTarget::Noop => false,
+                ClaimTarget::Idle(_) | ClaimTarget::Noop => false,
             };
         }
         match target {
@@ -1050,7 +1109,7 @@ impl BroadcastBudget {
                     .lock()
                     .finish(now, rate, burst, estimated_bytes, wire_bytes)
             }
-            ClaimTarget::Idle => {
+            ClaimTarget::Idle(contract) => {
                 if let (Some(idle), Some(bytes)) = (&self.idle, wire_bytes) {
                     // In full, unlike a contract's own bucket: a leg can be
                     // twice `MAX_DEBT_BYTES` (a state plus a summary as
@@ -1058,6 +1117,9 @@ impl BroadcastBudget {
                     // One leg at a time, admitted when nothing is owed, is
                     // all the bound this debt needs.
                     idle.lock().tokens -= bytes as f64;
+                    self.with_idle_bucket(&contract, |bucket| {
+                        bucket.idle_used = bucket.idle_used.saturating_add(bytes as u64);
+                    });
                 }
                 // Nothing waits on this commit: lanes held back by the idle
                 // share poll, and the end of the send wakes both.
@@ -1541,33 +1603,107 @@ mod tests {
         assert!(total as f64 >= 0.9 * share, "sent only {total} of {share}");
     }
 
-    /// A contract that appears after others have used the share queues behind
-    /// them, so creating contracts does not buy turns.
-    /// FALSIFY: create buckets with `last_idle_turn: 0`.
-    #[test]
-    fn a_new_contract_does_not_jump_the_idle_queue() {
-        let (budget, clock, _sent) = idle_budget(RELAY_CAP);
-        let last_turn = |c: &ContractInstanceId| {
-            let (now, rate, burst) = budget.snapshot();
-            match budget.idle_candidacy(c, RELAY_LEG, now, rate, burst) {
-                IdleCandidacy::InDebt { last_turn } => last_turn,
-                IdleCandidacy::WithinBudget | IdleCandidacy::Serialized => {
-                    panic!("the contract is in debt")
-                }
+    /// Where `c` stands in the idle share. Panics unless it is in debt.
+    fn idle_start(budget: &BroadcastBudget, c: &ContractInstanceId) -> u64 {
+        let (now, rate, burst) = budget.snapshot();
+        match budget.idle_candidacy(c, RELAY_LEG, now, rate, burst) {
+            IdleCandidacy::InDebt { idle_start } => idle_start,
+            IdleCandidacy::WithinBudget | IdleCandidacy::Serialized => {
+                panic!("the contract is in debt")
             }
-        };
+        }
+    }
+
+    /// Wait until the idle share admits a leg of `c`.
+    fn next_idle_claim(
+        budget: &Arc<BroadcastBudget>,
+        clock: &SharedMockTimeSource,
+        c: &ContractInstanceId,
+    ) -> BudgetClaim {
+        for _ in 0..300 {
+            if let Some(claim) = idle_claim(budget, c, RELAY_LEG) {
+                return claim;
+            }
+            clock.advance_time(Duration::from_secs(1));
+        }
+        panic!("an idle uplink must admit a leg")
+    }
+
+    /// A contract in debt that has not used the share yet starts where the
+    /// others have got to, not at zero, so it cannot catch up on the turns
+    /// they had before it came.
+    /// FALSIFY: in `ContractBucket::idle_start`, return `idle_used`.
+    #[test]
+    fn a_new_contract_starts_level_with_the_others_in_the_idle_share() {
+        let (budget, clock, _sent) = idle_budget(RELAY_CAP);
         let (first, second, newcomer) = (cid(1), cid(2), cid(3));
-        for c in [&first, &second] {
+        for c in [&first, &second, &newcomer] {
             sink_into_debt(&budget, c);
         }
-        open_idle_share(&budget, &clock);
-        for c in [&first, &second] {
-            drop(idle_claim(&budget, c, RELAY_LEG).expect("idle uplink"));
+        for _ in 0..3 {
+            for c in [&first, &second] {
+                next_idle_claim(&budget, &clock, c).commit_wire_bytes(RELAY_LEG);
+            }
         }
-        sink_into_debt(&budget, &newcomer);
-        assert!(last_turn(&first) < last_turn(&second));
-        assert!(last_turn(&first) < last_turn(&newcomer));
-        assert!(last_turn(&second) <= last_turn(&newcomer));
+        let leg = RELAY_LEG as u64;
+        assert_eq!(idle_start(&budget, &first), 3 * leg);
+        assert_eq!(idle_start(&budget, &second), 3 * leg);
+        assert_eq!(idle_start(&budget, &newcomer), 2 * leg);
+        next_idle_claim(&budget, &clock, &newcomer).commit_wire_bytes(RELAY_LEG);
+        assert_eq!(idle_start(&budget, &newcomer), 3 * leg, "one leg, no more");
+    }
+
+    /// A leg that sends nothing costs its contract no turn, unless it kept the
+    /// others waiting: then it counts for the time it held the slot, or a
+    /// contract whose legs all time out would keep the turn.
+    /// FALSIFY: set `IDLE_HOLD_CHARGE_SHARE` to 0.
+    #[test]
+    fn an_unsent_idle_leg_is_charged_only_for_the_time_it_held_the_slot() {
+        let (budget, clock, _sent) = idle_budget(RELAY_CAP);
+        let (skips, waits) = (cid(1), cid(2));
+        sink_into_debt(&budget, &skips);
+        sink_into_debt(&budget, &waits);
+
+        drop(next_idle_claim(&budget, &clock, &skips));
+        assert_eq!(idle_start(&budget, &skips), 0);
+
+        let mut claim = next_idle_claim(&budget, &clock, &skips);
+        let slot = claim.take_idle_slot();
+        clock.advance_time(Duration::from_secs(60));
+        drop(claim);
+        drop(slot);
+        // A tenth of 50 KB/s for 60 s.
+        assert_eq!(idle_start(&budget, &skips), 300_000);
+        assert_eq!(idle_start(&budget, &waits), 0);
+
+        // A leg that sent more than that is charged its bytes alone.
+        let mut claim = next_idle_claim(&budget, &clock, &waits);
+        let slot = claim.take_idle_slot();
+        claim.commit_wire_bytes(RELAY_LEG);
+        clock.advance_time(Duration::from_secs(60));
+        drop(slot);
+        assert_eq!(idle_start(&budget, &waits), RELAY_LEG as u64);
+    }
+
+    /// While the table is full, contracts without a bucket of their own take
+    /// idle turns as one.
+    #[test]
+    fn untracked_contracts_share_one_place_in_the_idle_share() {
+        let (budget, clock, _sent) = idle_budget(RELAY_CAP);
+        let id = |i: u32| {
+            let mut bytes = [0xEE; 32];
+            bytes[..4].copy_from_slice(&i.to_le_bytes());
+            ContractInstanceId::new(bytes)
+        };
+        for i in 0..MAX_TRACKED as u32 {
+            sink_into_debt(&budget, &id(i));
+        }
+        let (one, other) = (id(u32::MAX), id(u32::MAX - 1));
+        sink_into_debt(&budget, &one);
+        assert_eq!(budget.tracked(), MAX_TRACKED);
+        next_idle_claim(&budget, &clock, &one).commit_wire_bytes(RELAY_LEG);
+        assert_eq!(idle_start(&budget, &other), RELAY_LEG as u64);
+        assert_eq!(idle_start(&budget, &id(0)), 0);
     }
 
     /// The idle share follows the node's cap; without one it is what a default
