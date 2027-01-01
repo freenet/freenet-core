@@ -13,6 +13,7 @@ use crate::simulation::VirtualTime;
 use crate::transport::StreamId;
 use crate::transport::boundary::StreamSendOutcome;
 use crate::transport::metrics::{ConnIdentity, ShortDropCause};
+use crate::transport::peer_connection::streaming::StreamHandle;
 use crate::transport::quic::framing::FrameHeader;
 use crate::transport::quic::path::{
     BoundedSend, QuicSendError, QuicSendEvent, QuicSendResult, SendFailure, SendKind, stop_code,
@@ -524,6 +525,31 @@ fn dropping_the_connection_closes_it_for_the_peer() {
                 "{reason:?}"
             );
             drop(held);
+        },
+    );
+}
+
+/// Dropping the connection ends a pipe that waits for its source, and lets the
+/// source go, though the source belongs to another connection. Closing the
+/// path is enough for that; the drop aborts no task.
+#[test]
+fn dropping_the_connection_ends_a_pipe_waiting_for_its_source() {
+    run(
+        "native-conn-drop-pipe",
+        QuicPathLimits::DEFAULT,
+        None,
+        |mut rig| async move {
+            let source = StreamHandle::new(StreamId::next(), 2000);
+            rig.conn
+                .pipe_stream_data(StreamId::next(), source.clone().into(), None, None)
+                .await
+                .unwrap();
+            rig.settle(Duration::from_millis(100)).await;
+            assert!(source.buffer_strong_count() > 1, "the pipe holds it");
+
+            drop(rig.conn);
+            rig.peer.time.sleep(Duration::from_millis(100)).await;
+            assert_eq!(source.buffer_strong_count(), 1, "the pipe let it go");
         },
     );
 }

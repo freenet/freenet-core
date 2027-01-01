@@ -346,6 +346,11 @@ An outbound stream can abort mid-transfer. Triggers:
   `STREAM_INACTIVITY_TIMEOUT` or yields an error.
 - **mid-send `packet_sending` failure**: a fragment fails to leave the socket.
 
+A connection that drops also ends its streams: `abort_outbound_streams()`
+(`peer_connection.rs`) aborts the tasks still sending and counts each as a failed
+transfer. There is no flight size to release then, since the congestion controller
+goes with the connection.
+
 #### Flight-size release on abort
 
 A stream's already-sent, unacked fragments are still counted in the

@@ -416,9 +416,9 @@ impl PropagationEvent {
     }
 
     /// The `WireStream*` event for a stream's completion signal: `None` when
-    /// none came (the sender was dropped unsignalled, or the wait ran out).
-    /// A cwnd-wait timeout ends that way, as does a stream orphaned at
-    /// connection teardown.
+    /// none came (the sender was dropped unsignalled, as for a message whose
+    /// send never started, or the wait ran out). A cwnd-wait timeout and a
+    /// stream cut by its connection's teardown both answer `Dropped`.
     pub(crate) fn for_stream_outcome(outcome: Option<crate::transport::StreamSendOutcome>) -> Self {
         use crate::transport::StreamSendOutcome;
         match outcome {

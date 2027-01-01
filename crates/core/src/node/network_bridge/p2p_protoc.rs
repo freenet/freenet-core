@@ -4860,6 +4860,9 @@ async fn hand_over_conn_event(
 /// (transport error, channel closed, etc.), there may be messages that were queued
 /// to the channel AFTER we started waiting in select! but BEFORE we detected the error.
 /// Without this drain, those messages would be silently lost.
+///
+/// It rescues messages of one packet. A message sent as a stream only starts
+/// here: the caller drops `conn` next, which aborts its streams.
 async fn drain_pending_before_shutdown(
     rx: &mut PeerConnChannelRecv,
     conn: &mut Box<dyn PeerConnectionApi>,

@@ -6683,7 +6683,7 @@ pub(super) const LARGE_LANE_PERMITS: usize = queue::DEFAULT_LARGE_PAYLOAD_CONCUR
 /// - `Ok(Ok(Delivered))` → delivered.
 /// - `Ok(Ok(Dropped))`   → dropped (an explicit drop path signaled the permit).
 /// - `Ok(Err(_))`        → dropped (oneshot dropped without a signal, e.g. a
-///   stream task torn down with its connection).
+///   queued message whose send never started).
 /// - `Err(_)`            → dropped (we timed out waiting for completion).
 fn streaming_completion_delivered(completion: StreamCompletionResult) -> bool {
     matches!(completion, Ok(Ok(StreamSendOutcome::Delivered)))
