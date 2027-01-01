@@ -4852,6 +4852,39 @@ echo "RC=$?"
         }
     }
 
+    /// A tray "Check for Updates" that failed must not show "Up to date": only
+    /// the exit code that means it says so. Every tray handler gets its status
+    /// from `nothing_installed_report`, so wrapper.rs names `UpToDate` once.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_tray_update_is_not_shown_as_up_to_date() {
+        use crate::commands::tray::WrapperStatus;
+        use crate::commands::update::EXIT_CODE_ALREADY_UP_TO_DATE;
+        use std::os::unix::process::ExitStatusExt;
+        let exited = |code: i32| Ok(std::process::ExitStatus::from_raw(code << 8));
+        for resting in [WrapperStatus::Running, WrapperStatus::Stopped] {
+            let report =
+                |result| super::wrapper::nothing_installed_report(&result, resting.clone());
+            assert_eq!(
+                report(exited(EXIT_CODE_ALREADY_UP_TO_DATE)),
+                (WrapperStatus::UpToDate, "No update available".to_string())
+            );
+            for failed in [
+                exited(1),
+                Ok(std::process::ExitStatus::from_raw(9)),
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+                Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
+            ] {
+                let (status, message) = report(failed);
+                assert_eq!(status, resting, "{message}");
+                assert!(message.starts_with("Update failed: "), "{message}");
+            }
+        }
+        let wrapper = include_str!("service/wrapper.rs");
+        assert_eq!(wrapper.matches("WrapperStatus::UpToDate").count(), 1);
+        assert_eq!(wrapper.matches("nothing_installed_report(").count(), 4);
+    }
+
     /// #6667: the wrapper's probation gate. Graceful, already-running,
     /// update-needed and port-conflict exits never take the probation path;
     /// any other exit does only while an unexpired marker exists.
