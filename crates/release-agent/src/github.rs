@@ -43,10 +43,10 @@ pub trait LatestSource: Send + Sync {
 /// did so within 16s of publication, while the redirect needed 102s to settle,
 /// and the push arrives about 30s after publication.
 ///
-/// The API lookup uses conditional `If-None-Match` with the last observed `ETag` alongside
-/// `Cache-Control: no-cache`: GitHub's `304 Not Modified` responses do not
-/// count against the 60 req/hr unauthenticated IP rate limit, while still
-/// bypassing stale edge caches when a new release publishes.
+/// The API lookup uses conditional `If-None-Match` with the last observed
+/// `ETag` alongside `Cache-Control: no-cache`: GitHub's `304 Not Modified`
+/// responses do not count against the 60 req/hr unauthenticated IP rate limit,
+/// while still bypassing stale edge caches when a new release publishes.
 ///
 /// **Caveat**: GitHub's `/releases/latest` endpoint excludes pre-releases
 /// (releases marked with `prerelease=true`). A request for an `-rc1` /
@@ -98,7 +98,7 @@ impl GitHubLatest {
 /// `https://github.com/freenet/freenet-core/releases/tag/v1.0.2`.
 ///
 /// Strict on purpose: this version decides what a pushed update may install, so
-/// a login page, another repository or an odd tag must give `None`. Same rule as
+/// a login page, another repository or an odd tag must give `None`. Counterpart of
 /// `version_from_release_url` in `scripts/gateway-auto-update.sh`.
 fn version_from_release_url(repo: &str, location: &str) -> Option<Version> {
     let version = location
@@ -356,8 +356,10 @@ mod tests {
             )
             .route(
                 "/freenet/freenet-core/releases/latest",
-                get(move || async move {
+                get(move |request: HeaderMap| async move {
                     hits.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(request["user-agent"], "freenet-release-agent");
+                    assert_eq!(request["cache-control"], "no-cache");
                     let mut headers = HeaderMap::new();
                     if let Some(location) = page.1 {
                         headers.insert("location", location.parse().unwrap());
@@ -427,6 +429,25 @@ mod tests {
             );
             assert_eq!(page_hits.load(Ordering::SeqCst), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn other_api_errors_are_not_reported_as_rate_limited() {
+        // The handler retries these, but gives up on `GitHubRateLimited`.
+        let (src, page_hits) = mock_github(
+            (StatusCode::INTERNAL_SERVER_ERROR, ""),
+            (StatusCode::INTERNAL_SERVER_ERROR, None),
+        )
+        .await;
+        let err = src.fetch_latest().await.expect_err("both lookups failed");
+        assert!(err.downcast_ref::<GitHubRateLimited>().is_none(), "{err:#}");
+        assert_eq!(page_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_hanging_api_leaves_time_for_the_redirect() {
+        let budget = crate::server::LatestRetryPolicy::default().max_elapsed;
+        assert!(API_TIMEOUT + REDIRECT_TIMEOUT < budget);
     }
 
     #[test]

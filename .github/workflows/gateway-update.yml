@@ -235,10 +235,14 @@ jobs:
             exit 0
           fi
 
-          # Retry for up to 90s if the gateway's release-agent sees a stale
+          # Retry for up to 210s if the gateway's release-agent sees a stale
           # cached GitHub /releases/latest behind VERSION or hits a transient
           # 502/503/504/network error. Re-sign a fresh issued_at each attempt.
-          DEADLINE=$(( $(date +%s) + 90 ))
+          # 210s because an agent whose GitHub API allowance is used up reads
+          # the release page redirect instead, which took 102s to settle after
+          # v0.2.180 was published. Keep this plus the 120s verify step below
+          # within the job's timeout-minutes.
+          DEADLINE=$(( $(date +%s) + 210 ))
           ATTEMPT=0
           while true; do
             ATTEMPT=$((ATTEMPT + 1))

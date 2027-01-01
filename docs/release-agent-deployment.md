@@ -304,8 +304,8 @@ agent and is used by the existing release flow.
 | `curl /healthz` connection refused | Agent not running. `systemctl status freenet-release-agent` and `journalctl -u freenet-release-agent`. |
 | `401` on every request | Secret mismatch between gateway and GitHub Actions. Re-paste the secret. |
 | `401` only on slow runners | `clock_skew_tolerance_seconds` too tight. Default 300s should be safe; bump to 600 if the runner's clock drifts. |
-| `403` from `/update` with `"reason":"downgrade"` | Workflow targeted an older version than what's installed. Expected if a hotfix landed out-of-order. |
-| `403` with `"reason":"not_github_latest"` | GitHub release wasn't tagged `latest` yet (pre-release flag still set). Wait for the `release.yml` workflow to finalize. |
+| `403` from `/update` with `refusing to downgrade` | Workflow targeted an older version than what's installed. Expected if a hotfix landed out-of-order. |
+| `403` with `does not match GitHub latest` | GitHub still showed the previous release, which can last a few minutes after publication (longer on the release page redirect than on the API); the workflow retries. If it persists, the release isn't tagged `latest` yet (pre-release flag still set): wait for the `release.yml` workflow to finalize. |
 | `409` from `/update` | An update is already in flight on this gateway (overlapping/duplicate POST). The in-flight guard rejected the duplicate to prevent the #4271 double-stop. NOT a failure — the in-progress update is the one that applies; `gateway-update.yml` logs a `::notice::` and proceeds to the verify step. |
 | `429` from `/update` | Rate-limited: another update was accepted within `rate_limit_seconds` (default 600). The recent update is in effect; the workflow treats this as non-fatal and proceeds to verify. |
 | `502` | The gateway could not learn the latest release from GitHub, neither from the API (unreachable, or its hourly allowance for this IP address is used up) nor from the release page redirect. Transient — workflow will retry. |
