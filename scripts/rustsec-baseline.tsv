@@ -4,10 +4,10 @@
 # The watch (scripts/rustsec-watch.sh) fails on an advisory that is not listed
 # here and on an entry past its expiry, and warns about an entry that no longer
 # matches anything. Renew an expiry only after checking that the reason still
-# holds. This file is public: never list an advisory that DOES affect us. See
-# docs/security-advisories.md.
+# holds. An advisory that is missing here may be new, waiting for a routine
+# update, or relevant: its absence says nothing. See docs/security-advisories.md.
 RUSTSEC-2024-0429	glib	0.18.5	Nothing we ship calls VariantStrIter. Fixed only in 0.20, which the GTK 3 tray libraries do not support.	2027-07-01
 RUSTSEC-2026-0386	tokio	1.53.1	Nothing we ship constructs an AsyncFd. Held at 1.53.1 for the reason in .github/dependabot.yml.	2027-04-01
 RUSTSEC-2026-0435	thrift	0.17.0	Not in any release build: only behind the off-by-default trace-ot feature (opentelemetry-jaeger).	2027-07-01
 RUSTSEC-2026-0459	libsqlite3-sys	0.37.0	Not in any release build: only behind the off-by-default sqlite feature (sqlx).	2027-07-01
-RUSTSEC-2026-0620	curve25519-dalek	4.1.3	https://github.com/freenet/freenet-core/issues/6696	2027-03-01
+RUSTSEC-2026-0620	curve25519-dalek	4.1.3	Only the AVX-512 backend, which our pinned stable toolchain does not compile (#6696). Take 4.1.4 with the next lock file update.	2027-03-01

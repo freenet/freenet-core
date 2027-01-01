@@ -11,7 +11,8 @@ name: RustSec watch
 #       advisory against a crate in Cargo.lock (or in the quinn fork's upstream
 #       crates, scripts/rustsec-fork-upstream.map) that is not in
 #       scripts/rustsec-baseline.tsv, or whose baseline entry has expired.
-#       The run is therefore green only when every advisory has been triaged.
+#       The run is therefore green only when every advisory has been accepted
+#       or fixed.
 #   pull_request touching Cargo.lock: fail only on findings the PR introduces
 #       relative to the base branch, so an unrelated PR is never blocked by an
 #       existing advisory.

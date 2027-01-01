@@ -8,8 +8,8 @@ reviewed bump PR in hours, not days.
 
 0. **Decide whether it affects us**, and keep the answer private if it does:
    [security-advisories.md](security-advisories.md), which also has the deadline.
-1. **Read the failing advisory.** The job log lists id, crate, version and
-   patched range. Entries labelled `fork-upstream` are advisories against the
+1. **Read the failing advisory.** The job log lists id, crate and version;
+   the patched range is on `https://rustsec.org/advisories/<id>`. Entries labelled `fork-upstream` are advisories against the
    upstream crates behind `freenet-quinn*`; they come from
    `scripts/rustsec-fork-upstream.map`, which holds a lower bound (see its
    header), so first check whether the fork head already contains the fix.

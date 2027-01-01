@@ -41,21 +41,26 @@ today="${RUSTSEC_TODAY:-$(date -u +%F)}"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-die() { echo "::error::$*"; exit 3; }
+# To stderr: some callers run with stdout redirected into a work file.
+die() { echo "::error::$*" >&2; exit 3; }
 
 # fork_lock <lockfile> <mapfile> <out>: writes a lockfile with the upstream
 # crate for each freenet-quinn* package in <lockfile>. Returns 1 if there are none.
 fork_lock() {
-  local lock="$1" mapf="$2" out="$3" f n=0
+  local lock="$1" mapf="$2" out="$3" f forks n=0
+  # No match is an answer; any other grep failure is not.
+  forks="$({ grep -oE '^name = "freenet-quinn[a-z-]*"' "$lock" || [ $? -eq 1 ]; } | cut -d'"' -f2 | sort -u)" \
+    || die "cannot read the crate names in $lock"
+  [ -n "$forks" ] || return 1
   { echo 'version = 3'; echo
-    for f in $(grep -oE '^name = "freenet-quinn[a-z-]*"' "$lock" | cut -d'"' -f2 | sort -u); do
+    while read -r f; do
       [ -f "$mapf" ] || die "$f is in the lockfile but $mapf does not exist; its upstream advisories are not being watched"
       local row; row="$(awk -v f="$f" '$1==f {print $2, $3}' "$mapf")"
       [ -n "$row" ] || die "$f is in the lockfile but not in $mapf; its upstream advisories are not being watched"
       read -r up ver <<<"$row"
       printf '[[package]]\nname = "%s"\nversion = "%s"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n\n' "$up" "$ver"
       n=$((n + 1))
-    done
+    done <<<"$forks"
   } >"$out"
   [ "$n" -gt 0 ]
 }
@@ -64,13 +69,19 @@ fork_lock() {
 # other failure (no DB, parse error) fails the job.
 audit() {
   local rc=0
+  grep -q '^\[\[package\]\]' "$1" || die "no packages in $1"
   # RUSTSEC_AUDIT_ARGS: extra cargo-audit flags (the self-test passes
   # --no-fetch after fetching the advisory database once). Unquoted on purpose.
   # shellcheck disable=SC2086
   cargo audit ${RUSTSEC_AUDIT_ARGS:-} --file "$1" --json >"$2" 2>"$2.err" || rc=$?
   if [ "$rc" -gt 1 ] || ! jq -e '.vulnerabilities.list' "$2" >/dev/null 2>&1; then
-    cat "$2.err"; die "cargo audit failed to run on $1 (exit $rc)"
+    cat "$2.err" >&2; die "cargo audit failed to run on $1 (exit $rc)"
   fi
+  # A stray audit.toml (in .cargo/, which git ignores, or in $CARGO_HOME) can
+  # hide findings without a trace. Accept only the default settings.
+  jq -e '.settings | (.ignore == []) and (.target_arch == []) and (.target_os == []) and (.severity == null)
+         and (.informational_warnings | index("unsound") != null)' "$2" >/dev/null \
+    || die "cargo audit ran with settings that can hide findings (look for an audit.toml): $(jq -c .settings "$2")"
 }
 
 # findings <json> <label>: TSV rows id, crate, version, kind, label, title.
@@ -108,8 +119,14 @@ baseline_state() {
     }' "$work/baseline.tsv"
 }
 
-case "$mode" in scheduled | pr | list) ;; *) echo "usage: $0 scheduled | list [<git-ref>] | pr <base-ref>"; exit 2 ;; esac
-[ "$mode" = pr ] && [ -z "$base_ref" ] && { echo "pr mode needs a base ref"; exit 2; }
+# An empty ref is refused: `list "$tag"` with an empty tag must not report the
+# working tree as if it were the release.
+usage() { echo "usage: $0 scheduled | list [<git-ref>] | pr <base-ref>" >&2; exit 2; }
+case "$mode:$#" in
+  scheduled:1 | list:1) ;;
+  list:2 | pr:2) [ -n "$base_ref" ] || usage ;;
+  *) usage ;;
+esac
 
 # list answers a program: only findings go to stdout, all messages to stderr.
 exec 3>&1

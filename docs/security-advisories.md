@@ -10,10 +10,14 @@ out, how to decide, and how long a fix may take.
 |---|---|---|
 | `.github/workflows/rustsec-watch.yml`, daily and when `Cargo.lock` changes | `main` | the run fails, and the private dev room gets a message |
 | the same workflow on a pull request | what the PR adds | the PR's check fails |
-| a daily job on the maintainer's machine, running `scripts/rustsec-watch.sh list` | `main` and the latest release tag | a private task for each new advisory |
+| from January 2027, a daily job on the maintainer's machine, running `scripts/rustsec-watch.sh list` | `main` and the latest release tag | a private task for each new advisory |
 
-Every crate counts, including build-time and optional ones. "Unmaintained" and
-"yanked" notices do not.
+Every crate in the root `Cargo.lock` counts, including build-time and optional
+ones. "Unmaintained" and "yanked" notices do not. Not watched: the lock files of
+test crates, and `contracts/web-container/Cargo.lock`, which is frozen because a
+change to that contract changes its key. Check that one by hand
+(`cargo audit --file contracts/web-container/Cargo.lock`) before building a new
+version of it.
 
 ## Keep it private until it is fixed
 
@@ -22,21 +26,25 @@ the fix is out. Until then do not say so in an issue, a pull request, a commit
 message, a CI log or `scripts/rustsec-baseline.tsv`, and do not explain there
 why a red run is red. Use the private channels in `SECURITY.md`.
 
+A red run, or an advisory missing from the baseline, says nothing either way: it
+may be new, waiting for a routine update, or relevant. Keep it so by triaging
+and updating quickly.
+
 ## Decide
 
 For each finding, ask whether the code the advisory names can run in something
-we ship (`freenet`, `fdev`, the contracts and delegates), and whether someone
-else can supply its input. Look at the features we compile
-(`cargo tree -p freenet -e features -i <crate>`) and the callers, not just the
-title.
+we ship (`freenet`, `fdev`, the release agent on the gateways, the contracts and
+delegates) on any platform, and whether someone else can supply its input. Look
+at the features we compile
+(`cargo tree --workspace --target all -e features -i <crate>`) and the callers,
+not just the title.
 
 - **It cannot.** Update the crate anyway if that is only a lock file change.
   Otherwise accept it: add a line to `scripts/rustsec-baseline.tsv` with the
   reason and an expiry, at most six months out. An expired line fails the watch
   again, so that someone checks whether the reason still holds.
-- **It can, or you cannot tell.** It affects us. Leave it out of the baseline
-  and fix it within the deadline below. The watch stays red until the fix is on
-  `main`.
+- **It can, or you cannot tell.** Do not accept it. Fix it within the deadline
+  below.
 
 Accepted advisories go in that file and not in `ignore` in `deny.toml`:
 `ignore` has no expiry, and cargo-deny cannot see advisories against the crates
