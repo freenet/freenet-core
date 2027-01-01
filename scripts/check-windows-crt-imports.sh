@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Fail if a Windows binary needs the Visual C++ runtime to start.
 #
-# Releases up to 1.0.2 imported VCRUNTIME140.dll, which Windows does not ship.
+# Releases up to 1.0.3 imported VCRUNTIME140.dll, which Windows does not ship.
 # On a PC where no other program had installed it, freenet.exe did not start at
 # all, and freenet.exe is also the installer. The Windows builds now link the C
 # runtime statically (`+crt-static`, in cross-compile.yml).
@@ -34,13 +34,14 @@ fi
 
 failed=0
 for exe in "$@"; do
-    if ! headers="$("$objdump" -p "$exe")"; then
+    # Piped, not stored: GNU objdump prints about 100 MB for freenet.exe. With
+    # pipefail, a failing objdump still fails here. A native Windows objdump
+    # ends its lines with CRLF.
+    if ! imports="$("$objdump" -p "$exe" | awk '$1 == "DLL" && $2 == "Name:" { sub(/\r$/, "", $3); print tolower($3) }')"; then
         echo "FAIL $exe: $objdump could not read it" >&2
         failed=1
         continue
     fi
-    # A native Windows objdump ends its lines with CRLF.
-    imports="$(tr -d '\r' <<<"$headers" | awk '$1 == "DLL" && $2 == "Name:" { print tolower($3) }')"
     # Every Windows program imports kernel32.dll. If it is missing, the import
     # table was not read, and an empty list must not pass.
     if ! grep -qx 'kernel32\.dll' <<<"$imports"; then

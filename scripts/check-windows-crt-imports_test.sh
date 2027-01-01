@@ -9,10 +9,10 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 fails=0
 
-# Called as `objdump -p FILE`.
+# Called as `objdump -p FILE`. Fails after printing partial*.exe.
 cat >"$work/objdump" <<'STUB'
 #!/usr/bin/env bash
-[ "$1" = -p ] && cat "$2"
+[ "$1" = -p ] && cat "$2" && [[ "$2" != */partial*.exe ]]
 STUB
 chmod +x "$work/objdump"
 
@@ -67,6 +67,8 @@ expect 1 'vcruntime140.dll' 'one bad binary after a good one fails' "$work/stati
 fixture empty.exe
 expect 1 'was not read' 'an empty import list fails rather than passing' "$work/empty.exe"
 expect 1 'could not read' 'a missing file fails' "$work/absent.exe"
+cp "$work/static.exe" "$work/partial.exe"
+expect 1 'could not read' 'objdump failing after a clean list fails' "$work/partial.exe"
 expect 64 'usage' 'no arguments is a usage error'
 
 exit "$fails"

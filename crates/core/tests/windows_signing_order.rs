@@ -566,7 +566,7 @@ const CRT_IMPORT_CHECK: &str = "run: bash scripts/check-windows-crt-imports.sh \
 /// The Windows job must link the C runtime statically, and must check both
 /// shipped binaries for C runtime imports before it spends signing quota.
 ///
-/// Releases up to 1.0.2 needed VCRUNTIME140.dll, which Windows does not ship,
+/// Releases up to 1.0.3 needed VCRUNTIME140.dll, which Windows does not ship,
 /// so `freenet.exe` did not start on a PC without it. No smoke test in CI can
 /// see that: GitHub's Windows runners have the DLL.
 fn check_c_runtime_is_static(yml: &str) -> Result<(), String> {

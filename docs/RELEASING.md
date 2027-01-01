@@ -1284,7 +1284,7 @@ Do not publish that build. It fails in one of two ways, and
 ### `Assert the binaries do not need the Visual C++ runtime` failed
 
 Do not publish that build: on a Windows PC without the Visual C++ runtime it
-does not start, as happened up to 1.0.2. The message names the DLLs.
+does not start, as happened up to 1.0.3. The message names the DLLs.
 `scripts/check-windows-crt-imports.sh` explains the check in its header. Look
 for a change to `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS` in
 `build-x86_64-windows`, another source of rustflags that overrides it, or a new

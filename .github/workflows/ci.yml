@@ -327,7 +327,7 @@ jobs:
       - name: Self-test no-testing-feature check
         run: bash scripts/check-no-testing-feature_test.sh
 
-      # Releases up to 1.0.2 did not start on a Windows PC without the Visual
+      # Releases up to 1.0.3 did not start on a Windows PC without the Visual
       # C++ runtime. The check itself runs on the real binaries in
       # cross-compile.yml; this tests the check.
       - name: Self-test Windows C runtime import check
