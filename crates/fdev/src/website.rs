@@ -1499,7 +1499,9 @@ mod tests {
         let address = site(&path).site_id().unwrap();
 
         let first_path = dir.path().join("site.first-keys.toml");
-        let mut last = 0;
+        // Numbered with the time, so that starting again from the first keys gets a
+        // higher number than every change before.
+        let mut last = since_epoch().unwrap().as_secs() as u32 - 1;
         for _ in 0..2 {
             change_keys(name.clone(), None).unwrap();
             assert!(site(&first_path).has_first_seed());

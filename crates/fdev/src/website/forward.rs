@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::io::Read;
+use std::path::Path;
 
 use freenet_stdlib::prelude::ContractInstanceId;
 
@@ -34,7 +35,11 @@ pub(super) fn forwarding_site(
         header.set_size(body.len() as u64);
         tar.append_data(&mut header, page, body.as_bytes())?;
     }
-    Ok((super::compress(&tar.into_inner()?)?, pages.len()))
+    let tar = tar.into_inner()?;
+    // Two sites that nodes open can add up to one that they refuse, and with
+    // `--final` it could never be replaced.
+    super::ensure_archive_within_unpack_limits(&tar, Path::new("The forwarding website"))?;
+    Ok((super::compress(&tar)?, pages.len()))
 }
 
 /// Paths of the HTML files, always with [`START_PAGE`].
@@ -156,6 +161,11 @@ mod tests {
             2,
             "gone.html, index.html"
         );
+
+        // A file in one site and a folder in the other: nodes would refuse both.
+        let clash = forwarding_site(&site(&["a.html"]), &site(&["a.html/b.html"]), &id);
+        let e = clash.unwrap_err().to_string();
+        assert!(e.contains("conflicts with an earlier entry"), "{e}");
 
         let start = forwarding_page(&id, "index.html");
         assert!(start.contains(&format!("var NEW_ID = '{id}';")), "{start}");
