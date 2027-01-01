@@ -44,6 +44,41 @@ check "1.0.0 sorts above 0.2.x" \
     "$(sel $'v0.2.200\nv1.0.0\nv0.9.0')" "n1=v1.0.0 n2=v0.9.0 "
 check "no releases gives nothing" "$(sel '')" ""
 
+# With the HEAD build's version, N-2 is the newest release below both N-1 and
+# HEAD. Between a release being published and its version bump reaching main,
+# HEAD still has the version of the release before, and that one cannot be N-2:
+# the floor test needs N-2 < min(N-1, HEAD).
+sel_head() { # sel_head TAGS HEAD_VERSION [EXCLUDE_TAG]
+    printf '[package]\nversion = "%s"\n' "$2" >"$work/sel-Cargo.toml"
+    printf '%s\n' "$1" >"$work/sel-tags"
+    local args=(--core-toml "$work/sel-Cargo.toml")
+    if [ -n "${3:-}" ]; then args+=(--exclude-tag "$3"); fi
+    FREENET_RELEASE_TAGS_FILE="$work/sel-tags" bash "$script" tags "${args[@]}" 2>/dev/null | tr '\n' ' '
+}
+releases=$'v1.0.3\nv1.0.2\nv1.0.1\nv1.0.0'
+check "release not yet merged back: HEAD equal to N-2 moves N-2 below HEAD" \
+    "$(sel_head "$releases" 1.0.2)" "n1=v1.0.3 n2=v1.0.1 "
+check "HEAD equal to N-1 keeps the release before N-1" \
+    "$(sel_head "$releases" 1.0.3)" "n1=v1.0.3 n2=v1.0.2 "
+check "HEAD newer than every release keeps the release before N-1" \
+    "$(sel_head "$releases" 1.0.4)" "n1=v1.0.3 n2=v1.0.2 "
+check "HEAD between N-1 and the release before it keeps that release" \
+    "$(sel_head $'v1.0.5\nv1.0.2\nv1.0.1' 1.0.3)" "n1=v1.0.5 n2=v1.0.2 "
+check "HEAD several releases behind" \
+    "$(sel_head "$releases" 1.0.1)" "n1=v1.0.3 n2=v1.0.0 "
+check "HEAD is compared by semver, not lexically" \
+    "$(sel_head $'v0.2.101\nv0.2.100\nv0.2.99' 0.2.100)" "n1=v0.2.101 n2=v0.2.99 "
+check "no release below HEAD gives only n1" \
+    "$(sel_head "$releases" 1.0.0)" "n1=v1.0.3 "
+check "excluded tag and HEAD version together" \
+    "$(sel_head "$releases" 1.0.2 v1.0.3)" "n1=v1.0.2 n2=v1.0.1 "
+if sel_head "$releases" 1.0.x >/dev/null; then
+    echo "FAIL - an unreadable HEAD version must not select anything"
+    fails=$((fails + 1))
+else
+    echo "ok   - an unreadable HEAD version is an error"
+fi
+
 # Floor parsing.
 floor() { printf '%s\n' "$1" | bash "$script" floor-from-cargo-toml; }
 check "floor from metadata" \
@@ -149,9 +184,16 @@ printf '[package]\nversion = "0.2.21"\n[package.metadata.freenet]\nmin-compatibl
 bash "$script" resolve "$work/res3" --core-toml "$work/head-Cargo.toml" >/dev/null 2>&1
 check "manifest below tag is the newest under the floor" "$(jq -r .below.tag "$work/res3/versions.json")" "v0.2.19"
 check "manifest below binary runs" "$("$(jq -r .below.path "$work/res3/versions.json")")" "v0.2.19"
+# The same choice end to end: HEAD still has N-1's predecessor's version.
+printf '[package]\nversion = "0.2.20"\n[package.metadata.freenet]\nmin-compatible-version = "0.2.10"\n' >"$work/head-Cargo.toml"
+bash "$script" resolve "$work/res-window" --core-toml "$work/head-Cargo.toml" >/dev/null 2>&1
+check "resolve, release not yet merged back: n1 is the new release" \
+    "$(jq -r .n1.tag "$work/res-window/versions.json")" "v0.2.21"
+check "resolve, release not yet merged back: n2 is below HEAD" \
+    "$(jq -r .n2.tag "$work/res-window/versions.json")" "v0.2.19"
 # A below-floor candidate that has no asset (no checksum entry, or no files at
 # all) is skipped for an older one. A checksum mismatch is a failure, not a skip.
-printf '[package]\nversion = "0.2.23"\n[package.metadata.freenet]\nmin-compatible-version = "0.2.20"\n' >"$work/head-Cargo.toml"
+printf '[package]\nversion = "0.2.31"\n[package.metadata.freenet]\nmin-compatible-version = "0.2.20"\n' >"$work/head-Cargo.toml"
 printf 'v0.2.31\nv0.2.30\nv0.2.17\nv0.2.16\nv0.2.14\n' >"$work/tags"
 bash "$script" resolve "$work/res4" --core-toml "$work/head-Cargo.toml" >/dev/null 2>&1
 check "below-floor candidates without assets are skipped" "$(jq -r .below.tag "$work/res4/versions.json")" "v0.2.14"

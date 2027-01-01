@@ -159,8 +159,11 @@ jobs:
           tool: cargo-nextest
           fallback: none
 
-      # N-1 and N-2: the two newest published (non-draft, non-prerelease)
-      # releases by semver. A tag's assets never change, so the download is
+      # N-1 is the newest published (non-draft, non-prerelease) release by
+      # semver, N-2 the newest one below both N-1 and this commit's version. So
+      # when a release is published but its version bump has not reached this
+      # commit, N-2 is one release older than usual and the floor test still
+      # has a release to refuse. A tag's assets never change, so the download is
       # cached by tag; every run still compares the cached archive's recorded
       # checksum with the release's current SHA256SUMS.txt and re-hashes the
       # cached binary before using it.
@@ -170,7 +173,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }} # coalesce-exempt: read-only release lookup, emits no event
         run: |
           set -euo pipefail
-          bash scripts/fetch-release-binary.sh tags | tee -a "$GITHUB_OUTPUT"
+          bash scripts/fetch-release-binary.sh tags --core-toml crates/core/Cargo.toml | tee -a "$GITHUB_OUTPUT"
 
       - uses: actions/cache@v6
         with:

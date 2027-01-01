@@ -6,25 +6,31 @@
 #       Pick N-1 and N-2 from the published GitHub releases, download and
 #       verify their linux x86_64 musl binaries into OUT_DIR, and write
 #       OUT_DIR/versions.json. With --core-toml (crates/core/Cargo.toml of the
-#       build under test) it also fetches "below": the newest release strictly
+#       build under test) N-2 is also kept below that build's version (see
+#       Definitions), and it also fetches "below": the newest release strictly
 #       below that build's min-compatible-version, which N must refuse.
 #   fetch-release-binary.sh select [EXCLUDE_TAG]
 #       Read tags on stdin, print "n1=<tag>" and "n2=<tag>" (selection only).
-#   fetch-release-binary.sh tags [--exclude-tag TAG]
+#   fetch-release-binary.sh tags [--exclude-tag TAG] [--core-toml PATH]
 #       List the published releases and print "n1=<tag>" / "n2=<tag>" without
-#       downloading (used to key the CI cache).
+#       downloading (used to key the CI cache). Pass the same options as to
+#       resolve, or the two can pick different releases.
 #   fetch-release-binary.sh fetch TAG OUT_DIR
 #       Download, verify and cache one release binary; print its path.
 #   fetch-release-binary.sh floor TAG
 #       Print the min-compatible version the release at TAG was built with.
 #
 # Definitions. N-1 is the newest published (not draft, not prerelease) release,
-# N-2 the one before it, both compared by semantic version, never by date. A
-# release is skipped only when it is named with --exclude-tag. That option is
-# reserved for a future release gate (the tag under test) and is not used by the
-# nightly or PR workflow. Version strings of the HEAD build
-# are never compared: between releases HEAD usually carries the same version
-# as the newest release, and that release is still a valid, different binary.
+# N-2 the one before it, both compared by semantic version, never by date. With
+# --core-toml, N-2 is the newest release below both N-1 and the HEAD build's
+# version. That differs only when HEAD is not above the release before N-1, as
+# between a release being published and its version bump reaching main (N-1
+# 1.0.3, HEAD still 1.0.2): N-2 is then 1.0.1, because the floor test needs
+# N-2 < min(N-1, HEAD). N-1 never depends on HEAD's version: between releases
+# HEAD usually carries the same version as the newest release, and that release
+# is still a valid, different binary. --exclude-tag removes one release from
+# both choices. It is reserved for a future release gate (the tag under test)
+# and is not used by the nightly or PR workflow.
 #
 # Every download is checked against the release's SHA256SUMS.txt. There is no
 # unverified fallback: a missing or mismatching entry fails the run.
@@ -54,16 +60,24 @@ curl_auth() {
     fi
 }
 
-# Newest first, strict vX.Y.Z only, optionally without one excluded tag.
-select_tags() {
-    local exclude="${1:-}"
-    local tags
+# N-1 and N-2 from the tags on stdin: strict vX.Y.Z only, optionally without one
+# excluded tag, and with N-2 below HEAD_VERSION when that is given.
+select_tags() { # select_tags [EXCLUDE_TAG] [HEAD_VERSION]
+    local exclude="${1:-}" head_version="${2:-}"
+    local tags n1 n2 cap
     tags="$(grep -E "$TAG_RE" || true)"
     if [ -n "$exclude" ]; then
         tags="$(printf '%s\n' "$tags" | grep -vxF "$exclude" || true)"
     fi
-    printf '%s\n' "$tags" | grep -E "$TAG_RE" | sort -u | sort -V -r | head -n 2 |
-        awk 'NR==1{print "n1=" $0} NR==2{print "n2=" $0}'
+    n1="$(sort -V -r <<<"$tags" | sed -n 1p)"
+    [ -n "$n1" ] || return 0
+    echo "n1=$n1"
+    cap="${n1#v}"
+    if [ -n "$head_version" ]; then
+        cap="$(printf '%s\n%s\n' "$cap" "$head_version" | sort -V | sed -n 1p)"
+    fi
+    n2="$(tags_below "$cap" <<<"$tags" | sed -n 1p)"
+    if [ -n "$n2" ]; then echo "n2=$n2"; fi
 }
 
 # Published, non-draft, non-prerelease release tags, one per line.
@@ -100,6 +114,14 @@ release_floor() {
     url="${FREENET_CARGO_TOML_URL_TEMPLATE:-https://raw.githubusercontent.com/$REPO/%TAG%/crates/core/Cargo.toml}"
     url="${url//%TAG%/$tag}"
     curl_auth "$url" | floor_from_cargo_toml || die "cannot read the floor for $tag"
+}
+
+# Package version from Cargo.toml text on stdin. Anything but X.Y.Z is an error.
+version_from_cargo_toml() {
+    local version
+    version="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' | sed -n 1p)"
+    [[ "v$version" =~ $TAG_RE ]] || return 1
+    printf '%s\n' "$version"
 }
 
 sha256_of() { sha256sum "$1" | awk '{print $1}'; }
@@ -171,21 +193,34 @@ fetch_release() (
     printf '%s\n' "$bin"
 )
 
-# Tags strictly below version FLOOR (X.Y.Z), newest first, at most five. Tags on
-# stdin. The first one with a verifiable musl asset is the "below the floor" build.
-below_candidates() {
-    local floor="$1"
-    grep -E "$TAG_RE" | sort -u | while read -r t; do
-        [ "${t#v}" = "$floor" ] && continue
+# Tags on stdin strictly below VERSION (X.Y.Z), newest first.
+tags_below() {
+    local version="$1" t
+    { grep -E "$TAG_RE" || true; } | sort -u | while read -r t; do
+        if [ "${t#v}" = "$version" ]; then continue; fi
         # Strictly below: it sorts first of the pair.
-        [ "$(printf '%s\n%s\n' "${t#v}" "$floor" | sort -V | head -n 1)" = "${t#v}" ] && echo "$t"
-    done | sort -V -r | head -n 5
+        if [ "$(printf '%s\n%s\n' "${t#v}" "$version" | sort -V | sed -n 1p)" = "${t#v}" ]; then echo "$t"; fi
+    done | sort -V -r
+}
+
+# The five newest tags below FLOOR. The first one with a verifiable musl asset is
+# the "below the floor" build.
+below_candidates() { tags_below "$1" | sed -n 1,5p; }
+
+# "n1=<tag>" / "n2=<tag>" for the published releases and the HEAD build.
+print_selection() { # print_selection EXCLUDE_TAG CORE_TOML
+    local exclude="$1" core_toml="$2" head_version=""
+    if [ -n "$core_toml" ]; then
+        head_version="$(version_from_cargo_toml <"$core_toml")" ||
+            die "cannot read an X.Y.Z version from $core_toml"
+    fi
+    list_release_tags | select_tags "$exclude" "$head_version"
 }
 
 resolve() {
     local out="$1" exclude="${2:-}" core_toml="${3:-}" sel n1 n2 role tag bin floor
     mkdir -p "$out"
-    sel="$(list_release_tags | select_tags "$exclude")"
+    sel="$(print_selection "$exclude" "$core_toml")"
     n1="$(sed -n 's/^n1=//p' <<<"$sel")"
     n2="$(sed -n 's/^n2=//p' <<<"$sel")"
     [ -n "$n1" ] || die "no published release found to use as N-1"
@@ -231,32 +266,36 @@ resolve() {
     cat "$out/versions.json"
 }
 
+# Sets `exclude` and `core_toml`, which the caller declares.
+parse_options() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --exclude-tag) exclude="${2:?tag}"; shift 2 ;;
+            --core-toml) core_toml="${2:?path}"; shift 2 ;;
+            *) die "unknown argument $1" ;;
+        esac
+    done
+}
+
 main() {
-    local cmd="${1:-}"
+    local cmd="${1:-}" exclude="" core_toml=""
     shift || true
     case "$cmd" in
         select) select_tags "${1:-}" ;;
         tags)
-            local exclude=""
-            if [ "${1:-}" = "--exclude-tag" ]; then exclude="${2:?tag}"; fi
-            list_release_tags | select_tags "$exclude"
+            parse_options "$@"
+            print_selection "$exclude" "$core_toml"
             ;;
         floor) release_floor "${1:?tag}" ;;
         floor-from-cargo-toml) floor_from_cargo_toml ;;
         fetch) fetch_release "${1:?tag}" "${2:?out dir}" ;;
         resolve)
-            local out="${1:?out dir}" exclude="" core_toml=""
+            local out="${1:?out dir}"
             shift
-            while [ $# -gt 0 ]; do
-                case "$1" in
-                    --exclude-tag) exclude="${2:?tag}"; shift 2 ;;
-                    --core-toml) core_toml="${2:?path}"; shift 2 ;;
-                    *) die "unknown argument $1" ;;
-                esac
-            done
+            parse_options "$@"
             resolve "$out" "$exclude" "$core_toml"
             ;;
-        *) sed -n '2,24p' "$0"; exit 2 ;;
+        *) sed -n '2,21p' "$0"; exit 2 ;;
     esac
 }
 
