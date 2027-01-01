@@ -326,8 +326,8 @@ pub(crate) const PEER_SUMMARY_SHARE_DIVISOR: u64 = 64;
 /// summary is written. Our own summary's bytes are not counted and never
 /// refused. Summaries can therefore take at most a quarter of the resident
 /// budget, so no neighbour or group of neighbours can force a contract's
-/// eviction through the summaries they send. Beyond this, the peers holding the
-/// most give up summaries for peers that hold less
+/// eviction through the summaries they send. Beyond this, peers that hold more
+/// give up summaries for peers that hold less
 /// ([`InterestManager::make_room_for`]), or the summary is refused; whoever's
 /// summary is not kept gets full-state sends. At the 64 MiB floor
 /// budget this is 16 MiB; at a 2 GiB node's 256 MiB, 64 MiB.
@@ -620,9 +620,13 @@ pub(crate) const INTERESTS_REFILL_INTERVAL: Duration = Duration::from_secs(30);
 pub(crate) const CHANGE_SUMMARIES_BURST: u32 = 256;
 pub(crate) const CHANGE_SUMMARIES_REFILL_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Most index entries looked at to make room once. Copies of the same bytes are
-/// chosen together, so more records than this can be cleared.
-const MAX_ROOM_SCAN: usize = 1024;
+/// How many records a search for room may check before it judges no more
+/// summaries. Judging one checks every record of its contract, and counts as at
+/// least [`MIN_ROOM_CHECKS`]. Copies of the same bytes are judged and chosen
+/// together, so meeting another copy is not counted: there are no more of those
+/// than records already checked.
+const MAX_ROOM_CHECKS: usize = 16 * 1024;
+const MIN_ROOM_CHECKS: usize = 16;
 
 /// How many times in quick succession one peer's summaries may have a full node
 /// search for room, and how often it earns another. A search that fails changes
@@ -887,11 +891,12 @@ pub enum SummaryMissingReason {
     /// them was provably wrong.
     ClearedByDeltaApplyFailure,
 
-    /// The peer sent a summary that would take the contract over
-    /// [`summary_cap_for_len`], or held more summary bytes on its own than
-    /// its share (#5647, #5781), so we stopped
-    /// holding its summary for this contract. Appended last so existing
-    /// telemetry positions do not move.
+    /// We stopped holding the peer's summary for this contract to keep within a
+    /// size bound: it would have taken the contract over
+    /// [`summary_cap_for_len`], the peer held more summary bytes than its share
+    /// (#5647, #5781), or the node-wide budget was full and the summary was
+    /// cleared to make room for a peer that holds less. Appended last so
+    /// existing telemetry positions do not move.
     ClearedOverSizeBound,
 }
 
@@ -2787,14 +2792,15 @@ impl<T: TimeSource + Sync> InterestManager<T> {
 
     /// Before `peer`'s summary of `contract` becomes `summary`: if only the
     /// node-wide budget stands in the way, clear summaries of peers that hold
-    /// more than `peer` would, largest first, until it fits. The budget is
-    /// then shared by what peers hold, not by the order in which they wrote.
+    /// more than `peer` would, those that could give most first, until it fits.
+    /// The budget is then shared by what peers hold, not by the order in which
+    /// they wrote.
     ///
     /// Nothing is cleared when the peers holding more could not free enough:
     /// dropping their summaries would then cost full-state sends and gain
-    /// nothing. The search is limited per write ([`MAX_ROOM_SCAN`]) and per peer
-    /// ([`ROOM_SEARCHES_BURST`]), so a very long summary may not get room from
-    /// very many short ones; it is then refused, as on any full node.
+    /// nothing. The search is limited per write ([`MAX_ROOM_CHECKS`]) and per peer
+    /// ([`ROOM_SEARCHES_BURST`]), so a very long summary can be refused although
+    /// clearing very many short ones would make room for it.
     ///
     /// The budget is shared out per peer, so one peer holding a lot gives way
     /// to many that hold less. Whole summaries are cleared, longest first, so a
@@ -2895,29 +2901,41 @@ impl<T: TimeSource + Sync> InterestManager<T> {
     }
 
     /// Choose what to clear for `room`, without clearing it: repeatedly the
-    /// longest remaining summary of whichever peer has the most left, while that
-    /// is more than `room.floor`. Returns one record for each summary, in the
-    /// order to clear them, and the bytes that frees.
+    /// longest remaining summary of whichever peer could still give the most,
+    /// while it has more than `room.floor` left. Returns one record for each
+    /// summary, in the order to clear them, and the bytes that frees.
     ///
-    /// A summary some holder must keep is passed over and counts for nothing.
+    /// A summary some holder must keep is passed over. Each holder is then ranked
+    /// without it once the search meets its copy, so a peer whose summaries all
+    /// have to stay gives way to the next one.
+    ///
+    /// The search can end before it reaches a summary that can go
+    /// ([`MAX_ROOM_CHECKS`]), and the write is then refused. That takes about
+    /// 1,000 summaries that have to stay if their contracts have few records,
+    /// but only 32 in contracts with the most records allowed.
+    ///
     /// The order is the same on every run (ties go to the smaller peer key).
     /// Takes the ledger's lock and one shard guard at a time, never the guard
     /// inside the lock.
     fn find_room(&self, room: RoomRequest<'_>) -> (Vec<(PeerKey, ContractKey)>, u64) {
         let over = self.summary_ledger.peers_over(room);
-        let mut most_left: BinaryHeap<(u64, Reverse<usize>)> = over
+        let mut could_give: BinaryHeap<(u64, Reverse<usize>)> = over
             .iter()
             .enumerate()
             .map(|(at, (_, counted))| (*counted, Reverse(at)))
             .collect();
         let mut below = vec![None; over.len()];
+        // Bytes each peer was found to have to keep.
+        let mut stuck = vec![0u64; over.len()];
         let mut losing: HashMap<PeerKey, u64> = HashMap::new();
-        let mut chosen: HashSet<(ContractKey, usize)> = HashSet::new();
+        // Summaries already judged, and whether they have to stay. That cannot
+        // change during the search, because `losing` only grows.
+        let mut judged: HashMap<(ContractKey, usize), bool> = HashMap::new();
         let mut records = Vec::new();
         let mut bytes = 0u64;
-        let mut looked_at = 0;
-        while bytes < room.need && looked_at < MAX_ROOM_SCAN {
-            let Some((expected, Reverse(at))) = most_left.pop() else {
+        let mut checked = 0;
+        while bytes < room.need && checked < MAX_ROOM_CHECKS {
+            let Some((expected, Reverse(at))) = could_give.pop() else {
                 break;
             };
             let (peer, counted) = &over[at];
@@ -2925,29 +2943,36 @@ impl<T: TimeSource + Sync> InterestManager<T> {
                 counted.saturating_sub(losing.get(peer).copied().unwrap_or(0))
             };
             // A shared summary chosen from another peer may have lowered it; if
-            // so, only put it back in its place.
-            if left(&losing) == expected {
-                looked_at += 1;
+            // so, only put it back in its place. That happens at most once for
+            // each holder of a chosen summary, so `checked` covers it.
+            if left(&losing).saturating_sub(stuck[at]) == expected {
                 let Some(rank) = self.summary_ledger.next_record(peer, below[at]) else {
                     continue;
                 };
                 below[at] = Some(rank);
-                let found = self
-                    .interested_peers
-                    .get(&rank.contract)
-                    .and_then(|entry| entry.room_in(peer, room, &losing));
-                if let Some(found) = found
-                    && chosen.insert((rank.contract, found.alloc))
+                if let Some(entry) = self.interested_peers.get(&rank.contract)
+                    && let Some(address) = entry.summary_address(peer)
                 {
-                    records.push((peer.clone(), rank.contract));
-                    bytes = bytes.saturating_add(found.len);
-                    for holder in found.holders {
-                        *losing.entry(holder).or_default() += found.len;
+                    let must_stay = *judged.entry((rank.contract, address)).or_insert_with(|| {
+                        checked += entry.len().max(MIN_ROOM_CHECKS);
+                        let Some(found) = entry.room_in(peer, room, &losing) else {
+                            return true;
+                        };
+                        records.push((peer.clone(), rank.contract));
+                        bytes = bytes.saturating_add(found.len);
+                        for holder in found.holders {
+                            *losing.entry(holder).or_default() += found.len;
+                        }
+                        false
+                    });
+                    if must_stay {
+                        stuck[at] += rank.len;
                     }
                 }
             }
-            if left(&losing) > room.floor {
-                most_left.push((left(&losing), Reverse(at)));
+            let left = left(&losing);
+            if left > room.floor {
+                could_give.push((left.saturating_sub(stuck[at]), Reverse(at)));
             }
         }
         (records, bytes)
@@ -9067,17 +9092,256 @@ mod tests {
         assert!(!manager.upsert_peer_summary(
             &contract,
             &newcomer,
-            StateSummary::from(vec![2u8; MAX_ROOM_SCAN * 100 + 100])
+            StateSummary::from(vec![2u8; MAX_ROOM_CHECKS / MIN_ROOM_CHECKS * 100 + 100])
         ));
         assert_eq!(manager.summary_limit_totals().cleared_for_room, 0);
         assert!(manager.upsert_peer_summary(
             &contract,
             &newcomer,
-            StateSummary::from(vec![2u8; MAX_ROOM_SCAN * 100])
+            StateSummary::from(vec![2u8; MAX_ROOM_CHECKS / MIN_ROOM_CHECKS * 100])
         ));
         assert_eq!(
             manager.summary_limit_totals().cleared_for_room,
-            MAX_ROOM_SCAN as u64
+            (MAX_ROOM_CHECKS / MIN_ROOM_CHECKS) as u64
+        );
+    }
+
+    /// Store `len` bytes of `byte` as `holder`'s summary of contract `i`.
+    fn store(manager: &TestInterestManager, i: u32, holder: u32, byte: u8, len: usize) -> bool {
+        manager.upsert_peer_summary(
+            &make_unique_contract_key(i),
+            &make_unique_peer_key(holder),
+            StateSummary::from(vec![byte; len]),
+        )
+    }
+
+    /// A peer whose summaries all have to stay does not use up the search: the
+    /// peers after it get their turn.
+    #[test]
+    fn the_search_for_room_goes_on_past_a_peer_that_can_give_nothing() {
+        let (manager, _time) = make_manager();
+        // Peer 1 holds 1,200 summaries of 100 bytes, each also held by a peer
+        // with little. Peer 2 holds 11 of 10,000.
+        manager.set_neighbour_summary_budget(230_000);
+        for i in 0..1_200 {
+            assert!(store(&manager, i, 1, 1, 100));
+            assert!(store(&manager, i, 100 + i / 100, 1, 100));
+        }
+        for i in 0..11 {
+            assert!(store(&manager, 2_000 + i, 2, 2, 10_000));
+        }
+        assert_eq!(manager.neighbour_summary_bytes(), 230_000);
+        assert!(store(&manager, 3_000, 3, 3, 12_000));
+        assert_eq!(manager.summary_limit_totals().cleared_for_room, 2);
+        assert_eq!(manager.neighbour_summary_bytes(), 230_000 - 20_000 + 12_000);
+        assert_summary_tables_consistent(&manager);
+    }
+
+    /// A peer that sinks below the others because of what it has to keep can
+    /// still give the rest, even when that is less than the writer would hold.
+    #[test]
+    fn the_search_for_room_returns_to_a_peer_that_has_to_keep_most() {
+        let (manager, _time) = make_manager();
+        // Peer 1's 500 longest summaries have to stay; its other 60 can go.
+        // Peer 2 can free 1,000 bytes before it holds no more than the writer.
+        manager.set_neighbour_summary_budget(63_440);
+        for i in 0..560 {
+            assert!(store(&manager, i, 1, 1, if i < 500 { 101 } else { 99 }));
+            if i < 500 {
+                assert!(store(&manager, i, 100 + i / 50, 1, 101));
+            }
+        }
+        for i in 0..7 {
+            assert!(store(&manager, 2_000 + i, 2, 2, 1_000));
+        }
+        assert_eq!(manager.neighbour_summary_bytes(), 63_440);
+        assert!(store(&manager, 3_000, 3, 3, 6_000));
+        // One from peer 2 and 51 from peer 1.
+        assert_eq!(manager.summary_limit_totals().cleared_for_room, 1 + 51);
+        assert_summary_tables_consistent(&manager);
+    }
+
+    /// Neighbours in sync with each other hold the same summaries. When those
+    /// have to stay, they use up the search once, not again for every neighbour.
+    #[test]
+    fn the_search_for_room_judges_a_shared_summary_once() {
+        let (manager, _time) = make_manager();
+        // Each of 100 peers holds the same 120 summaries of 1,000 bytes, which
+        // have to stay because a small peer holds each too, and one of its own.
+        let (shared, peers) = (120, 100);
+        let checks = (shared * (peers + 1)) as usize;
+        assert!(checks < MAX_ROOM_CHECKS && checks * 2 > MAX_ROOM_CHECKS);
+        manager.set_neighbour_summary_budget(u64::from(shared * 1_000 + peers * 900));
+        for i in 0..shared {
+            assert!(store(&manager, i, 1_000 + i, 1, 1_000));
+            for peer in 0..peers {
+                assert!(store(&manager, i, peer, 1, 1_000));
+            }
+        }
+        for peer in 0..peers {
+            assert!(store(&manager, 200 + peer, peer, 2, 900));
+        }
+        assert!(store(&manager, 3_000, 3_000, 3, 1_000));
+        assert_eq!(manager.summary_limit_totals().cleared_for_room, 2);
+    }
+
+    /// How many summaries each peer is chosen to give for `need` bytes, when
+    /// only peers holding more than `floor` may give any.
+    fn chosen_from(
+        manager: &TestInterestManager,
+        floor: u64,
+        need: u64,
+    ) -> std::collections::BTreeMap<u32, usize> {
+        let (records, bytes) = manager.find_room(RoomRequest {
+            writer: &make_unique_peer_key(3_000),
+            contract: make_unique_contract_key(3_000),
+            floor,
+            need,
+        });
+        assert!(bytes >= need, "{bytes} < {need}");
+        let mut from = std::collections::BTreeMap::new();
+        for (peer, _) in records {
+            let seed = (0..3_000).find(|seed| make_unique_peer_key(*seed) == peer);
+            *from.entry(seed.unwrap()).or_default() += 1;
+        }
+        from
+    }
+
+    /// Some summaries that have to stay do not protect a peer that holds far
+    /// more than the others: it is still the one to give.
+    #[test]
+    fn a_large_holder_gives_first_despite_summaries_that_must_stay() {
+        let (manager, _time) = make_manager();
+        manager.set_neighbour_summary_budget(10_000_000);
+        for i in 0..200 {
+            assert!(store(&manager, i, 1, 1, 1_001));
+            assert!(store(&manager, i, 100 + i / 5, 1, 1_001));
+        }
+        for i in 1_000..2_000 {
+            assert!(store(&manager, i, 1, 1, 1_000));
+        }
+        for i in 2_000..2_010 {
+            assert!(store(&manager, i, 2, 2, 1_000));
+        }
+        let from = chosen_from(&manager, 5_005, 50_000);
+        assert_eq!(Vec::from_iter(from), [(1, 50)]);
+    }
+
+    /// A summary that has to stay counts against every holder, also those that
+    /// the search reaches after it was judged.
+    #[test]
+    fn a_shared_summary_that_must_stay_counts_against_each_holder() {
+        let (manager, _time) = make_manager();
+        manager.set_neighbour_summary_budget(10_000_000);
+        for i in 0..20 {
+            for holder in [1, 2, 100 + i / 5] {
+                assert!(store(&manager, i, holder, 1, 1_000));
+            }
+        }
+        // Peer 2 can give 7,200 bytes and peer 3 can give 8,000.
+        for i in 100..108 {
+            assert!(store(&manager, i, 2, 2, 900));
+        }
+        for i in 200..210 {
+            assert!(store(&manager, i, 3, 3, 800));
+        }
+        let from = chosen_from(&manager, 5_000, 800);
+        assert_eq!(Vec::from_iter(from), [(3, 1)]);
+    }
+
+    /// A shared summary that is already chosen does not count against its other
+    /// holders as one that has to stay would.
+    #[test]
+    fn a_shared_summary_already_chosen_does_not_count_against_its_holders() {
+        let (manager, _time) = make_manager();
+        manager.set_neighbour_summary_budget(10_000_000);
+        for i in 0..20 {
+            assert!(store(&manager, i, 1, 1, 500));
+            assert!(store(&manager, i, 2, 1, 500));
+        }
+        for (holder, count) in [(1, 100), (2, 90), (3, 50)] {
+            for i in 0..count {
+                assert!(store(&manager, 100 * holder + i, holder, 2, 400));
+            }
+        }
+        // The 20 shared ones, then peers 1 and 2 come down together to 23,000
+        // each. Peer 3 holds 20,000.
+        let from = chosen_from(&manager, 1_000, 40_000);
+        assert_eq!(from.keys().copied().collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(from.values().sum::<usize>(), 20 + 75);
+    }
+
+    /// The limit on one search covers the holders it has to check, not only the
+    /// summaries: with a contract's full number of holders, far fewer summaries
+    /// are looked at.
+    #[test]
+    fn the_search_for_room_counts_the_holders_it_checks() {
+        let (manager, _time) = make_manager();
+        manager.set_neighbour_summary_budget(15_000);
+        let holders = MAX_INTERESTED_PEERS_PER_CONTRACT as u32;
+        for i in 0..150 {
+            for holder in 0..holders {
+                assert!(store(&manager, i, holder, 1, 100));
+            }
+        }
+        assert_eq!(manager.neighbour_summary_bytes(), 15_000);
+        let fit = MAX_ROOM_CHECKS / MAX_INTERESTED_PEERS_PER_CONTRACT;
+        assert!(!store(&manager, 3_000, 3_000, 3, fit * 100 + 1));
+        assert_eq!(manager.summary_limit_totals().cleared_for_room, 0);
+        assert!(store(&manager, 3_000, 3_000, 3, fit * 100));
+        assert_eq!(
+            manager.summary_limit_totals().cleared_for_room,
+            fit as u64 * u64::from(holders)
+        );
+    }
+
+    /// A shared summary frees its bytes once, whichever holder the search
+    /// reaches it through.
+    #[test]
+    fn a_shared_summary_is_counted_as_room_once() {
+        let (manager, _time) = make_manager();
+        manager.set_neighbour_summary_budget(239_000);
+        // Peers 1 and 2 share 40,000 bytes. Once that is chosen, peer 2 has the
+        // most left after one more of peer 1's, and it is still peer 2's
+        // longest.
+        assert!(store(&manager, 0, 1, 0, 40_000));
+        assert!(store(&manager, 0, 2, 0, 40_000));
+        for i in 1..=10 {
+            assert!(store(&manager, i, 1, 1, 10_000));
+        }
+        for i in 11..=19 {
+            assert!(store(&manager, i, 2, 2, 11_000));
+        }
+        assert_eq!(manager.neighbour_summary_bytes(), 239_000);
+        assert!(store(&manager, 100, 3, 3, 60_000));
+        // Both copies of the shared one, 10,000 of peer 1's, 11,000 of peer 2's.
+        assert_eq!(manager.summary_limit_totals().cleared_for_room, 4);
+        assert_eq!(manager.neighbour_summary_bytes(), 239_000 - 61_000 + 60_000);
+    }
+
+    /// What the search already chose counts for every holder when it judges the
+    /// next shared summary: a holder that has come down to what the writer would
+    /// hold keeps its copy, so that summary is no room.
+    #[test]
+    fn a_holder_already_giving_something_up_is_judged_by_what_is_left() {
+        let (manager, _time) = make_manager();
+        manager.set_neighbour_summary_budget(125_000);
+        for holder in [1, 2] {
+            assert!(store(&manager, 0, holder, 0, 40_000));
+            assert!(store(&manager, 1, holder, 1, 30_000));
+        }
+        for i in 2..=6 {
+            assert!(store(&manager, i, 1, 2, 10_000));
+        }
+        assert!(store(&manager, 7, 2, 3, 5_000));
+        assert_eq!(manager.neighbour_summary_bytes(), 125_000);
+        // Without the 40,000 peer 2 holds 35,000, so the 30,000 has to stay and
+        // 70,000 cannot be freed.
+        assert!(!store(&manager, 100, 3, 4, 70_000));
+        let totals = manager.summary_limit_totals();
+        assert_eq!(
+            (totals.refused_node_budget, totals.cleared_for_room),
+            (1, 0)
         );
     }
 

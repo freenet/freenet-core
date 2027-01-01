@@ -731,7 +731,8 @@ pub(crate) struct RouterSnapshotInfo {
     pub interest_summary_bound_trims_total: Option<u64>,
     /// Distinct neighbour-summary bytes held node-wide, excluding our own
     /// summaries (#5781). Capped at a quarter of
-    /// `hosting_resident_overhead_budget_bytes` by write-time refusal.
+    /// `hosting_resident_overhead_budget_bytes`: at the cap, a write is refused
+    /// unless clearing summaries of peers that hold more makes room for it.
     pub interest_neighbour_summary_bytes: Option<u64>,
     pub interest_summary_bound_trimmed_bytes_total: Option<u64>,
     /// Neighbour summaries not stored since startup, by the bound that refused
