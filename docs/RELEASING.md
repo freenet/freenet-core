@@ -1281,6 +1281,17 @@ Do not publish that build. It fails in one of two ways, and
   function, or the release profile now strips symbols. Replace the name in
   `DEFAULT_SENTINELS`.
 
+### `Assert the binaries do not need the Visual C++ runtime` failed
+
+Do not publish that build: on a Windows PC without the Visual C++ runtime it
+does not start, as happened up to 1.0.3. The message names the DLLs.
+`scripts/check-windows-crt-imports.sh` explains the check in its header. Look
+for a change to `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS` in
+`build-x86_64-windows`, another source of rustflags that overrides it, or a new
+dependency that links a prebuilt library.
+
+### A bad build has already been published
+
 To stop a bad build that has already been published from reaching more nodes,
 mark the previous release as latest with `gh release edit <tag> --latest`.
 Without `--force`, nodes and gateways only move to a strictly newer version, so

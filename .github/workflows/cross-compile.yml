@@ -309,6 +309,13 @@ jobs:
       id-token: write
       contents: read
 
+    env:
+      # Link the C runtime into both binaries. Otherwise they need
+      # VCRUNTIME140.dll, which Windows does not ship, and freenet.exe does not
+      # start on a PC without it. Do not add a RUSTFLAGS variable to this job:
+      # cargo would then ignore this one.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+
     steps:
       - uses: actions/checkout@v7
 
@@ -342,6 +349,11 @@ jobs:
       - name: Assert freenet binary was built without the testing feature
         shell: bash
         run: bash scripts/check-no-testing-feature.sh --run target/release/freenet.exe
+
+      # The smoke test above cannot catch this: the runner has the DLLs.
+      - name: Assert the binaries do not need the Visual C++ runtime
+        shell: bash
+        run: bash scripts/check-windows-crt-imports.sh target/release/freenet.exe target/release/fdev.exe
 
       # --- Authenticode signing (Azure Artifact Signing) -------------------
       # freenet.exe IS the Windows installer, uninstaller, tray, service

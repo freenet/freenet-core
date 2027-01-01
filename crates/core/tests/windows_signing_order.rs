@@ -40,12 +40,16 @@
 use std::path::PathBuf;
 
 fn cross_compile_yml() -> String {
+    workflow("cross-compile.yml")
+}
+
+fn workflow(file: &str) -> String {
     let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(|p| p.parent())
         .expect("workspace layout: crates/core/../../ should resolve")
         .to_path_buf();
-    let path = workspace_root.join(".github/workflows/cross-compile.yml");
+    let path = workspace_root.join(".github/workflows").join(file);
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("failed to read {path:?}: {e}"))
 }
 
@@ -553,6 +557,111 @@ fn signing_requests_an_rfc3161_timestamp() {
     );
 }
 
+/// Links the C runtime into the Windows binaries. At job level (indent 6).
+const STATIC_CRT_ENV: &str =
+    "      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static";
+const CRT_IMPORT_CHECK: &str = "run: bash scripts/check-windows-crt-imports.sh \
+     target/release/freenet.exe target/release/fdev.exe";
+
+/// The Windows job must link the C runtime statically, and must check both
+/// shipped binaries for C runtime imports before it spends signing quota.
+///
+/// Releases up to 1.0.3 needed VCRUNTIME140.dll, which Windows does not ship,
+/// so `freenet.exe` did not start on a PC without it. No smoke test in CI can
+/// see that: GitHub's Windows runners have the DLL.
+fn check_c_runtime_is_static(yml: &str) -> Result<(), String> {
+    let range = job_range(yml, "build-x86_64-windows")?;
+    let lines: Vec<&str> = yml.lines().collect();
+
+    if !lines[range.0..range.1].contains(&STATIC_CRT_ENV) {
+        return Err(format!(
+            "build-x86_64-windows no longer sets, at job level:\n{STATIC_CRT_ENV}\n\
+             Without it freenet.exe needs the Visual C++ runtime, which Windows does not ship."
+        ));
+    }
+
+    // Cargo reads rustflags from one source only, and a RUSTFLAGS variable wins
+    // over the one above. So neither this job nor the workflow-level `env:` may
+    // set any other.
+    let jobs = lines
+        .iter()
+        .position(|l| *l == "jobs:")
+        .ok_or("no `jobs:` line in the workflow")?;
+    if let Some(i) = (0..jobs).chain(range.0..range.1).find(|i| {
+        lines[*i].contains("RUSTFLAGS")
+            && !lines[*i].trim_start().starts_with('#')
+            && lines[*i] != STATIC_CRT_ENV
+    }) {
+        return Err(format!(
+            "line {} sets other rustflags, which can make cargo ignore +crt-static:\n{}",
+            i + 1,
+            lines[i]
+        ));
+    }
+
+    let check = sole_index(yml, range, CRT_IMPORT_CHECK, 1)?[0];
+    if lines[check].trim() != CRT_IMPORT_CHECK {
+        return Err(format!(
+            "the C runtime import check must be exactly `{CRT_IMPORT_CHECK}`, found:\n{}",
+            lines[check]
+        ));
+    }
+    let last_build = (range.0..range.1)
+        .rfind(|i| lines[*i].trim().starts_with("cargo build"))
+        .ok_or("no `cargo build` in build-x86_64-windows")?;
+    let login = sole_index(yml, range, "azure/login", 1)?[0];
+    if check < last_build || check > login {
+        return Err(format!(
+            "the C runtime import check (line {}) must run after the last build (line {}) and \
+             before the Azure login (line {})",
+            check + 1,
+            last_build + 1,
+            login + 1
+        ));
+    }
+
+    // The step must be able to fail the job.
+    let start = (range.0..=check)
+        .rfind(|i| lines[*i].starts_with("      - "))
+        .ok_or("the C runtime import check is not inside a step")?;
+    let end = (check + 1..range.1)
+        .find(|i| lines[*i].starts_with("      - "))
+        .unwrap_or(range.1);
+    for line in &lines[start..end] {
+        let key = line.trim_start().trim_start_matches("- ");
+        if key.starts_with("if:") || key.starts_with("continue-on-error:") {
+            return Err(format!(
+                "the C runtime import check step must be unconditional, found `{key}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn windows_binaries_do_not_need_the_visual_cpp_runtime() {
+    if let Err(e) = check_c_runtime_is_static(&cross_compile_yml()) {
+        panic!("{e}");
+    }
+}
+
+/// cross-compile.yml does not run on pull requests. windows-service-e2e.yml
+/// does, so it builds the same way to show that freenet.exe still links.
+#[test]
+fn windows_service_e2e_builds_with_the_static_c_runtime() {
+    let yml = workflow("windows-service-e2e.yml");
+    assert!(
+        yml.lines().any(|l| l == STATIC_CRT_ENV),
+        "windows-service-e2e.yml must set the same job-level variable as cross-compile.yml:\n\
+         {STATIC_CRT_ENV}"
+    );
+    assert!(
+        yml.lines().any(|l| l.trim()
+            == "run: bash scripts/check-windows-crt-imports.sh target/debug/freenet.exe"),
+        "windows-service-e2e.yml must run the C runtime import check on the binary it built"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Mutation tests: prove the guards above can actually go RED.
 //
@@ -809,4 +918,55 @@ fn guard_rejects_a_renamed_job() {
     let bad = synthetic_workflow(true, true).replace("  build-x86_64-windows:", "  build-win:");
     check_signing_precedes_upload(&bad)
         .expect_err("a renamed job MUST fail closed rather than silently skipping the check");
+}
+
+/// These edit the real workflow: each is a change that would bring back the
+/// dependency on VCRUNTIME140.dll, or stop the check from catching it.
+#[test]
+fn guard_rejects_every_way_to_lose_the_static_c_runtime() {
+    let good = cross_compile_yml();
+    let env = format!("{STATIC_CRT_ENV}\n");
+    let step_env =
+        format!("        env:\n          RUSTFLAGS: -Dwarnings\n        {CRT_IMPORT_CHECK}");
+    let without_fdev = CRT_IMPORT_CHECK.replace(" target/release/fdev.exe", "");
+    let swallowed = format!("{CRT_IMPORT_CHECK} || true");
+    let conditional = format!("if: false\n        {CRT_IMPORT_CHECK}");
+    let tolerated = format!("continue-on-error: true\n        {CRT_IMPORT_CHECK}");
+
+    for (what, from, to) in [
+        ("variable removed", env.as_str(), ""),
+        ("flag changed", "+crt-static", "-crt-static"),
+        (
+            "workflow-level RUSTFLAGS",
+            "jobs:\n",
+            "env:\n  RUSTFLAGS: -Dwarnings\njobs:\n",
+        ),
+        ("step-level RUSTFLAGS", CRT_IMPORT_CHECK, &step_env),
+        ("check removed", CRT_IMPORT_CHECK, "run: true"),
+        ("fdev.exe not checked", CRT_IMPORT_CHECK, &without_fdev),
+        ("failure swallowed", CRT_IMPORT_CHECK, &swallowed),
+        ("step conditional", CRT_IMPORT_CHECK, &conditional),
+        ("failure tolerated", CRT_IMPORT_CHECK, &tolerated),
+    ] {
+        let bad = good.replacen(from, to, 1);
+        assert_ne!(bad, good, "{what}: the mutation changed nothing");
+        assert!(check_c_runtime_is_static(&bad).is_err(), "{what}: accepted");
+    }
+}
+
+#[test]
+fn guard_rejects_the_c_runtime_check_out_of_order() {
+    let good = cross_compile_yml();
+    let run = format!("        {CRT_IMPORT_CHECK}\n");
+    let removed = good.replacen(&run, "        run: true\n", 1);
+    for anchor in [
+        "      - name: Compile for x86_64-pc-windows-msvc\n",
+        "      - name: Verify signatures\n",
+    ] {
+        let step = format!("      - name: Moved\n        shell: bash\n{run}");
+        let bad = removed.replacen(anchor, &format!("{step}{anchor}"), 1);
+        assert_ne!(bad, removed, "anchor not found: {anchor}");
+        let err = check_c_runtime_is_static(&bad).expect_err("a moved check MUST be rejected");
+        assert!(err.contains("must run after the last build"), "{err}");
+    }
 }
