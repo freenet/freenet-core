@@ -108,6 +108,7 @@ published.
 | `MATRIX_ACCESS_TOKEN` | release-announce.yml | Matrix job warns + skips. |
 | `RELEASE_AGENT_HMAC_NOVA` | gateway-update.yml, release-announce.yml | nova update + River announce fail (HTTP 401). |
 | `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` | cross-compile.yml `build-x86_64-windows` (Authenticode signing) | **Does NOT degrade gracefully — this one fails the release.** See "Windows code signing" below. |
+| `FREENET_GATEWAY_LIST_SIGNING_SEED` | sign-gateway-list.yml | No effect on a release. The gateway list cannot be signed again after an edit; see "Signing the gateway list" below. |
 | `FREENET_RELEASE_SIGNING_KEY` | cross-compile.yml (`Sign SHA256SUMS.txt`) | **Fails the release** in `attach-to-release`, while it is still a draft. Clients (`REQUIRE_RELEASE_SIGNATURE = true`), Docker image builds, and gateway rollouts require a verified manifest signature and refuse an unsigned or mis-signed release. `scripts/install.sh`, gateway rollouts and image builds check it as part of `SHA256SUMS.txt.sigset` (see "The pinned release verifier" below). The key also signs `SHA256SUMS.txt.sshsig` (`scripts/release-sshsig-sign.sh`), for copies of `install.sh` from 1.0.3 and older; `scripts/install.ps1` requires a 64-byte `SHA256SUMS.txt.sig`, verifies it when OpenSSL >= 3.0 is on `PATH`, and verifies Windows Authenticode signatures. PEM-encoded ed25519 private key. Its public half has five in-repo copies that must all change on rotation: `update.rs` `FREENET_RELEASE_PUBKEY` (the node's updater), the Ed25519 entry of `crates/core/src/bin/commands/update/release-keys/release-keyset.bin` (re-derive it and re-sign `release-keys/fixture/release` through the `verify-signing-key` job; see "Hybrid release signing" below), `docker/freenet-node/release-signing-key.der` (`cross-compile.yml`, `install-e2e.yml`, `scripts/release-sshsig-verify.sh`), `$releasePubkeyHex` in `scripts/install.ps1` (Windows installer), and `EXPECTED_PUBKEY_HEX` in `.github/workflows/cross-compile.yml` (dry-run verification); also sync the mirrored copies of `install.sh` and `install.ps1` in `freenet/web` (`hugo-site/static/`). Tests fail if the in-repo copies drift. |
 
 To validate `FREENET_RELEASE_SIGNING_KEY` without cutting a release, run the
@@ -118,6 +119,65 @@ The same job signs the committed release fixture and a sample manifest with
 `FREENET_RELEASE_PQ_SIGNING_SEED` exactly as a release is signed, requires both
 to verify against the committed `release-keyset.bin`, and uploads them as the
 `release-signing-dry-run` artifact.
+
+### Signing the gateway list (#6565)
+
+New nodes find the network through the list of gateways at
+`https://freenet.org/keys/gateways.toml`. It lives in `freenet/web`, in
+`hugo-site/static/keys/`. Nodes use it only if `gateways.toml.sigset` beside it
+holds valid Ed25519 and ML-DSA-87 signatures over its exact bytes. Otherwise they
+use the gateways they already know and the ones compiled in
+(`FALLBACK_GATEWAYS`), and log a warning. The verifier and the format are
+described in `crates/core/src/config/gateway_index.rs`.
+
+**To change the list** (any byte of it, comments included):
+
+1. Open a PR in `freenet/web` that edits `gateways.toml`. Each entry needs the
+   gateway's X25519 key twice: as `key`, and in the file that `public_key` names,
+   which nodes from before the signature read.
+2. Once the list is reviewed, sign it. Use the commit SHA of the PR, and the
+   `sha256sum` of the file you reviewed:
+
+   ```
+   gh workflow run sign-gateway-list.yml -R freenet/freenet-core --ref main \
+     -f web_ref=<commit> -f list_sha256=<digest>
+   ```
+
+3. Download the `signed-gateway-list` artifact of that run, commit its
+   `gateways.toml.sigset` beside the list in the same PR, and merge.
+
+The website caches each file for up to 10 minutes, so for that long a node may
+get one new file and one old one. It then falls back as above.
+
+When gateways are added, moved or removed, also change `FALLBACK_GATEWAYS` in
+`crates/core/src/config.rs`, and copy the signed list and its signature into
+`crates/core/src/config/gateway-list/`. A test requires those two to agree.
+
+`release.yml` runs `scripts/check-gateway-list.sh` and refuses a release while the
+list on freenet.org is not validly signed. If an urgent release cannot wait for
+that, set the repository variable `SKIP_GATEWAY_LIST_CHECK` to `true`, and delete
+it afterwards.
+
+**The key.** `FREENET_GATEWAY_LIST_SIGNING_SEED` (a repo secret, 64 hex characters)
+signs only this list. Its public half is
+`crates/core/src/config/gateway-list/keyset.bin`. To replace it:
+
+1. `freenet-release-sign new-seed --out <file>`, then
+   `freenet-release-sign keyset --seed-file <file> --derive-ed25519 --out keyset.bin`.
+2. Sign the copy of the list in `gateway-list/` with the new seed (a test verifies
+   it). Do this by hand, because the workflow signs only for the key set on main:
+   `freenet-release-sign sign --kind gateway-list --seed-file <file> --derive-ed25519 --manifest gateways.toml --keyset keyset.bin --out gateways.toml.sigset`.
+3. Merge those files, then set the secret:
+   `gh secret set FREENET_GATEWAY_LIST_SIGNING_SEED < <file>`.
+4. Just before the release that carries the new key set, sign the published list
+   with the workflow. The release must ship a commit that has the new key set:
+   `release.yml` checks the list against main's.
+
+Installed nodes refuse the newly signed list until they update, and use the
+gateways they know meanwhile.
+
+Replace the key if it leaks, and also if a listed gateway's private key leaks:
+signatures do not expire, so an old list that names the gateway stays valid.
 
 ### Hybrid release signing (#6564)
 

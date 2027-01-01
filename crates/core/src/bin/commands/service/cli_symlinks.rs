@@ -258,6 +258,35 @@ pub(super) fn is_translocated_path(path: &Path) -> bool {
     path.to_string_lossy().contains("/AppTranslocation/")
 }
 
+/// Whether `exe` will still be there after the disk image is ejected, so that a
+/// LaunchAgent or a symlink may point at it. False for a translocated copy and
+/// for one on a read-only volume, which is how a disk image is mounted. An app
+/// on a writable external drive under `/Volumes` is a normal install.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub(crate) fn is_durable_app_path(exe: &Path) -> bool {
+    !is_translocated_path(exe) && !is_on_read_only_volume(exe)
+}
+
+/// Whether the volume holding `path` is mounted read-only. False if that cannot
+/// be determined, so that an odd file system does not disable anything.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn is_on_read_only_volume(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` is NUL-terminated and `stat` is writable memory of the
+    // right size; both outlive the call.
+    if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: statvfs succeeded, so it filled in `stat`.
+    let stat = unsafe { stat.assume_init() };
+    stat.f_flag & libc::ST_RDONLY != 0
+}
+
 /// Whether `link` is one this module made: `freenet` or `fdev`, pointing at the
 /// matching binary inside a Freenet.app. The app may be gone already, or have
 /// been renamed by Finder (`Freenet 2.app`). Any other link, such as Homebrew's
@@ -413,14 +442,14 @@ fn ensure_cli_symlinks(
     if marker.exists() {
         return;
     }
-    if is_translocated_path(exe) {
+    if !is_durable_app_path(exe) {
         // Do NOT write the marker: this is not a permanent state. The next
         // launch (e.g. after the user drags the app to /Applications, or
         // even a later re-translocated launch) gets another chance.
         log(
-            "CLI symlink setup skipped: app is running from Gatekeeper's App \
-             Translocation mount (launched directly from the DMG rather than \
-             /Applications). Will retry on a future non-translocated launch.",
+            "CLI symlink setup skipped: app is running from its disk image or \
+             another temporary location rather than /Applications. Will retry \
+             when an installed copy is opened.",
         );
         return;
     }
@@ -756,6 +785,32 @@ mod tests {
         assert!(!is_translocated_path(Path::new(
             "/Applications/Freenet.app/Contents/MacOS/freenet-bin"
         )));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn durable_app_path_rejects_only_temporary_copies() {
+        assert!(!is_durable_app_path(Path::new(
+            "/private/var/folders/zz/T/AppTranslocation/1/d/Freenet.app/Contents/MacOS/freenet-bin"
+        )));
+        assert!(is_durable_app_path(Path::new(
+            "/Applications/Freenet.app/Contents/MacOS/freenet-bin"
+        )));
+        // Being under /Volumes does not make a path temporary.
+        assert!(is_durable_app_path(Path::new(
+            "/Volumes/External/Freenet.app/Contents/MacOS/freenet-bin"
+        )));
+        let writable = tempfile::tempdir().unwrap();
+        assert!(is_durable_app_path(writable.path()));
+    }
+
+    /// The system volume is always mounted read-only, as a disk image is.
+    /// /Applications looks like part of it but is on the writable data volume.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn durable_app_path_rejects_a_read_only_volume() {
+        assert!(!is_durable_app_path(Path::new("/System/Library")));
+        assert!(is_durable_app_path(Path::new("/Applications")));
     }
 
     #[test]

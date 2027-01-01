@@ -117,17 +117,20 @@ impl Node {
             .await
     }
 
-    /// [`Self::send`] from a local connection attested as web app `app`.
+    /// [`Self::send`] from a local connection attested as web app `app`, and
+    /// belonging to hosted user `user` if there is one.
     async fn send_from_app(
         &self,
         client_id: ClientId,
         req: DelegateRequest<'static>,
         app: ContractInstanceId,
         notification: Option<mpsc::Sender<HostNotification>>,
+        user: Option<UserSecretContext>,
     ) -> Result<(), Error> {
         let mut open = OpenRequest::new(client_id, Box::new(ClientRequest::DelegateOp(req)))
             .with_connection_scope(ConnectionScope::Local)
-            .with_origin_contract(Some(app));
+            .with_origin_contract(Some(app))
+            .with_user_context(user);
         if let Some(tx) = notification {
             open = open.with_notification(tx);
         }
@@ -489,6 +492,112 @@ async fn a_hosted_users_unregister_leaves_other_users_registration_and_delegate(
     delegate_app_registry::remove_client(b_client);
 }
 
+/// On a hosted node, an app's `UnregisterDelegate` removes only the push
+/// registration that app holds for that user. The same user's other app, their
+/// connection with no app, and another user's copy of the same app all keep
+/// theirs. A later unregister from the connection with no app removes all of
+/// that user's remaining registrations and still not the other user's.
+///
+/// A hosted node delivers no pushes yet, so this checks who is registered by
+/// routing to the registry directly.
+///
+/// FALSIFY by calling `remove_user_registrations` for a hosted user whatever
+/// the app (in `process_open_request`): the user's other registrations go too.
+/// FALSIFY by calling `remove_app_registrations` there: the other user's goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hosted_apps_unregister_leaves_the_users_other_apps_registered() {
+    const PARAMS: &[u8] = b"unregister-dispatch-hosted-apps";
+    let node = Node::start_with("unregister-dispatch-hosted-apps", true).await;
+    let user = UserSecretContext::from_token(b"unregister-dispatch-two-apps");
+    let other_user = UserSecretContext::from_token(b"unregister-dispatch-two-apps-other");
+    let app_1 = ContractInstanceId::new([0x51; 32]);
+    let app_2 = ContractInstanceId::new([0x52; 32]);
+
+    // The user's connection with no app.
+    let mut no_app = register_delegate_and_app_as(&node, PARAMS, Some(&user)).await;
+    let mut clients = Vec::new();
+    let mut receivers = Vec::new();
+    for (app, owner) in [(app_1, &user), (app_2, &user), (app_1, &other_user)] {
+        let client = ClientId::next();
+        let (tx, mut rx) = mpsc::channel(16);
+        node.send_from_app(
+            client,
+            ask(&no_app.key, PARAMS),
+            app,
+            Some(tx),
+            Some(owner.clone()),
+        )
+        .await
+        .expect("the delegate answers the app");
+        // That request's own reply arrives on the channel; drain it.
+        let reply = rx.recv().await.expect("the reply");
+        let reply = reply.as_result().as_ref().expect("a success");
+        assert!(
+            matches!(reply, HostResponse::DelegateResponse { .. }),
+            "got {reply:?}"
+        );
+        clients.push(client);
+        receivers.push(rx);
+    }
+    assert_eq!(delegate_app_registry::registration_count(&no_app.key), 4);
+
+    // Sent from another connection of app 1 (a second tab): the removal is per
+    // app, not per connection.
+    node.send_from_app(
+        ClientId::next(),
+        DelegateRequest::UnregisterDelegate(no_app.key.clone()),
+        app_1,
+        None,
+        Some(user.clone()),
+    )
+    .await
+    .expect("a hosted user's app may unregister for itself");
+
+    assert_eq!(
+        delegate_app_registry::registration_count(&no_app.key),
+        3,
+        "only the unregistering app's registration for that user goes"
+    );
+    // Output of a run for `owner` that serves both apps.
+    let push = |owner: &UserSecretContext| {
+        delegate_app_registry::route_to_apps_for(
+            &no_app.key,
+            delegate_app_registry::Recipients::User {
+                user: owner.user_id(),
+                served: &[app_1, app_2],
+            },
+            Ok(HostResponse::Ok),
+        )
+    };
+    assert_eq!(push(&user), 2, "the user's other two connections");
+    assert!(receivers[0].try_recv().is_err(), "app 1 unregistered");
+    assert!(receivers[1].try_recv().is_ok(), "app 2 still gets pushes");
+    assert!(
+        no_app.app_rx.try_recv().is_ok(),
+        "so does the one with no app"
+    );
+    assert_eq!(push(&other_user), 1, "the other user's app 1");
+    assert!(receivers[2].try_recv().is_ok());
+
+    // With no app to name, the request covers everything the user has.
+    node.send_as(
+        no_app.app,
+        DelegateRequest::UnregisterDelegate(no_app.key.clone()),
+        ConnectionScope::Local,
+        None,
+        Some(user.clone()),
+    )
+    .await
+    .expect("a hosted user may unregister for themselves");
+    assert_eq!(push(&user), 0, "nothing of the user's is left");
+    assert_eq!(push(&other_user), 1, "the other user's app 1 stays");
+
+    delegate_app_registry::remove_client(no_app.app);
+    for client in clients {
+        delegate_app_registry::remove_client(client);
+    }
+}
+
 /// On a hosted node, a client with no user token is refused with the typed
 /// error, and every registration and the delegate survive.
 ///
@@ -613,7 +722,7 @@ async fn an_apps_unregister_removes_only_its_own_registration() {
 
     let app_client = ClientId::next();
     let (tx, mut app_rx) = mpsc::channel(16);
-    node.send_from_app(app_client, ask(&r.key, PARAMS), app, Some(tx))
+    node.send_from_app(app_client, ask(&r.key, PARAMS), app, Some(tx), None)
         .await
         .expect("the delegate answers the app");
     let reply = app_rx.recv().await.expect("the reply");
@@ -628,6 +737,7 @@ async fn an_apps_unregister_removes_only_its_own_registration() {
         app_client,
         DelegateRequest::UnregisterDelegate(r.key.clone()),
         app,
+        None,
         None,
     )
     .await
@@ -652,7 +762,7 @@ async fn an_apps_unregister_removes_only_its_own_registration() {
     // registration for it, the attested app's included.
     let app_client2 = ClientId::next();
     let (tx2, _app_rx2) = mpsc::channel(16);
-    node.send_from_app(app_client2, ask(&r.key, PARAMS), app, Some(tx2))
+    node.send_from_app(app_client2, ask(&r.key, PARAMS), app, Some(tx2), None)
         .await
         .expect("the delegate answers the app again");
     assert_eq!(delegate_app_registry::registration_count(&r.key), 2);

@@ -10,9 +10,11 @@ use super::wrapper::log_wrapper_event;
 // macOS startup self-heal path below references them.
 #[cfg(target_os = "macos")]
 use super::{
-    first_run_marker_path, is_first_run_at, legacy_migration_marker_path,
-    mark_first_run_complete_at,
+    cli_symlinks::is_durable_app_path, first_run_marker_path, launch_at_login_pending_marker_path,
+    legacy_migration_marker_path,
 };
+#[cfg(any(target_os = "macos", all(test, unix)))]
+use super::{is_first_run_at, mark_first_run_complete_at};
 
 // ── Launch at Login (macOS) ──
 //
@@ -399,6 +401,53 @@ pub(super) fn first_run_launch_at_login_action(
     }
 }
 
+/// Whether this launch is the one that sets up Launch at Login for a new user,
+/// or `None` if it must leave Launch at Login alone because the running copy is
+/// not `durable` (see `is_durable_app_path`).
+///
+/// The first-run marker alone cannot answer this. A first launch from the disk
+/// image writes it too, once the dashboard opens, and the installed app would
+/// then never register. So such a launch leaves `pending_marker` for the next
+/// durable one, which removes it. Removing it before registering keeps this a
+/// one-shot, so it cannot undo a user's later choice to turn the setting off.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub(super) fn claim_launch_at_login_onboarding(
+    durable: bool,
+    first_run_marker: &Path,
+    pending_marker: &Path,
+    already_enabled: bool,
+    log: impl Fn(&str),
+) -> Option<bool> {
+    let is_first_run = is_first_run_at(first_run_marker);
+    if !durable {
+        log(
+            "Launch at Login left unchanged: app is running from its disk image or \
+             another temporary location rather than /Applications.",
+        );
+        if first_run_launch_at_login_action(is_first_run, already_enabled)
+            == FirstRunLaunchAtLoginAction::Register
+        {
+            if let Err(e) = mark_first_run_complete_at(pending_marker) {
+                log(&format!(
+                    "Failed to leave Launch at Login setup for the installed app: {e}"
+                ));
+            }
+        }
+        return None;
+    }
+    match std::fs::remove_file(pending_marker) {
+        Ok(()) => Some(true),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                log(&format!(
+                    "Failed to remove the pending Launch at Login marker: {e}"
+                ));
+            }
+            Some(is_first_run)
+        }
+    }
+}
+
 /// Decision outcome for a user-initiated Launch at Login toggle (click
 /// on the tray menu check item). Pure function, same testability
 /// rationale as `first_run_launch_at_login_action`.
@@ -407,17 +456,44 @@ pub(super) fn first_run_launch_at_login_action(
 pub(crate) enum ToggleLaunchAtLoginOutcome {
     Enable,
     Disable,
+    /// The running copy is temporary, so macOS could not start it at login.
+    /// Tell the user to install it first.
+    RefuseTemporaryCopy,
 }
 
 #[allow(dead_code)]
 pub(crate) fn toggle_launch_at_login_outcome(
     currently_enabled: bool,
+    exe_is_durable: bool,
 ) -> ToggleLaunchAtLoginOutcome {
     if currently_enabled {
         ToggleLaunchAtLoginOutcome::Disable
-    } else {
+    } else if exe_is_durable {
         ToggleLaunchAtLoginOutcome::Enable
+    } else {
+        ToggleLaunchAtLoginOutcome::RefuseTemporaryCopy
     }
+}
+
+/// Tell the user why Launch at Login was not turned on. They just clicked the
+/// menu item, so this is an alert rather than a notification, which macOS may
+/// suppress. Runs on its own thread so the menu keeps working meanwhile.
+#[cfg(target_os = "macos")]
+pub(crate) fn explain_launch_at_login_needs_install() {
+    const SCRIPT: &str = r#"display alert "Install Freenet first" message "This copy of Freenet is running from its disk image or another temporary place, so macOS could not start it at login. Quit Freenet, drag it to your Applications folder, and open it from there. Then check that Launch at Login is on." giving up after 120"#;
+    std::thread::spawn(|| {
+        // Null all three handles: the wrapper has detached from its console
+        // (see the FreeConsole cross-reference in wrapper.rs::run_wrapper).
+        if let Err(e) = std::process::Command::new("osascript")
+            .args(["-e", SCRIPT])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+        {
+            tracing::warn!("Failed to explain why Launch at Login stayed off: {}", e);
+        }
+    });
 }
 
 /// Startup self-heal: if Launch at Login is enabled but the plist points
@@ -426,17 +502,14 @@ pub(crate) fn toggle_launch_at_login_outcome(
 /// no-op when the plist is already current, or when Launch at Login is
 /// disabled, or when we can't figure out the expected location.
 #[cfg(target_os = "macos")]
-pub(super) fn refresh_launch_at_login_plist_if_stale(log_dir: &Path) {
+fn refresh_launch_at_login_plist_if_stale(log_dir: &Path, exe: &Path) {
     if !is_launch_at_login_enabled() {
         return;
     }
     let Some(plist) = launch_agent_plist_path() else {
         return;
     };
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    match rewrite_launch_agent_plist_if_stale(&plist, &exe) {
+    match rewrite_launch_agent_plist_if_stale(&plist, exe) {
         Ok(true) => log_wrapper_event(log_dir, "Refreshed stale Launch at Login agent"),
         Ok(false) => {}
         Err(e) => log_wrapper_event(
@@ -846,6 +919,10 @@ fn resolve_legacy_install(legacy_plist: &Path) -> ResolvedLegacyInstall {
 ///   Launch at Login but the plist's embedded executable path no longer
 ///   matches the current one (user moved the .app, upgraded via a new
 ///   DMG installed elsewhere, etc.), rewrite it.
+/// - If this copy runs from the disk image, do none of this and leave it to the
+///   installed app (see [`claim_launch_at_login_onboarding`]). That includes
+///   the migration below, which would replace a working install with a
+///   LaunchAgent for a copy that is about to disappear.
 /// - If a legacy `org.freenet.node` LaunchAgent from the install.sh era is
 ///   present, migrate away from it (issue #3943): boot it out, remove its
 ///   plist + wrapper + the binaries that install owned, then register our own
@@ -861,13 +938,34 @@ fn resolve_legacy_install(legacy_plist: &Path) -> ResolvedLegacyInstall {
 /// on first launch even though Launch at Login had been enabled.
 #[cfg(target_os = "macos")]
 pub(super) fn macos_launch_at_login_startup(log_dir: &Path) {
-    // Resolve the onboarding first-run marker up front: the auto-register
-    // decision below uses it. (The legacy migration is gated on its OWN marker,
-    // not this one — see below.)
-    let Some(marker) = first_run_marker_path() else {
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            log_wrapper_event(
+                log_dir,
+                &format!("Launch at Login: could not resolve current exe: {e}"),
+            );
+            return;
+        }
+    };
+    // Settle the onboarding question up front: the auto-register decision
+    // below uses it. (The legacy migration is gated on its OWN marker, not on
+    // this; see below.)
+    let (Some(marker), Some(pending_marker)) = (
+        first_run_marker_path(),
+        launch_at_login_pending_marker_path(),
+    ) else {
         return;
     };
-    let is_first_run = is_first_run_at(&marker);
+    let Some(is_first_run) = claim_launch_at_login_onboarding(
+        is_durable_app_path(&exe),
+        &marker,
+        &pending_marker,
+        is_launch_at_login_enabled() || legacy_launchd_agent_present(),
+        |message| log_wrapper_event(log_dir, message),
+    ) else {
+        return;
+    };
 
     // Legacy-install migration (issue #3943). If a pre-existing install.sh
     // launch agent is present, boot it out, remove its plist + auto-update
@@ -919,23 +1017,17 @@ pub(super) fn macos_launch_at_login_startup(log_dir: &Path) {
     // recreate the plist against their explicit choice (Codex P2, round 5).
     let migrated_off_legacy = migrated && !legacy_present;
     if migrated_off_legacy && !is_launch_at_login_enabled() {
-        match std::env::current_exe() {
-            Ok(exe) => match enable_launch_at_login(&exe) {
-                Ok(()) => log_wrapper_event(
-                    log_dir,
-                    "Migration: registered replacement Launch at Login agent",
-                ),
-                Err(e) => log_wrapper_event(
-                    log_dir,
-                    &format!(
-                        "Migration: replacement Launch at Login registration failed ({e}). \
-                         Enable it from the Freenet tray menu if you want auto-start on login."
-                    ),
-                ),
-            },
+        match enable_launch_at_login(&exe) {
+            Ok(()) => log_wrapper_event(
+                log_dir,
+                "Migration: registered replacement Launch at Login agent",
+            ),
             Err(e) => log_wrapper_event(
                 log_dir,
-                &format!("Migration: could not resolve current exe for replacement agent: {e}"),
+                &format!(
+                    "Migration: replacement Launch at Login registration failed ({e}). \
+                     Enable it from the Freenet tray menu if you want auto-start on login."
+                ),
             ),
         }
     }
@@ -982,17 +1074,11 @@ pub(super) fn macos_launch_at_login_startup(log_dir: &Path) {
     // here we only handle genuine first-run and the stale-plist self-heal.
     let already_enabled = is_launch_at_login_enabled() || legacy_present;
     match first_run_launch_at_login_action(is_first_run, already_enabled) {
-        FirstRunLaunchAtLoginAction::Register => match std::env::current_exe() {
-            Ok(exe) => match enable_launch_at_login(&exe) {
-                Ok(()) => log_wrapper_event(log_dir, "First-run: registered Launch at Login agent"),
-                Err(e) => log_wrapper_event(
-                    log_dir,
-                    &format!("First-run Launch at Login registration failed: {e}"),
-                ),
-            },
+        FirstRunLaunchAtLoginAction::Register => match enable_launch_at_login(&exe) {
+            Ok(()) => log_wrapper_event(log_dir, "First-run: registered Launch at Login agent"),
             Err(e) => log_wrapper_event(
                 log_dir,
-                &format!("First-run Launch at Login: could not resolve current exe: {e}"),
+                &format!("First-run Launch at Login registration failed: {e}"),
             ),
         },
         FirstRunLaunchAtLoginAction::AlreadyEnabled | FirstRunLaunchAtLoginAction::NotFirstRun => {
@@ -1001,7 +1087,7 @@ pub(super) fn macos_launch_at_login_startup(log_dir: &Path) {
             // resurrect a rewrite cycle on a legacy-only install (own plist
             // absent), and don't fight a user who deliberately disabled it.
             if is_launch_at_login_enabled() {
-                refresh_launch_at_login_plist_if_stale(log_dir);
+                refresh_launch_at_login_plist_if_stale(log_dir, &exe);
             }
         }
     }

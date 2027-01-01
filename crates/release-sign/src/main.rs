@@ -15,16 +15,22 @@
 //! seed (`FREENET_RELEASE_PQ_SIGNING_SEED`). For the offline **recovery** key
 //! set every key, Ed25519 included, comes from one seed (`--derive-ed25519`).
 //!
+//! It also signs the **gateway list** new nodes download from freenet.org
+//! (`--kind gateway-list`, #6565) with a key of its own, both halves derived
+//! from `FREENET_GATEWAY_LIST_SIGNING_SEED`. Verifier:
+//! `crates/core/src/config/gateway_index.rs`.
+//!
 //! Secret seeds are read from a file or an environment variable and are never
 //! printed. Every signing command verifies its own output against the
 //! committed key set before writing it.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use freenet_crypto::{
     AlgId, Signature, SignatureSet, SigningKeySet, VerifyingKey, VerifyingKeySet,
 };
@@ -35,8 +41,12 @@ use zeroize::Zeroizing;
 /// `crates/core/src/bin/commands/update/release_keys.rs` (pinned by a test).
 const MANIFEST_DOMAIN: &[u8] = b"freenet-core release SHA256SUMS v1";
 
-/// Algorithms every release signature set carries. Must equal `REQUIRED` in
-/// `release_keys.rs` (pinned by a test).
+/// Signing domain of the gateway list. Must equal `INDEX_DOMAIN` in
+/// `crates/core/src/config/gateway_index.rs` (pinned by a test).
+const GATEWAY_LIST_DOMAIN: &[u8] = b"freenet-core gateway list v1";
+
+/// Algorithms every signature set carries. Must equal `REQUIRED` in
+/// `release_keys.rs` and `gateway_index.rs` (pinned by tests).
 const REQUIRED: [AlgId; 2] = [AlgId::ED25519, AlgId::ML_DSA_87];
 
 /// The post-quantum half of the release key set.
@@ -54,6 +64,34 @@ const PLACEHOLDER_RECOVERY_SEED: [u8; 32] = [0x56; 32];
 struct Cli {
     #[command(subcommand)]
     command: Command,
+}
+
+/// What is being signed. Each kind has its own signing domain, so a signature
+/// over one can never be passed off as a signature over the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum Kind {
+    /// A release's `SHA256SUMS.txt`.
+    Release,
+    /// The list of gateways served at freenet.org/keys/gateways.toml.
+    GatewayList,
+}
+
+impl Kind {
+    fn domain(self) -> &'static [u8] {
+        match self {
+            Kind::Release => MANIFEST_DOMAIN,
+            Kind::GatewayList => GATEWAY_LIST_DOMAIN,
+        }
+    }
+
+    /// Refuse a payload that nodes would verify and then be unable to use.
+    fn check_payload(self, payload: &[u8]) -> Result<()> {
+        ensure!(!payload.is_empty(), "the file is empty");
+        match self {
+            Kind::Release => Ok(()),
+            Kind::GatewayList => check_gateway_list(payload),
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -75,6 +113,8 @@ enum Command {
     },
     /// Write the framed message the Ed25519 entry signs, for openssl.
     Ed25519Message {
+        #[arg(long, value_enum, default_value = "release")]
+        kind: Kind,
         #[arg(long)]
         manifest: PathBuf,
         #[arg(long)]
@@ -83,6 +123,8 @@ enum Command {
     /// Sign a manifest and write the signature set, after verifying it against
     /// `--keyset`.
     Sign {
+        #[arg(long, value_enum, default_value = "release")]
+        kind: Kind,
         #[command(flatten)]
         seed: SeedSource,
         /// Ed25519 signature (64 bytes) over the `ed25519-message` output,
@@ -103,6 +145,8 @@ enum Command {
     },
     /// Verify a signature set against a key set (every required algorithm).
     Verify {
+        #[arg(long, value_enum, default_value = "release")]
+        kind: Kind,
         #[arg(long)]
         keyset: PathBuf,
         #[arg(long)]
@@ -121,6 +165,8 @@ enum Command {
     /// `openssl pkeyutl -verify -pubin -keyform DER -inkey <alg>.der -rawin
     /// -in <alg>.msg -sigfile <alg>.sig` verifies each entry.
     OpensslExport {
+        #[arg(long, value_enum, default_value = "release")]
+        kind: Kind,
         #[arg(long)]
         keyset: PathBuf,
         #[arg(long)]
@@ -167,13 +213,18 @@ fn main() -> Result<()> {
             show(&keys);
             Ok(())
         }
-        Command::Ed25519Message { manifest, out } => {
+        Command::Ed25519Message {
+            kind,
+            manifest,
+            out,
+        } => {
             let payload = read(&manifest)?;
-            let msg = freenet_crypto::signed_message(MANIFEST_DOMAIN, AlgId::ED25519, &payload)
+            let msg = freenet_crypto::signed_message(kind.domain(), AlgId::ED25519, &payload)
                 .map_err(crypto)?;
             fs::write(&out, msg).with_context(|| format!("writing {}", out.display()))
         }
         Command::Sign {
+            kind,
             seed,
             ed25519_sig,
             derive_ed25519,
@@ -183,15 +234,16 @@ fn main() -> Result<()> {
         } => {
             let seed = seed.load()?;
             let payload = read(&manifest)?;
-            ensure!(!payload.is_empty(), "{} is empty", manifest.display());
+            kind.check_payload(&payload)
+                .with_context(|| format!("refusing to sign {}", manifest.display()))?;
             let ed = match (ed25519_sig, derive_ed25519) {
                 (Some(path), false) => Ed25519Entry::External(read(&path)?),
                 (None, true) => Ed25519Entry::Derive,
                 _ => bail!("give exactly one of --ed25519-sig or --derive-ed25519"),
             };
-            let sigs = sign(&seed, ed, &payload)?;
+            let sigs = sign(&seed, ed, kind.domain(), &payload)?;
             let keys = VerifyingKeySet::from_bytes(&read(&keyset)?).map_err(crypto)?;
-            keys.verify(&REQUIRED, MANIFEST_DOMAIN, &payload, &sigs)
+            keys.verify(&REQUIRED, kind.domain(), &payload, &sigs)
                 .map_err(|e| {
                     anyhow::anyhow!(
                         "the signature set does not verify against {} ({e:?}); \
@@ -210,14 +262,18 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Verify {
+            kind,
             keyset,
             manifest,
             sigset,
         } => {
             let keys = VerifyingKeySet::from_bytes(&read(&keyset)?).map_err(crypto)?;
             let sigs = SignatureSet::from_bytes(&read(&sigset)?).map_err(crypto)?;
-            keys.verify(&REQUIRED, MANIFEST_DOMAIN, &read(&manifest)?, &sigs)
+            let payload = read(&manifest)?;
+            keys.verify(&REQUIRED, kind.domain(), &payload, &sigs)
                 .map_err(crypto)?;
+            kind.check_payload(&payload)
+                .with_context(|| format!("{} is signed but unusable", manifest.display()))?;
             println!(
                 "OK: {} verifies against {}",
                 sigset.display(),
@@ -230,11 +286,12 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::OpensslExport {
+            kind,
             keyset,
             manifest,
             sigset,
             dir,
-        } => openssl_export(&keyset, &manifest, &sigset, &dir),
+        } => openssl_export(kind, &keyset, &manifest, &sigset, &dir),
     }
 }
 
@@ -326,11 +383,11 @@ enum Ed25519Entry {
     Derive,
 }
 
-fn sign(seed: &[u8; 32], ed: Ed25519Entry, payload: &[u8]) -> Result<SignatureSet> {
+fn sign(seed: &[u8; 32], ed: Ed25519Entry, domain: &[u8], payload: &[u8]) -> Result<SignatureSet> {
     match ed {
         Ed25519Entry::Derive => SigningKeySet::from_seed(seed, &REQUIRED)
             .map_err(crypto)?
-            .sign(MANIFEST_DOMAIN, payload)
+            .sign(domain, payload)
             .map_err(crypto),
         Ed25519Entry::External(ed_sig) => {
             ensure!(
@@ -340,13 +397,84 @@ fn sign(seed: &[u8; 32], ed: Ed25519Entry, payload: &[u8]) -> Result<SignatureSe
             );
             let pq = SigningKeySet::from_seed(seed, &PQ)
                 .map_err(crypto)?
-                .sign(MANIFEST_DOMAIN, payload)
+                .sign(domain, payload)
                 .map_err(crypto)?;
             let mut sigs = vec![Signature::new(AlgId::ED25519, ed_sig).map_err(crypto)?];
             sigs.extend(pq.signatures().iter().cloned());
             SignatureSet::new(sigs).map_err(crypto)
         }
     }
+}
+
+/// Check a gateway list for mistakes that would leave nodes with a correctly
+/// signed list they cannot use: they skip an entry they cannot parse, and the
+/// gateway is lost to them. Each entry needs an `address` with a port, the
+/// gateway's X25519 `key` in hex, and the `public_key` path: nodes that predate the
+/// signature fetch the key from there, and newer ones name their local copy of
+/// the key after its file name, so two entries must not share one.
+fn check_gateway_list(payload: &[u8]) -> Result<()> {
+    let text = std::str::from_utf8(payload).context("the gateway list is not UTF-8")?;
+    let table: toml::Table = toml::from_str(text).context("the gateway list is not TOML")?;
+    let entries = table
+        .get("gateways")
+        .and_then(|g| g.as_array())
+        .context("the gateway list has no [[gateways]] entries")?;
+    ensure!(!entries.is_empty(), "the gateway list is empty");
+    let mut names = HashSet::new();
+    for (i, entry) in entries.iter().enumerate() {
+        let n = i + 1;
+        let address = entry
+            .get("address")
+            .and_then(|a| a.as_table())
+            .with_context(|| format!("gateway {n} has no address"))?;
+        let address: Vec<_> = address
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let valid = match address[..] {
+            [("hostname", Some(host))] => host
+                .rsplit_once(':')
+                .is_some_and(|(name, port)| !name.is_empty() && port.parse::<u16>().is_ok()),
+            [("host_address", Some(ip))] => ip.parse::<std::net::SocketAddr>().is_ok(),
+            _ => false,
+        };
+        ensure!(
+            valid,
+            "gateway {n}: `address` must hold either `hostname = \"name:port\"` or `host_address = \"ip:port\"`"
+        );
+        ensure!(
+            entry.get("native").is_none_or(|v| v.is_bool()),
+            "gateway {n}: `native` must be true or false"
+        );
+        ensure!(
+            entry.get("ipv6").is_none_or(|v| v
+                .as_str()
+                .is_some_and(|ip| ip.parse::<std::net::Ipv6Addr>().is_ok())),
+            "gateway {n}: `ipv6` must be an IPv6 address"
+        );
+        ensure!(
+            entry.get("location").is_none(),
+            "gateway {n}: nodes ignore `location`, so leave it out"
+        );
+        let key = entry
+            .get("key")
+            .and_then(|k| k.as_str())
+            .with_context(|| format!("gateway {n} has no `key`"))?;
+        ensure!(
+            hex::decode(key).is_ok_and(|k| k.len() == 32),
+            "gateway {n}: `key` must be 64 hex characters"
+        );
+        let name = entry
+            .get("public_key")
+            .and_then(|k| k.as_str())
+            .and_then(|k| Path::new(k).file_name())
+            .with_context(|| format!("gateway {n} has no `public_key` file"))?;
+        ensure!(
+            names.insert(name),
+            "gateway {n} reuses the `public_key` file name of another gateway"
+        );
+    }
+    Ok(())
 }
 
 fn show(keys: &VerifyingKeySet) {
@@ -412,7 +540,13 @@ fn alg_file_stem(alg: AlgId) -> &'static str {
     }
 }
 
-fn openssl_export(keyset: &Path, manifest: &Path, sigset: &Path, dir: &Path) -> Result<()> {
+fn openssl_export(
+    kind: Kind,
+    keyset: &Path,
+    manifest: &Path,
+    sigset: &Path,
+    dir: &Path,
+) -> Result<()> {
     let keys = VerifyingKeySet::from_bytes(&read(keyset)?).map_err(crypto)?;
     let sigs = SignatureSet::from_bytes(&read(sigset)?).map_err(crypto)?;
     let payload = read(manifest)?;
@@ -428,7 +562,7 @@ fn openssl_export(keyset: &Path, manifest: &Path, sigset: &Path, dir: &Path) -> 
         fs::write(dir.join(format!("{stem}.der")), spki_der(alg, key.body())?)?;
         fs::write(
             dir.join(format!("{stem}.msg")),
-            freenet_crypto::signed_message(MANIFEST_DOMAIN, alg, &payload).map_err(crypto)?,
+            freenet_crypto::signed_message(kind.domain(), alg, &payload).map_err(crypto)?,
         )?;
         fs::write(dir.join(format!("{stem}.sig")), sig.body())?;
     }
@@ -490,6 +624,108 @@ mod tests {
         );
     }
 
+    /// The gateway-list verifier must use this tool's domain and algorithms, or
+    /// every node would refuse the list this tool signs.
+    #[test]
+    fn gateway_list_domain_and_algorithms_match_the_verifier() {
+        let src = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/src/config/gateway_index.rs"),
+        )
+        .expect("read gateway_index.rs");
+        let domain = format!(
+            "const INDEX_DOMAIN: &[u8] = b\"{}\";",
+            std::str::from_utf8(GATEWAY_LIST_DOMAIN).unwrap()
+        );
+        assert_eq!(src.matches(&domain).count(), 1, "expected `{domain}`");
+        assert!(
+            src.contains("const REQUIRED: [AlgId; 2] = [AlgId::ED25519, AlgId::ML_DSA_87];"),
+            "gateway_index.rs REQUIRED must equal this tool's REQUIRED"
+        );
+    }
+
+    /// A signature over one kind of file is worthless as a signature over the
+    /// other, even with the same key and the same bytes.
+    #[test]
+    fn a_signature_does_not_carry_over_to_the_other_kind() {
+        let seed = [3u8; 32];
+        let keys = SigningKeySet::from_seed(&seed, &REQUIRED)
+            .unwrap()
+            .verifying_keys();
+        for (signed_as, other) in [
+            (Kind::Release, Kind::GatewayList),
+            (Kind::GatewayList, Kind::Release),
+        ] {
+            let sigs = sign(&seed, Ed25519Entry::Derive, signed_as.domain(), b"x").unwrap();
+            keys.verify(&REQUIRED, signed_as.domain(), b"x", &sigs)
+                .unwrap();
+            assert!(
+                keys.verify(&REQUIRED, other.domain(), b"x", &sigs).is_err(),
+                "{signed_as:?} signature accepted as {other:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gateway_list_check_refuses_lists_nodes_cannot_use() {
+        let entry = |file: &str, key: &str| {
+            format!(
+                "[[gateways]]\npublic_key = \"keys/{file}\"\nkey = \"{key}\"\n\
+                 [gateways.address]\nhostname = \"gw.example:1\"\n"
+            )
+        };
+        let key = "ab".repeat(32);
+        let good = entry("a.pem", &key) + &entry("b.pem", &key);
+        check_gateway_list(good.as_bytes()).unwrap();
+        check_gateway_list(include_bytes!(
+            "../../core/src/config/gateway-list/gateways.toml"
+        ))
+        .unwrap();
+        let with_address = |line: &str| good.replacen("hostname = \"gw.example:1\"", line, 1);
+        let with_field = |line: &str| good.replacen("\nkey = ", &format!("\n{line}\nkey = "), 1);
+        for ok in [
+            with_address("host_address = \"203.0.113.1:31337\""),
+            with_field("native = true\nipv6 = \"2001:db8::1\""),
+        ] {
+            check_gateway_list(ok.as_bytes()).unwrap();
+        }
+
+        let no_address = format!("[[gateways]]\npublic_key = \"a.pem\"\nkey = \"{key}\"\n");
+        let no_key = good.replacen("key = \"abab", "other = \"abab", 1);
+        let no_file = good.replacen("public_key", "other", 1);
+        for (why, bad) in [
+            ("not TOML", "this is [not toml".to_string()),
+            ("no entries", "name = 1\n".to_string()),
+            ("empty list", "gateways = []\n".to_string()),
+            ("no address", no_address),
+            (
+                "misspelled address",
+                with_address("hostnam = \"gw.example:1\""),
+            ),
+            ("no port", with_address("hostname = \"gw.example\"")),
+            (
+                "bad IP address",
+                with_address("host_address = \"203.0.113.999:1\""),
+            ),
+            (
+                "two addresses",
+                with_address("hostname = \"a:1\"\nhost_address = \"203.0.113.1:1\""),
+            ),
+            ("native is text", with_field("native = \"true\"")),
+            ("bad IPv6", with_field("ipv6 = \"203.0.113.1\"")),
+            ("location", with_field("location = 0.5")),
+            ("no key", no_key),
+            ("short key", entry("a.pem", &"ab".repeat(31))),
+            ("key not hex", entry("a.pem", &"zz".repeat(32))),
+            ("no key file", no_file),
+            (
+                "shared file name",
+                entry("a.pem", &key) + &entry("a.pem", &key),
+            ),
+        ] {
+            assert!(check_gateway_list(bad.as_bytes()).is_err(), "{why}");
+        }
+    }
+
     #[test]
     fn placeholder_seeds_match_the_verifier_tests() {
         let src = core_release_keys_src();
@@ -514,12 +750,24 @@ mod tests {
             },
         )
         .unwrap();
-        let sigs = sign(&seed, Ed25519Entry::External(ed_body.clone()), payload).unwrap();
+        let sigs = sign(
+            &seed,
+            Ed25519Entry::External(ed_body.clone()),
+            MANIFEST_DOMAIN,
+            payload,
+        )
+        .unwrap();
         keys.verify(&REQUIRED, MANIFEST_DOMAIN, payload, &sigs)
             .unwrap();
 
         // A different PQ seed no longer matches the key set.
-        let wrong = sign(&[10u8; 32], Ed25519Entry::External(ed_body), payload).unwrap();
+        let wrong = sign(
+            &[10u8; 32],
+            Ed25519Entry::External(ed_body),
+            MANIFEST_DOMAIN,
+            payload,
+        )
+        .unwrap();
         assert!(
             keys.verify(&REQUIRED, MANIFEST_DOMAIN, payload, &wrong)
                 .is_err()
