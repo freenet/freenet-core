@@ -7449,6 +7449,39 @@ async fn a_leaf_without_a_free_slot_is_refused_at_promotion() {
     assert_eq!((cm.leaf_count(), cm.connection_count()), (held, 0));
 }
 
+/// #7074: a leaf that reconnects from another IPv6 address takes the place of
+/// its old connection once that is quiet. One that returns over IPv4 does not
+/// get into the ring that way: only an accepted CONNECT puts it there.
+#[tokio::test]
+async fn a_returning_leaf_takes_its_old_place_only_as_a_leaf() {
+    let mut h = Harness::with_config("leaf-returns", |config| {
+        config.own_addr = Some("192.0.2.177:31337".parse().unwrap());
+    })
+    .await;
+    let cm = h.mgr.bridge.op_manager.ring.connection_manager.clone();
+    for (old, new) in [
+        ("[2001:db8:7077::1]:9204", "[2001:db8:7077::2]:9204"),
+        ("[2001:db8:7077::3]:9204", "198.51.100.177:9204"),
+    ] {
+        let (old, new): (SocketAddr, SocketAddr) = (old.parse().unwrap(), new.parse().unwrap());
+        let leaf_key = key();
+        let clock = h.dial_with_receipt(old, &leaf_key).await;
+        assert!(cm.is_leaf(old));
+        h.accept(new).await;
+        h.try_connect_request(new, PeerKeyLocation::with_unknown_addr(leaf_key.clone()))
+            .await;
+        assert_eq!(h.pending_on(new), Some(false));
+
+        clock.go_quiet(identity::HOLD_WINDOW + Duration::from_secs(1));
+        let handshake = h.handshake.clone();
+        h.mgr.retry_pending_claims(&handshake, &mut h.state).await;
+        assert!(!h.mgr.connections.contains_key(&old) && !cm.is_leaf(old));
+        assert_eq!(h.mgr.connections[&new].pub_key(), Some(&leaf_key));
+        assert_eq!(cm.is_leaf(new), new.is_ipv6(), "{new}");
+        assert!(!cm.is_in_ring(new), "{new}");
+    }
+}
+
 /// #7074: a leaf checks IPv4 by a handshake with a gateway that it is connected
 /// to over IPv6, even if the last dial there failed a moment ago. The check
 /// leaves the IPv6 connection alone, also one that has been quiet so long that

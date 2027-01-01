@@ -2804,6 +2804,34 @@ mod tests {
         assert!(node.op_manager.broadcast_tree.is_peer_lazy(key.id(), &pk_a));
     }
 
+    /// #7074: a leaf gets updates from this node but passes none on, so it does
+    /// not count as the eager co-host that must remain in the ring.
+    #[tokio::test(start_paused = true)]
+    async fn a_leaf_is_not_the_eager_cohost_that_a_prune_must_leave() {
+        let node = build_simple_node("pt-prune-leaf").await;
+        let key = make_contract_key(1);
+        host_locally(&node.op_manager, &key);
+        let (pk, addr, _) = add_connected_peer(
+            &node.op_manager,
+            28103,
+            0.1,
+            Some(crate::node::PLUMTREE_MIN_VERSION),
+        );
+        let leaf = TransportKeypair::new().public().clone();
+        let leaf_addr = "[2001:db8:7078::1]:28104".parse().unwrap();
+        let connections = &node.op_manager.ring.connection_manager;
+        connections.add_leaf(leaf_addr, leaf.clone()).unwrap();
+        connections.record_remote_version(leaf_addr, Some(crate::node::PLUMTREE_MIN_VERSION));
+        advertise_cohost(&node.op_manager, &pk, &key);
+        advertise_cohost(&node.op_manager, &leaf, &key);
+        assert_eq!(connected_cohosts_for(&node.op_manager, key.id()).len(), 2);
+
+        node.op_manager
+            .broadcast_tree
+            .handle_inbound_broadcast_prune(&node.op_manager, key, addr);
+        assert!(!node.op_manager.broadcast_tree.is_peer_lazy(key.id(), &pk));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn graft_promotes_peer_and_grants_30s_immunity() {
         let mut node = build_simple_node("pt-graft-immunity").await;

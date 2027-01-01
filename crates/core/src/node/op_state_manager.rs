@@ -4294,6 +4294,7 @@ mod tests {
             ]
             .map(|peer| peer.and_then(|peer| peer.socket_addr()));
             assert_eq!(chosen, [(!is_leaf).then_some(addr); 3]);
+            assert!(connections.is_heartbeat_peer(addr, &host));
             assert!(connections.heartbeat_peers().contains(&(addr, host)));
         }
     }

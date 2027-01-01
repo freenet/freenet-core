@@ -355,15 +355,16 @@ impl P2pConnManager {
         state: &mut EventListenerState,
     ) {
         TRANSPORT_METRICS.record_conn_identity(quiet, ConnIdentity::QuietHolderReplaced);
-        let is_leaf = self
-            .bridge
-            .op_manager
-            .ring
-            .connection_manager
-            .is_leaf(quiet);
-        if self.is_in_ring_for_this_conn(quiet)
-            && (is_leaf || self.ring_key_at(quiet).as_ref() == Some(key))
-        {
+        let cm = &self.bridge.op_manager.ring.connection_manager;
+        // A leaf's place is taken only by a leaf: one that returns over IPv4
+        // enters the ring by a CONNECT like any other node (#7074).
+        let same_place = if cm.is_leaf(quiet) {
+            identity::pending_claimant(&self.connections, Some(quiet), key)
+                .is_some_and(|(claimant, _)| cm.serves_as_leaf(claimant))
+        } else {
+            self.ring_key_at(quiet).as_ref() == Some(key)
+        };
+        if same_place && self.is_in_ring_for_this_conn(quiet) {
             identity::promote_newest_claim(&mut self.connections, key);
         }
         tracing::info!(
@@ -1305,7 +1306,8 @@ impl P2pConnManager {
                     "Outgoing connection to peer blocked by local policy"
                 );
                 // The policy names addresses, so the gateway's other address is
-                // still allowed (#3666).
+                // still allowed (#3666), but not one that makes this node a
+                // leaf: a blocked address is not a failed one (#7074).
                 self.bridge
                     .op_manager
                     .gateway_dials

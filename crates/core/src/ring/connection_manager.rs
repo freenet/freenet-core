@@ -2944,6 +2944,15 @@ impl ConnectionManager {
             .collect()
     }
 
+    /// Whether the peer `key` is still at `addr` and one of
+    /// [`Self::heartbeat_peers`].
+    pub(crate) fn is_heartbeat_peer(&self, addr: SocketAddr, key: &TransportPublicKey) -> bool {
+        self.is_in_ring_or_leaf(addr)
+            && self
+                .get_peer_by_addr(addr)
+                .is_some_and(|peer| peer.pub_key() == key)
+    }
+
     /// How many requests to be served as a leaf found no free slot.
     pub(crate) fn leaves_refused(&self) -> u64 {
         self.leaves.refused()
@@ -5898,6 +5907,8 @@ mod tests {
         let dials = GatewayDials::new(&gateways, &key());
         assert_eq!(cm.ring_links(), RingLinks::None);
         assert_eq!(next(&dials, &cm), v4);
+        dials.try_others_first(v4);
+        assert_eq!(next(&dials, &cm), v4, "refused locally, not failed");
         dials.record_failure(v4);
         assert_eq!(next(&dials, &cm), v6, "IPv4 failed");
 

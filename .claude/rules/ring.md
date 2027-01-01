@@ -39,8 +39,9 @@ WHEN comparing a peer's distance to a key with this node's:
 WHEN dialling a configured gateway:
   → Take the addresses from GatewayDials::to_dial. It allows a gateway's IPv6
     address only when the last dial to every IPv4 one failed. A new leaf checks
-    IPv4 at once and then at growing intervals (Ipv4Checks), so a node with
-    working IPv4 is a leaf for seconds at most.
+    IPv4 at once and then at growing intervals, up to ten minutes (Ipv4Checks).
+    So a node that only tried IPv6 first is a leaf for seconds, and one whose
+    IPv4 comes back after a long outage until its next check.
 A leaf (is_leaf_node) is never root, and seeks no neighbours in the ring.
 ```
 

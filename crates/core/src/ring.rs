@@ -1900,12 +1900,10 @@ impl Ring {
                 // snapshotted at cycle start may have disconnected or been
                 // replaced (NAT port reuse / keypair restart) during an earlier
                 // `spread_delay` sleep.
-                let still_same_ring_peer = ring.connection_manager.is_in_ring_or_leaf(peer_addr)
-                    && ring
-                        .connection_manager
-                        .get_peer_by_addr(peer_addr)
-                        .is_some_and(|p| p.pub_key() == &peer_pub_key);
-                if !still_same_ring_peer {
+                if !ring
+                    .connection_manager
+                    .is_heartbeat_peer(peer_addr, &peer_pub_key)
+                {
                     tracing::debug!(
                         peer = %peer_addr,
                         "Interest heartbeat: skipping peer disconnected or replaced during cycle"
