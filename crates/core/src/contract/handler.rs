@@ -2645,7 +2645,10 @@ pub mod test {
         request.priority = crate::contract::fair_queue::Priority::Background;
         let key = request.req.key().clone();
         let gate = crate::contract::delegate_lane::DelegateGate::new();
-        forwarder.forward(request, gate.ticket_for_test(&key, None));
+        forwarder.forward(
+            request,
+            gate.ticket_for_test(&crate::contract::delegate_lane::RunKey::node_local(&key)),
+        );
         let (id, ev, priority) =
             tokio::time::timeout(Duration::from_secs(5), rcv.recv_from_sender()).await??;
         assert_eq!(id.id, 4242);
@@ -2831,7 +2834,10 @@ pub mod test {
         let key = request.req.key().clone();
         let gate = crate::contract::delegate_lane::DelegateGate::new();
         let before = lane_refusals(Lane::Client);
-        forwarder.forward(request, gate.ticket_for_test(&key, None));
+        forwarder.forward(
+            request,
+            gate.ticket_for_test(&crate::contract::delegate_lane::RunKey::node_local(&key)),
+        );
         let (_, answer) = tokio::time::timeout(Duration::from_secs(5), answer)
             .await
             .expect("the client is answered at once")

@@ -3,6 +3,7 @@
 //! registration, `Installed`/`NodeStarted` delivery, and the unprompted-run
 //! budget.
 
+use super::delegate_lane::RunKey;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -2115,7 +2116,10 @@ async fn a_parked_notification_run_is_charged_to_its_delegate_only() {
         Some(&mut park),
     )
     .await;
-    assert!(park.is_parked(&key), "the notification run parked");
+    assert!(
+        park.is_parked(&RunKey::node_local(&key)),
+        "the notification run parked"
+    );
     let (delegate_parked, node_parked) = caps.duty_balances_us(&key);
     let delegate_parked = delegate_parked.expect("first leg charged to the delegate");
 
@@ -2619,7 +2623,10 @@ async fn the_hop_cap_holds_across_a_park() {
         Some(&mut park),
     )
     .await;
-    assert!(park.is_parked(&key), "the run parked on its prompt");
+    assert!(
+        park.is_parked(&RunKey::node_local(&key)),
+        "the run parked on its prompt"
+    );
     assert_eq!(runs_of(&observations, &other), before_park);
 
     let resume = tokio::time::timeout(Duration::from_secs(10), resume_rx.recv())
@@ -2627,7 +2634,10 @@ async fn the_hop_cap_holds_across_a_park() {
         .expect("the prompt is answered")
         .expect("resume");
     super::handle_delegate_resume(&mut handler, &mut park, &prompter, resume).await;
-    assert!(!park.is_parked(&key), "the resumed run finished");
+    assert!(
+        !park.is_parked(&RunKey::node_local(&key)),
+        "the resumed run finished"
+    );
     assert_eq!(
         runs_of(&observations, &other),
         cap,
@@ -2964,7 +2974,10 @@ async fn a_reply_survives_the_caller_parking() {
         Some(&mut park),
     )
     .await;
-    assert!(park.is_parked(&key), "the run parked on its prompt");
+    assert!(
+        park.is_parked(&RunKey::node_local(&key)),
+        "the run parked on its prompt"
+    );
     assert_eq!(
         runs_of(&observations, &other),
         1,
@@ -2976,7 +2989,10 @@ async fn a_reply_survives_the_caller_parking() {
         .expect("the prompt is answered")
         .expect("resume");
     super::handle_delegate_resume(&mut handler, &mut park, &prompter, resume).await;
-    assert!(!park.is_parked(&key), "the resumed run finished");
+    assert!(
+        !park.is_parked(&RunKey::node_local(&key)),
+        "the resumed run finished"
+    );
     let runs = trace(&observations);
     assert_eq!(
         runs[runs.len() - 2..].to_vec(),
@@ -3248,13 +3264,19 @@ async fn a_reply_produced_on_a_resumed_leg_reaches_the_caller() {
         Some(&mut park),
     )
     .await;
-    assert!(park.is_parked(&key), "the run parked on its prompt");
+    assert!(
+        park.is_parked(&RunKey::node_local(&key)),
+        "the run parked on its prompt"
+    );
     let resume = tokio::time::timeout(Duration::from_secs(10), resume_rx.recv())
         .await
         .expect("the prompt is answered")
         .expect("resume");
     super::handle_delegate_resume(&mut handler, &mut park, &prompter, resume).await;
-    assert!(!park.is_parked(&key), "the resumed run finished");
+    assert!(
+        !park.is_parked(&RunKey::node_local(&key)),
+        "the resumed run finished"
+    );
     assert_eq!(
         trace(&observations),
         vec![
@@ -3389,7 +3411,10 @@ async fn the_reply_allowance_holds_across_a_park() {
         .expect("the prompt is answered")
         .expect("resume");
     super::handle_delegate_resume(&mut handler, &mut park, &prompter, resume).await;
-    assert!(!park.is_parked(&key), "the resumed run finished");
+    assert!(
+        !park.is_parked(&RunKey::node_local(&key)),
+        "the resumed run finished"
+    );
     assert_eq!(
         received(&observations),
         fit,
@@ -3538,13 +3563,19 @@ async fn a_failing_reply_call_is_dropped_and_the_round_goes_on() {
         Some(&mut park),
     )
     .await;
-    assert!(park.is_parked(&key), "the run parked on its prompt");
+    assert!(
+        park.is_parked(&RunKey::node_local(&key)),
+        "the run parked on its prompt"
+    );
     let resume = tokio::time::timeout(Duration::from_secs(10), resume_rx.recv())
         .await
         .expect("the prompt is answered")
         .expect("resume");
     super::handle_delegate_resume(&mut handler, &mut park, &prompter, resume).await;
-    assert!(!park.is_parked(&key), "the resumed run finished");
+    assert!(
+        !park.is_parked(&RunKey::node_local(&key)),
+        "the resumed run finished"
+    );
     let runs = trace(&observations);
     assert_eq!(
         runs[3..].to_vec(),
@@ -3605,13 +3636,19 @@ async fn replies_behind_a_failed_batch_are_counted() {
         Some(&mut park),
     )
     .await;
-    assert!(park.is_parked(&key), "the run parked on its prompt");
+    assert!(
+        park.is_parked(&RunKey::node_local(&key)),
+        "the run parked on its prompt"
+    );
     let resume = tokio::time::timeout(Duration::from_secs(10), resume_rx.recv())
         .await
         .expect("the prompt is answered")
         .expect("resume");
     super::handle_delegate_resume(&mut handler, &mut park, &prompter, resume).await;
-    assert!(!park.is_parked(&key), "the resumed run ended");
+    assert!(
+        !park.is_parked(&RunKey::node_local(&key)),
+        "the resumed run ended"
+    );
     assert_eq!(
         trace(&observations).len(),
         3,
@@ -3701,14 +3738,16 @@ async fn a_park_resumed_with_only_a_reply_delivers_it() {
         Some(&mut park),
     )
     .await;
-    let epoch = park.epoch_of(&key).expect("the run parked on its prompt");
+    let epoch = park
+        .epoch_of(&RunKey::node_local(&key))
+        .expect("the run parked on its prompt");
     // What the TTL backstop sends: no inbound at all.
     super::handle_delegate_resume(
         &mut handler,
         &mut park,
         &prompter,
         super::delegate_park::DelegateResume {
-            delegate_key: key.clone(),
+            run: RunKey::node_local(&key),
             epoch,
             cause: super::delegate_park::ResumeCause::TimedOut,
             inbound: Vec::new(),
@@ -3719,7 +3758,7 @@ async fn a_park_resumed_with_only_a_reply_delivers_it() {
         },
     )
     .await;
-    assert!(!park.is_parked(&key));
+    assert!(!park.is_parked(&RunKey::node_local(&key)));
     assert_eq!(
         trace(&observations),
         vec![

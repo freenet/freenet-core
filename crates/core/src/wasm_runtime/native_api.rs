@@ -98,24 +98,23 @@ pub(super) static LIVE_DELEGATE_GUESTS: LazyLock<crate::util::CompactDashSet<Ins
 /// Concurrency — READ THIS BEFORE RELYING ON IT. An entry is last-write-wins
 /// and every run of a delegate for the same user uses it (on a node that is
 /// not hosted, that is every run), so it is only safe while at most ONE
-/// `process()` per delegate is in flight. That property holds today, but
+/// round-trip per delegate and user is in flight. That property holds today, but
 /// **the runtime does not provide it**: `prepare_delegate_call` takes no
 /// per-delegate lock (its mutex guards the module cache, keyed by code hash),
 /// `RuntimePool::execute_delegate_request` pops an arbitrary pooled executor
 /// with no per-delegate affinity, and there is no per-delegate mutex anywhere
 /// in `wasm_runtime::delegate`.
 ///
-/// It is supplied entirely by the SERIAL `contract::contract_handling` loop:
-/// both executor calls (`execute_delegate_request`, and `execute_delegate_hop`
-/// for inter-delegate hops) sit inside
-/// `handle_delegate_with_contract_requests`, which runs on that one loop, so a
-/// second call for the same delegate cannot begin until the first returns.
+/// It is supplied by `contract::delegate_lane`'s `DelegateGate` and by
+/// `contract::delegate_park`'s registry of parked runs, both keyed by delegate
+/// and hosted user (`RunKey`), the same pair as the entries here. Changing the
+/// key of one means changing the others. See those modules' docs.
 ///
 /// The consequence, spelled out because an earlier version of this comment
 /// credited the runtime and would have let someone remove the real protection
 /// believing it was redundant: anything that lets a delegate's round-trip span
 /// two loop iterations — parking it mid-prompt, deferring a contract op —
-/// breaks this invariant and must bring its own per-delegate exclusion. A
+/// breaks this invariant unless it keeps that exclusion. A
 /// parked run's entry is held by its park until it resumes, so a second run
 /// started meanwhile would read no context, and whatever it wrote would be
 /// overwritten when the parked run's context is put back. Silent state
