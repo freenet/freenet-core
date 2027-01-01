@@ -364,8 +364,9 @@ impl Executor<Runtime> {
                 }
                 // On a hosted node a delegate is shared by all of the node's
                 // users, so a user's unregister removes only that user's own
-                // push registrations, which `process_open_request` does after
-                // this arm answers `Ok`. Nothing is removed here: the delegate
+                // push registrations (only the sending app's, if an app sent
+                // it), which `process_open_request` does after this arm
+                // answers `Ok`. Nothing is removed here: the delegate
                 // and its state are shared, and the user's secrets stay, as an
                 // unregister on any node leaves secrets. A hosted client
                 // without a user token is refused: an unregister on a hosted
