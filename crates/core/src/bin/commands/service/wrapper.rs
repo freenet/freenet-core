@@ -2128,18 +2128,13 @@ fn run_wrapper_loop(
                                     drop(child.wait());
                                     return Ok(());
                                 }
-                                Ok(_) => {
-                                    // Exit code 2 = already up to date, or other
-                                    // non-zero = update failed. Either way, no restart.
-                                    log_wrapper_event(log_dir, "No update available");
-                                    status_tx.send(WrapperStatus::UpToDate).ok();
-                                }
-                                Err(e) => {
-                                    log_wrapper_event(
-                                        log_dir,
-                                        &format!("Update check failed: {e}"),
+                                not_installed => {
+                                    let (status, message) = nothing_installed_report(
+                                        &not_installed,
+                                        WrapperStatus::Running,
                                     );
-                                    status_tx.send(WrapperStatus::Running).ok();
+                                    log_wrapper_event(log_dir, &message);
+                                    status_tx.send(status).ok();
                                 }
                             }
                         }
@@ -2657,36 +2652,13 @@ fn run_wrapper_loop(
                                         status_tx.send(WrapperStatus::UpdatedRestarting).ok();
                                         return Ok(());
                                     }
-                                    super::super::update::UpdateSubprocessOutcome::AlreadyUpToDate => {
-                                        log_wrapper_event(log_dir, "No update available");
-                                        status_tx.send(WrapperStatus::UpToDate).ok();
-                                    }
-                                    super::super::update::UpdateSubprocessOutcome::SpawnFailed => {
-                                        let msg = match &result {
-                                            Err(e) => {
-                                                format!("Update subprocess failed to spawn: {e}")
-                                            }
-                                            Ok(_) => {
-                                                // Unreachable: classify only returns
-                                                // SpawnFailed for Err results.
-                                                "Update subprocess failed to spawn".to_string()
-                                            }
-                                        };
-                                        log_wrapper_event(log_dir, &msg);
-                                        status_tx.send(WrapperStatus::Stopped).ok();
-                                    }
-                                    super::super::update::UpdateSubprocessOutcome::OtherFailure => {
-                                        let msg = if let Ok(s) = &result {
-                                            format!(
-                                                "Update check failed with exit code {:?}",
-                                                s.code()
-                                            )
-                                        } else {
-                                            // Stopped by a wrapper shutdown.
-                                            "Update check failed".to_string()
-                                        };
-                                        log_wrapper_event(log_dir, &msg);
-                                        status_tx.send(WrapperStatus::Stopped).ok();
+                                    super::super::update::UpdateSubprocessOutcome::AlreadyUpToDate
+                                    | super::super::update::UpdateSubprocessOutcome::SpawnFailed
+                                    | super::super::update::UpdateSubprocessOutcome::OtherFailure => {
+                                        let (status, message) =
+                                            nothing_installed_report(&result, WrapperStatus::Stopped);
+                                        log_wrapper_event(log_dir, &message);
+                                        status_tx.send(status).ok();
                                     }
                                 }
                             }
@@ -3133,6 +3105,28 @@ pub(super) fn next_tray_action(
     rx.try_recv().ok()
 }
 
+/// The status to show and the line to log after a tray "Check for Updates"
+/// that installed nothing. Only a run that found nothing to install is "up to
+/// date"; a failed one goes back to `resting`, the node's state before it.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+pub(super) fn nothing_installed_report(
+    result: &std::io::Result<std::process::ExitStatus>,
+    resting: super::super::tray::WrapperStatus,
+) -> (super::super::tray::WrapperStatus, String) {
+    use super::super::update::{UpdateSubprocessOutcome, classify_update_subprocess};
+    if classify_update_subprocess(result) == UpdateSubprocessOutcome::AlreadyUpToDate {
+        return (
+            super::super::tray::WrapperStatus::UpToDate,
+            "No update available".to_string(),
+        );
+    }
+    let message = match result {
+        Ok(status) => format!("Update failed: {status}"),
+        Err(e) => format!("Update failed: {e}"),
+    };
+    (resting, message)
+}
+
 /// Wait in the tray-stopped state until Start/Restart (returns `true`) or
 /// Quit / staged bundle update / wrapper relaunch (returns `false`).
 #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -3189,12 +3183,11 @@ fn wait_while_stopped(
                             status_tx.send(WrapperStatus::UpdatedRestarting).ok();
                             return false;
                         }
-                        Ok(_) => {
-                            log_wrapper_event(log_dir, "No update available");
-                            status_tx.send(WrapperStatus::UpToDate).ok();
-                        }
-                        Err(e) => {
-                            log_wrapper_event(log_dir, &format!("Update check failed: {e}"));
+                        not_installed => {
+                            let (status, message) =
+                                nothing_installed_report(&not_installed, WrapperStatus::Stopped);
+                            log_wrapper_event(log_dir, &message);
+                            status_tx.send(status).ok();
                         }
                     }
                 }
