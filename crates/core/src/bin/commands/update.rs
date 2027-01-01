@@ -542,6 +542,10 @@ pub struct VerifyReleaseCommand {
     pub expect: Option<String>,
 }
 
+/// How `verify-release` starts the line that says yes. `scripts/install.sh` and
+/// `scripts/gateway-auto-update.sh` look for it, so do not change it.
+const VERIFY_RELEASE_OK: &str = "OK: SHA256SUMS.txt.sigset in ";
+
 impl VerifyReleaseCommand {
     pub fn run(&self) -> Result<()> {
         if let Err(alg) = release_keys::build_supports_required() {
@@ -565,8 +569,7 @@ impl VerifyReleaseCommand {
             );
         }
         println!(
-            "OK: {} in {} verified by the {} key set (Ed25519 + ML-DSA-87)",
-            SIGSET_ASSET,
+            "{VERIFY_RELEASE_OK}{} verified by the {} key set (Ed25519 + ML-DSA-87)",
             self.dir.display(),
             role.name()
         );
@@ -6826,6 +6829,25 @@ done
             "docker/freenet-node/release-signing-key.der does not hold the release \
              key compiled into the node; a key rotation missed one of the copies"
         );
+    }
+
+    #[test]
+    fn scripts_look_for_the_line_verify_release_prints() {
+        for (path, script) in [
+            (
+                "scripts/install.sh",
+                include_str!("../../../../../scripts/install.sh"),
+            ),
+            (
+                "scripts/gateway-auto-update.sh",
+                include_str!("../../../../../scripts/gateway-auto-update.sh"),
+            ),
+        ] {
+            assert!(
+                script.contains(&format!("*\"{VERIFY_RELEASE_OK}\"*")),
+                "{path} must accept a release only on the line that verify-release prints"
+            );
+        }
     }
 
     /// The container images verify the release manifest at build time and mirror

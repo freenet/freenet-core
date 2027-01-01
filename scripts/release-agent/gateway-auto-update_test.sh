@@ -784,6 +784,11 @@ RU_VERIFY=old
 mv "$PIN/$ASSET" "$PIN/away"
 rc=$(run_update)
 expect_refused "pinned verifier cannot be downloaded" "$rc" "could not download the pinned verifier"
+printf '#!/bin/bash\nexit 126\n' > "$E2E/build/freenet"
+tar -czf "$PIN/$ASSET" -C "$E2E/build" freenet
+RU_PIN_SHA=$(sha256sum < "$PIN/$ASSET" | awk '{print $1}')
+rc=$(run_update)
+expect_refused "pinned verifier does not run here" "$rc" "the pinned verifier does not run on this system"
 mv "$PIN/away" "$PIN/$ASSET"
 ru_reset
 

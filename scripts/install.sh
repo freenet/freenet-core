@@ -45,10 +45,10 @@ set -eu
 # second, so this script brings its own. Pinning the archive by hash means that no
 # signature has to be trusted to trust the verifier.
 #
-# The same pins are in scripts/install.ps1, scripts/gateway-auto-update.sh and both
-# docker/*/Dockerfile; scripts/test-install-sh.sh fails if they differ. They need
-# changing only when the release keys change: docs/RELEASING.md, "The pinned release
-# verifier". Assigned unconditionally, never from the environment.
+# The same pins are in scripts/gateway-auto-update.sh and both docker/*/Dockerfile;
+# scripts/test-install-sh.sh fails if they differ. docs/RELEASING.md, "The pinned
+# release verifier", says when to change them. Assigned unconditionally, never from
+# the environment.
 RELEASE_VERIFIER_VERSION="1.0.3"
 release_verifier_sha256() {
     case "$1" in
@@ -360,12 +360,14 @@ verify_manifest_signature() {
         error "SHA256SUMS.txt.sigset is missing or empty; refusing to install an unverified release."
     fi
 
-    if ! is_root && [ -f "$installed_freenet" ] && [ -x "$installed_freenet" ]         && manifest_verified_by "$installed_freenet" "$manifest_dir"; then
+    if ! is_root && [ -f "$installed_freenet" ] && [ -x "$installed_freenet" ] \
+        && manifest_verified_by "$installed_freenet" "$manifest_dir"; then
         info "Release manifest signature verified."
         return 0
     fi
 
-    verifier_hash=$(release_verifier_sha256 "$verifier_target")         || error "No release verifier for $verifier_target; refusing to install an unverified release."
+    verifier_hash=$(release_verifier_sha256 "$verifier_target") \
+        || error "No release verifier for $verifier_target; refusing to install an unverified release."
     verifier_dir="$manifest_dir/verifier"
     mkdir "$verifier_dir"
     info "Downloading the release verifier (Freenet $RELEASE_VERIFIER_VERSION)..."

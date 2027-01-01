@@ -573,7 +573,11 @@ fetch_pinned_verifier() {
         log ERROR "Release verification: the pinned verifier has sha256 ${got%% *}, expected $want"
         return 1
     fi
-    tar -xzf "$dir/verifier.tar.gz" -C "$dir" && chmod +x "$dir/freenet"
+    tar -xzf "$dir/verifier.tar.gz" -C "$dir" && chmod +x "$dir/freenet" || return 1
+    if ! timeout 60 "$dir/freenet" --version > /dev/null 2>&1 < /dev/null; then
+        log ERROR "Release verification: the pinned verifier does not run on this system. If $dir is on a filesystem mounted noexec, set TMPDIR to another directory"
+        return 1
+    fi
 }
 
 # verify_release_download <dir> <asset_name>

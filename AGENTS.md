@@ -360,7 +360,8 @@ Rules that are easy to break:
 - **Every future signature set must fit the 0.1.0 decoder** the fleet runs: no
   reserved id `0x0000`, at most 16 entries, unknown entries at most 64 KiB.
 - **`freenet verify-release <dir> --expect <release|recovery>` is a stable
-  interface**: later releases run it on older binaries.
+  interface**: later releases run it on older binaries, and the install and
+  gateway scripts look for its `OK: SHA256SUMS.txt.sigset in ` line.
 
 Rotating the Ed25519 key means updating the secret AND every copy of the public
 key: the baked-in `FREENET_RELEASE_PUBKEY`, the Ed25519 entry of
@@ -376,10 +377,11 @@ Rotating the PQ seed means a new `release-keyset.bin` and a re-signed release
 fixture. A key set baked into a binary cannot be changed for nodes already
 running it: a release signed only with new key material is refused by every
 node that does not trust it, so rotate in a release still signed with the old
-keys. A mismatch makes clients, image builds, installers, or gateway updates
-refuse the release; tests in `update.rs`, `release_keys.rs`,
-`scripts/test-install-sh.sh`, and `scripts/release-agent/gateway-auto-update_test.sh`
-fail if the in-repo copies drift. To verify the secrets match the baked-in keys
+keys. Before the first release signed only with new keys, also move the pinned
+release verifier of the install script, gateway script and Docker builds
+(`docs/RELEASING.md`, "Rotation after a loss"). A mismatch makes clients, image
+builds, installers, or gateway updates refuse the release; tests in `update.rs`,
+`release_keys.rs` and `scripts/test-install-sh.sh` fail if the in-repo copies drift. To verify the secrets match the baked-in keys
 without cutting a release, run `cross-compile.yml` via `workflow_dispatch` and
 check the `verify-signing-key` job. The full prerequisites table is in
 `docs/RELEASING.md`.

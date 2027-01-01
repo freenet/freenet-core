@@ -250,7 +250,10 @@ is already installed first, which saves the download.
   change (see "Rotation after a loss"), or when the pinned binary stops running on
   a system we support. Take the hashes from the `SHA256SUMS.txt` of the new
   release, after `freenet verify-release` accepted it. Change all four files
-  together; `scripts/test-install-sh.sh` fails if they differ.
+  together, and the version in the tests of `install.sh` and the gateway script;
+  `scripts/test-install-sh.sh` fails if they differ.
+- An installed freenet keeps trusting the key sets baked into it, here as in its
+  own updater. A new pin does not change that.
 - They cannot install releases before `PQ_SIGNING_FIRST_VERSION`, which have no
   `.sigset`.
 - `scripts/install.ps1` does not do this yet. It still checks `SHA256SUMS.txt.sig`
