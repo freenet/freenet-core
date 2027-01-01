@@ -289,11 +289,11 @@ pub(crate) enum PropagationEvent {
     /// A delta leg named our summary by digest instead of carrying it. Counted
     /// as well as `SentDelta`.
     SentDeltaDigest,
-    /// Receiver: after the merge our summary had the digest the sender named,
-    /// so it was cached as the sender's.
+    /// Receiver: after the merge the summary cached for the sender is the one
+    /// whose digest it named (ours, or the one already cached).
     RxDigestMatch,
-    /// Receiver: after the merge our summary differed from the one the sender
-    /// named, so the sender's cached summary was left as it was.
+    /// Receiver: after the merge the sender had named neither our summary nor
+    /// its cached one, so the sender's cached summary was left as it was.
     RxDigestMismatch,
     /// Receiver: a mismatch for which the sender was asked for its summary.
     RxDigestAsked,

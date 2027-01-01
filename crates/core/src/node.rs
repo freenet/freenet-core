@@ -2292,7 +2292,7 @@ where
                 // each `UpdateClass`, not across all six wire variants —
                 // the pre-#5510 wording said the latter and is no longer
                 // true. The anti-bypass property it protected survives:
-                // the five `BroadcastTo*` opcodes share ONE budget and
+                // the six broadcast opcodes share ONE budget and
                 // the two `RequestUpdate*` opcodes share the other, so
                 // switching opcode gains at most the broadcast class,
                 // which is itself bounded and whose trade-off is written

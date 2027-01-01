@@ -8972,8 +8972,8 @@ impl GlobalTestMetrics {
     }
 
     /// A proactive summary notification skipped `n` advertised co-hosts,
-    /// because the broadcast to them already carried the summary in
-    /// `sender_summary_bytes` (#4965).
+    /// because the broadcast to them already carried the summary, or its
+    /// digest (#4965).
     ///
     /// Exists because the simulation-level effect of that exclusion is NOT
     /// visible in `delta_sends` / `full_state_sends`: measured on the co-host

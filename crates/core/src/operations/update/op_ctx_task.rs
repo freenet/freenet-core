@@ -984,7 +984,7 @@ pub(crate) async fn start_relay_request_update(
     // Note: the per-(sender, contract) rate limit is applied at the wire
     // dispatch site in `node.rs`, before this driver, with a separate budget
     // per `UpdateClass`: the two `RequestUpdate*` opcodes share the Request
-    // class and the five `BroadcastTo*` opcodes the Broadcast class.
+    // class and the six broadcast opcodes the Broadcast class.
     // Rejected messages never reach this driver.
 
     if request_already_relayed(&op_manager, incoming_tx, &key, sender_addr) {
@@ -2264,11 +2264,12 @@ fn seed_sender_summary_from_broadcast(
     )
 }
 
-/// What a broadcast's summary digest says once compared with our own summary.
+/// What a broadcast's summary digest says about the sender's cached summary.
 enum DigestComparison {
-    /// The sender holds our summary, now cached as its own.
+    /// The cached summary is the one the sender named: it already was, or ours
+    /// is and was cached now.
     Match,
-    /// The sender's summary is not ours; nothing was changed.
+    /// The sender named neither; the cached summary was left alone.
     Mismatch,
     /// There was no digest, no such peer, or no summary of ours to compare.
     Unknown,
@@ -2278,8 +2279,11 @@ enum DigestComparison {
 /// agree, cache ours as the sender's.
 ///
 /// On a mismatch the sender's cached summary stays. Dropping it would make our
-/// next send to that peer a full state, while an older summary costs at most
-/// a delta that repeats something.
+/// next send to that peer a full state. Keeping it is right when it is behind
+/// what the sender holds: our next delta then only repeats something. It is
+/// wrong when the sender missed a delivery we recorded, because that delta then
+/// leaves the missed update out. [`settle_sender_digest`] asks for the summary
+/// for that reason.
 async fn cache_sender_summary_by_digest(
     op_manager: &OpManager,
     key: &ContractKey,
@@ -2327,7 +2331,7 @@ async fn cache_sender_summary_by_digest(
 }
 
 /// Learn what the sender of a duplicate broadcast holds. The first copy may
-/// still be merging, so a mismatch means nothing here.
+/// still be merging, so a mismatch proves nothing and asks for nothing.
 async fn settle_duplicate_sender_digest(
     op_manager: &OpManager,
     key: &ContractKey,
@@ -12552,6 +12556,13 @@ mod relay_request_loop_tests {
             crate::ring::HostingCause::Other,
         );
         let sender_addr: SocketAddr = "127.0.0.1:13510".parse().unwrap();
+        let sender_pub = crate::transport::TransportKeypair::new().public().clone();
+        op_manager.ring.connection_manager.add_connection(
+            crate::ring::Location::new(0.3),
+            sender_addr,
+            sender_pub.clone(),
+            false,
+        );
 
         let drain_interest =
             |rx: &mut crate::node::EventLoopNotificationsReceiver| -> (Vec<SocketAddr>, Vec<SocketAddr>) {
@@ -12626,6 +12637,13 @@ mod relay_request_loop_tests {
                 .delta_incompat
                 .deltas_suppressed_peek(key.id()),
             "benign summary-matched InvalidUpdate must not strike delta_incompat"
+        );
+        assert_eq!(
+            op_manager
+                .interest_manager
+                .get_peer_summary(&key, &crate::ring::PeerKey::from(sender_pub)),
+            Some(StateSummary::from(local_summary.clone())),
+            "the sender is now known to hold our summary"
         );
         let matching_hash = crate::ring::merge_backoff::merge_payload_hash(true, &matching_delta);
         assert_eq!(

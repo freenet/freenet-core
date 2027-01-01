@@ -7415,7 +7415,9 @@ mod tests {
         match crate::node::DELTA_SUMMARY_DIGEST_SHIPPED_IN {
             None => assert!(
                 floor > current,
-                "DELTA_SUMMARY_DIGEST_MIN_VERSION is {floor:?} but crate is at {current:?}                  and DELTA_SUMMARY_DIGEST_SHIPPED_IN is None. Set it to Some({floor:?}) if                  shipping in this release, or raise the floor."
+                "DELTA_SUMMARY_DIGEST_MIN_VERSION is {floor:?} but crate is at {current:?} \
+                 and DELTA_SUMMARY_DIGEST_SHIPPED_IN is None. Set it to Some({floor:?}) if \
+                 shipping in this release, or raise the floor."
             ),
             Some(shipped) => {
                 assert_eq!(shipped, floor, "marker and floor must be equal");

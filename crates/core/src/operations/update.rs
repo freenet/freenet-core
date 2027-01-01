@@ -679,7 +679,7 @@ impl OpManager {
     /// two call sites that must agree on it:
     ///
     /// - [`OpManager::get_broadcast_targets_update`], which broadcasts the
-    ///   state (carrying our summary in `sender_summary_bytes`) TO them, and
+    ///   state (carrying our summary, or its digest) TO them, and
     /// - [`send_proactive_summary_notification`], which EXCLUDES them from the
     ///   standalone `Summaries` fan-out precisely because that broadcast
     ///   already carried the summary (#4965).
@@ -1428,8 +1428,9 @@ pub(crate) async fn update_contract(
 /// bandwidth fix: those peers are exactly the broadcast fan-out targets
 /// (`get_broadcast_targets_update` sources them from
 /// `neighbor_hosting::neighbors_with_contract`), and the broadcast we send
-/// them already carries this same summary in `sender_summary_bytes`, which
-/// they upsert into their cache of us on arrival
+/// them already carries this same summary in `sender_summary_bytes` (or its
+/// digest in `BroadcastDeltaDigest`, from which a co-host that ends in the
+/// same state knows the summary and any other can ask for it), which they upsert into their cache of us on arrival
 /// (`update/op_ctx_task.rs::drive_relay_broadcast_to` step 1, and the
 /// streaming twin `apply_streaming_broadcast` step 4 — the #4952 upsert).
 /// Sending it again as a standalone `Summaries` message duplicates the
@@ -1751,8 +1752,8 @@ pub(crate) fn proactive_summary_targets(
         if *peer_addr == sender_addr || self_addr.as_ref() == Some(peer_addr) {
             continue;
         }
-        // #4965: the broadcast to this co-host already carried the summary in
-        // `sender_summary_bytes`. Counted only here, AFTER the two exclusions
+        // #4965: the broadcast to this co-host already carried the summary or
+        // its digest. Counted only here, AFTER the two exclusions
         // above, so the count is attributable to this change alone.
         if advertised_cohosts.contains(pub_key) {
             cohosts_skipped += 1;

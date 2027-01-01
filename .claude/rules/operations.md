@@ -1088,9 +1088,15 @@ summary itself.
   after the merge (`settle_sender_digest`). Equal: our summary is cached as the
   sender's. Different: leave the cached one alone. Never clear it, or the next
   send to that peer is a full state.
-- A mismatch asks the sender for its summary (`SummaryRequest`), at most once
-  per peer per minute and once per contract per 10 s. Do not loosen this
-  without measuring: each reply is the summary the digest saved.
+- The kept summary can claim more than the sender holds, if it missed a
+  delivery we recorded; our next delta then leaves that update out. So a
+  mismatch after a merge asks the sender for its summary (`SummaryRequest`), at
+  most once per peer per minute and once per contract per 10 s. Summary bytes
+  corrected this at once; a digest corrects it at the next allowed request, or
+  at the interest heartbeat. Do not loosen the limits without measuring: each
+  reply is the summary the digest saved.
+- A mismatch on a duplicate asks for nothing (the first copy may still be
+  merging), and on a rejected delta the usual `ResyncRequest` applies.
 - A rejected delta whose digest matches ours is harmless, exactly like one
   whose summary bytes match (`send_summary_back_on_rejection_and_check_match`).
   Without that, three of them switch the contract to full-state broadcasts.
