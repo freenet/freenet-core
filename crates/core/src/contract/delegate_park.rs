@@ -191,10 +191,11 @@ pub(super) const MAX_PARKED_PER_HOSTED_USER: usize = 16;
 /// Half, so that a park whose upserts reserve the most they can
 /// ([`upsert_fetch_allowance`], a quarter of the budget in all) still fits.
 ///
-/// The cost: an upsert refused a park runs inline on the contract loop, and a
-/// user with several delegates writing at once gets there after about two such
-/// parks, not four. That is their own write waiting up to 10 s on a missing
-/// related contract; without the share they would push everybody's writes there.
+/// The cost: an upsert refused a park runs inline on the contract loop, which
+/// holds up every user for up to 10 s if a related contract is missing. With the
+/// share, one user's second such park at the same moment (from another of their
+/// delegates) is already refused, where the node's budget alone would refuse the
+/// fourth. Without it, that user's parks could push everybody's upserts inline.
 const HOSTED_USER_BUDGET_DIVISOR: usize = 2;
 
 /// Cap on client requests queued behind a single park, and so per delegate and
@@ -278,7 +279,7 @@ pub(super) const MAX_DEFERRED_UPSERTS_PER_PARK: usize = 4;
 /// fallback to an inline wait is explicitly NOT inheritable here, and says so at
 /// its own call site: "inline" for a delegate GET means a sub-op GET on the
 /// serial `contract_handling` loop for up to 120 s, reachable by any delegate
-/// once the other 63 park slots are taken.
+/// once the park slots are taken.
 pub(super) const MAX_NETWORK_CONTRACT_OPS_PER_PARK: usize = 4;
 
 /// Node-wide cap on the bytes a park may hold (#5544 S4).

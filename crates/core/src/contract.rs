@@ -8322,8 +8322,9 @@ where
             };
 
             // Execute the delegate and handle any contract request messages.
-            // Routed through the shared dispatcher so the #5544 per-delegate
-            // exclusion applies identically here and on the post-resume drain.
+            // Routed through the shared dispatcher so the #5544 exclusion (per
+            // delegate and hosted user) applies identically here and on the
+            // post-resume drain.
             dispatch_delegate_request(
                 contract_handler,
                 park,
@@ -19425,13 +19426,14 @@ mod hol_4391_tests {
     /// M2: the TTL backstop must not perform an unbounded number of delegate
     /// runs in a single pass.
     ///
-    /// `expired` can return up to `MAX_PARKED_DELEGATES` (64) victims and one
+    /// `expired` can return up to `MAX_PARKED_DELEGATES` (64) victims
+    /// (`MAX_PARKED_RUNS`, 256, on a hosted node) and one
     /// force-resume costs up to `1 + MAX_PENDING_PER_DELEGATE +
     /// MAX_PENDING_NOTIFICATION_CONTRACTS` (25) delegate runs, so the sweep
-    /// could execute 1600 WASM runs with no fair-queue interleaving and no
+    /// could execute 1600 (6400) WASM runs with no fair-queue interleaving and no
     /// yield — every GET/PUT/UPDATE/subscribe on the node waiting behind it.
-    /// The triggering condition is 64 parked delegates whose off-loop tasks are
-    /// wedged, i.e. precisely what the backstop exists for.
+    /// The triggering condition is every park's off-loop task being wedged,
+    /// i.e. precisely what the backstop exists for.
     ///
     /// `handle_delegate_resume` returns its run count so the caller can spend
     /// it, and the resume batch sixty lines above does; the sweep threw it away
