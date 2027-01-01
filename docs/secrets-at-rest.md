@@ -606,6 +606,16 @@ active on the other node, and the deletion would be copied there. Keep the
 file outside the copied folders. A pass without permission is skipped with a
 warning in the log.
 
+A permission counts for up to 2 minutes, so a visit made just as the copying
+breaks can still be missed. To shorten that, delete the file as soon as
+something is wrong.
+
+A release without this option ignores the environment variable and the
+`config.toml` key, and deletes without asking. Use the command-line flag, which
+such a release refuses at startup, or set the TTL to `0` before going back to
+one. The log line `Inactive-user reclaim sweep started` shows the
+`permission_file` in use.
+
 ### The gate
 
 With hosted mode on, the per-user token is honored ONLY over a

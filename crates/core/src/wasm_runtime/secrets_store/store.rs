@@ -12678,6 +12678,48 @@ mod test {
         assert!(scope_user_dir(&base, &delegate, &unmarked).exists());
     }
 
+    /// The clock is checked even when permission is missing. Otherwise the refused
+    /// pass would make a jumped clock the new baseline, and the next pass with
+    /// permission would delete everyone.
+    #[tokio::test]
+    async fn sweep_without_permission_still_notices_a_clock_jump() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db = create_test_db(temp_dir.path()).await;
+        let (now, max_gap) = (10_000_000, 100);
+        let pass = |prev| {
+            reclaim_inactive_users(
+                temp_dir.path(),
+                &db,
+                now,
+                50,
+                Some(prev),
+                max_gap,
+                0,
+                &|| Err("no".into()),
+            )
+        };
+        let jumped = pass(now - max_gap - 1);
+        assert_eq!((jumped.skipped_gap, jumped.no_permission), (true, false));
+        let normal = pass(now - max_gap);
+        assert_eq!((normal.skipped_gap, normal.no_permission), (false, true));
+    }
+
+    /// Source pin: the node hands the configured file to the sweep. With `None`
+    /// there, the option would be accepted and protect nobody.
+    #[test]
+    fn pool_passes_the_permission_file_to_the_sweep() {
+        let src = include_str!("../../contract/executor/runtime/pool.rs");
+        let (_, call) = src
+            .split_once("crate::wasm_runtime::spawn_inactive_user_sweep(")
+            .expect("pool.rs spawns the sweep");
+        let (args, _) = call.split_once(".map(").expect("end of the call");
+        assert!(
+            args.lines()
+                .any(|l| l.trim() == "config.inactive_user_sweep_permission_file.clone(),"),
+            "{args}"
+        );
+    }
+
     /// Permission that ends during a pass spares everyone not yet deleted.
     #[tokio::test]
     async fn sweep_stops_when_permission_ends_during_a_pass() {
@@ -12764,9 +12806,10 @@ mod test {
         let user_dir = scope_user_dir(&base, &delegate, &ids[0]);
         let file = temp_dir.path().join("may-delete");
 
-        let sweep = spawn_inactive_user_sweep(base, db, ttl, 2, Some(file.clone())).unwrap();
-        // Long enough for two passes.
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        let sweep = spawn_inactive_user_sweep(base, db, ttl, 4, Some(file.clone())).unwrap();
+        // Long enough for a pass. A shorter interval would let a busy machine trip
+        // the clock-jump detector (8 intervals), which then skips every pass.
+        tokio::time::sleep(Duration::from_secs(6)).await;
         assert!(user_dir.exists(), "deleted without permission");
 
         std::fs::write(&file, "").unwrap();

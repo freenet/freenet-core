@@ -576,7 +576,7 @@ pub struct SweepOutcome {
 pub const SWEEP_PERMISSION_MAX_AGE: Duration = Duration::from_secs(120);
 
 /// Whether the permission file allows the sweep to delete right now; the error
-/// says why not.
+/// names the file and says why not.
 ///
 /// For a node whose user data is copied to and from another node. A visit to the
 /// other node reaches this one only as a copied `.last_seen`, so after an outage
@@ -591,7 +591,11 @@ pub const SWEEP_PERMISSION_MAX_AGE: Duration = Duration::from_secs(120);
 /// the operator's explicit choice, no user can influence it, and every skipped
 /// pass is logged as a warning.
 pub(super) fn sweep_permission(file: &Path) -> Result<(), String> {
-    let meta = fs::metadata(file).map_err(|e| format!("cannot read the file: {e}"))?;
+    check_permission_file(file).map_err(|why| format!("permission file {}: {why}", file.display()))
+}
+
+fn check_permission_file(file: &Path) -> Result<(), String> {
+    let meta = fs::metadata(file).map_err(|e| format!("cannot read it: {e}"))?;
     if !meta.is_file() {
         return Err("it is not a regular file".into());
     }

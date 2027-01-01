@@ -11982,6 +11982,32 @@ shutdown-drain-secs = 42
         );
     }
 
+    /// Deployments set the option by these names, and a name that is not known is
+    /// ignored in the environment: the sweep would delete without permission.
+    #[test]
+    fn sweep_permission_file_flag_and_env_names() {
+        use clap::{CommandFactory, Parser};
+        let args = ConfigArgs::try_parse_from([
+            "freenet",
+            "--inactive-user-sweep-permission-file",
+            "/run/example/may-delete",
+        ])
+        .expect("the flag parses");
+        assert_eq!(
+            args.inactive_user_sweep_permission_file.as_deref(),
+            Some(Path::new("/run/example/may-delete"))
+        );
+        let command = ConfigArgs::command();
+        let arg = command
+            .get_arguments()
+            .find(|a| a.get_id() == "inactive_user_sweep_permission_file")
+            .expect("the option exists");
+        assert_eq!(
+            arg.get_env().and_then(|name| name.to_str()),
+            Some("INACTIVE_USER_SWEEP_PERMISSION_FILE")
+        );
+    }
+
     #[test]
     fn otel_auth_mode_parses_from_cli_and_file() {
         use clap::Parser;
