@@ -612,6 +612,70 @@ mod tests {
         }
     }
 
+    /// On a node that is not hosted, the live import and the migration
+    /// pull-import refuse a LAN caller at the import gate, from a request that
+    /// is otherwise valid: the node's own LAN origin (trusted by the default
+    /// LAN rule), JSON and a bundle key. The same request from a loopback
+    /// caller passes the gate.
+    ///
+    /// Each handler builds the caller's [`Principal`] from its peer and passes
+    /// it to [`import_gate_or_reject`]; the gate's own tests cannot see that
+    /// step. FALSIFY by passing `Principal::Owner` in either handler: the LAN
+    /// request on that route is no longer refused by the gate.
+    #[tokio::test]
+    async fn a_lan_caller_is_refused_at_the_import_gate() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+
+        let request = |path: &str, peer: [u8; 4]| {
+            axum::http::Request::post(path)
+                .header("host", "192.168.1.20:7509")
+                .header("origin", "http://192.168.1.20:7509")
+                .header("content-type", "application/json")
+                .header(BUNDLE_KEY_HEADER, "not-a-real-key")
+                .extension(ConnectInfo(SocketAddr::from((peer, 40000))))
+                .body(Body::empty())
+                .unwrap()
+        };
+        for (peer, refused) in [([192, 168, 1, 50], true), ([127, 0, 0, 1], false)] {
+            for (path, router) in [
+                ("/v1/import", routes(ApiVersion::V1)),
+                ("/v2/import", routes(ApiVersion::V2)),
+                (
+                    "/v1/hosted/pull-import",
+                    super::super::hosted_migrate::routes(ApiVersion::V1),
+                ),
+                (
+                    "/v2/hosted/pull-import",
+                    super::super::hosted_migrate::routes(ApiVersion::V2),
+                ),
+            ] {
+                let response = router
+                    .layer(axum::Extension(crate::server::HostedMode(false)))
+                    .oneshot(request(path, peer))
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let body = String::from_utf8_lossy(&body);
+                if refused {
+                    assert_eq!(status, StatusCode::FORBIDDEN, "{path} from {peer:?}");
+                    assert_eq!(
+                        body, "import requires a loopback connection",
+                        "{path} from {peer:?}"
+                    );
+                } else {
+                    // Past the gate and the origin checks: it fails later (no
+                    // node behind this router).
+                    assert_ne!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+                    assert_ne!(status, StatusCode::FORBIDDEN, "{path}: {body}");
+                }
+            }
+        }
+    }
+
     /// The caller a request from `peer` is on a node that is not hosted.
     fn owner(peer: Option<ClientPeer>) -> Principal {
         Principal::without_token(false, peer)

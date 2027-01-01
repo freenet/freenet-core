@@ -90,8 +90,9 @@ pub enum SecretScope<'a> {
     },
 }
 
-/// A per-connection user secret namespace, derived ONCE at the WebSocket
-/// connection boundary from a durable user token (P2 of #4381, hosted mode).
+/// A per-connection user secret namespace, derived ONCE at a client API
+/// connection or request boundary from a durable user token (P2 of #4381,
+/// hosted mode).
 ///
 /// This is the owned counterpart to [`SecretScope::User`]: it holds the
 /// `user_id` tag and the `dek_secret` (the latter in `Zeroizing` so it is
@@ -100,10 +101,14 @@ pub enum SecretScope<'a> {
 ///
 /// # Security invariant
 ///
-/// A `UserSecretContext` is constructed in EXACTLY ONE place — at WS
-/// connection establishment, from the connection's user token (see
-/// [`UserSecretContext::from_token`]). It then travels immutably with the
-/// connection. Nothing reachable from a delegate's WASM, a delegate message
+/// A `UserSecretContext` is constructed only from a user token the client
+/// API received at its boundary (see [`UserSecretContext::from_token`]): when
+/// a WebSocket connection is established, and per request on the permission
+/// and hosted-export routes. All three decide it through the one resolver,
+/// `client_events::principal::resolve_principal`. (The offline `freenet
+/// secrets` command also derives one, from a token its operator passes, with
+/// no node running.) It then travels immutably
+/// with the connection or request. Nothing reachable from a delegate's WASM, a delegate message
 /// body, a `ClientRequest`, or the app contract id can construct, mutate, or
 /// substitute it: the only public constructor takes the raw token bytes and
 /// derives both fields deterministically via the domain-separated [`user_id`]

@@ -186,23 +186,26 @@ pub(crate) fn export_user_context_or_reject(
         .is_some_and(|v| v.eq_ignore_ascii_case("https"));
 
     // An empty header counts as no token, as everywhere else the token is read.
-    match resolve_principal(hosted_mode, peer, token.as_deref(), xfp_https) {
-        Ok(ResolvedCaller {
-            principal: Principal::User(_),
-            user_context: Some(ctx),
-        }) => {
-            // The token is the bundle-key material. A hosted user is resolved
-            // only from a non-empty token, so this is never `None`.
-            let token = token.unwrap_or_default();
-            Ok((ctx, token.into_bytes()))
-        }
-        Err(PrincipalRefusal::InsecureToken) => Err((
+    let caller = resolve_principal(hosted_mode, peer, token.as_deref(), xfp_https);
+    match (caller, token) {
+        // The token is the bundle-key material, so it must be present and
+        // non-empty here. A hosted user is resolved only from such a token
+        // today; if that ever changes, the caller falls to the refusal below
+        // rather than exporting under an empty key.
+        (
+            Ok(ResolvedCaller {
+                principal: Principal::User(_),
+                user_context: Some(ctx),
+            }),
+            Some(token),
+        ) if !token.is_empty() => Ok((ctx, token.into_bytes())),
+        (Err(PrincipalRefusal::InsecureToken), _) => Err((
             StatusCode::FORBIDDEN,
             "hosted user token requires a secure (TLS/loopback) connection",
         )),
         // No token (or an empty one): the caller is anonymous, and there is no
         // user scope to export.
-        Ok(_) => Err((
+        (Ok(_), _) => Err((
             StatusCode::FORBIDDEN,
             "hosted export requires a user token (X-Freenet-User-Token header)",
         )),

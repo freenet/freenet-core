@@ -253,6 +253,18 @@ fn misconfigured() -> axum::response::Response {
         .into_response()
 }
 
+/// Whether a tokenless request on the app-grant list and revoke routes comes
+/// from the node's owner. `refuse_when_hosted` has already refused a hosted
+/// node and a missing flag on these routes; a missing flag here is still read
+/// as hosted, so the check fails closed on its own.
+fn caller_is_node_owner(
+    hosted_mode: Option<Extension<HostedMode>>,
+    peer: Option<ClientPeer>,
+) -> bool {
+    let hosted = hosted_mode.is_none_or(|Extension(h)| h.0);
+    Principal::without_token(hosted, peer).is_node_owner()
+}
+
 /// Middleware for `pending` and `{nonce}/respond`: resolve the viewer from the
 /// header token and hand it to the handler.
 async fn viewer_gate(
@@ -806,16 +818,17 @@ async fn permission_page(
 /// The user's remembered answers to node-enforced capability prompts
 /// (`contract::delegate_capabilities`), for the "Apps and permissions" page.
 ///
-/// Same gate as `/permission/pending`: loopback peers only, and a foreign
-/// Origin gets an empty list rather than the real one.
+/// Only the node's owner may read it, and a foreign Origin gets an empty list
+/// rather than the real one.
 async fn list_grants(
     peer: Option<ClientPeer>,
+    hosted_mode: Option<Extension<HostedMode>>,
     headers: HeaderMap,
     allowed_hosts: Option<Extension<AllowedHosts>>,
     allowed_source_cidrs: Option<Extension<AllowedSourceCidrs>>,
     op_manager: Option<Extension<ExportOpManagerHandle>>,
 ) -> axum::response::Response {
-    if !peer_is_loopback(peer) {
+    if !caller_is_node_owner(hosted_mode, peer) {
         return axum::http::StatusCode::FORBIDDEN.into_response();
     }
     let allowed_hosts = allowed_hosts.as_ref().map(|Extension(v)| v);
@@ -961,11 +974,12 @@ struct RevokeGrantRequest {
 /// are not gated by it), and the app is asked again the next time it
 /// registers a delegate that wants it.
 ///
-/// State-changing, so the same gate as `/permission/{nonce}/respond`:
-/// loopback peer, and an Origin that is present and trusted (CSRF). This is
-/// the design the grant endpoint of #4086 lacked (reverted in #4090).
+/// State-changing: only the node's owner may revoke, with an Origin that is
+/// present and trusted (CSRF). This is the design the grant endpoint of #4086
+/// lacked (reverted in #4090).
 async fn revoke_grant(
     peer: Option<ClientPeer>,
+    hosted_mode: Option<Extension<HostedMode>>,
     headers: HeaderMap,
     allowed_hosts: Option<Extension<AllowedHosts>>,
     allowed_source_cidrs: Option<Extension<AllowedSourceCidrs>>,
@@ -973,7 +987,7 @@ async fn revoke_grant(
     Json(body): Json<RevokeGrantRequest>,
 ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
     use axum::http::StatusCode;
-    if !peer_is_loopback(peer) {
+    if !caller_is_node_owner(hosted_mode, peer) {
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({"error": "forbidden"})),
@@ -6539,6 +6553,48 @@ mod grant_endpoint_tests {
         h
     }
 
+    fn not_hosted() -> Option<Extension<HostedMode>> {
+        Some(Extension(HostedMode(false)))
+    }
+
+    /// Listing and revoking grants is for the node's owner only: a loopback
+    /// caller on a hosted node, or one whose handler sees no hosted-mode flag,
+    /// is refused before the Origin is looked at, as a LAN caller is on a node
+    /// that is not hosted.
+    ///
+    /// FALSIFY by making `caller_is_node_owner` ignore `hosted_mode`: the
+    /// hosted and missing-flag cases pass the gate.
+    #[tokio::test]
+    async fn grants_are_listed_and_revoked_only_by_the_node_owner() {
+        let app = ContractInstanceId::new([1; 32]).to_string();
+        for (ci, hosted_mode, owner) in [
+            (loopback(), not_hosted(), true),
+            (lan(), not_hosted(), false),
+            (loopback(), Some(Extension(HostedMode(true))), false),
+            (loopback(), None, false),
+        ] {
+            let trusted = || origin("http://localhost:7509");
+            let (status, _) = revoke_grant(
+                Some(ci),
+                hosted_mode,
+                trusted(),
+                None,
+                None,
+                None,
+                body(&app),
+            )
+            .await;
+            let listed = list_grants(Some(ci), hosted_mode, trusted(), None, None, None).await;
+            if owner {
+                assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(listed.status(), axum::http::StatusCode::OK);
+            } else {
+                assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+                assert_eq!(listed.status(), axum::http::StatusCode::FORBIDDEN);
+            }
+        }
+    }
+
     fn body(app: &str) -> Json<RevokeGrantRequest> {
         Json(RevokeGrantRequest {
             app: app.to_string(),
@@ -6574,7 +6630,16 @@ mod grant_endpoint_tests {
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
             ),
         ] {
-            let (status, _) = revoke_grant(Some(ci), headers, None, None, None, body(&app)).await;
+            let (status, _) = revoke_grant(
+                Some(ci),
+                not_hosted(),
+                headers,
+                None,
+                None,
+                None,
+                body(&app),
+            )
+            .await;
             assert_eq!(status, expected);
         }
     }
@@ -6585,6 +6650,7 @@ mod grant_endpoint_tests {
         use axum::body::to_bytes;
         let resp = list_grants(
             Some(loopback()),
+            not_hosted(),
             origin("https://evil.example"),
             None,
             None,
@@ -6594,7 +6660,15 @@ mod grant_endpoint_tests {
         let bytes = to_bytes(resp.into_body(), 4096).await.unwrap();
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(v["grants"], serde_json::json!([]));
-        let resp = list_grants(Some(lan()), HeaderMap::new(), None, None, None).await;
+        let resp = list_grants(
+            Some(lan()),
+            not_hosted(),
+            HeaderMap::new(),
+            None,
+            None,
+            None,
+        )
+        .await;
         assert_eq!(resp.status(), axum::http::StatusCode::FORBIDDEN);
     }
 
