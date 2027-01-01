@@ -354,6 +354,31 @@ pub fn maybe_show_setup_wizard() -> anyhow::Result<bool> {
     }
 }
 
+/// Keep a `freenet update` of `installed_exe` out while this copy replaces it.
+///
+/// Returns the lock, to be held until the upgrade is complete, and the version
+/// being replaced. That is probed again under the lock, because an update may
+/// have finished since the caller found `installed_version`; `None` means it
+/// did and left nothing to upgrade. Fails if an update is still running.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn lock_for_upgrade(
+    installed_exe: &Path,
+    installed_version: &Version,
+    current_version: &Version,
+) -> anyhow::Result<Option<(super::update::InstallLock, Version)>> {
+    let Some(lock) = super::update::lock_install(installed_exe) else {
+        anyhow::bail!("another update of it is already running");
+    };
+    let installed = probe_binary_version_with_timeout(installed_exe, VERSION_PROBE_TIMEOUT)
+        .unwrap_or_else(|| installed_version.clone());
+    if decide_already_installed_action(false, Some(current_version), Some(&installed))
+        == AlreadyInstalledAction::StartExisting
+    {
+        return Ok(None);
+    }
+    Ok(Some((lock, installed)))
+}
+
 /// Upgrade `%LOCALAPPDATA%\Freenet\bin\freenet.exe` in place from the currently
 /// running newer executable: stop the running service, replace the installed
 /// binary, and refresh the startup registration.
@@ -373,19 +398,11 @@ fn upgrade_installed_binary(
         return Ok(());
     }
 
-    // Against a `freenet update` of the installed binary, held until the
-    // upgrade is complete.
-    let Some(_install_lock) = super::update::lock_install(installed_exe) else {
-        anyhow::bail!("another update of it is already running");
-    };
-    // That update may have finished since the caller looked.
-    let probed = probe_binary_version_with_timeout(installed_exe, VERSION_PROBE_TIMEOUT);
-    let installed_version = probed.as_ref().unwrap_or(installed_version);
-    if decide_already_installed_action(false, Some(current_version), Some(installed_version))
-        == AlreadyInstalledAction::StartExisting
-    {
+    let Some((_install_lock, installed_version)) =
+        lock_for_upgrade(installed_exe, installed_version, current_version)?
+    else {
         return Ok(());
-    }
+    };
 
     eprintln!(
         "Upgrading installed Freenet from {installed_version} to {current_version} at {}",
@@ -648,6 +665,68 @@ mod tests {
             decide_already_installed_action(false, None, Some(&v_old)),
             AlreadyInstalledAction::StartExisting
         );
+    }
+
+    /// The setup wizard must not replace a binary that `freenet update` is
+    /// replacing. A held lock is refused before the version probe, so the
+    /// binary need not be a real one.
+    #[test]
+    fn lock_for_upgrade_fails_while_an_update_is_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("freenet.exe");
+        let (old, new) = (Version::new(0, 2, 167), Version::new(1, 0, 0));
+
+        let update = crate::commands::update::lock_install(&exe).expect("lock is free");
+        let Err(err) = lock_for_upgrade(&exe, &old, &new) else {
+            panic!("must not upgrade during an update");
+        };
+        assert!(err.to_string().contains("already running"), "{err:#}");
+
+        // Once it ends, the upgrade goes on and keeps updates out. No version
+        // can be probed here, so the one the caller found stands.
+        drop(update);
+        let (lock, installed) = lock_for_upgrade(&exe, &old, &new)
+            .expect("lock is free again")
+            .expect("older version is upgraded");
+        assert_eq!(installed, old);
+        assert!(crate::commands::update::lock_install(&exe).is_none());
+        drop(lock);
+        assert!(crate::commands::update::lock_install(&exe).is_some());
+    }
+
+    /// An update that finished between the wizard's look at the installed
+    /// version and its lock decides what is left to upgrade.
+    #[cfg(unix)]
+    #[test]
+    fn lock_for_upgrade_goes_by_the_version_now_on_disk() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("freenet");
+        let (stale, new) = (Version::new(0, 2, 167), Version::new(1, 0, 0));
+        let install = |version: &str| {
+            std::fs::write(
+                &exe,
+                format!("#!/bin/sh\necho 'Freenet version: {version} (abc1234)'\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        for current_or_newer in ["1.0.0", "1.0.1"] {
+            install(current_or_newer);
+            assert!(
+                lock_for_upgrade(&exe, &stale, &new).unwrap().is_none(),
+                "{current_or_newer} must not be replaced by {new}"
+            );
+        }
+
+        // Updated, but still older: the rollback copy needs the real version.
+        install("0.2.170");
+        let (_lock, installed) = lock_for_upgrade(&exe, &stale, &new)
+            .unwrap()
+            .expect("still older");
+        assert_eq!(installed, Version::new(0, 2, 170));
     }
 
     #[cfg(unix)]

@@ -25,7 +25,7 @@ macro_rules! stderr_line {
 mod install_lock;
 mod release_keys;
 mod staged;
-pub(crate) use install_lock::{install_lock_path, lock_install};
+pub(crate) use install_lock::{InstallLock, install_lock_path, lock_install};
 pub(crate) use release_keys::{MANIFEST_ASSET, SIGSET_ASSET};
 #[cfg(test)]
 pub(super) use staged::{ByteMeter, download_resumable};

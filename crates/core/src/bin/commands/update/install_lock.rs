@@ -121,8 +121,9 @@ fn give_to_directory_owner(file: &File, path: &Path) -> io::Result<()> {
     if file.metadata()?.uid() != owner.uid() {
         // Only root may do this. Anyone else keeps a file they can still lock.
         match std::os::unix::fs::fchown(file, Some(owner.uid()), Some(owner.gid())) {
-            Err(e) if e.kind() != io::ErrorKind::PermissionDenied => return Err(e),
-            Ok(()) | Err(_) => {}
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
+            Err(e) => return Err(e),
         }
     }
     Ok(())
