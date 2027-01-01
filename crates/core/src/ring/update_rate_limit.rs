@@ -1946,12 +1946,13 @@ mod tests {
             "UpdateMsg::BroadcastToStreaming{..}",
             "UpdateMsg::BroadcastToStreamingV2{..}",
             "UpdateMsg::BroadcastToDeltaStreaming{..}",
+            "UpdateMsg::BroadcastDeltaDigest{..}",
         ] {
             assert_eq!(
                 class_at(opcode),
                 "Broadcast",
                 "broadcast opcode `{opcode}` must be charged to the Broadcast \
-                 class: the five broadcast opcodes MUST share one budget so \
+                 class: the six broadcast opcodes MUST share one budget so \
                  switching between them gains nothing (#5510)"
             );
         }
@@ -2000,8 +2001,8 @@ mod tests {
 
         let variants = body.matches("UpdateMsg::").count();
         assert_eq!(
-            variants, 11,
-            "the classifier must name all eleven UpdateMsg variants explicitly, found \
+            variants, 12,
+            "the classifier must name all twelve UpdateMsg variants explicitly, found \
              {variants}. Fewer means a variant is being matched by something other \
              than its own name — which is a catch-all however it is spelled"
         );
@@ -3379,6 +3380,7 @@ mod tests {
             "UpdateMsg::BroadcastPrune {",
             "UpdateMsg::BroadcastGraft {",
             "UpdateMsg::BroadcastToDeltaStreaming {",
+            "UpdateMsg::BroadcastDeltaDigest {",
         ] {
             assert!(
                 block.contains(variant),

@@ -66,12 +66,13 @@ pub(crate) use network_bridge::broadcast_queue_metrics::BROADCAST_QUEUE_EFFICIEN
 // `BROADCAST_STREAM_METRICS` above.
 pub(crate) use network_bridge::p2p_protoc::{
     ANTI_ENTROPY_DIGEST_MIN_VERSION, BROADCAST_TARGET_LIST_MIN_VERSION,
-    CODE_HASH_FIRST_MIN_VERSION, HASH_BEFORE_STREAM_MIN_VERSION, HASH_FIRST_SUMMARIES_MIN_VERSION,
-    PLUMTREE_MIN_VERSION, QUIC_NATIVE_MIN_VERSION, STREAM_DELTA_MIN_VERSION,
-    SUMMARY_FIRST_PUT_MIN_VERSION, version_supports_anti_entropy_digests,
+    CODE_HASH_FIRST_MIN_VERSION, DELTA_SUMMARY_DIGEST_MIN_VERSION, HASH_BEFORE_STREAM_MIN_VERSION,
+    HASH_FIRST_SUMMARIES_MIN_VERSION, PLUMTREE_MIN_VERSION, QUIC_NATIVE_MIN_VERSION,
+    STREAM_DELTA_MIN_VERSION, SUMMARY_FIRST_PUT_MIN_VERSION, version_supports_anti_entropy_digests,
     version_supports_broadcast_target_list, version_supports_code_hash_first,
-    version_supports_hash_before_stream, version_supports_hash_first_summaries,
-    version_supports_plumtree, version_supports_stream_delta, version_supports_summary_first_put,
+    version_supports_delta_summary_digest, version_supports_hash_before_stream,
+    version_supports_hash_first_summaries, version_supports_plumtree,
+    version_supports_stream_delta, version_supports_summary_first_put,
 };
 // The visited-peers bloom gates its index check on the handshake floor (#5994).
 pub(crate) use network_bridge::p2p_protoc::parse_crate_version;
@@ -89,6 +90,9 @@ pub(crate) use network_bridge::p2p_protoc::BROADCAST_TARGET_LIST_SHIPPED_IN;
 #[cfg(test)]
 #[allow(unused_imports)]
 pub(crate) use network_bridge::p2p_protoc::CODE_HASH_FIRST_SHIPPED_IN;
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use network_bridge::p2p_protoc::DELTA_SUMMARY_DIGEST_SHIPPED_IN;
 #[cfg(test)]
 #[allow(unused_imports)]
 pub(crate) use network_bridge::p2p_protoc::HASH_BEFORE_STREAM_SHIPPED_IN;
@@ -551,6 +555,10 @@ pub struct NodeConfig {
     /// ([`STREAM_DELTA_MIN_VERSION`]). `None` in production.
     #[serde(skip)]
     pub(crate) stream_delta_floor_override: Option<(u8, u8, u16)>,
+    /// Test-only override for the delta summary-digest version floor
+    /// ([`DELTA_SUMMARY_DIGEST_MIN_VERSION`]). `None` in production.
+    #[serde(skip)]
+    pub(crate) delta_summary_digest_floor_override: Option<(u8, u8, u16)>,
     /// Simulation-only: the protocol version this node advertises in its
     /// transport handshakes instead of the real one, so a simulation can
     /// emulate an older peer (`SimNetwork::with_node_advertised_version`).
@@ -1064,6 +1072,7 @@ impl NodeConfig {
             code_hash_first_floor_override: None,
             plumtree_floor_override: None,
             stream_delta_floor_override: None,
+            delta_summary_digest_floor_override: None,
             advertised_version_override: None,
             quic_native_floor_override: None,
             native_connect_override: None,
@@ -2308,7 +2317,8 @@ where
                     | update::UpdateMsg::OfferResponse { key, .. }
                     | update::UpdateMsg::BroadcastPrune { key, .. }
                     | update::UpdateMsg::BroadcastGraft { key, .. }
-                    | update::UpdateMsg::BroadcastToDeltaStreaming { key, .. } => *key,
+                    | update::UpdateMsg::BroadcastToDeltaStreaming { key, .. }
+                    | update::UpdateMsg::BroadcastDeltaDigest { key, .. } => *key,
                 };
 
                 // Phase 7 ban-list gate. Runs BEFORE offer control handling and
@@ -2391,11 +2401,12 @@ where
                     | update::UpdateMsg::BroadcastToStreaming { .. }
                     | update::UpdateMsg::BroadcastToV2 { .. }
                     | update::UpdateMsg::BroadcastToStreamingV2 { .. }
-                    | update::UpdateMsg::BroadcastToDeltaStreaming { .. } => {}
+                    | update::UpdateMsg::BroadcastToDeltaStreaming { .. }
+                    | update::UpdateMsg::BroadcastDeltaDigest { .. } => {}
                 }
 
                 // Which budget this message is charged against (#5510).
-                // Matched exhaustively, and the five broadcast opcodes map
+                // Matched exhaustively, and the six broadcast opcodes map
                 // to ONE class so switching between them gains nothing:
                 // see `crate::ring::update_rate_limit::UpdateClass`. A new
                 // UPDATE wire variant will fail to compile here, which is
@@ -2417,7 +2428,8 @@ where
                     | update::UpdateMsg::BroadcastToV2 { .. }
                     | update::UpdateMsg::BroadcastToStreaming { .. }
                     | update::UpdateMsg::BroadcastToStreamingV2 { .. }
-                    | update::UpdateMsg::BroadcastToDeltaStreaming { .. } => {
+                    | update::UpdateMsg::BroadcastToDeltaStreaming { .. }
+                    | update::UpdateMsg::BroadcastDeltaDigest { .. } => {
                         crate::ring::update_rate_limit::UpdateClass::Broadcast
                     }
                     update::UpdateMsg::OfferState { .. }
@@ -2741,7 +2753,7 @@ where
                             *id,
                             *key,
                             payload.clone(),
-                            sender_summary_bytes.clone(),
+                            sender_summary_bytes.clone().into(),
                             sender_addr,
                             crate::ring::broadcast_coverage::CoveredPeers::empty(),
                         )
@@ -2831,7 +2843,7 @@ where
                             *id,
                             *key,
                             payload.clone(),
-                            sender_summary_bytes.clone(),
+                            sender_summary_bytes.clone().into(),
                             sender_addr,
                             covered.clone(),
                         )
@@ -2842,6 +2854,34 @@ where
                                 %key,
                                 error = %err,
                                 "UPDATE relay dispatch: start_relay_broadcast_to (v2) failed"
+                            );
+                        }
+                        return Ok(());
+                    }
+                    // `BroadcastToV2` with the sender's summary named by digest.
+                    update::UpdateMsg::BroadcastDeltaDigest {
+                        id,
+                        key,
+                        delta,
+                        sender_summary_digest,
+                        covered,
+                    } => {
+                        if let Err(err) = update::op_ctx_task::start_relay_broadcast_to(
+                            op_manager.clone(),
+                            *id,
+                            *key,
+                            crate::message::DeltaOrFullState::Delta(delta.clone()),
+                            update::SenderSummary::Digest(*sender_summary_digest),
+                            sender_addr,
+                            covered.clone(),
+                        )
+                        .await
+                        {
+                            tracing::error!(
+                                tx = %id,
+                                %key,
+                                error = %err,
+                                "UPDATE relay dispatch: start_relay_broadcast_to (digest) failed"
                             );
                         }
                         return Ok(());

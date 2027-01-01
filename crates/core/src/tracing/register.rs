@@ -2527,6 +2527,7 @@ mod broadcast_to_telemetry_tests {
             "UpdateMsg::BroadcastToV2 {",
             "UpdateMsg::BroadcastToStreamingV2 {",
             "UpdateMsg::BroadcastToDeltaStreaming {",
+            "UpdateMsg::BroadcastDeltaDigest {",
         ] {
             assert!(
                 !body.contains(variant),

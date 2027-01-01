@@ -269,7 +269,8 @@ pub(super) fn is_link_use_request(msg: &NetMessage) -> bool {
                 | UpdateMsg::OfferResponse { .. }
                 | UpdateMsg::BroadcastPrune { .. }
                 | UpdateMsg::BroadcastGraft { .. }
-                | UpdateMsg::BroadcastToDeltaStreaming { .. } => false,
+                | UpdateMsg::BroadcastToDeltaStreaming { .. }
+                | UpdateMsg::BroadcastDeltaDigest { .. } => false,
             },
             NetMessageV1::Aborted(_)
             | NetMessageV1::NeighborHosting { .. }
@@ -2824,6 +2825,17 @@ mod tests {
                 })),
                 false,
             ),
+            (
+                "Update::BroadcastDeltaDigest",
+                v1(NetMessageV1::Update(UpdateMsg::BroadcastDeltaDigest {
+                    id: tx,
+                    key,
+                    delta: vec![1],
+                    sender_summary_digest: crate::ring::interest::summary_digest(&[1]),
+                    covered: crate::ring::broadcast_coverage::CoveredPeers::empty(),
+                })),
+                false,
+            ),
             ("Aborted", v1(NetMessageV1::Aborted(tx)), false),
             (
                 "NeighborHosting",
@@ -2886,8 +2898,8 @@ mod tests {
     #[test]
     fn classifies_every_wire_variant() {
         let table = every_variant();
-        // 5 Connect + 11 Put + 10 Get + 4 Subscribe + 11 Update + 5 non-op.
-        assert_eq!(table.len(), 46, "table must list every wire variant");
+        // 5 Connect + 11 Put + 10 Get + 4 Subscribe + 12 Update + 5 non-op.
+        assert_eq!(table.len(), 47, "table must list every wire variant");
         for (name, msg, expected) in &table {
             assert_eq!(
                 is_link_use_request(msg),

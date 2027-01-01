@@ -1719,20 +1719,48 @@ impl P2pConnManager {
                     Err(err) => Err(err),
                 }
             } else {
-                let msg = match super::super::broadcast_queue::target_list_for(
+                let covered = super::super::broadcast_queue::target_list_for(
                     op_manager, &update_tx, peer_addr, &peer_key, &fanout,
-                ) {
-                    Some(covered) => crate::operations::update::UpdateMsg::BroadcastToV2 {
-                        id: update_tx,
-                        key,
-                        payload,
-                        sender_summary_bytes: sent_summary
-                            .as_ref()
-                            .map(|s| s.as_ref().to_vec())
-                            .unwrap_or_default(),
-                        covered,
-                    },
-                    None => crate::operations::update::UpdateMsg::BroadcastTo {
+                );
+                // Simulated contracts have summaries of a few dozen bytes, so
+                // any summary longer than its digest is sent as one.
+                let digest = if matches!(&payload, crate::message::DeltaOrFullState::Delta(_)) {
+                    super::super::broadcast_queue::delta_summary_digest_for(
+                        op_manager,
+                        peer_addr,
+                        sent_summary.as_ref(),
+                        crate::ring::interest::SUMMARY_DIGEST_LEN + 1,
+                    )
+                } else {
+                    None
+                };
+                let msg = match (covered, digest, payload) {
+                    (covered, Some(digest), crate::message::DeltaOrFullState::Delta(delta)) => {
+                        crate::config::GlobalTestMetrics::record_delta_digest_send();
+                        crate::operations::update::UpdateMsg::BroadcastDeltaDigest {
+                            id: update_tx,
+                            key,
+                            delta,
+                            sender_summary_digest: digest,
+                            // Naming nobody is what the legacy `BroadcastTo` says.
+                            covered: covered.unwrap_or_else(
+                                crate::ring::broadcast_coverage::CoveredPeers::empty,
+                            ),
+                        }
+                    }
+                    (Some(covered), _, payload) => {
+                        crate::operations::update::UpdateMsg::BroadcastToV2 {
+                            id: update_tx,
+                            key,
+                            payload,
+                            sender_summary_bytes: sent_summary
+                                .as_ref()
+                                .map(|s| s.as_ref().to_vec())
+                                .unwrap_or_default(),
+                            covered,
+                        }
+                    }
+                    (None, _, payload) => crate::operations::update::UpdateMsg::BroadcastTo {
                         id: update_tx,
                         key,
                         payload,

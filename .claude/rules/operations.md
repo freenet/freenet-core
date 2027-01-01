@@ -1077,6 +1077,26 @@ Key invariants:
   `deferred_graft_heals`, uses `ring.time_source.now()`, and makes zero
   `GlobalRng` draws.
 
+## Summary digest on inline deltas (`UpdateMsg::BroadcastDeltaDigest`)
+
+An inline delta to a peer at or above `DELTA_SUMMARY_DIGEST_MIN_VERSION` names
+the sender's summary by `summary_digest` when the summary is at least
+`DELTA_SUMMARY_DIGEST_MIN_LEN` bytes. Full states and streamed deltas carry the
+summary itself.
+
+- The receiver can only compare a digest with its OWN summary, so it does so
+  after the merge (`settle_sender_digest`). Equal: our summary is cached as the
+  sender's. Different: leave the cached one alone. Never clear it, or the next
+  send to that peer is a full state.
+- A mismatch asks the sender for its summary (`SummaryRequest`), at most once
+  per peer per minute and once per contract per 10 s. Do not loosen this
+  without measuring: each reply is the summary the digest saved.
+- A rejected delta whose digest matches ours is harmless, exactly like one
+  whose summary bytes match (`send_summary_back_on_rejection_and_check_match`).
+  Without that, three of them switch the contract to full-state broadcasts.
+- Counters: `sent_delta_digest`, `rx_digest_match`, `rx_digest_mismatch`,
+  `rx_digest_asked`, on the `update_propagation_summary digest` INFO line.
+
 ## Event emission review (targeted vs fan-out)
 
 **When reviewing (or writing) ANY code that emits a `NodeEvent`, you MUST

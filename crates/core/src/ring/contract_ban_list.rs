@@ -1033,6 +1033,7 @@ mod tests {
             "UpdateMsg::BroadcastPrune {",
             "UpdateMsg::BroadcastGraft {",
             "UpdateMsg::BroadcastToDeltaStreaming {",
+            "UpdateMsg::BroadcastDeltaDigest {",
         ] {
             assert!(
                 block.contains(variant),

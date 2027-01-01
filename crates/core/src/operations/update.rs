@@ -1780,6 +1780,55 @@ pub(crate) struct ProactiveSummaryRecipients {
     pub cohosts_skipped: usize,
 }
 
+/// What an inbound broadcast said about its sender's state summary.
+#[derive(Clone, Debug)]
+pub(crate) enum SenderSummary {
+    /// The summary itself. Empty when the sender had none to send.
+    Bytes(Vec<u8>),
+    /// Its digest only ([`UpdateMsg::BroadcastDeltaDigest`]).
+    Digest(crate::ring::interest::SummaryDigest),
+}
+
+impl SenderSummary {
+    /// The sender said nothing usable about its summary.
+    fn is_absent(&self) -> bool {
+        match self {
+            Self::Bytes(bytes) => bytes.is_empty(),
+            Self::Digest(_) => false,
+        }
+    }
+
+    /// Whether this names exactly the summary `ours`. An empty summary says
+    /// nothing about a state, so it never matches.
+    pub(crate) fn matches(&self, ours: &[u8]) -> bool {
+        !ours.is_empty()
+            && match self {
+                Self::Bytes(bytes) => bytes == ours,
+                Self::Digest(digest) => *digest == crate::ring::interest::summary_digest(ours),
+            }
+    }
+
+    /// Names `summary` by its digest.
+    #[cfg(test)]
+    pub(crate) fn digest_of(summary: Vec<u8>) -> Self {
+        Self::Digest(crate::ring::interest::summary_digest(&summary))
+    }
+
+    /// Bytes this holds in memory.
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Bytes(bytes) => bytes.len(),
+            Self::Digest(digest) => digest.len(),
+        }
+    }
+}
+
+impl From<Vec<u8>> for SenderSummary {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Bytes(bytes)
+    }
+}
+
 /// Send our current summary to the peer whose broadcast we just rejected,
 /// **only when the peer's included summary equals our own** — i.e. the
 /// peer and we already agree on state, but the peer's cached view of
@@ -1787,7 +1836,8 @@ pub(crate) struct ProactiveSummaryRecipients {
 /// fell back to full-state at `broadcast_queue.rs:352-356` instead of
 /// hitting the summaries-equal fast-path skip.
 ///
-/// The gate on `sender_summary_bytes == our_summary` is load-bearing.
+/// The gate on the sender's summary (its bytes or its digest) equalling ours
+/// is load-bearing.
 /// Without it, when our state is strictly ahead of the peer's and we
 /// reject their stale broadcast, the `InterestMessage::Summaries`
 /// handler at `node.rs:1791-1839` detects a mismatch and pushes the
@@ -1821,19 +1871,19 @@ pub(crate) struct ProactiveSummaryRecipients {
 /// extra messages.
 ///
 /// Returns whether the summaries matched. `false` also covers an empty
-/// `sender_summary_bytes`, a throttled lookup and a missing local summary, so
+/// sender summary, a throttled lookup and a missing local summary, so
 /// callers fall through to normal failure handling and never drop a needed
 /// resync.
 pub(crate) async fn send_summary_back_on_rejection_and_check_match(
     op_manager: &OpManager,
     key: &ContractKey,
     target_addr: SocketAddr,
-    sender_summary_bytes: &[u8],
+    sender_summary: &SenderSummary,
 ) -> bool {
     use crate::message::{SummariesEmitter, SummaryEntry};
     use crate::ring::interest::contract_hash;
 
-    if sender_summary_bytes.is_empty() {
+    if sender_summary.is_absent() {
         return false;
     }
 
@@ -1872,13 +1922,30 @@ pub(crate) async fn send_summary_back_on_rejection_and_check_match(
     // peer is genuinely out of sync, in which case the 5-min heartbeat
     // is the right convergence mechanism — firing Summaries here would
     // escalate into a per-rejection state ping-pong.
-    if our_summary.as_ref() != sender_summary_bytes {
+    if !sender_summary.matches(our_summary.as_ref()) {
         tracing::debug!(
             contract = %key,
             peer = %target_addr,
             "Skipping summary-back on rejection: sender summary differs from ours (peer is out of sync; resync or heartbeat will converge)"
         );
         return false;
+    }
+
+    // A broadcast that carried the summary itself already cached it on
+    // arrival. A digest could not be cached until now, when it is known to
+    // name our own bytes.
+    if let SenderSummary::Digest(_) = sender_summary
+        && let Some(sender) = op_manager
+            .ring
+            .connection_manager
+            .get_peer_by_addr(target_addr)
+    {
+        op_manager.interest_manager.upsert_peer_summary_from(
+            key,
+            &crate::ring::PeerKey::from(sender.pub_key().clone()),
+            our_summary.clone(),
+            crate::ring::interest::SummaryPopulationSource::DigestAgreement,
+        );
     }
 
     let hash = contract_hash(key);
@@ -2175,6 +2242,27 @@ mod messages {
             total_size: u64,
             covered: crate::ring::broadcast_coverage::CoveredPeers,
         },
+
+        /// Inline delta broadcast that names the sender's summary by digest
+        /// instead of carrying it.
+        ///
+        /// A summary can be several times larger than the delta it travels
+        /// with (about 43 KB against 9 KB in a large River room). The receiver
+        /// needs it only to recognise that the two sides hold the same state,
+        /// which the digest answers. Deltas only: a full state keeps the full
+        /// summary, because its receiver may hold nothing to compare with.
+        /// Gated per recipient by
+        /// [`crate::node::DELTA_SUMMARY_DIGEST_MIN_VERSION`]; older peers keep
+        /// receiving `BroadcastTo` / `BroadcastToV2`.
+        BroadcastDeltaDigest {
+            id: Transaction,
+            key: ContractKey,
+            delta: Vec<u8>,
+            /// [`crate::ring::interest::summary_digest`] of the sender's
+            /// current summary.
+            sender_summary_digest: crate::ring::interest::SummaryDigest,
+            covered: crate::ring::broadcast_coverage::CoveredPeers,
+        },
     }
 
     impl std::fmt::Debug for UpdateMsg {
@@ -2303,6 +2391,23 @@ mod messages {
                     .field("total_size", total_size)
                     .field("covered", covered)
                     .finish(),
+                Self::BroadcastDeltaDigest {
+                    id,
+                    key,
+                    delta,
+                    sender_summary_digest,
+                    covered,
+                } => f
+                    .debug_struct("BroadcastDeltaDigest")
+                    .field("id", id)
+                    .field("key", key)
+                    .field("delta", &BytesPreview(delta))
+                    .field(
+                        "sender_summary_digest",
+                        &BytesPreview(sender_summary_digest),
+                    )
+                    .field("covered", covered)
+                    .finish(),
             }
         }
     }
@@ -2320,7 +2425,8 @@ mod messages {
                 | UpdateMsg::OfferResponse { id, .. }
                 | UpdateMsg::BroadcastPrune { id, .. }
                 | UpdateMsg::BroadcastGraft { id, .. }
-                | UpdateMsg::BroadcastToDeltaStreaming { id, .. } => id,
+                | UpdateMsg::BroadcastToDeltaStreaming { id, .. }
+                | UpdateMsg::BroadcastDeltaDigest { id, .. } => id,
             }
         }
 
@@ -2336,9 +2442,8 @@ mod messages {
                 | UpdateMsg::OfferResponse { key, .. }
                 | UpdateMsg::BroadcastPrune { key, .. }
                 | UpdateMsg::BroadcastGraft { key, .. }
-                | UpdateMsg::BroadcastToDeltaStreaming { key, .. } => {
-                    Some(Location::from(key.id()))
-                }
+                | UpdateMsg::BroadcastToDeltaStreaming { key, .. }
+                | UpdateMsg::BroadcastDeltaDigest { key, .. } => Some(Location::from(key.id())),
             }
         }
     }
@@ -2377,6 +2482,13 @@ mod messages {
                 }
                 UpdateMsg::BroadcastPrune { id, .. } => write!(f, "BroadcastPrune(id: {id})"),
                 UpdateMsg::BroadcastGraft { id, .. } => write!(f, "BroadcastGraft(id: {id})"),
+                UpdateMsg::BroadcastDeltaDigest { id, covered, .. } => {
+                    write!(
+                        f,
+                        "BroadcastDeltaDigest(id: {id}, covered: {})",
+                        covered.len()
+                    )
+                }
                 UpdateMsg::BroadcastToDeltaStreaming {
                     id,
                     stream_id,
@@ -2468,6 +2580,7 @@ mod tests {
                 UpdateMsg::BroadcastPrune { .. } => 8,
                 UpdateMsg::BroadcastGraft { .. } => 9,
                 UpdateMsg::BroadcastToDeltaStreaming { .. } => 10,
+                UpdateMsg::BroadcastDeltaDigest { .. } => 11,
             }
         }
 
@@ -2483,7 +2596,7 @@ mod tests {
 
         let id = Transaction::new::<UpdateMsg>();
         let key = make_contract_key(1);
-        let expected: [(u32, UpdateMsg); 11] = [
+        let expected: [(u32, UpdateMsg); 12] = [
             (
                 0,
                 UpdateMsg::RequestUpdate {
@@ -2566,6 +2679,16 @@ mod tests {
                     stream_id: StreamId::next(),
                     key,
                     total_size: 1,
+                    covered: CoveredPeers::empty(),
+                },
+            ),
+            (
+                11,
+                UpdateMsg::BroadcastDeltaDigest {
+                    id,
+                    key,
+                    delta: vec![1],
+                    sender_summary_digest: crate::ring::interest::summary_digest(&[1]),
                     covered: CoveredPeers::empty(),
                 },
             ),
@@ -2703,6 +2826,7 @@ mod tests {
                 "BroadcastToV2",
                 "BroadcastToStreamingV2",
                 "BroadcastToDeltaStreaming",
+                "BroadcastDeltaDigest",
             ],
             "ONLY the payload-bearing broadcast variants may carry a `covered:` \
              target list (#5147). A list on a control message would let any \
@@ -3288,8 +3412,8 @@ mod tests {
         let fn_body = &src[fn_start..fn_start + fn_end_offset];
 
         assert!(
-            fn_body.contains("sender_summary_bytes"),
-            "send_summary_back_on_rejection_and_check_match must take sender_summary_bytes \
+            fn_body.contains("sender_summary: &SenderSummary"),
+            "send_summary_back_on_rejection_and_check_match must take the sender's summary \
              as a parameter"
         );
 
@@ -3313,9 +3437,9 @@ mod tests {
         // when they differ"), the helper reintroduces the SyncStateToPeer
         // loop that this PR fixes.
         let inequality_check_pos = fn_body
-            .find("our_summary.as_ref() != sender_summary_bytes")
+            .find("if !sender_summary.matches(our_summary.as_ref())")
             .expect(
-                "helper MUST use `our_summary.as_ref() != sender_summary_bytes` \
+                "helper MUST use `!sender_summary.matches(our_summary.as_ref())` \
                  as the gate condition (reversed direction reintroduces the SyncStateToPeer \
                  loop — see node.rs:1791-1839)",
             );

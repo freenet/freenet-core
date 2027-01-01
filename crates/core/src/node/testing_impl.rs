@@ -1902,6 +1902,11 @@ pub struct SimNetwork {
     /// (such as `#5147`) call [`disable_plumtree`](Self::disable_plumtree) so
     /// Plumtree pruning does not confound their flat-fanout control arm.
     plumtree_floor_override: Option<(u8, u8, u16)>,
+    /// Override for [`NodeConfig::delta_summary_digest_floor_override`].
+    /// Defaults to ON, like `hash_first_summaries_floor_override`: it changes
+    /// how a delta broadcast names the sender's summary, not who gets one.
+    /// Set with [`with_delta_summary_digest_floor`](Self::with_delta_summary_digest_floor).
+    delta_summary_digest_floor_override: Option<(u8, u8, u16)>,
     /// Optional controllable hosting clock injected into every node's
     /// `HostingManager` (via `NodeConfig::hosting_time_source_override`). When
     /// set, hosting-cache TTL and subscription-lease eviction advance ONLY when
@@ -2208,6 +2213,7 @@ impl SimNetwork {
             // unlike hash-first (#5147). See the field's rustdoc.
             broadcast_target_list_floor_override: Some(Self::SIM_MIGRATION_DISABLED_FLOOR),
             plumtree_floor_override: None,
+            delta_summary_digest_floor_override: Some(Self::SIM_MIGRATION_ENABLED_FLOOR),
             hosting_clock: None,
             hosting_budget_override: None,
             tier0_count_cap_override: None,
@@ -3775,6 +3781,21 @@ impl SimNetwork {
         self
     }
 
+    /// Set the version floor of `UpdateMsg::BroadcastDeltaDigest` on every node,
+    /// so a peer advertising a version below `floor` (see
+    /// `with_node_advertised_version`) is sent the full summary instead.
+    #[allow(dead_code)]
+    pub fn with_delta_summary_digest_floor(&mut self, floor: (u8, u8, u16)) -> &mut Self {
+        self.delta_summary_digest_floor_override = Some(floor);
+        for (builder, _) in self.gateways.iter_mut() {
+            builder.config.delta_summary_digest_floor_override = Some(floor);
+        }
+        for (builder, _) in self.nodes.iter_mut() {
+            builder.config.delta_summary_digest_floor_override = Some(floor);
+        }
+        self
+    }
+
     /// Set the hash-first summary floor on every node, so a peer advertising a
     /// version below `floor` (see `with_node_advertised_version`) is treated as
     /// pre-hash-first: it is sent full-bytes summaries and no `SummaryRequest`.
@@ -4548,6 +4569,7 @@ impl SimNetwork {
             config.ack_version_floor_override = self.ack_version_floor_override;
             config.broadcast_target_list_floor_override = self.broadcast_target_list_floor_override;
             config.plumtree_floor_override = self.plumtree_floor_override;
+            config.delta_summary_digest_floor_override = self.delta_summary_digest_floor_override;
             config.hosting_time_source_override = self
                 .hosting_clock
                 .clone()
@@ -4678,6 +4700,7 @@ impl SimNetwork {
             config.ack_version_floor_override = self.ack_version_floor_override;
             config.broadcast_target_list_floor_override = self.broadcast_target_list_floor_override;
             config.plumtree_floor_override = self.plumtree_floor_override;
+            config.delta_summary_digest_floor_override = self.delta_summary_digest_floor_override;
             config.hosting_time_source_override = self
                 .hosting_clock
                 .clone()

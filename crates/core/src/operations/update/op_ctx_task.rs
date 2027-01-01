@@ -1163,7 +1163,7 @@ pub(crate) async fn start_relay_broadcast_to(
     incoming_tx: Transaction,
     key: ContractKey,
     payload: DeltaOrFullState,
-    sender_summary_bytes: Vec<u8>,
+    sender_summary: super::SenderSummary,
     sender_addr: SocketAddr,
     // Peers the sender says it already delivered to (#5147). Empty for the
     // legacy `BroadcastTo`, which names none.
@@ -1221,7 +1221,7 @@ pub(crate) async fn start_relay_broadcast_to(
         incoming_tx,
         key,
         payload,
-        sender_summary_bytes,
+        sender_summary,
         sender_addr,
         covered,
     ));
@@ -1372,7 +1372,7 @@ async fn run_relay_broadcast_to(
     incoming_tx: Transaction,
     key: ContractKey,
     payload: DeltaOrFullState,
-    sender_summary_bytes: Vec<u8>,
+    sender_summary: super::SenderSummary,
     sender_addr: SocketAddr,
     covered: crate::ring::broadcast_coverage::CoveredPeers,
 ) {
@@ -1383,7 +1383,7 @@ async fn run_relay_broadcast_to(
         incoming_tx,
         key,
         payload,
-        sender_summary_bytes,
+        sender_summary,
         sender_addr,
         covered,
         false,
@@ -2264,6 +2264,126 @@ fn seed_sender_summary_from_broadcast(
     )
 }
 
+/// What a broadcast's summary digest says once compared with our own summary.
+enum DigestComparison {
+    /// The sender holds our summary, now cached as its own.
+    Match,
+    /// The sender's summary is not ours; nothing was changed.
+    Mismatch,
+    /// There was no digest, no such peer, or no summary of ours to compare.
+    Unknown,
+}
+
+/// Compare a broadcast's summary digest with our own summary and, if they
+/// agree, cache ours as the sender's.
+///
+/// On a mismatch the sender's cached summary stays. Dropping it would make our
+/// next send to that peer a full state, while an older summary costs at most
+/// a delta that repeats something.
+async fn cache_sender_summary_by_digest(
+    op_manager: &OpManager,
+    key: &ContractKey,
+    sender_summary: &super::SenderSummary,
+    sender_addr: SocketAddr,
+) -> DigestComparison {
+    let super::SenderSummary::Digest(digest) = sender_summary else {
+        return DigestComparison::Unknown;
+    };
+    let Some(sender) = op_manager
+        .ring
+        .connection_manager
+        .get_peer_by_addr(sender_addr)
+    else {
+        return DigestComparison::Unknown;
+    };
+    let sender_key = crate::ring::PeerKey::from(sender.pub_key().clone());
+    if op_manager
+        .interest_manager
+        .peer_summary_has_digest(key, &sender_key, digest)
+    {
+        return DigestComparison::Match;
+    }
+    // The gate every summarize on a peer's behalf takes (#4473).
+    if !op_manager.ring.should_summarize_or_broadcast(key) {
+        return DigestComparison::Unknown;
+    }
+    let Some(ours) = op_manager
+        .interest_manager
+        .get_contract_summary(op_manager, key)
+        .await
+    else {
+        return DigestComparison::Unknown;
+    };
+    if !sender_summary.matches(ours.as_ref()) {
+        return DigestComparison::Mismatch;
+    }
+    op_manager.interest_manager.upsert_peer_summary_from(
+        key,
+        &sender_key,
+        ours,
+        crate::ring::interest::SummaryPopulationSource::DigestAgreement,
+    );
+    DigestComparison::Match
+}
+
+/// Learn what the sender of a duplicate broadcast holds. The first copy may
+/// still be merging, so a mismatch means nothing here.
+async fn settle_duplicate_sender_digest(
+    op_manager: &OpManager,
+    key: &ContractKey,
+    sender_summary: &super::SenderSummary,
+    sender_addr: SocketAddr,
+) {
+    match cache_sender_summary_by_digest(op_manager, key, sender_summary, sender_addr).await {
+        DigestComparison::Match | DigestComparison::Mismatch | DigestComparison::Unknown => {}
+    }
+}
+
+/// Learn what the sender of a broadcast holds, after merging it. On a mismatch
+/// ask the sender for its summary, at the bounded rate of
+/// `InterestManager::begin_digest_summary_request`.
+async fn settle_sender_digest(
+    op_manager: &OpManager,
+    key: &ContractKey,
+    sender_summary: &super::SenderSummary,
+    sender_addr: SocketAddr,
+) {
+    use super::propagation_stats::PropagationEvent;
+    match cache_sender_summary_by_digest(op_manager, key, sender_summary, sender_addr).await {
+        DigestComparison::Unknown => return,
+        DigestComparison::Match => {
+            count_receiver_skip(op_manager, key, PropagationEvent::RxDigestMatch);
+            return;
+        }
+        DigestComparison::Mismatch => {
+            count_receiver_skip(op_manager, key, PropagationEvent::RxDigestMismatch);
+        }
+    }
+    if !op_manager
+        .interest_manager
+        .begin_digest_summary_request(key, sender_addr)
+    {
+        return;
+    }
+    count_receiver_skip(op_manager, key, PropagationEvent::RxDigestAsked);
+    if let Err(error) = op_manager
+        .notify_node_event(NodeEvent::SendInterestMessage {
+            target: sender_addr,
+            message: InterestMessage::SummaryRequest {
+                hashes: vec![crate::ring::interest::contract_hash(key)],
+            },
+        })
+        .await
+    {
+        tracing::debug!(
+            contract = %key,
+            peer = %sender_addr,
+            %error,
+            "Failed to ask for a summary after a digest mismatch (the interest heartbeat repairs it)"
+        );
+    }
+}
+
 /// `sender_summary_bytes` as the rest of a streamed broadcast may use it:
 /// emptied when it is longer than any summary of `key` the interest table
 /// would store for a neighbour (`contract_summary_cap`).
@@ -2379,11 +2499,12 @@ async fn drive_relay_broadcast_to(
     incoming_tx: Transaction,
     key: ContractKey,
     payload: DeltaOrFullState,
-    sender_summary_bytes: Vec<u8>,
+    sender_summary: impl Into<super::SenderSummary>,
     sender_addr: SocketAddr,
     covered: crate::ring::broadcast_coverage::CoveredPeers,
     is_streaming: bool,
 ) -> Result<(), OpError> {
+    let sender_summary = sender_summary.into();
     let self_location = op_manager.ring.connection_manager.own_location();
 
     if !op_manager.ring.may_merge_relayed_update(&key) {
@@ -2417,13 +2538,13 @@ async fn drive_relay_broadcast_to(
     };
 
     if payload_bytes.len() > crate::wasm_runtime::MAX_STATE_SIZE
-        || sender_summary_bytes.len() > crate::wasm_runtime::MAX_STATE_SIZE
+        || sender_summary.len() > crate::wasm_runtime::MAX_STATE_SIZE
     {
         tracing::warn!(
             tx = %incoming_tx,
             contract = %key,
             payload_bytes = payload_bytes.len(),
-            summary_bytes = sender_summary_bytes.len(),
+            summary_bytes = sender_summary.len(),
             limit_bytes = crate::wasm_runtime::MAX_STATE_SIZE,
             is_delta,
             is_streaming,
@@ -2435,8 +2556,18 @@ async fn drive_relay_broadcast_to(
 
     // ── Step 1: update sender's cached summary ────────────────────────────
     // Empty bytes mean the sender could not summarize itself, NOT that its
-    // summary is empty; see `seed_sender_summary_from_broadcast`.
-    seed_sender_summary_from_broadcast(op_manager, &key, &sender_summary_bytes, sender_addr);
+    // summary is empty; see `seed_sender_summary_from_broadcast`. A digest
+    // can only be compared with our own summary, so it is settled below, once
+    // this node has merged the payload: `settle_sender_digest`.
+    match &sender_summary {
+        super::SenderSummary::Bytes(bytes) => {
+            seed_sender_summary_from_broadcast(op_manager, &key, bytes, sender_addr);
+        }
+        super::SenderSummary::Digest(_) => {
+            // Nothing to cache yet, but the sender is alive.
+            seed_sender_summary_from_broadcast(op_manager, &key, &[], sender_addr);
+        }
+    }
     let mut receiver_terminal = op_manager
         .payload_mix
         .receiver_terminal_guard(is_delta, payload_bytes.len());
@@ -2475,6 +2606,7 @@ async fn drive_relay_broadcast_to(
             is_streaming,
             "UPDATE relay: BroadcastTo skipped (duplicate payload, dedup hit)"
         );
+        settle_duplicate_sender_digest(op_manager, &key, &sender_summary, sender_addr).await;
         return Ok(());
     }
 
@@ -2519,6 +2651,7 @@ async fn drive_relay_broadcast_to(
             is_streaming,
             "UPDATE relay: BroadcastTo skipped, payload already merged into local state"
         );
+        settle_duplicate_sender_digest(op_manager, &key, &sender_summary, sender_addr).await;
         return Ok(());
     }
 
@@ -2715,7 +2848,7 @@ async fn drive_relay_broadcast_to(
                     op_manager,
                     &key,
                     sender_addr,
-                    &sender_summary_bytes,
+                    &sender_summary,
                 )
                 .await
             } else {
@@ -2953,6 +3086,7 @@ async fn drive_relay_broadcast_to(
             %key,
             "UPDATE relay: BroadcastTo produced no change, ending propagation"
         );
+        settle_sender_digest(op_manager, &key, &sender_summary, sender_addr).await;
         return Ok(());
     }
 
@@ -2992,6 +3126,8 @@ async fn drive_relay_broadcast_to(
     GlobalExecutor::spawn(async move {
         super::send_proactive_summary_notification(&op_mgr, &key, sender_addr).await;
     });
+
+    settle_sender_digest(op_manager, &key, &sender_summary, sender_addr).await;
 
     Ok(())
 }
@@ -4067,7 +4203,7 @@ async fn apply_streaming_broadcast(
                     op_manager,
                     &key,
                     sender_addr,
-                    &sender_summary_bytes,
+                    &super::SenderSummary::Bytes(sender_summary_bytes),
                 )
                 .await;
 
@@ -6862,11 +6998,26 @@ mod tests {
         build_observed_broadcast_test_node(id, delta_outcome, |_| {}).await
     }
 
-    /// [`build_broadcast_test_node`], with `observe` called on every event
-    /// that reaches the contract handler, before it is answered.
     async fn build_observed_broadcast_test_node(
         id: &str,
         delta_outcome: DeltaOutcome,
+        observe: impl Fn(&ContractHandlerEvent) + Send + 'static,
+    ) -> (
+        Arc<OpManager>,
+        crate::node::EventLoopNotificationsReceiver,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        Box<dyn std::any::Any>,
+    ) {
+        build_broadcast_test_node_with_summary(id, delta_outcome, Vec::new(), observe).await
+    }
+
+    /// [`build_broadcast_test_node`], with `observe` called on every event
+    /// that reaches the contract handler, before it is answered, and
+    /// `own_summary` as this node's summary of every contract.
+    async fn build_broadcast_test_node_with_summary(
+        id: &str,
+        delta_outcome: DeltaOutcome,
+        own_summary: Vec<u8>,
         observe: impl Fn(&ContractHandlerEvent) + Send + 'static,
     ) -> (
         Arc<OpManager>,
@@ -6929,7 +7080,7 @@ mod tests {
                     ContractHandlerEvent::GetSummaryQuery { key } => {
                         ContractHandlerEvent::GetSummaryResponse {
                             key,
-                            summary: Ok(StateSummary::from(Vec::new())),
+                            summary: Ok(StateSummary::from(own_summary.clone())),
                         }
                     }
                     ContractHandlerEvent::UpdateQuery { key, data, .. } => {
@@ -11366,6 +11517,156 @@ mod tests {
         (addr, crate::ring::PeerKey::from(keypair.public().clone()))
     }
 
+    /// Deliver one delta from `sender` that names `summary` by digest.
+    async fn deliver_digest_delta(
+        op_manager: &OpManager,
+        key: ContractKey,
+        delta: &[u8],
+        summary: &[u8],
+        sender: SocketAddr,
+    ) {
+        drive_relay_broadcast_to(
+            op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            DeltaOrFullState::Delta(delta.to_vec()),
+            crate::operations::update::SenderSummary::digest_of(summary.to_vec()),
+            sender,
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
+        )
+        .await
+        .expect("delta applies");
+    }
+
+    /// Peers asked for their summary of `key` since the last call.
+    fn drain_summary_requests(
+        rx: &mut crate::node::EventLoopNotificationsReceiver,
+        key: ContractKey,
+    ) -> Vec<SocketAddr> {
+        let wanted = crate::ring::interest::contract_hash(&key);
+        let mut asked = Vec::new();
+        while let Ok(ev) = rx.notifications_receiver.try_recv() {
+            if let Either::Right(NodeEvent::SendInterestMessage {
+                target,
+                message: InterestMessage::SummaryRequest { hashes },
+            }) = ev
+            {
+                assert_eq!(hashes, vec![wanted]);
+                asked.push(target);
+            }
+        }
+        asked
+    }
+
+    /// A digest equal to that of our summary after the merge is as good as the
+    /// summary itself: it becomes the sender's cached summary.
+    #[tokio::test]
+    async fn a_matching_digest_caches_our_summary_as_the_senders() {
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+        for (id, outcome) in [
+            ("digest-match-changed", DeltaOutcome::Success),
+            ("digest-match-unchanged", DeltaOutcome::SuccessNoChange),
+        ] {
+            let ours = vec![7u8; 2_000];
+            let (op_manager, mut rx, _queries, _guard) =
+                build_broadcast_test_node_with_summary(id, outcome, ours.clone(), |_| {}).await;
+            let key = crate::operations::test_utils::make_contract_key(41);
+            host_for_test(&op_manager, key);
+            let (sender, sender_key) = connect_test_peer(&op_manager, 12441, 0.3);
+
+            deliver_digest_delta(&op_manager, key, &[1, 2], &ours, sender).await;
+
+            assert_eq!(
+                op_manager
+                    .interest_manager
+                    .get_peer_summary(&key, &sender_key),
+                Some(StateSummary::from(ours)),
+                "{id}"
+            );
+            assert!(drain_summary_requests(&mut rx, key).is_empty(), "{id}");
+            let mix = &op_manager.payload_mix;
+            assert_eq!(mix.propagation_event_for_test(Ev::RxDigestMatch), 1, "{id}");
+            assert_eq!(mix.propagation_event_for_test(Ev::RxDigestMismatch), 0);
+        }
+    }
+
+    /// A digest that is not ours must leave the sender's cached summary alone,
+    /// or the next send to it is a full state. The sender is asked once.
+    #[tokio::test]
+    async fn a_differing_digest_keeps_the_cached_summary_and_asks_once() {
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+        let (op_manager, mut rx, _queries, _guard) = build_broadcast_test_node_with_summary(
+            "digest-mismatch",
+            DeltaOutcome::Success,
+            vec![7u8; 2_000],
+            |_| {},
+        )
+        .await;
+        let key = crate::operations::test_utils::make_contract_key(42);
+        host_for_test(&op_manager, key);
+        let (sender, sender_key) = connect_test_peer(&op_manager, 12442, 0.3);
+        let earlier = StateSummary::from(vec![5u8; 1_990]);
+        op_manager.interest_manager.upsert_peer_summary_from(
+            &key,
+            &sender_key,
+            earlier.clone(),
+            crate::ring::interest::SummaryPopulationSource::Delivery,
+        );
+
+        deliver_digest_delta(&op_manager, key, &[1], &[9u8; 2_000], sender).await;
+        assert_eq!(
+            op_manager
+                .interest_manager
+                .get_peer_summary(&key, &sender_key),
+            Some(earlier.clone())
+        );
+        assert_eq!(drain_summary_requests(&mut rx, key), vec![sender]);
+
+        deliver_digest_delta(&op_manager, key, &[2], &[8u8; 2_000], sender).await;
+        assert_eq!(
+            op_manager
+                .interest_manager
+                .get_peer_summary(&key, &sender_key),
+            Some(earlier)
+        );
+        assert!(drain_summary_requests(&mut rx, key).is_empty(), "throttled");
+        let mix = &op_manager.payload_mix;
+        assert_eq!(mix.propagation_event_for_test(Ev::RxDigestMismatch), 2);
+        assert_eq!(mix.propagation_event_for_test(Ev::RxDigestAsked), 1);
+        assert_eq!(mix.propagation_event_for_test(Ev::RxDigestMatch), 0);
+    }
+
+    /// A second copy of a payload is not merged, but still shows that its
+    /// sender holds our state, which saves a send back to it. A second copy
+    /// whose digest differs proves nothing and asks for nothing.
+    #[tokio::test]
+    async fn a_duplicate_with_a_matching_digest_caches_the_senders_summary() {
+        let ours = vec![7u8; 2_000];
+        let (op_manager, mut rx, queries, _guard) = build_broadcast_test_node_with_summary(
+            "digest-duplicate",
+            DeltaOutcome::Success,
+            ours.clone(),
+            |_| {},
+        )
+        .await;
+        let key = crate::operations::test_utils::make_contract_key(43);
+        host_for_test(&op_manager, key);
+        let (first, _) = connect_test_peer(&op_manager, 12443, 0.3);
+        let (second, second_key) = connect_test_peer(&op_manager, 12444, 0.4);
+        let (third, third_key) = connect_test_peer(&op_manager, 12445, 0.5);
+
+        deliver_digest_delta(&op_manager, key, &[1], &ours, first).await;
+        deliver_digest_delta(&op_manager, key, &[1], &ours, second).await;
+        deliver_digest_delta(&op_manager, key, &[1], &[9u8; 2_000], third).await;
+
+        assert_eq!(queries.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let cached = |peer| op_manager.interest_manager.get_peer_summary(&key, peer);
+        assert_eq!(cached(&second_key), Some(StateSummary::from(ours)));
+        assert_eq!(cached(&third_key), None);
+        assert!(drain_summary_requests(&mut rx, key).is_empty());
+    }
+
     #[tokio::test]
     async fn broadcast_with_empty_sender_summary_does_not_cache_an_empty_summary() {
         let (op_manager, _rx, _h) =
@@ -11495,7 +11796,7 @@ mod tests {
                 .collect();
 
             assert!(
-                body.contains("seed_sender_summary_from_broadcast(op_manager,&key,&sender_summary_bytes,sender_addr)"),
+                body.contains("seed_sender_summary_from_broadcast(op_manager,&key,"),
                 "{func} must seed the sender summary through \
                  seed_sender_summary_from_broadcast, which refuses EMPTY bytes \
                  (not usable evidence about the peer under either cause) \
@@ -12139,12 +12440,31 @@ mod relay_request_loop_tests {
     #[tokio::test]
     async fn broadcast_to_skips_resync_when_invalid_update_summary_matches_and_emits_when_differs()
     {
+        check_resync_after_invalid_update("delta-reject-summary-match", |bytes| bytes.into()).await;
+    }
+
+    /// The same when the sender names its summary by digest. Without this a
+    /// harmless rejected delta counts against the contract, and three of them
+    /// switch it to full-state broadcasts.
+    #[tokio::test]
+    async fn digest_broadcast_skips_resync_when_invalid_update_summary_matches() {
+        check_resync_after_invalid_update(
+            "delta-reject-digest-match",
+            crate::operations::update::SenderSummary::digest_of,
+        )
+        .await;
+    }
+
+    async fn check_resync_after_invalid_update(
+        id: &str,
+        named: fn(Vec<u8>) -> crate::operations::update::SenderSummary,
+    ) {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         use freenet_stdlib::client_api::{ContractError as StdContractError, RequestError};
 
         let config_args = crate::config::ConfigArgs {
-            id: Some("delta-reject-summary-match".to_string()),
+            id: Some(id.to_string()),
             mode: Some(crate::contract::OperationMode::Local),
             ..Default::default()
         };
@@ -12278,7 +12598,7 @@ mod relay_request_loop_tests {
             Transaction::new::<UpdateMsg>(),
             key,
             DeltaOrFullState::Delta(matching_delta.clone()),
-            local_summary.clone(),
+            named(local_summary.clone()),
             sender_addr,
             crate::ring::broadcast_coverage::CoveredPeers::empty(),
             false,
@@ -12346,7 +12666,7 @@ mod relay_request_loop_tests {
             Transaction::new::<UpdateMsg>(),
             key_diff,
             DeltaOrFullState::Delta(diff_delta.clone()),
-            vec![0x11u8, 0x22, 0x33, 0x44],
+            named(vec![0x11u8, 0x22, 0x33, 0x44]),
             sender_addr,
             crate::ring::broadcast_coverage::CoveredPeers::empty(),
             false,

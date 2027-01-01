@@ -1311,6 +1311,33 @@ pub(crate) fn version_supports_stream_delta(
     remote.is_some_and(|v| v >= floor)
 }
 
+/// Has the summary digest on inline delta broadcasts
+/// (`UpdateMsg::BroadcastDeltaDigest`) actually shipped, and in which release?
+///
+/// Guarded by `delta_summary_digest_floor_tracks_the_shipping_release`: `None`
+/// means [`DELTA_SUMMARY_DIGEST_MIN_VERSION`] is a prediction that must stay
+/// strictly above the current crate version; `Some(v)` means it shipped in `v`,
+/// which must equal the floor. Write the literal release tuple when shipping.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const DELTA_SUMMARY_DIGEST_SHIPPED_IN: Option<(u8, u8, u16)> = None;
+
+/// Version floor for `UpdateMsg::BroadcastDeltaDigest` (index 11).
+///
+/// Below this floor, a peer has no variant index 11 on `UpdateMsg` and would
+/// close the connection on bincode decode failure. Fail-closed on unknown or
+/// pre-floor versions; fallback is inline `BroadcastTo[V2]` with the full
+/// summary.
+pub(crate) const DELTA_SUMMARY_DIGEST_MIN_VERSION: (u8, u8, u16) = (1, 0, 4);
+
+/// Pure version gate for `UpdateMsg::BroadcastDeltaDigest`: `true` iff
+/// `remote` is known (`Some`) and at least `floor`. Fail-closed on `None`.
+pub(crate) fn version_supports_delta_summary_digest(
+    remote: Option<(u8, u8, u16)>,
+    floor: (u8, u8, u16),
+) -> bool {
+    remote.is_some_and(|v| v >= floor)
+}
+
 use crate::operations::connect::native::NativeWire;
 
 /// Version floor for the QUIC-native fields of `ConnectMsg` (#5940): the
@@ -4313,7 +4340,9 @@ fn inline_broadcast_contract(
     use crate::operations::update::UpdateMsg;
     match msg {
         NetMessage::V1(NetMessageV1::Update(
-            UpdateMsg::BroadcastTo { key, .. } | UpdateMsg::BroadcastToV2 { key, .. },
+            UpdateMsg::BroadcastTo { key, .. }
+            | UpdateMsg::BroadcastToV2 { key, .. }
+            | UpdateMsg::BroadcastDeltaDigest { key, .. },
         )) => Some(*key.id()),
         NetMessage::V1(_) => None,
     }

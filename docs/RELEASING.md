@@ -700,9 +700,28 @@ Current wire-gated floors:
   `stream_delta_floor_stays_above_every_release_without_the_variants` is the
   companion catching the floor being lowered onto a pre-variant release.
 
+- `DELTA_SUMMARY_DIGEST_MIN_VERSION` in
+  `crates/core/src/node/network_bridge/p2p_protoc.rs` (inline deltas that name
+  the sender's summary by digest, `UpdateMsg::BroadcastDeltaDigest`, index 11).
+
+  Set to **`(1, 0, 4)`**, the next release: a prediction until it ships. Below
+  this floor, a peer cannot decode variant index 11 and would close the
+  connection; senders fall back to `BroadcastTo[V2]` with the full summary.
+
+  Guarded by `DELTA_SUMMARY_DIGEST_SHIPPED_IN: Option<(u8, u8, u16)>` (now
+  `None`), checked by
+  `connection_manager.rs::delta_summary_digest_floor_tracks_the_shipping_release`.
+  When a release bump raises `Cargo.toml` to the floor, that test fails until
+  the releaser explicitly chooses:
+
+  - **this release carries the variant** -> set
+    `DELTA_SUMMARY_DIGEST_SHIPPED_IN = Some((1, 0, 4))` and freeze both; or
+  - **it does not** -> raise `DELTA_SUMMARY_DIGEST_MIN_VERSION` to the release
+    that will.
+
 - `GATEWAY_ACK_VERSION_MIN_VERSION` in
   `crates/core/src/transport/connection_handler/version_cmp.rs` — **a different
-  file and a different layer from the nine above** (version-carrying connection
+  file and a different layer from the ten above** (version-carrying connection
   ack, #5161).
 
   Set to **`(0, 2, 120)`**, the release intended to first ship the
