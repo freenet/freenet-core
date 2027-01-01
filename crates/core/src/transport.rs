@@ -675,7 +675,7 @@ impl From<bincode::Error> for TransportError {
 
 impl TransportError {
     /// A UDP `send_to` to `addr` failed with `kind`.
-    pub(in crate::transport) fn send_failed(addr: SocketAddr, kind: std::io::ErrorKind) -> Self {
+    pub(crate) fn send_failed(addr: SocketAddr, kind: std::io::ErrorKind) -> Self {
         UdpErrorKind::SendFailed(addr, kind).into()
     }
 }

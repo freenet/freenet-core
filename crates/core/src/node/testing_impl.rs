@@ -2700,6 +2700,32 @@ impl SimNetwork {
         self
     }
 
+    /// Puts `dead`, an address where nothing listens, before every gateway's
+    /// real address in each regular node's gateway list: a gateway with two
+    /// DNS records of which the first does not work for these nodes (#3666).
+    /// Each gateway gets its own port at `dead`. Call before the simulation
+    /// starts.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_dead_first_gateway_address(&mut self, dead: std::net::IpAddr) -> &mut Self {
+        for label in self.pending_labels() {
+            if label.is_gateway() {
+                continue;
+            }
+            for gateway in &mut self.node_config_mut(&label).gateways {
+                let peer = gateway.peer_key_location().clone();
+                let real = peer.socket_addr().expect("a gateway has an address");
+                let dead = SocketAddr::new(dead, real.port());
+                *gateway = InitPeerNode::new(
+                    PeerKeyLocation::new(peer.pub_key().clone(), dead),
+                    Location::from_address(&dead),
+                )
+                .with_native(gateway.native)
+                .with_other_addresses(vec![real]);
+            }
+        }
+        self
+    }
+
     /// Turns QUIC-native connects off on every node (both shares 0, every
     /// gateway unmarked), so every connect and gateway join takes the legacy
     /// UDP path: what a simulation ran by default before it matched the

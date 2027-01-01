@@ -367,9 +367,14 @@ pub(crate) struct OpManager {
     /// Configured gateway peers for bootstrap/re-bootstrap.
     /// Used by connection_maintenance to directly attempt gateway connections
     /// when the node has zero ring connections (#3219).
+    ///
+    /// One entry per address: a gateway with several addresses appears once
+    /// for each, under the same key. To dial, take one address of each with
+    /// `GatewayDials::one_address_each`; the length is not a gateway count.
     pub configured_gateways: Arc<Vec<PeerKeyLocation>>,
     /// When the last dial to each configured gateway failed; lets a client
     /// GET say "not connected" instead of waiting out its retries (#4166).
+    /// Also chooses which address of a gateway to dial next (#3666).
     pub(crate) gateway_dials: Arc<crate::operations::bootstrap::GatewayDials>,
     /// Tracks contracts for which a self-healing GET has been triggered
     /// (e.g., when an UPDATE broadcast fails due to missing contract parameters).
@@ -1061,7 +1066,7 @@ impl OpManager {
         let configured_gateways: Vec<PeerKeyLocation> = config
             .gateways
             .iter()
-            .map(|gw| gw.peer_key_location.clone())
+            .flat_map(crate::node::InitPeerNode::peers)
             .collect();
         let bootstrap_pacer = Arc::new(Mutex::new(
             crate::operations::connect::bootstrap::BootstrapPacer::new(

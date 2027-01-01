@@ -1577,6 +1577,10 @@ impl P2pConnManager {
         Ok(msg)
     }
 
+    pub(in crate::node) fn listening_ip(&self) -> IpAddr {
+        self.listening_ip
+    }
+
     pub(in crate::node) fn listening_port(&self) -> u16 {
         self.listening_port
     }

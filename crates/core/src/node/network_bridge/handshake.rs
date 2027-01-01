@@ -2649,8 +2649,8 @@ mod tests {
             .await
             .expect("build NodeConfig");
         assert_eq!(
-            node_config.gateways[0].native_addr(),
-            Some(addr),
+            node_config.gateways[0].native_addrs(),
+            vec![addr],
             "the index's mark reaches the node's gateway"
         );
         node_config.native_gateway_join_override = Some(100);

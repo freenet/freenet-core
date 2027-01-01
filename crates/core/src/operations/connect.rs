@@ -3158,19 +3158,26 @@ where
     }
 }
 
+/// `gateways` has one entry per address, as `NodeConfig::get_gateways` gives
+/// them. Each round uses one address of each gateway and moves on to the
+/// gateway's next one after a dial to it failed (#3666).
 pub(crate) async fn initial_join_procedure(
     op_manager: Arc<OpManager>,
     gateways: &[PeerKeyLocation],
 ) -> Result<JoinHandle<()>, OpError> {
+    let gateway_count = op_manager
+        .gateway_dials
+        .one_address_each(gateways, |_| false)
+        .len();
     let number_of_parallel_connections = {
         let max_potential_conns_per_gw = op_manager.ring.max_hops_to_live;
         let needed_to_cover_max =
             op_manager.ring.connection_manager.max_connections / max_potential_conns_per_gw;
-        gateways.iter().take(needed_to_cover_max).count().max(2)
+        gateway_count.min(needed_to_cover_max).max(2)
     };
-    let gateways = gateways.to_vec();
+    let gateway_entries = gateways.to_vec();
     let handle = GlobalExecutor::spawn(async move {
-        if gateways.is_empty() {
+        if gateway_entries.is_empty() {
             tracing::warn!(
                 phase = "error",
                 "No gateways available, aborting join procedure"
@@ -3198,8 +3205,9 @@ pub(crate) async fn initial_join_procedure(
 
         tracing::info!(
             bootstrap_threshold,
+            addresses = gateway_entries.len(),
             "Starting initial join procedure with {} gateways",
-            gateways.len()
+            gateway_count
         );
 
         // Attempt fast reconnection to cached peers before gateway bootstrap.
@@ -3362,6 +3370,17 @@ pub(crate) async fn initial_join_procedure(
                 round_recorded = true;
             };
 
+            // One address per gateway from here on, so that a gateway counts
+            // once: the address already connected or being connected, else the
+            // one whose turn it is.
+            let gateways = op_manager
+                .gateway_dials
+                .one_address_each(&gateway_entries, |addr| {
+                    op_manager
+                        .ring
+                        .connection_manager
+                        .has_connection_or_pending(addr)
+                });
             let mut unconnected_gateways: Vec<_> =
                 op_manager.ring.is_not_connected(gateways.iter()).collect();
 
@@ -3380,8 +3399,10 @@ pub(crate) async fn initial_join_procedure(
             // delays (#3319). The reservations were created by previous failed join_ring_request()
             // calls and no longer represent real in-progress connections.
             if open_conns == 0 && unconnected_count == 0 {
-                let gateway_addrs: Vec<_> =
-                    gateways.iter().filter_map(|gw| gw.socket_addr()).collect();
+                let gateway_addrs: Vec<_> = gateway_entries
+                    .iter()
+                    .filter_map(|gw| gw.socket_addr())
+                    .collect();
                 let cleared = op_manager
                     .ring
                     .connection_manager
@@ -3998,7 +4019,12 @@ mod tests {
                 } = notification_rx;
                 std::mem::forget((ch_channel, result_router_rx, notifications_receiver));
 
-                let gateways = vec![bootstrap_gateway(25870), bootstrap_gateway(25871)];
+                let mut gateways = vec![bootstrap_gateway(25870), bootstrap_gateway(25871)];
+                // The second gateway's other address: it still gets one CONNECT.
+                gateways.push(PeerKeyLocation::new(
+                    gateways[1].pub_key().clone(),
+                    "[2001:db8::1]:25871".parse().unwrap(),
+                ));
                 let live = gateways[0].socket_addr().unwrap();
                 let owned = gateways[1].socket_addr().unwrap();
                 let pacer = &op_manager.bootstrap_pacer;
@@ -4742,6 +4768,54 @@ mod tests {
                 "dialling unconnected gateways is not a routed CONNECT round; got {t:?}"
             );
         });
+    }
+
+    /// #3666: the join loop asks a gateway with two addresses once per round, at
+    /// one address, and asks at the other once a dial to the first has failed,
+    /// whichever family comes first. Paused time; the test plays the event
+    /// loop, which records the failed dial and ends the CONNECT's waiter.
+    #[test]
+    fn join_loop_moves_to_a_gateways_other_address_after_a_failed_dial() {
+        let v4: SocketAddr = "192.0.2.1:31337".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:31337".parse().unwrap();
+        for (id, first, second) in [("gw-3666-v4", v4, v6), ("gw-3666-v6", v6, v4)] {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .expect("build test runtime")
+                .block_on(async {
+                    let key = TransportKeypair::new().public().clone();
+                    let gateways = [first, second].map(|a| PeerKeyLocation::new(key.clone(), a));
+                    let (op_manager, mut rx, _, _guards) =
+                        crate::operations::route_attempt::driver_test_support::op_manager_with_peers_and_gateways(
+                            id, 0, &gateways,
+                        )
+                        .await;
+                    // `_guards` holds TEST_GLOBAL_STATE_LOCK until the runtime ends.
+                    crate::node::network_status::init(0, HashSet::new(), "test".to_string());
+                    let handle = initial_join_procedure(op_manager.clone(), &gateways)
+                        .await
+                        .expect("spawn join procedure");
+                    let mut asked = Vec::new();
+                    while asked.len() < 3 {
+                        let (reply, _msg, target) =
+                            tokio::time::timeout(Duration::from_secs(120), rx.recv())
+                                .await
+                                .unwrap_or_else(|_| panic!("no further CONNECT after {asked:?}"))
+                                .expect("channel open");
+                        let target = target.expect("a gateway CONNECT names its address");
+                        // Nothing else may be sent in the same round.
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        assert!(rx.try_recv().is_err(), "asked twice in one round");
+                        asked.push(target);
+                        op_manager.gateway_dials.record_failure(target);
+                        drop(reply);
+                    }
+                    handle.abort();
+                    assert_eq!(asked, vec![first, second, first]);
+                });
+        }
     }
 
     /// Branch A's backoff case: gateways are UNCONNECTED (so the dial branch

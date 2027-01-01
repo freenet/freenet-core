@@ -737,6 +737,22 @@ impl NodeConfig {
     }
 
     pub async fn new(config: Config) -> anyhow::Result<NodeConfig> {
+        Self::new_resolving(config, |address| async move {
+            Self::resolve_gateway_addrs(&address).await
+        })
+        .await
+    }
+
+    /// [`Self::new`] with `resolve` in place of the DNS lookup of a gateway's
+    /// address, so that a test can give a gateway several addresses whatever
+    /// the host resolves.
+    async fn new_resolving<F>(
+        config: Config,
+        resolve: impl Fn(Address) -> F,
+    ) -> anyhow::Result<NodeConfig>
+    where
+        F: Future<Output = anyhow::Result<Vec<SocketAddr>>>,
+    {
         tracing::info!("Loading node configuration for mode {}", config.mode);
 
         // Reclaim `_EVENT_LOG` segments written by an earlier release, now that
@@ -897,8 +913,8 @@ impl NodeConfig {
             // retired, and the remaining gateways can still bootstrap us. The
             // skip lasts for this process: a gateway that failed to resolve
             // only transiently is not retried until the next start.
-            let address = match Self::parse_socket_addr(address).await {
-                Ok(address) => address,
+            let addresses = match resolve(address.clone()).await {
+                Ok(addresses) => addresses,
                 Err(error) => {
                     tracing::warn!(
                         address = ?address,
@@ -908,6 +924,11 @@ impl NodeConfig {
                     unresolved_error = Some(error);
                     continue;
                 }
+            };
+            // The gateway's identity is its key: every address it resolves to
+            // belongs to this one entry, the first being the one tried first.
+            let Some((&address, other_addresses)) = addresses.split_first() else {
+                continue;
             };
             let peer_key_location = PeerKeyLocation::new(transport_pub_key, address);
             let location = match location {
@@ -928,8 +949,12 @@ impl NodeConfig {
                 },
                 None => Location::from_address(&address),
             };
-            gateway_addrs.push(address);
-            gateways.push(InitPeerNode::new(peer_key_location, location).with_native(*native));
+            gateway_addrs.extend_from_slice(&addresses);
+            gateways.push(
+                InitPeerNode::new(peer_key_location, location)
+                    .with_native(*native)
+                    .with_other_addresses(other_addresses.to_vec()),
+            );
         }
         // A gateway may run with no bootstrap peers (isolated gateways are a
         // valid configuration), so only a peer that needs one fails here.
@@ -1044,15 +1069,21 @@ impl NodeConfig {
         })
     }
 
-    pub(crate) async fn parse_socket_addr(address: &Address) -> anyhow::Result<SocketAddr> {
+    /// Every address `address` resolves to, in the order to try them; never
+    /// empty. A gateway with both A and AAAA records is given both, because
+    /// only dialling shows which family works for this node (#3666).
+    pub(crate) async fn resolve_gateway_addrs(
+        address: &Address,
+    ) -> anyhow::Result<Vec<SocketAddr>> {
         let (hostname, port) = match address {
             // New form: host and port already separated. `port` is always
             // populated (defaulted to DEFAULT_GATEWAY_PORT at deserialize time).
             crate::config::Address::Host { host, port } => {
                 let host_with_port = format!("{host}:{port}");
-                if let Ok(mut addrs) = host_with_port.to_socket_addrs() {
-                    if let Some(addr) = addrs.next() {
-                        return Ok(addr);
+                if let Ok(addrs) = host_with_port.to_socket_addrs() {
+                    let addrs = order_gateway_addrs(addrs);
+                    if !addrs.is_empty() {
+                        return Ok(addrs);
                     }
                 }
                 (Cow::Borrowed(host.as_str()), Some(*port))
@@ -1066,9 +1097,10 @@ impl NodeConfig {
                         let hostname_with_port =
                             format!("{}:{}", hostname, crate::config::DEFAULT_GATEWAY_PORT);
 
-                        if let Ok(mut addrs) = hostname_with_port.to_socket_addrs() {
-                            if let Some(addr) = addrs.next() {
-                                return Ok(addr);
+                        if let Ok(addrs) = hostname_with_port.to_socket_addrs() {
+                            let addrs = order_gateway_addrs(addrs);
+                            if !addrs.is_empty() {
+                                return Ok(addrs);
                             }
                         }
 
@@ -1076,9 +1108,10 @@ impl NodeConfig {
                     }
                     Some((host, port)) => match port.parse::<u16>() {
                         Ok(port) => {
-                            if let Ok(mut addrs) = hostname.to_socket_addrs() {
-                                if let Some(addr) = addrs.next() {
-                                    return Ok(addr);
+                            if let Ok(addrs) = hostname.to_socket_addrs() {
+                                let addrs = order_gateway_addrs(addrs);
+                                if !addrs.is_empty() {
+                                    return Ok(addrs);
                                 }
                             }
 
@@ -1088,7 +1121,7 @@ impl NodeConfig {
                     },
                 }
             }
-            Address::HostAddress(addr) => return Ok(*addr),
+            Address::HostAddress(addr) => return Ok(vec![*addr]),
         };
 
         let resolver = hickory_resolver::TokioResolver::builder_tokio()?.build()?;
@@ -1101,15 +1134,14 @@ impl NodeConfig {
         };
 
         let ips = resolver.lookup_ip(hostname.as_ref()).await?;
-        match ips.iter().next() {
-            Some(ip) => Ok(SocketAddr::new(
-                ip,
-                // No explicit port → default to the gateway port (31337), not a
-                // random local port (issue #1388).
-                port.unwrap_or(crate::config::DEFAULT_GATEWAY_PORT),
-            )),
-            None => Err(anyhow::anyhow!("Fail to resolve IP address of {hostname}")),
+        // No explicit port → default to the gateway port (31337), not a random
+        // local port (issue #1388).
+        let port = port.unwrap_or(crate::config::DEFAULT_GATEWAY_PORT);
+        let addrs = order_gateway_addrs(ips.iter().map(|ip| SocketAddr::new(ip, port)));
+        if addrs.is_empty() {
+            anyhow::bail!("Fail to resolve IP address of {hostname}");
         }
+        Ok(addrs)
     }
 
     pub fn config(&self) -> &Config {
@@ -1297,14 +1329,13 @@ impl NodeConfig {
         self.own_addr
     }
 
-    /// Returns all specified gateways for this peer. Returns an error if the peer is not a gateway
-    /// and no gateways are specified.
+    /// Returns all specified gateways for this peer, one entry per address: a gateway with several
+    /// addresses appears once for each, under the same key. Code that dials gateways picks one
+    /// address of each with `GatewayDials::one_address_each`. Returns an error if the peer is not
+    /// a gateway and no gateways are specified.
     fn get_gateways(&self) -> anyhow::Result<Vec<PeerKeyLocation>> {
-        let gateways: Vec<PeerKeyLocation> = self
-            .gateways
-            .iter()
-            .map(|node| node.peer_key_location.clone())
-            .collect();
+        let gateways: Vec<PeerKeyLocation> =
+            self.gateways.iter().flat_map(InitPeerNode::peers).collect();
 
         if !self.is_gateway && gateways.is_empty() {
             anyhow::bail!(
@@ -1316,6 +1347,38 @@ impl NodeConfig {
     }
 }
 
+/// The most addresses kept for one gateway. A gateway has one or two (IPv4 and
+/// IPv6); the bound only stops a DNS answer from listing addresses to dial
+/// without limit.
+const MAX_GATEWAY_ADDRS: usize = 8;
+
+/// The resolved addresses of one gateway in the order to try them: as the
+/// resolver ordered them, but alternating between address families, since an
+/// address that fails often fails with its whole family.
+fn order_gateway_addrs(resolved: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let mut unique: Vec<SocketAddr> = Vec::new();
+    for addr in resolved {
+        if !unique.contains(&addr) {
+            unique.push(addr);
+        }
+    }
+    let first_is_v4 = unique.first().is_some_and(SocketAddr::is_ipv4);
+    let (first, second): (Vec<_>, Vec<_>) = unique
+        .into_iter()
+        .partition(|addr| addr.is_ipv4() == first_is_v4);
+    let (mut first, mut second) = (first.into_iter(), second.into_iter());
+    let mut ordered = Vec::new();
+    loop {
+        let pair = [first.next(), second.next()];
+        if pair == [None, None] {
+            break;
+        }
+        ordered.extend(pair.into_iter().flatten());
+    }
+    ordered.truncate(MAX_GATEWAY_ADDRS);
+    ordered
+}
+
 /// Gateway node to use for joining the network.
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct InitPeerNode {
@@ -1324,6 +1387,10 @@ pub struct InitPeerNode {
     /// The gateway index marks this gateway native (`GatewayConfig::native`).
     #[serde(default)]
     pub(crate) native: bool,
+    /// The gateway's other addresses, tried in turn when the one in
+    /// `peer_key_location` fails (#3666).
+    #[serde(default)]
+    other_addresses: Vec<SocketAddr>,
 }
 
 impl InitPeerNode {
@@ -1332,7 +1399,24 @@ impl InitPeerNode {
             peer_key_location,
             location,
             native: false,
+            other_addresses: Vec::new(),
         }
+    }
+
+    /// This gateway, also reachable at `addresses`.
+    pub fn with_other_addresses(mut self, addresses: Vec<SocketAddr>) -> Self {
+        self.other_addresses = addresses;
+        self
+    }
+
+    /// The gateway once per address, first the one to try first.
+    pub(crate) fn peers(&self) -> impl Iterator<Item = PeerKeyLocation> + '_ {
+        let key = self.peer_key_location.pub_key();
+        std::iter::once(self.peer_key_location.clone()).chain(
+            self.other_addresses
+                .iter()
+                .map(move |addr| PeerKeyLocation::new(key.clone(), *addr)),
+        )
     }
 
     /// This gateway, marked native or not (`GatewayConfig::native`).
@@ -1341,11 +1425,12 @@ impl InitPeerNode {
         self
     }
 
-    /// The gateway's address, if the index marks it native.
-    pub(crate) fn native_addr(&self) -> Option<SocketAddr> {
-        self.native
-            .then(|| self.peer_key_location.socket_addr())
-            .flatten()
+    /// The gateway's addresses, if the index marks it native.
+    pub(crate) fn native_addrs(&self) -> Vec<SocketAddr> {
+        if !self.native {
+            return Vec::new();
+        }
+        self.peers().filter_map(|gw| gw.socket_addr()).collect()
     }
 
     /// The gateway's key and advertised location.
@@ -8343,14 +8428,14 @@ mod tests {
         );
         let older: InitPeerNode = serde_json::from_value(older).unwrap();
         assert_eq!(
-            older.native_addr(),
-            None,
+            older.native_addrs(),
+            Vec::new(),
             "a record without the key is unmarked"
         );
 
         let again: InitPeerNode =
             serde_json::from_value(serde_json::to_value(&marked).unwrap()).unwrap();
-        assert_eq!(again.native_addr(), Some(addr));
+        assert_eq!(again.native_addrs(), vec![addr]);
     }
 
     /// A gateway whose public key is unusable (wrong length, not hex, or the
@@ -8556,6 +8641,123 @@ mod tests {
         );
     }
 
+    /// #3666: every resolved address is kept, once each, the families taking
+    /// turns so that a node whose IPv6 (or IPv4) is broken soon gets to the
+    /// other one, and a long DNS answer is cut without losing a family.
+    #[test]
+    fn gateway_addresses_alternate_between_families() {
+        let v4 = |n: u8| SocketAddr::from(([192, 0, 2, n], 31337));
+        let v6 = |n: u16| SocketAddr::from(([0x2001, 0xdb8, 0, 0, 0, 0, 0, n], 31337));
+        for (resolved, expected) in [
+            (vec![], vec![]),
+            (vec![v4(1)], vec![v4(1)]),
+            (vec![v6(1), v4(1)], vec![v6(1), v4(1)]),
+            (vec![v4(1), v6(1)], vec![v4(1), v6(1)]),
+            (vec![v6(1), v6(2), v6(1), v4(1)], vec![v6(1), v4(1), v6(2)]),
+        ] {
+            assert_eq!(
+                order_gateway_addrs(resolved.clone()),
+                expected,
+                "{resolved:?}"
+            );
+        }
+        let long = order_gateway_addrs((0..100).map(v6).chain([v4(1)]));
+        assert_eq!(long.len(), MAX_GATEWAY_ADDRS);
+        assert_eq!(long[1], v4(1));
+    }
+
+    /// #3666: a gateway with several addresses is one gateway, under one key,
+    /// and its native mark covers each address.
+    #[test]
+    fn a_gateway_with_two_addresses_is_one_node_with_two_entries() {
+        let v6: SocketAddr = "[2001:db8::1]:31337".parse().unwrap();
+        let v4: SocketAddr = "192.0.2.1:31337".parse().unwrap();
+        let key = TransportKeypair::new().public().clone();
+        let node = InitPeerNode::new(
+            PeerKeyLocation::new(key.clone(), v6),
+            Location::from_address(&v6),
+        )
+        .with_other_addresses(vec![v4]);
+        let entries: Vec<_> = node.peers().collect();
+        assert_eq!(
+            entries,
+            vec![
+                PeerKeyLocation::new(key.clone(), v6),
+                PeerKeyLocation::new(key, v4)
+            ]
+        );
+        assert!(node.native_addrs().is_empty());
+        assert_eq!(node.with_native(true).native_addrs(), vec![v6, v4]);
+    }
+
+    /// #3666: the node keeps every address its gateway's hostname resolves to,
+    /// under the gateway's one key and in the order given. It used to keep only
+    /// the first.
+    #[tokio::test]
+    async fn node_config_keeps_every_address_of_a_gateway() {
+        let v4: SocketAddr = "192.0.2.1:31337".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:31337".parse().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let public_key_path = dir.path().join("gw.pub");
+        let key = TransportKeypair::new().public().clone();
+        std::fs::write(&public_key_path, hex::encode(key.as_bytes())).unwrap();
+        for (id, resolved) in [("gw-addrs-v6", vec![v6, v4]), ("gw-addrs-v4", vec![v4, v6])] {
+            let mut config = crate::config::ConfigArgs {
+                id: Some(id.to_string()),
+                mode: Some(crate::contract::OperationMode::Local),
+                ..Default::default()
+            }
+            .build()
+            .await
+            .expect("build Config");
+            config.gateways = vec![GatewayConfig {
+                address: Address::Host {
+                    host: "gateway.invalid".to_string(),
+                    port: 31337,
+                },
+                public_key_path: public_key_path.clone(),
+                location: None,
+                native: true,
+            }];
+            let node_config = NodeConfig::new_resolving(config, |_| {
+                let resolved = resolved.clone();
+                async move { Ok(resolved) }
+            })
+            .await
+            .expect("build NodeConfig");
+            assert_eq!(node_config.gateways.len(), 1, "one gateway");
+            assert_eq!(node_config.gateways[0].native_addrs(), resolved);
+            let expected: Vec<_> = resolved
+                .iter()
+                .map(|addr| PeerKeyLocation::new(key.clone(), *addr))
+                .collect();
+            assert_eq!(node_config.get_gateways().unwrap(), expected);
+        }
+    }
+
+    /// #3666: a hostname gives all its addresses, not only the first.
+    /// `localhost` has two on most hosts; on one where it has one, this still
+    /// checks that nothing is lost.
+    #[tokio::test]
+    async fn a_gateway_hostname_keeps_every_resolved_address() {
+        let expected: HashSet<SocketAddr> = "localhost:31337".to_socket_addrs().unwrap().collect();
+        for address in [
+            Address::Hostname("localhost".to_string()),
+            Address::Hostname("localhost:31337".to_string()),
+            Address::Host {
+                host: "localhost".to_string(),
+                port: 31337,
+            },
+        ] {
+            let resolved = NodeConfig::resolve_gateway_addrs(&address).await.unwrap();
+            assert_eq!(
+                resolved.iter().copied().collect::<HashSet<_>>(),
+                expected,
+                "{address:?}"
+            );
+        }
+    }
+
     // Hostname resolution tests
     #[tokio::test]
     async fn test_hostname_resolution_localhost() {
@@ -8564,7 +8766,7 @@ mod tests {
         // to `default_network_api_port()` (a random free port), which made the
         // gateway unreachable.
         let addr = Address::Hostname("localhost".to_string());
-        let socket_addr = NodeConfig::parse_socket_addr(&addr).await.unwrap();
+        let socket_addr = NodeConfig::resolve_gateway_addrs(&addr).await.unwrap()[0];
         assert!(
             socket_addr.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST)
                 || socket_addr.ip() == IpAddr::V6(Ipv6Addr::LOCALHOST)
@@ -8579,7 +8781,7 @@ mod tests {
     #[tokio::test]
     async fn test_hostname_resolution_with_port() {
         let addr = Address::Hostname("google.com:8080".to_string());
-        let socket_addr = NodeConfig::parse_socket_addr(&addr).await.unwrap();
+        let socket_addr = NodeConfig::resolve_gateway_addrs(&addr).await.unwrap()[0];
         assert_eq!(socket_addr.port(), 8080);
     }
 
@@ -8590,7 +8792,7 @@ mod tests {
             host: "localhost".to_string(),
             port: crate::config::DEFAULT_GATEWAY_PORT,
         };
-        let socket_addr = NodeConfig::parse_socket_addr(&addr).await.unwrap();
+        let socket_addr = NodeConfig::resolve_gateway_addrs(&addr).await.unwrap()[0];
         assert!(
             socket_addr.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST)
                 || socket_addr.ip() == IpAddr::V6(Ipv6Addr::LOCALHOST)
@@ -8605,7 +8807,7 @@ mod tests {
             host: "localhost".to_string(),
             port: 12345,
         };
-        let socket_addr = NodeConfig::parse_socket_addr(&addr).await.unwrap();
+        let socket_addr = NodeConfig::resolve_gateway_addrs(&addr).await.unwrap()[0];
         assert_eq!(socket_addr.port(), 12345);
     }
 
@@ -8613,9 +8815,10 @@ mod tests {
     async fn test_hostname_resolution_with_trailing_dot() {
         // DNS names with trailing dot should be handled
         let addr = Address::Hostname("localhost.".to_string());
-        let result = NodeConfig::parse_socket_addr(&addr).await;
+        let result = NodeConfig::resolve_gateway_addrs(&addr).await;
         // This should either succeed or fail gracefully
-        if let Ok(socket_addr) = result {
+        if let Ok(socket_addrs) = result {
+            let socket_addr = socket_addrs[0];
             assert!(
                 socket_addr.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST)
                     || socket_addr.ip() == IpAddr::V6(Ipv6Addr::LOCALHOST)
@@ -8627,14 +8830,14 @@ mod tests {
     async fn test_hostname_resolution_direct_socket_addr() {
         let socket = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)), 8080);
         let addr = Address::HostAddress(socket);
-        let resolved = NodeConfig::parse_socket_addr(&addr).await.unwrap();
-        assert_eq!(resolved, socket);
+        let resolved = NodeConfig::resolve_gateway_addrs(&addr).await.unwrap();
+        assert_eq!(resolved, vec![socket]);
     }
 
     #[tokio::test]
     async fn test_hostname_resolution_invalid_port() {
         let addr = Address::Hostname("localhost:not_a_port".to_string());
-        let result = NodeConfig::parse_socket_addr(&addr).await;
+        let result = NodeConfig::resolve_gateway_addrs(&addr).await;
         assert!(result.is_err());
     }
 

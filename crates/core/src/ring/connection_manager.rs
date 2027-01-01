@@ -1146,7 +1146,7 @@ impl ConnectionManager {
             config
                 .gateways
                 .iter()
-                .filter_map(crate::node::InitPeerNode::native_addr),
+                .flat_map(crate::node::InitPeerNode::native_addrs),
         );
         cm.native_connect = Arc::new(native_connect);
         let own_pub_key = config.key_pair.public();
@@ -1155,7 +1155,8 @@ impl ConnectionManager {
                 .gateways
                 .iter()
                 .filter(|gw| &gw.peer_key_location().pub_key != own_pub_key)
-                .filter_map(|gw| gw.peer_key_location().socket_addr())
+                .flat_map(crate::node::InitPeerNode::peers)
+                .filter_map(|gw| gw.socket_addr())
                 .map(crate::transport::normalize_mapped_addr)
                 .collect(),
         );
@@ -5545,6 +5546,7 @@ mod tests {
     async fn observed_address_matching_remote_gateway_is_ignored_but_own_gateway_is_allowed() {
         let remote_gw_addr = v4(198, 51, 100, 20);
         let own_gw_addr = v4(198, 51, 100, 21);
+        let other_remote_gw_addr = v4(198, 51, 100, 22);
 
         let config_args = crate::config::ConfigArgs {
             id: Some("cm-remote-gw-observed-addr".to_string()),
@@ -5562,7 +5564,8 @@ mod tests {
             crate::node::InitPeerNode::new(
                 PeerKeyLocation::new(remote_kp.public().clone(), remote_gw_addr),
                 Location::new(0.2),
-            ),
+            )
+            .with_other_addresses(vec![other_remote_gw_addr]),
             crate::node::InitPeerNode::new(
                 PeerKeyLocation::new(own_pub, own_gw_addr),
                 Location::new(0.6),
@@ -5574,6 +5577,11 @@ mod tests {
             observe(&cm, remote_gw_addr),
             ObservedAddrOutcome::Ignored,
             "a configured remote gateway's socket address must never be accepted as own_addr"
+        );
+        assert_eq!(
+            observe(&cm, other_remote_gw_addr),
+            ObservedAddrOutcome::Ignored,
+            "nor any other address of that gateway (#3666)"
         );
         assert_eq!(cm.get_own_addr(), None);
 

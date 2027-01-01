@@ -194,8 +194,9 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
   → A client GET on a node with NO connection answers "not connected"
     (`ErrorKind::EmptyRing`), never NotFound (#4166). It ends early only when
     `bootstrap::ConnectionWatch::until_not_connected` resolves: no connection
-    of any kind, and a dial to EVERY configured gateway failed since both the
-    GET's start and the last connection, with no gateway dial running
+    of any kind, and a dial to EVERY address of EVERY configured gateway
+    failed since both the GET's start and the last connection, with no gateway
+    dial running
     (`OpManager::gateway_dials`, written by the event loop, cleared by any
     established connection). Keep it failing open: a node that is only slow to
     connect must go on retrying until one fresh round of dials has failed, so

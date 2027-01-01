@@ -142,6 +142,18 @@ pub(super) fn trouble_help_html(snap: &network_status::NetworkStatusSnapshot) ->
         return "<span>This node runs in local mode, so it does not connect to other peers.</span>"
             .to_string();
     }
+    if snap.needs_missing_ipv4 {
+        // Being offline looks the same from here, hence the first step.
+        return r#"<div class="connect-help">
+            <strong>Unable to connect to Freenet.</strong> This computer has no IPv4 connection, and every Freenet gateway it knows has only an IPv4 address.
+            <ol>
+                <li>Check that this computer is online.</li>
+                <li>If your network has only IPv6, ask your internet provider for IPv4 access, or use a VPN that provides it. Changing your firewall or forwarding a port will not help.</li>
+            </ol>
+            Freenet keeps trying to connect in the meantime.
+        </div>"#
+            .to_string();
+    }
     // The steps run from the quickest check to the most work.
     format!(
         r#"<div class="connect-help">
@@ -318,13 +330,13 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
     let nat_html = if snap.nat_stats.looks_blocked() {
         // With no peers the red banner gives the cause and the steps, so this
         // line must not add its own advice, nor blame the port when the cause
-        // is a version mismatch.
+        // is a version mismatch or missing IPv4.
         let disconnected = snap.open_connections == 0;
         let banner_gives_steps =
             disconnected && matches!(snap.health, network_status::HealthLevel::Trouble);
         let verdict = if snap.nat_stats.recent_attempts > 0
             && snap.nat_stats.recent_successes == 0
-            && !(disconnected && has_version_mismatch(snap))
+            && !(disconnected && (has_version_mismatch(snap) || snap.needs_missing_ipv4))
         {
             r#" <span class="nat-verdict nat-verdict-bad">Port may be blocked</span>"#
         } else {
