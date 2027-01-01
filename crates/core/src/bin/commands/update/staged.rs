@@ -4956,7 +4956,7 @@ mod tests {
             "download_and_install must hand the staged fdev to try_update_fdev"
         );
         let service_file = install
-            .find("if let Err(e) = ensure_service_file_updated(&current_exe")
+            .find("if let Err(e) = ensure_service_file_updated(current_exe")
             .expect("service-file refresh not found");
         let fdev = install
             .find("self.try_update_fdev(")

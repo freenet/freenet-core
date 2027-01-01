@@ -174,6 +174,10 @@ fn remove_binaries(install_dir: &Path) -> Result<Vec<PathBuf>> {
 
     for name in binary_names() {
         let path = install_dir.join(name);
+        // Left by `freenet update`; usually there is none.
+        if let Ok(lock) = super::update::install_lock_path(&path) {
+            drop(std::fs::remove_file(lock));
+        }
         // A link into Freenet.app, which may be in the Trash already.
         #[cfg(target_os = "macos")]
         let app_link = super::service::is_app_cli_link(&path);
@@ -306,6 +310,19 @@ mod tests {
             current_exe_parent: exe_parent.map(Path::to_path_buf),
             local_app_data: None,
         }
+    }
+
+    #[test]
+    fn remove_binaries_also_removes_the_update_lock_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = binary_names()[0];
+        let binary = dir.path().join(name);
+        std::fs::write(&binary, b"stub").unwrap();
+        drop(crate::commands::update::lock_install(&binary));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+
+        assert_eq!(remove_binaries(dir.path()).unwrap(), vec![binary]);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]
