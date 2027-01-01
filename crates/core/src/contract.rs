@@ -69,6 +69,7 @@ pub(crate) use state_size_metrics::{
 use freenet_stdlib::client_api::DelegateRequest;
 use tracing::Instrument;
 
+use self::delegate_lane::RunKey;
 use self::executor::DelegateNotificationReceiver;
 use self::user_input::{CallerIdentity, UserInputPrompter};
 use crate::config::GlobalExecutor;
@@ -1241,7 +1242,8 @@ pub(crate) fn delegate_interest_batch_release_closure(
 /// first means no release can run against this hold before its increment.
 ///
 /// Returns `false` if this node already held the pair's obligation (a boot-time
-/// restore and a live subscribe raced, #5493). Both halves of THIS subscribe's
+/// restore and a live subscribe raced, #5493, or two hosted users' runs of one
+/// delegate subscribed to the same contract at once). Both halves of THIS subscribe's
 /// demand are then given back, since the existing hold already accounts for
 /// the pair.
 pub(crate) fn record_delegate_demand(
@@ -2377,7 +2379,8 @@ where
         // nothing parks them, and it shares the
         // `MAX_NETWORK_CONTRACT_OPS_PER_PARK` budget with the parked ops so the
         // documented node-wide ceiling of MAX_PARKED_DELEGATES (64) x 4 = 256
-        // is a statement about ALL delegate-originated network work.
+        // (MAX_PARKED_RUNS (256) x 4 = 1024 on a hosted node) is a statement
+        // about ALL delegate-originated network work.
         //
         // Declaring it here — inside the loop, as the first version of this fix
         // did — reset it on every iteration and made the real ceiling 100x the
@@ -3355,8 +3358,12 @@ where
                 // The same holds for a target whose round-trip is SUSPENDED in
                 // a hop further up this call chain (see the lane paragraph
                 // below): it is mid-round-trip exactly as a parked one is.
+                //
+                // The target runs as THIS run's user (see the hop below), so
+                // only that user's round-trip of the target is in the way.
+                let target_run = RunKey::new(&target_key, user_context);
                 if let Some(ctx) = parking.as_mut()
-                    && (ctx.park.is_parked(&target_key) || ctx.park.is_mid_hop(&target_key))
+                    && (ctx.park.is_parked(&target_run) || ctx.park.is_mid_hop(&target_run))
                 {
                     let total = ctx.park.count_dropped_hop();
                     tracing::info!(
@@ -3401,7 +3408,7 @@ where
                     && let Some(gate) = ctx.park.gate()
                 {
                     if ctx.park.in_hop_unit() {
-                        match gate.claim_unless_pending(&target_key).await {
+                        match gate.claim_unless_pending(&target_run).await {
                             Some(claim) => hop_claim = Some(claim),
                             None => {
                                 let total = ctx.park.count_dropped_hop();
@@ -3418,14 +3425,16 @@ where
                             }
                         }
                     } else {
-                        let (claim, unit) = gate.claim(&target_key).await;
+                        let (claim, unit) = gate.claim(&target_run).await;
                         hop_claim = Some(claim);
                         if let Some(unit) = unit {
-                            let mut scope = ctx.park.enter_hop_unit(delegate_key);
+                            let mut scope = ctx
+                                .park
+                                .enter_hop_unit(&RunKey::new(delegate_key, user_context));
                             run_lane_unit_boxed(&mut *contract_handler, &mut scope, prompter, unit)
                                 .await;
                             drop(scope);
-                            if ctx.park.is_parked(&target_key) {
+                            if ctx.park.is_parked(&target_run) {
                                 let total = ctx.park.count_dropped_hop();
                                 tracing::info!(
                                     from_delegate = %delegate_key,
@@ -3747,10 +3756,8 @@ where
                     &pending_contract_ops,
                     fetch_allowance,
                 );
-                match ctx
-                    .park
-                    .park(delegate_key.clone(), continuation, task_bytes)
-                {
+                let run_key = RunKey::new(delegate_key, user_context);
+                match ctx.park.park(run_key.clone(), continuation, task_bytes) {
                     delegate_park::ParkAdmission::Admitted { epoch } => {
                         // What this park OWES. The guard synthesizes terminal
                         // results for anything unresolved on EVERY exit —
@@ -3798,7 +3805,7 @@ where
                         > = Default::default();
                         let guard = delegate_park::ParkGuard::new(
                             ctx.park.resume_tx().clone(),
-                            delegate_key.clone(),
+                            run_key,
                             epoch,
                             owed,
                             owed_upserts,
@@ -3825,7 +3832,7 @@ where
                         // what keeps delegate `process()` globally serial on the
                         // loop even though the loop is now released mid-
                         // round-trip, which is how `DelegateContextCache`'s
-                        // one-`process()`-per-delegate requirement is met
+                        // one-round-trip-per-delegate-and-user requirement is met
                         // without a lock. Do not hand
                         // this task the handler. See `delegate_park`'s module
                         // docs, "What parking does NOT relax".
@@ -3950,21 +3957,25 @@ where
                         return DelegateRunOutcome::Parked;
                     }
                     delegate_park::ParkAdmission::Refused(continuation) => {
-                        // Node-wide park cap reached. Fall through to the
-                        // pre-#5544 inline waits: they stall the loop, which is
+                        // A park cap reached. Fall through to the
+                        // pre-#5544 inline waits (but not for a hosted
+                        // user's prompts, see below): they stall the loop, which is
                         // what this change exists to stop, but silently losing a
                         // user's permission prompt or a delegate's write would
                         // be worse. Restore what the refused continuation held.
                         //
                         // NOT INHERITABLE BY #5542 — read this before reusing
                         // the machinery. The fallback is defensible HERE
-                        // because both inline waits are self-inflicted on the
-                        // user's own node and bounded by the prompt timeout
-                        // (60s) or the related fetch (10s). It is NOT
-                        // defensible for a delegate GET/SUBSCRIBE that reaches
-                        // the network: "inline" there means a sub-op GET on the
-                        // serial loop for up to SUB_OP_FETCH_TIMEOUT (120s),
-                        // reachable by any delegate once 64 others are parked.
+                        // because the inline prompt (up to 60s) is
+                        // self-inflicted on the user's own node, and the
+                        // related fetch is bounded at 10s. On a hosted node
+                        // the loop is everybody's, so a hosted user's prompt
+                        // is not waited for here (see below); the 10s fetch
+                        // still is. It is NOT defensible for a delegate
+                        // GET/SUBSCRIBE that reaches the network: "inline"
+                        // there means a sub-op GET on the serial loop for up
+                        // to SUB_OP_FETCH_TIMEOUT (120s), reachable by any
+                        // delegate once the parks are used up.
                         // #5542 must REFUSE with an error on park exhaustion,
                         // never fall back inline.
                         let continuation = *continuation;
@@ -4023,6 +4034,21 @@ where
                 inbound_responses.push(
                     run_deferred_upsert_inline(contract_handler, delegate_key, pending).await,
                 );
+            }
+            // A hosted user's prompt is not waited for here: that would hold up
+            // every user of the node for up to `USER_INPUT_TIMEOUT`, and one
+            // user can reach a cap (`MAX_PARKED_PER_HOSTED_USER`). The delegate
+            // is told it went unanswered, as for a prompt that times out.
+            if parking.is_some() && user_context.is_some() {
+                for request in std::mem::take(&mut user_input_requests) {
+                    tracing::warn!(
+                        delegate_key = %delegate_key,
+                        request_id = request.request_id,
+                        "A hosted user's prompt was not shown: no delegate park was \
+                         available, and waiting for it here would hold up every user"
+                    );
+                    inbound_responses.push(delegate_park::unanswered_prompt(request.request_id));
+                }
             }
             if !user_input_requests.is_empty() {
                 let sink = std::sync::Mutex::new(Vec::new());
@@ -4185,7 +4211,7 @@ where
     let mut deferral_ctx = DeferralCtx::new(resume_tx, export_resume_tx);
     // Resume channel for delegates PARKED off this loop (#5544). Same
     // channel-safety carve-out as the two above: producers are bounded by
-    // MAX_PARKED_DELEGATES, the receiver is this loop (drains every
+    // MAX_PARKED_RUNS, the receiver is this loop (drains every
     // iteration), the off-loop task never reads what the loop produces, and
     // the send is a non-blocking `unbounded_send`.
     let (delegate_resume_tx, mut delegate_resume_rx) =
@@ -4204,7 +4230,7 @@ where
     // so the TTL backstop below can SEE them: a park whose answer is already in
     // hand must not be force-resumed (#5554). Bounded by the same thing that
     // bounds the channel — one resume per park, parks capped at
-    // MAX_PARKED_DELEGATES plus the guards of already-swept parks.
+    // MAX_PARKED_RUNS plus the guards of already-swept parks.
     let mut delegate_resumes: std::collections::VecDeque<delegate_park::DelegateResume> =
         std::collections::VecDeque::new();
 
@@ -4372,7 +4398,7 @@ where
         //    are refilled by client traffic rather than by parks: a steady
         //    stream of them gets at most 4 round-trips per fair-queue event.
         //    At most `delegate_lane::MAX_PENDING_UNITS` (16) exist at once
-        //    and at most one per delegate: the lane checks the bound before
+        //    and at most one per `RunKey`: the lane checks the bound before
         //    it starts a run, and forwards to the fair queue instead.
         //    (Requests the lane forwards are ordinary fair-queue events, not
         //    units, and are counted by the fair queue.)
@@ -5097,7 +5123,7 @@ where
     CH: ContractHandler + Send + 'static,
     P: UserInputPrompter + 'static,
 {
-    let delegate = resume.delegate_key.clone();
+    let delegate = resume.run.delegate().clone();
     let resume_started = now();
     let runs = handle_delegate_resume(contract_handler, park, prompter, resume).await;
     fair_queue.charge_delegate(
@@ -5967,8 +5993,9 @@ async fn handle_delegate_notification<CH, P>(
     // Fence the delegate lane off this delegate before the park check below,
     // and run a round-trip the lane handed over for it first: it started
     // before this notification and must not be overtaken (`delegate_lane`).
+    let run_key = RunKey::node_local(&delegate_key);
     let _claim = match park.as_deref_mut() {
-        Some(park) => claim_delegate(contract_handler, park, prompter, &delegate_key).await,
+        Some(park) => claim_delegate(contract_handler, park, prompter, &run_key).await,
         None => None,
     };
 
@@ -5991,10 +6018,10 @@ async fn handle_delegate_notification<CH, P>(
     // notification landing INSIDE the park window corrupts the continuation
     // just as thoroughly as a concurrent one would.
     if let Some(park) = park.as_deref_mut()
-        && park.is_parked(&delegate_key)
+        && park.is_parked(&run_key)
     {
         match park.queue_pending(
-            &delegate_key,
+            &run_key,
             delegate_park::PendingRun::Notification { contract_id, req },
         ) {
             delegate_park::QueueOutcome::Queued => {
@@ -6727,11 +6754,12 @@ where
     // Fence the delegate lane off it first, running any round-trip the lane
     // handed over for it (`delegate_lane`); then the park check sees the
     // state that round-trip left.
-    let _claim = claim_delegate(contract_handler, park, prompter, &key).await;
+    let run_key = RunKey::node_local(&key);
+    let _claim = claim_delegate(contract_handler, park, prompter, &run_key).await;
 
     // Per-delegate exclusion (#5544): never re-enter a parked delegate. And
     // the duty budget: a delegate that has spent its loop time waits.
-    let parked = park.is_parked(&key);
+    let parked = park.is_parked(&run_key);
     if parked || !caps.duty_available(&key) {
         if let Some(every) = every {
             caps.stats.wakeups_deferred.fetch_add(1, Ordering::Relaxed);
@@ -6878,14 +6906,14 @@ where
 /// arm, contract notifications, lifecycle runs and park resumes; the
 /// inter-delegate hop claims its target inline, because it must also guard
 /// against nesting). Holding the returned claim is what stops the lane
-/// running the delegate in the middle of the loop's round-trip. `None` when
-/// no lane is running. Pinned by
+/// running the delegate for the same user in the middle of the loop's
+/// round-trip. `None` when no lane is running. Pinned by
 /// `every_loop_delegate_run_claims_the_delegate_on_the_gate`.
 async fn claim_delegate<CH, P>(
     contract_handler: &mut CH,
     park: &mut delegate_park::DelegateParkCtx,
     prompter: &std::sync::Arc<P>,
-    key: &DelegateKey,
+    key: &RunKey,
 ) -> Option<delegate_lane::LoopClaim>
 where
     CH: ContractHandler + Send + 'static,
@@ -6968,7 +6996,8 @@ where
     Box::pin(run_lane_unit(contract_handler, park, prompter, unit, None))
 }
 
-/// Run one client-driven delegate request, honouring per-delegate exclusion.
+/// Run one client-driven delegate request, honouring the exclusion per delegate
+/// and hosted user.
 ///
 /// Shared by the `ContractHandlerEvent::DelegateRequest` arm and by the drain
 /// of requests that queued behind a park, so the exclusion check cannot be
@@ -7045,7 +7074,7 @@ async fn dispatch_delegate_request<CH, P>(
     //   At most one delegate `process()` executes node-wide at any instant,
     //   and every one runs on the node's ONE delegate executor, under its lock.
     //   A delegate's round-trip is never interleaved with another run of the
-    //   same delegate.
+    //   same delegate for the same hosted user.
     //
     // Since the delegate lane, the loop is no longer the only task that starts
     // delegate runs: client `ApplicationMessages` requests normally arrive at
@@ -7107,12 +7136,14 @@ async fn dispatch_delegate_request<CH, P>(
         return;
     };
 
-    // PER-DELEGATE EXCLUSION (#5544). While this delegate has a parked
-    // continuation we must NOT run `process()` for it again: the context cache
-    // is keyed by delegate and hosted user and each entry is last-write-wins, so a second run would overwrite
-    // the parked continuation and it would resume reading the wrong bytes.
-    // Queue instead, and drain on resume.
-    if park.is_parked(&delegate_key) {
+    // EXCLUSION PER DELEGATE AND USER (#5544). While this delegate has a parked
+    // continuation for this user we must NOT run `process()` for them again: the
+    // context cache is keyed by delegate and hosted user and each entry is
+    // last-write-wins, so a second run would overwrite the parked continuation
+    // and it would resume reading the wrong bytes. Queue instead, and drain on
+    // resume. Another user's park is no reason to wait.
+    let run_key = RunKey::new(&delegate_key, user_context.as_ref());
+    if park.is_parked(&run_key) {
         if first_values.is_some() {
             // Unreachable by construction: the lane ran this delegate's first
             // leg only while it was clear of every loop claim, a park entry
@@ -7143,7 +7174,7 @@ async fn dispatch_delegate_request<CH, P>(
             connection_scope,
             user_context,
         };
-        match park.queue_pending(&delegate_key, pending) {
+        match park.queue_pending(&run_key, pending) {
             delegate_park::QueueOutcome::Queued => {
                 tracing::debug!(
                     delegate_key = %delegate_key,
@@ -7224,7 +7255,7 @@ async fn dispatch_delegate_request<CH, P>(
             // answer it. The client then sees ONE response covering the whole
             // round-trip, exactly as it does today when the loop blocks.
             let responder = contract_handler.channel().take_waiting_response(&id);
-            park.attach_responder(&delegate_key, responder);
+            park.attach_responder(&run_key, responder);
         }
         DelegateRunOutcome::Completed(response) => {
             if let Some(hook) = hook {
@@ -7275,12 +7306,13 @@ async fn send_delegate_response<CH>(
 /// cannot stay wedged.
 ///
 /// THE BUDGET IS THE POINT, and it was missing. `expired` can return up to
-/// `MAX_PARKED_DELEGATES` (64) victims and one force-resume costs up to
+/// `MAX_PARKED_DELEGATES` (64) victims, or `MAX_PARKED_RUNS` (256) on a hosted
+/// node, and one force-resume costs up to
 /// `1 + MAX_PENDING_PER_DELEGATE + MAX_PENDING_NOTIFICATION_CONTRACTS` (25)
-/// delegate runs, so this loop could execute **1600 WASM delegate runs** in a
-/// single pass with no fair-queue interleaving and no yield — every
+/// delegate runs, so this loop could execute **1600 WASM delegate runs** (6400
+/// on a hosted node) in a single pass with no fair-queue interleaving and no yield — every
 /// GET/PUT/UPDATE/subscribe on the node waiting behind it. The triggering
-/// condition is 64 parked delegates whose off-loop tasks are wedged, which is
+/// condition is every park's off-loop task being wedged, which is
 /// exactly what this backstop exists for. `handle_delegate_resume` returns its
 /// run count *specifically* so a caller can spend it, and its rustdoc says an
 /// unaccounted drain "could do many of them before the fair queue got a single
@@ -7322,7 +7354,7 @@ where
     // answer has arrived — it takes the receiver precisely so this decision
     // cannot be made from the stale buffer the caller's resume batch
     // snapshotted before it started awaiting (#5554).
-    for (delegate_key, epoch) in park_ctx.expired(now, delegate_resume_rx, delegate_resumes) {
+    for (run, epoch) in park_ctx.expired(now, delegate_resume_rx, delegate_resumes) {
         if spent >= budget {
             tracing::debug!(
                 spent,
@@ -7342,10 +7374,9 @@ where
         // claim, so the delegate lane is not running the delegate and has no
         // unit for it, and `DelegateGate::claim` returns at its first check.
         // Pinned by `a_claim_on_a_parked_delegate_does_not_suspend`.
-        if !park_ctx.should_force_resume(&delegate_key, epoch, delegate_resume_rx, delegate_resumes)
-        {
+        if !park_ctx.should_force_resume(&run, epoch, delegate_resume_rx, delegate_resumes) {
             tracing::debug!(
-                delegate = %delegate_key,
+                delegate = %run.delegate(),
                 epoch,
                 "Park reached PARK_TTL but its resume arrived while an \
                  earlier force-resume was running — running that instead, \
@@ -7357,14 +7388,14 @@ where
         // ParkGuard is untouched and still owes a resume; carrying the epoch
         // is what lets that late resume be recognised as stale and dropped
         // rather than absorbed by whatever park exists by then (#5544 H1).
-        let swept = delegate_key.clone();
+        let swept = run.delegate().clone();
         let runs = run_charged_delegate_resume(
             contract_handler,
             park_ctx,
             prompter,
             fair_queue,
             delegate_park::DelegateResume {
-                delegate_key,
+                run,
                 epoch,
                 cause: delegate_park::ResumeCause::TimedOut,
                 inbound: Vec::new(),
@@ -7464,7 +7495,7 @@ where
     P: UserInputPrompter + 'static,
 {
     let delegate_park::DelegateResume {
-        delegate_key,
+        run,
         epoch,
         cause,
         inbound,
@@ -7474,13 +7505,15 @@ where
         unresolved_contract_ops,
     } = resume;
 
+    let delegate_key = run.delegate().clone();
+
     // Fence the delegate lane off this delegate for the whole resume,
     // including the pending runs drained behind it. The park entry's own
     // claim ends inside `take_matching`; this one has to be live before it
     // does, or the lane could run the delegate between the context being put
     // back and the resumed leg reading it.
-    let _claim = claim_delegate(contract_handler, park, prompter, &delegate_key).await;
-    let Some((continuation, pending)) = park.take_matching(&delegate_key, epoch) else {
+    let _claim = claim_delegate(contract_handler, park, prompter, &run).await;
+    let Some((continuation, pending)) = park.take_matching(&run, epoch) else {
         // REACHABLE, and the previous comment here claiming otherwise was
         // wrong. It said "the ParkGuard delivers exactly one resume per park,
         // and only a resume ends a park" — but the TTL backstop ends a park
@@ -7512,8 +7545,9 @@ where
         //
         // Give it back directly rather than recording a hold and installing the
         // notification hook. Absorbing would keep a live network subscription,
-        // which is tempting, but per-delegate exclusion queues an
-        // `UnregisterDelegate` BEHIND the park, so by the time a late resume
+        // which is tempting, but an `UnregisterDelegate` queues BEHIND the
+        // park (on a hosted node one from the same user, and there it removes
+        // nothing shared), so by the time a late resume
         // arrives the delegate may already be gone — and installing its hook
         // then resurrects a subscription for a delegate that no longer exists.
         //
@@ -7834,11 +7868,12 @@ async fn run_queued_notification<CH, P>(
     P: UserInputPrompter + 'static,
 {
     // The delegate may have parked again while this drain was running.
+    let run_key = RunKey::node_local(delegate_key);
     if let Some(park) = park.as_deref_mut()
-        && park.is_parked(delegate_key)
+        && park.is_parked(&run_key)
     {
         match park.queue_pending(
-            delegate_key,
+            &run_key,
             delegate_park::PendingRun::Notification { contract_id, req },
         ) {
             delegate_park::QueueOutcome::Queued => {}
@@ -8280,14 +8315,16 @@ where
             // park's own claim takes over.
             // Claim the delegate so the lane cannot be inside it.
             let mut park = park;
+            let run_key = RunKey::new(&delegate_key, user_context.as_ref());
             let _claim = match park.as_deref_mut() {
-                Some(park) => claim_delegate(contract_handler, park, prompter, &delegate_key).await,
+                Some(park) => claim_delegate(contract_handler, park, prompter, &run_key).await,
                 None => None,
             };
 
             // Execute the delegate and handle any contract request messages.
-            // Routed through the shared dispatcher so the #5544 per-delegate
-            // exclusion applies identically here and on the post-resume drain.
+            // Routed through the shared dispatcher so the #5544 exclusion (per
+            // delegate and hosted user) applies identically here and on the
+            // post-resume drain.
             dispatch_delegate_request(
                 contract_handler,
                 park,
@@ -9970,7 +10007,8 @@ mod tests {
     /// > At most one delegate `process()` executes node-wide at any instant,
     /// > and every one executes on the node's ONE delegate executor, under its
     /// > lock (`PooledDelegateRunner`). A delegate's round-trip is never
-    /// > interleaved with another run of the same delegate.
+    /// > interleaved with another run of the same delegate for the same hosted
+    /// > user.
     ///
     /// The first sentence is held by the LOCK, pinned by half 2,
     /// `every_delegate_process_runs_on_the_one_delegate_executor`. It used to
@@ -10374,8 +10412,8 @@ mod tests {
     ///
     /// The inter-delegate hop is checked the same way: `.execute_delegate_hop(`
     /// must be in scope of `let _hop_claim = hop_claim;`, and `hop_claim` is
-    /// taken by `gate.claim(&target_key)` or
-    /// `gate.claim_unless_pending(&target_key)`.
+    /// taken by `gate.claim(&target_run)` or
+    /// `gate.claim_unless_pending(&target_run)`.
     ///
     /// FALSIFY: delete the `claim_delegate(..)` call (keeping the
     /// `let _claim = None;` shape) in `handle_delegate_notification`,
@@ -10406,7 +10444,7 @@ mod tests {
             // The hop's nested run of the target's unit.
             (
                 "handle_delegate_with_contract_requests",
-                "gate.claim(&target_key)",
+                "gate.claim(&target_run)",
             ),
         ];
         for name in on_callers_claim {
@@ -10584,8 +10622,8 @@ mod tests {
         );
         for token in [
             "hop_claim = Some(claim)",
-            "gate.claim(&target_key)",
-            "gate.claim_unless_pending(&target_key)",
+            "gate.claim(&target_run)",
+            "gate.claim_unless_pending(&target_run)",
         ] {
             assert!(
                 before_hop.contains(token),
@@ -11151,7 +11189,7 @@ mod tests {
         let rejected = queue
             .try_push(
                 handler::EventId { id: n + 1 },
-                event(gate.ticket_for_test(&key, None)),
+                event(gate.ticket_for_test(&RunKey::node_local(&key))),
                 fair_queue::Priority::ClientLocal,
             )
             .expect_err("the slot is full");
@@ -15086,7 +15124,7 @@ mod hol_4391_tests {
             assert!(
                 matches!(
                     park.park(
-                        filler,
+                        RunKey::node_local(&filler),
                         parked_continuation(),
                         delegate_park::ByteCount::default()
                     ),
@@ -15173,7 +15211,7 @@ mod hol_4391_tests {
             );
             assert!(matches!(
                 park.park(
-                    filler,
+                    RunKey::node_local(&filler),
                     parked_continuation(),
                     delegate_park::ByteCount::default()
                 ),
@@ -15203,7 +15241,10 @@ mod hol_4391_tests {
         )
         .await;
         assert!(matches!(outcome, DelegateRunOutcome::Completed(_)));
-        assert!(!park.is_parked(&key), "the park was refused");
+        assert!(
+            !park.is_parked(&RunKey::node_local(&key)),
+            "the park was refused"
+        );
         let obs = observations.lock().unwrap().clone();
         let seen: Vec<_> = obs
             .iter()
@@ -15227,6 +15268,81 @@ mod hol_4391_tests {
         assert_eq!(
             obs[3].origin,
             Some(freenet_stdlib::prelude::MessageOrigin::Delegate(target))
+        );
+    }
+
+    /// A hosted user's run that is refused a park does not show its prompt and
+    /// wait on the contract loop, which would hold up every user of the node:
+    /// the delegate is told the prompt went unanswered. The prompter here never
+    /// answers, so a wait would not end.
+    ///
+    /// FALSIFY: delete the `parking.is_some() && user_context.is_some()` block
+    /// in `handle_delegate_with_contract_requests`.
+    #[tokio::test]
+    async fn a_hosted_users_refused_park_does_not_wait_for_the_prompt() {
+        let _guard = TEST_GUARD.lock().await;
+        let (mut handler, _send) = build_handler(vec![]).await;
+        let script = handler.runtime_mut().delegate_script.clone();
+        let observations = handler.runtime_mut().delegate_observations.clone();
+        let key = test_delegate_key();
+        let user = UserSecretContext::from_token(b"refused-park-user");
+        script.lock().unwrap().push_back(prompt_outbound().into());
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut park = delegate_park::DelegateParkCtx::new(tx);
+        for n in 0..delegate_park::MAX_PARKED_PER_HOSTED_USER {
+            let filler = DelegateKey::new(
+                [0xE2; 32],
+                freenet_stdlib::prelude::CodeHash::new([n as u8; 32]),
+            );
+            assert!(matches!(
+                park.park(
+                    RunKey::new(&filler, Some(&user)),
+                    parked_continuation(),
+                    delegate_park::ByteCount::default()
+                ),
+                delegate_park::ParkAdmission::Admitted { .. }
+            ));
+        }
+        let ContractHandlerEvent::DelegateRequest { req, .. } = delegate_event(&key) else {
+            panic!("delegate_event builds a DelegateRequest");
+        };
+        let mut carried = None;
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            handle_delegate_with_contract_requests(
+                &mut handler,
+                req,
+                None,
+                crate::client_events::ConnectionScope::Local,
+                RunTrigger::Client,
+                Some(&user),
+                &key,
+                &Arc::new(GatedPrompter {
+                    gate: Arc::new(tokio::sync::Semaphore::new(0)),
+                }),
+                Some(ParkingCtx {
+                    park: &mut park,
+                    delivery: delegate_park::Delivery::Client,
+                    carried_responder: &mut carried,
+                    node_wide_duty: false,
+                }),
+                RunSeed::default(),
+            ),
+        )
+        .await
+        .expect("the run must not wait for the prompt");
+        assert!(matches!(outcome, DelegateRunOutcome::Completed(_)));
+        let kinds: Vec<_> = observations
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|o| o.inbound_kinds.clone())
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![vec!["ApplicationMessage"], vec!["UserResponse"]],
+            "the delegate must be told its prompt went unanswered"
         );
     }
 
@@ -16001,7 +16117,7 @@ mod hol_4391_tests {
     /// held, and both hand off. The loop drains D's unit first; D messages T,
     /// which still has its unit pending.
     ///
-    /// FALSIFY: in the hop, go back to `gate.claim_unless_pending(&target_key)`
+    /// FALSIFY: in the hop, go back to `gate.claim_unless_pending(&target_run)`
     /// and drop on `None`; T never receives D's message.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_hop_runs_its_targets_handed_off_round_trip_and_then_delivers() {
@@ -16426,7 +16542,7 @@ mod hol_4391_tests {
             origin_contract,
             connection_scope,
             user_context,
-            lane_ticket: gate.ticket_for_test(&key, None),
+            lane_ticket: gate.ticket_for_test(&RunKey::node_local(&key)),
         }));
         let snap = SnapshotOnWake::new(&gate, &key);
         snap.register(&mut answer);
@@ -16464,7 +16580,7 @@ mod hol_4391_tests {
         let _guard = TEST_GUARD.lock().await;
         let key = delegate_key_n(0x6D);
         let (mut handler, mut park, gate, _observations, mut answers) =
-            hop_harness(vec![(key.clone(), vec![app_out(b"done")])], 0).await;
+            hop_harness(vec![(key.clone(), vec![app_out(b"done")])], 0, None).await;
         let prompter = Arc::new(crate::contract::user_input::AutoApprovePrompter);
         let mut answer = answers.pop().expect("one client");
         let snap = SnapshotOnWake::new(&gate, &key);
@@ -16487,6 +16603,7 @@ mod hol_4391_tests {
     async fn hop_harness(
         units: Vec<(DelegateKey, Vec<OutboundDelegateMsg>)>,
         script_writes: usize,
+        user: Option<&UserSecretContext>,
     ) -> (
         MockWasmContractHandler,
         delegate_park::DelegateParkCtx,
@@ -16515,7 +16632,8 @@ mod hol_4391_tests {
         park.set_gate(gate.clone());
         let mut answers = Vec::new();
         for (i, (key, first)) in units.into_iter().enumerate() {
-            let (unit, rx) = unit_for(&key, 1000 + i as u64, first);
+            let (mut unit, rx) = unit_for(&key, 1000 + i as u64, first);
+            unit.user_context = user.cloned();
             gate.hand_off_for_test(unit);
             answers.push(rx);
         }
@@ -16528,12 +16646,18 @@ mod hol_4391_tests {
     /// and counted, D is never entered in between, and D's continuation reads
     /// the context D's own first leg left.
     ///
-    /// FALSIFY: remove the `is_mid_hop(&target_key)` check from the hop (D is
+    /// FALSIFY: remove the `is_mid_hop(&target_run)` check from the hop (D is
     /// entered with T's message and D's continuation reads "clobbered"); or
-    /// do not register D with `enter_hop_unit` (same).
+    /// do not register D with `enter_hop_unit` (same); or drop the user from
+    /// the key of either (the hosted case fails).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_nested_hop_back_into_its_suspended_caller_is_dropped_and_counted() {
         let _guard = TEST_GUARD.lock().await;
+        nested_hop_back_is_dropped(None).await;
+        nested_hop_back_is_dropped(Some(&UserSecretContext::from_token(b"nested-hop"))).await;
+    }
+
+    async fn nested_hop_back_is_dropped(user: Option<&UserSecretContext>) {
         let d = delegate_key_n(0x71);
         let t = delegate_key_n(0x72);
         let (mut handler, mut park, gate, observations, answers) = hop_harness(
@@ -16542,6 +16666,7 @@ mod hol_4391_tests {
                 (t.clone(), vec![send_to(&d, &t)]),
             ],
             8,
+            user,
         )
         .await;
         // D's first leg (made by the lane) left this context.
@@ -16550,7 +16675,7 @@ mod hol_4391_tests {
             .delegate_contexts
             .lock()
             .unwrap()
-            .insert((d.clone(), None), b"d1".to_vec());
+            .insert((d.clone(), user.map(|u| *u.user_id())), b"d1".to_vec());
         let prompter = Arc::new(crate::contract::user_input::AutoApprovePrompter);
         let (_claim, unit) = gate.take_next_unit().expect("D's unit first");
         assert_eq!(unit.key, d);
@@ -16595,6 +16720,62 @@ mod hol_4391_tests {
         }
     }
 
+    /// The loop claims a hosted user's delegate as that user, in the
+    /// `DelegateRequest` arm and on a resume: so a round-trip the lane handed
+    /// over for the same delegate and user is run first. A claim for the
+    /// delegate alone would not see it, nor keep the lane out of that user's
+    /// round-trip.
+    ///
+    /// FALSIFY: claim `RunKey::node_local` in the `DelegateRequest` arm, or in
+    /// `handle_delegate_resume`; the unit is still pending afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_loop_claims_a_hosted_users_delegate_as_that_user() {
+        let _guard = TEST_GUARD.lock().await;
+        let key = delegate_key_n(0x76);
+        let user = UserSecretContext::from_token(b"claimed-as-user");
+        let prompter = Arc::new(crate::contract::user_input::AutoApprovePrompter);
+        for resume in [false, true] {
+            let (mut handler, mut park, gate, _observations, answers) =
+                hop_harness(vec![(key.clone(), vec![app_out(b"unit")])], 0, Some(&user)).await;
+            if resume {
+                // For a park that has already ended: the claim comes first.
+                let resume = delegate_park::DelegateResume {
+                    run: RunKey::new(&key, Some(&user)),
+                    epoch: 0,
+                    cause: delegate_park::ResumeCause::Completed,
+                    inbound: Vec::new(),
+                    upserts: Vec::new(),
+                    unresolved_upserts: Vec::new(),
+                    contract_ops: Vec::new(),
+                    unresolved_contract_ops: Vec::new(),
+                };
+                handle_delegate_resume(&mut handler, &mut park, &prompter, resume).await;
+            } else {
+                let (responder, _answer) = tokio::sync::oneshot::channel();
+                let id = handler.channel().insert_waiting_response(1, responder);
+                handle_contract_event(
+                    &mut handler,
+                    id,
+                    hosted_delegate_event(&key, &user),
+                    &prompter,
+                    None,
+                    Some(&mut park),
+                )
+                .await
+                .expect("handled");
+            }
+            assert_eq!(
+                gate.pending_units(),
+                0,
+                "the user's handed-over round-trip must run first (resume: {resume})"
+            );
+            for answer in answers {
+                let (_, response) = answer.await.expect("answered");
+                assert_eq!(app_payloads(&response), vec![b"unit".to_vec()]);
+            }
+        }
+    }
+
     /// Nesting stops at ONE level: inside the hop's nested run of T's unit, a
     /// hop from T to X, which has its own pending unit, is dropped and counted
     /// rather than nesting again; X's unit stays pending for the loop.
@@ -16614,6 +16795,7 @@ mod hol_4391_tests {
                 (x.clone(), vec![app_out(b"x")]),
             ],
             8,
+            None,
         )
         .await;
         let prompter = Arc::new(crate::contract::user_input::AutoApprovePrompter);
@@ -17974,7 +18156,7 @@ mod hol_4391_tests {
                 gate: Arc::new(tokio::sync::Semaphore::new(0)),
             }),
             delegate_park::DelegateResume {
-                delegate_key: dkey.clone(),
+                run: RunKey::node_local(&dkey),
                 epoch: 7,
                 cause: delegate_park::ResumeCause::Completed,
                 inbound: Vec::new(),
@@ -19073,7 +19255,7 @@ mod hol_4391_tests {
         continuation.context = Some(b"left-when-the-run-parked".to_vec());
         assert!(matches!(
             park_ctx.park(
-                key.clone(),
+                RunKey::node_local(&key),
                 continuation,
                 delegate_park::ByteCount::default()
             ),
@@ -19094,7 +19276,10 @@ mod hol_4391_tests {
         )
         .await;
         assert_eq!(spent, 1, "the sweep must force-resume the one park");
-        assert!(!park_ctx.is_parked(&key), "the park must have ended");
+        assert!(
+            !park_ctx.is_parked(&RunKey::node_local(&key)),
+            "the park must have ended"
+        );
         assert!(
             calls.lock().unwrap().is_empty(),
             "with nothing to feed back the force-resume must not re-enter the \
@@ -19165,7 +19350,7 @@ mod hol_4391_tests {
             );
             assert!(matches!(
                 park_ctx.park(
-                    key.clone(),
+                    RunKey::node_local(&key),
                     park_continuation(),
                     delegate_park::ByteCount::default()
                 ),
@@ -19176,7 +19361,7 @@ mod hol_4391_tests {
         let costly = keys.last().expect("a last victim").clone();
         for i in 0..delegate_park::MAX_PENDING_PER_DELEGATE {
             let outcome = park_ctx.queue_pending(
-                &costly,
+                &RunKey::node_local(&costly),
                 delegate_park::PendingRun::Client {
                     id: handler::EventId { id: i as u64 },
                     req: DelegateRequest::ApplicationMessages {
@@ -19241,13 +19426,14 @@ mod hol_4391_tests {
     /// M2: the TTL backstop must not perform an unbounded number of delegate
     /// runs in a single pass.
     ///
-    /// `expired` can return up to `MAX_PARKED_DELEGATES` (64) victims and one
+    /// `expired` can return up to `MAX_PARKED_DELEGATES` (64) victims
+    /// (`MAX_PARKED_RUNS`, 256, on a hosted node) and one
     /// force-resume costs up to `1 + MAX_PENDING_PER_DELEGATE +
     /// MAX_PENDING_NOTIFICATION_CONTRACTS` (25) delegate runs, so the sweep
-    /// could execute 1600 WASM runs with no fair-queue interleaving and no
+    /// could execute 1600 (6400) WASM runs with no fair-queue interleaving and no
     /// yield — every GET/PUT/UPDATE/subscribe on the node waiting behind it.
-    /// The triggering condition is 64 parked delegates whose off-loop tasks are
-    /// wedged, i.e. precisely what the backstop exists for.
+    /// The triggering condition is every park's off-loop task being wedged,
+    /// i.e. precisely what the backstop exists for.
     ///
     /// `handle_delegate_resume` returns its run count so the caller can spend
     /// it, and the resume batch sixty lines above does; the sweep threw it away
@@ -19287,7 +19473,7 @@ mod hol_4391_tests {
             assert!(
                 matches!(
                     park_ctx.park(
-                        key,
+                        RunKey::node_local(&key),
                         park_continuation(),
                         delegate_park::ByteCount::default()
                     ),
@@ -19415,7 +19601,7 @@ mod hol_4391_tests {
         )
         .await;
         assert!(
-            park.is_parked(&key),
+            park.is_parked(&RunKey::node_local(&key)),
             "the notification-driven run must PARK, or the resume path this \
              test is about is never reached"
         );
@@ -19596,7 +19782,7 @@ mod hol_4391_tests {
         // A park already in flight, so the notification below is QUEUED rather
         // than run — which is what routes it through `run_queued_notification`.
         let delegate_park::ParkAdmission::Admitted { epoch } = park.park(
-            key.clone(),
+            RunKey::node_local(&key),
             park_continuation(),
             delegate_park::ByteCount::default(),
         ) else {
@@ -19622,7 +19808,7 @@ mod hol_4391_tests {
             &mut park,
             &prompter,
             delegate_park::DelegateResume {
-                delegate_key: key.clone(),
+                run: RunKey::node_local(&key),
                 epoch,
                 cause: delegate_park::ResumeCause::Completed,
                 inbound: vec![InboundDelegateMsg::ApplicationMessage(
@@ -19636,7 +19822,7 @@ mod hol_4391_tests {
         )
         .await;
         assert!(
-            park.is_parked(&key),
+            park.is_parked(&RunKey::node_local(&key)),
             "the drained notification's run must PARK, or the site this test is \
              about is never reached"
         );
@@ -19883,7 +20069,7 @@ mod hol_4391_tests {
         assert!(
             matches!(
                 park.park(
-                    key.clone(),
+                    RunKey::node_local(&key),
                     parked_continuation(),
                     delegate_park::ByteCount::default()
                 ),
@@ -19923,8 +20109,12 @@ mod hol_4391_tests {
              that ran would have overwritten it and the delegate would resume \
              on someone else's bytes (#5544 B1)"
         );
-        let epoch = park.epoch_of(&key).expect("still parked");
-        let (_continuation, pending) = park.take_matching(&key, epoch).expect("still parked");
+        let epoch = park
+            .epoch_of(&RunKey::node_local(&key))
+            .expect("still parked");
+        let (_continuation, pending) = park
+            .take_matching(&RunKey::node_local(&key), epoch)
+            .expect("still parked");
         assert_eq!(
             pending.len(),
             1,
@@ -20091,6 +20281,69 @@ mod hol_4391_tests {
         handle.abort();
     }
 
+    /// The hop's exclusion is per hosted user: while the target is parked for
+    /// user A, a message sent by A's run is dropped, and one sent by B's run is
+    /// delivered to the target, running as B.
+    ///
+    /// FALSIFY: build the hop's `target_run` with `RunKey::node_local` (A's
+    /// message enters the parked target); or make `RunKey::new` ignore its user
+    /// (B's message is dropped).
+    #[tokio::test]
+    async fn a_hop_is_dropped_only_for_the_user_whose_target_is_parked() {
+        let _guard = TEST_GUARD.lock().await;
+        let (mut handler, _send) = build_handler(vec![]).await;
+        let script = handler.runtime_mut().delegate_script.clone();
+        let observations = handler.runtime_mut().delegate_observations.clone();
+        let target = delegate_key_n(0x77);
+        let caller = delegate_key_n(0x78);
+        let a = UserSecretContext::from_token(b"hop-user-a");
+        let b = UserSecretContext::from_token(b"hop-user-b");
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut park = delegate_park::DelegateParkCtx::new(tx);
+        assert!(matches!(
+            park.park(
+                RunKey::new(&target, Some(&a)),
+                parked_continuation(),
+                delegate_park::ByteCount::default()
+            ),
+            delegate_park::ParkAdmission::Admitted { .. }
+        ));
+        let prompter = Arc::new(crate::contract::user_input::AutoApprovePrompter);
+        for (i, (user, dropped, delivered)) in [(&a, 1, vec![]), (&b, 1, vec![Some(*b.user_id())])]
+            .into_iter()
+            .enumerate()
+        {
+            script
+                .lock()
+                .unwrap()
+                .push_back(vec![send_to(&target, &caller)].into());
+            let (responder, _answer) = tokio::sync::oneshot::channel();
+            let id = handler
+                .channel()
+                .insert_waiting_response(1 + i as u64, responder);
+            handle_contract_event(
+                &mut handler,
+                id,
+                hosted_delegate_event(&caller, user),
+                &prompter,
+                None,
+                Some(&mut park),
+            )
+            .await
+            .expect("handled");
+            let target_runs: Vec<_> = observations
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|o| o.delegate_key == target)
+                .map(|o| o.secret_user)
+                .collect();
+            assert_eq!(target_runs, delivered, "target runs after caller run {i}");
+            assert_eq!(park.dropped_hops(), dropped, "after caller run {i}");
+        }
+    }
+
     /// A contract notification for `key`, as the executor's fan-out builds it.
     fn notification_for(key: &DelegateKey) -> executor::DelegateNotification {
         executor::DelegateNotification {
@@ -20145,7 +20398,10 @@ mod hol_4391_tests {
             Some(&mut park),
         )
         .await;
-        assert!(park.is_parked(&key), "the first leg must park");
+        assert!(
+            park.is_parked(&RunKey::node_local(&key)),
+            "the first leg must park"
+        );
         handle_delegate_notification(
             &mut handler,
             notification_for(&key),
@@ -20856,8 +21112,8 @@ mod hol_4391_tests {
     /// THE EXCLUSION TEST. Pins the invariant that makes parking sound.
     ///
     /// `DelegateContextCache` has one entry per delegate and hosted user, each
-    /// last-write-wins, so it is only correct while at most one `process()` per delegate is in
-    /// flight. Before #5544 the serial loop supplied that for free; parking
+    /// last-write-wins, so it is only correct while at most one round-trip per
+    /// delegate and user is in flight. Before #5544 the serial loop supplied that for free; parking
     /// removes it, so `DelegateParkCtx` has to supply it instead. If it did
     /// not, a second request would run `process()` and overwrite the parked
     /// continuation, and the delegate would resume reading someone else's
@@ -20953,20 +21209,167 @@ mod hol_4391_tests {
         handle.abort();
     }
 
-    /// A park, its resume and a request queued behind it each use the context
-    /// of their own hosted user. There is one context per delegate and hosted
-    /// user, so user A's resumed run reads the bytes A's first leg wrote, and
-    /// user B's request, queued behind A's park and drained after it, reads
-    /// and writes B's own entry.
+    /// [`delegate_event`] sent by a hosted user.
+    fn hosted_delegate_event(key: &DelegateKey, user: &UserSecretContext) -> ContractHandlerEvent {
+        match delegate_event(key) {
+            ContractHandlerEvent::DelegateRequest {
+                req,
+                origin_contract,
+                connection_scope,
+                ..
+            } => ContractHandlerEvent::DelegateRequest {
+                req,
+                origin_contract,
+                connection_scope,
+                user_context: Some(user.clone()),
+                lane_ticket: Default::default(),
+            },
+            other => panic!("delegate_event built {other}"),
+        }
+    }
+
+    /// One hosted user's wait does not hold up another user of the same
+    /// delegate. Every user of a hosted node shares River's one delegate key,
+    /// so a park that excluded the whole delegate made them all wait for one
+    /// user's slow subscribe. The park here waits on a prompt; every kind of
+    /// off-loop work parks the same way.
+    ///
+    /// FALSIFY: make `RunKey::new` ignore its user.
+    #[tokio::test]
+    async fn one_hosted_users_park_does_not_hold_up_another_user() {
+        let _guard = TEST_GUARD.lock().await;
+        let (mut handler, send) = build_handler(vec![]).await;
+        let script = handler.runtime_mut().delegate_script.clone();
+        let calls = handler.runtime_mut().delegate_calls.clone();
+        // Only A's first run prompts.
+        script.lock().unwrap().push_back(prompt_outbound().into());
+
+        let key = test_delegate_key();
+        let a = UserSecretContext::from_token(b"park-per-user-a");
+        let b = UserSecretContext::from_token(b"park-per-user-b");
+        let send = Arc::new(send);
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let handle = GlobalExecutor::spawn(contract_handling(
+            handler,
+            GatedPrompter { gate: gate.clone() },
+        ));
+
+        let send_a = send.clone();
+        let event_a = hosted_delegate_event(&key, &a);
+        let first: tokio::task::JoinHandle<Result<ContractHandlerEvent, ContractError>> =
+            GlobalExecutor::spawn(async move { send_a.send_to_handler(event_a).await });
+        let probe = calls.clone();
+        wait_until("A's run to park", || probe.lock().unwrap().len() == 1).await;
+
+        let resp = tokio::time::timeout(
+            Duration::from_secs(5),
+            send.send_to_handler(hosted_delegate_event(&key, &b)),
+        )
+        .await
+        .expect("B must be answered while A's run is still waiting")
+        .expect("B must be answered");
+        assert!(
+            matches!(resp, ContractHandlerEvent::DelegateResponse(Ok(_))),
+            "B must get a successful response, got {resp}"
+        );
+        assert!(!first.is_finished(), "A's run must still be waiting");
+
+        gate.add_permits(1);
+        let resp = tokio::time::timeout(Duration::from_secs(5), first)
+            .await
+            .expect("A must be answered once its wait ends")
+            .expect("join")
+            .expect("A must be answered");
+        assert!(matches!(
+            resp,
+            ContractHandlerEvent::DelegateResponse(Ok(_))
+        ));
+
+        handle.abort();
+    }
+
+    /// More users than one pending queue holds can all wait on one delegate,
+    /// each with a request queued behind their own wait, and none is refused.
+    ///
+    /// FALSIFY: make `RunKey::new` ignore its user.
+    #[tokio::test]
+    async fn many_hosted_users_waiting_on_one_delegate_are_all_answered() {
+        const USERS: usize = delegate_park::MAX_PENDING_PER_DELEGATE + 4;
+        let _guard = TEST_GUARD.lock().await;
+        let (mut handler, send) = build_handler(vec![]).await;
+        let script = handler.runtime_mut().delegate_script.clone();
+        let calls = handler.runtime_mut().delegate_calls.clone();
+        // Each user's first run prompts; later runs return nothing.
+        for _ in 0..USERS {
+            script.lock().unwrap().push_back(prompt_outbound().into());
+        }
+
+        let key = test_delegate_key();
+        super::delegate_park::QUEUED_CLIENT_RUNS.remove(&key);
+        let users: Vec<UserSecretContext> = (0..USERS)
+            .map(|i| UserSecretContext::from_token(format!("park-many-users-{i}").as_bytes()))
+            .collect();
+        let send = Arc::new(send);
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let handle = GlobalExecutor::spawn(contract_handling(
+            handler,
+            GatedPrompter { gate: gate.clone() },
+        ));
+        let request_from_each =
+            || -> Vec<tokio::task::JoinHandle<Result<ContractHandlerEvent, ContractError>>> {
+                users
+                    .iter()
+                    .map(|user| {
+                        let send = send.clone();
+                        let event = hosted_delegate_event(&key, user);
+                        GlobalExecutor::spawn(async move { send.send_to_handler(event).await })
+                    })
+                    .collect()
+            };
+
+        let mut requests = request_from_each();
+        let probe = calls.clone();
+        wait_until("every user's first run to park", || {
+            probe.lock().unwrap().len() == USERS
+        })
+        .await;
+        requests.extend(request_from_each());
+        wait_until("every user's second request to be queued", || {
+            super::delegate_park::QUEUED_CLIENT_RUNS
+                .get(&key)
+                .is_some_and(|n| *n == USERS)
+        })
+        .await;
+
+        gate.add_permits(USERS);
+        for (i, request) in requests.into_iter().enumerate() {
+            let resp = tokio::time::timeout(Duration::from_secs(10), request)
+                .await
+                .unwrap_or_else(|_| panic!("request {i} must be answered"))
+                .expect("join")
+                .unwrap_or_else(|e| panic!("request {i} must be answered: {e}"));
+            assert!(
+                matches!(resp, ContractHandlerEvent::DelegateResponse(Ok(_))),
+                "request {i} must not be refused, got {resp}"
+            );
+        }
+
+        handle.abort();
+    }
+
+    /// A park, its resume, a request queued behind it and another user's run
+    /// during it each use the context of their own hosted user. There is one
+    /// context per delegate and hosted user, so user A's resumed run reads the
+    /// bytes A's first leg wrote, A's queued request the bytes the resumed run
+    /// wrote, and user B's request, which runs while A is parked, reads and
+    /// writes B's own entry.
     ///
     /// FALSIFY: (a) in `handle_delegate_resume`, pass `None` instead of the
     /// continuation's `user_context.as_ref()` to
     /// `handle_delegate_with_contract_requests`: the resumed run reads the
     /// no-user entry and the first observation assertion fails. (b) where a
     /// queued `PendingRun::Client` drains, pass `None` instead of its
-    /// `user_context`: B's run writes the no-user entry and the final-state
-    /// assertion fails. Mutation (b) failing is also the evidence that B
-    /// really was queued behind the park rather than run after it. (c) at the
+    /// `user_context`: A's second request reads the no-user entry. (c) at the
     /// park site, take the context with `None` instead of the run's user: A's
     /// context stays in the cache, the cache drop removes it, and A's resumed
     /// run reads no context.
@@ -20986,38 +21389,20 @@ mod hol_4391_tests {
         let b = UserSecretContext::from_token(b"park-queue-context-user-b");
         let (uid_a, uid_b) = (*a.user_id(), *b.user_id());
 
-        // Run 1: A's first leg writes its context and parks on a prompt.
-        script.lock().unwrap().push_back(ScriptedRun {
-            outbound: prompt_outbound(),
-            writes_context: Some(b"a-before-park".to_vec()),
-        });
-        // Run 2: A's resumed leg.
-        script.lock().unwrap().push_back(ScriptedRun {
-            outbound: Vec::new(),
-            writes_context: Some(b"a-after-resume".to_vec()),
-        });
-        // Run 3: B's request, drained from the queue after A completes.
-        script.lock().unwrap().push_back(ScriptedRun {
-            outbound: Vec::new(),
-            writes_context: Some(b"b-drained".to_vec()),
-        });
-
-        let event_for = |user: &UserSecretContext| match delegate_event(&key) {
-            ContractHandlerEvent::DelegateRequest {
-                req,
-                origin_contract,
-                connection_scope,
-                ..
-            } => ContractHandlerEvent::DelegateRequest {
-                req,
-                origin_contract,
-                connection_scope,
-                user_context: Some(user.clone()),
-                lane_ticket: Default::default(),
-            },
-            other => panic!("delegate_event built {other}"),
-        };
-        let (event_a, event_b) = (event_for(&a), event_for(&b));
+        // In the order they run: A's first leg, which parks on a prompt; B's
+        // request, during the park; A's resumed leg; A's second request,
+        // drained from the queue.
+        for (outbound, writes) in [
+            (prompt_outbound(), &b"a-before-park"[..]),
+            (Vec::new(), b"b-during-park"),
+            (Vec::new(), b"a-after-resume"),
+            (Vec::new(), b"a-drained"),
+        ] {
+            script.lock().unwrap().push_back(ScriptedRun {
+                outbound,
+                writes_context: Some(writes.to_vec()),
+            });
+        }
 
         let send = Arc::new(send);
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
@@ -21025,51 +21410,55 @@ mod hol_4391_tests {
             handler,
             GatedPrompter { gate: gate.clone() },
         ));
+        let request_from = |user: &UserSecretContext| -> tokio::task::JoinHandle<
+            Result<ContractHandlerEvent, ContractError>,
+        > {
+            let send = send.clone();
+            let event = hosted_delegate_event(&key, user);
+            GlobalExecutor::spawn(async move { send.send_to_handler(event).await })
+        };
+        let answered = async |label: &str, task: tokio::task::JoinHandle<_>| {
+            let resp: Result<ContractHandlerEvent, ContractError> =
+                tokio::time::timeout(Duration::from_secs(5), task)
+                    .await
+                    .unwrap_or_else(|_| panic!("{label} must resolve"))
+                    .expect("join");
+            let resp = resp.unwrap_or_else(|e| panic!("{label} must be answered: {e}"));
+            assert!(
+                matches!(resp, ContractHandlerEvent::DelegateResponse(Ok(_))),
+                "{label} must get a successful delegate response, got {resp}"
+            );
+        };
 
-        // A parks.
-        let send_a = send.clone();
-        let first: tokio::task::JoinHandle<Result<ContractHandlerEvent, ContractError>> =
-            GlobalExecutor::spawn(async move { send_a.send_to_handler(event_a).await });
-        // A's first leg has run once it is observed. The loop is serial, so
-        // B's request below is handled only after A has parked.
+        let first = request_from(&a);
         let probe = observations.clone();
         wait_until("A's first leg to run", || probe.lock().unwrap().len() == 1).await;
 
-        // B arrives while A is parked and is queued behind the park. Wait for
-        // the queueing itself, so B is known to drain from the queue and not
-        // to run directly after A.
-        let send_b = send.clone();
-        let second: tokio::task::JoinHandle<Result<ContractHandlerEvent, ContractError>> =
-            GlobalExecutor::spawn(async move { send_b.send_to_handler(event_b).await });
+        // A's second request waits behind A's park.
+        let second = request_from(&a);
         let queued_key = key.clone();
-        wait_until("B to be queued behind A's park", || {
+        wait_until("A's second request to be queued behind A's park", || {
             super::delegate_park::QUEUED_CLIENT_RUNS
                 .get(&queued_key)
                 .is_some_and(|n| *n == 1)
         })
         .await;
-        assert_eq!(
-            observations.lock().unwrap().len(),
-            1,
-            "B must not run while A is parked"
-        );
         // The cache drops everything it holds while A is parked, as eviction
         // under pressure may. A's context is held by A's park under A's user,
         // so A's resumed run still reads it.
         contexts.lock().unwrap().clear();
 
+        // B's request runs during the park.
+        answered("B's request", request_from(&b)).await;
+        assert_eq!(
+            observations.lock().unwrap().len(),
+            2,
+            "only B may have run while A is parked"
+        );
+
         gate.add_permits(1);
-        for (label, task) in [("A", first), ("B", second)] {
-            let resp = tokio::time::timeout(Duration::from_secs(5), task)
-                .await
-                .unwrap_or_else(|_| panic!("{label}'s request must resolve"))
-                .expect("join")
-                .unwrap_or_else(|e| panic!("{label} must be answered: {e}"));
-            assert!(
-                matches!(resp, ContractHandlerEvent::DelegateResponse(Ok(_))),
-                "{label} must get a successful delegate response, got {resp}"
-            );
-        }
+        answered("A's first request", first).await;
+        answered("A's second request", second).await;
 
         let seen: Vec<(Vec<&'static str>, Option<Vec<u8>>)> = observations
             .lock()
@@ -21081,11 +21470,11 @@ mod hol_4391_tests {
             seen,
             vec![
                 (vec!["ApplicationMessage"], None),
-                (vec!["UserResponse"], Some(b"a-before-park".to_vec())),
                 (vec!["ApplicationMessage"], None),
+                (vec!["UserResponse"], Some(b"a-before-park".to_vec())),
+                (vec!["ApplicationMessage"], Some(b"a-after-resume".to_vec())),
             ],
-            "A's resumed run must read A's context, and B's drained run B's own \
-             (empty) context"
+            "each run must read its own user's context"
         );
         let stored: Vec<_> = contexts
             .lock()
@@ -21093,8 +21482,8 @@ mod hol_4391_tests {
             .iter()
             .map(|((k, user), bytes)| (k.clone(), *user, bytes.clone()))
             .collect();
-        let expected_a = (key.clone(), Some(uid_a), b"a-after-resume".to_vec());
-        let expected_b = (key.clone(), Some(uid_b), b"b-drained".to_vec());
+        let expected_a = (key.clone(), Some(uid_a), b"a-drained".to_vec());
+        let expected_b = (key.clone(), Some(uid_b), b"b-during-park".to_vec());
         assert!(
             stored.len() == 2 && stored.contains(&expected_a) && stored.contains(&expected_b),
             "each run must write its own user's entry and nothing else; got {} \
@@ -21711,7 +22100,7 @@ mod hol_4391_tests {
             let mut park = delegate_park::DelegateParkCtx::new(tx);
             assert!(matches!(
                 park.park(
-                    key.clone(),
+                    RunKey::node_local(&key),
                     parked_continuation(),
                     delegate_park::ByteCount::default()
                 ),
@@ -21726,8 +22115,12 @@ mod hol_4391_tests {
             )
             .await;
 
-            let epoch = park.epoch_of(&key).expect("still parked");
-            let (_cont, pending) = park.take_matching(&key, epoch).expect("park present");
+            let epoch = park
+                .epoch_of(&RunKey::node_local(&key))
+                .expect("still parked");
+            let (_cont, pending) = park
+                .take_matching(&RunKey::node_local(&key), epoch)
+                .expect("park present");
             assert_eq!(
                 pending.len(),
                 usize::from(!hosted),

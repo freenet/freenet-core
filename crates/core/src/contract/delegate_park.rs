@@ -27,31 +27,38 @@
 //! returns immediately, and the delegate is re-entered on a later iteration
 //! when the result arrives.
 //!
-//! # Why this needs per-delegate exclusion
+//! # Why this needs exclusion, per delegate and hosted user
 //!
 //! The context cache has one entry per delegate and hosted user, and each entry
 //! is last-write-wins. It is only sound while at most ONE round-trip per
-//! delegate is in flight, and nothing in the runtime supplies that: there is no
+//! delegate and user ([`RunKey`]) is in flight, and nothing in the runtime supplies that: there is no
 //! per-delegate lock in `prepare_delegate_call` and no mutex in
 //! `wasm_runtime::delegate`. (The delegate executor's lock serializes single
 //! `process()` CALLS, not round-trips.) It is supplied by the loop, by this
 //! module's exclusion, and against the delegate lane by `DelegateGate`.
 //!
 //! So the moment a round-trip spans two loop iterations, that protection is
-//! gone: a second request for the same delegate would run `process()` in the
+//! gone: the same user's second request for the delegate would run `process()` in the
 //! middle of the round-trip, reading no context and writing one that is
 //! overwritten when the parked run's context is put back. Silent state
 //! corruption, not a crash.
 //!
-//! [`DelegateParkCtx`] therefore keeps its own per-delegate exclusion: while a
-//! delegate is parked, further requests for it are QUEUED rather than run, and
-//! drained when it resumes. With a delegate lane running, a parked delegate's
-//! client requests still arrive here: the park's gate claim keeps the lane
-//! off the delegate, so the lane forwards them to the loop's ordinary path.
-//! That preserves the invariant the delegate author
-//! already relies on, and converts a node-wide stall into a per-delegate one —
-//! which is the correct semantics, not a compromise. Everything else on the
-//! node keeps running.
+//! [`DelegateParkCtx`] therefore keeps its own exclusion, keyed the same way:
+//! while a user's run of a delegate is parked, that user's further requests for
+//! it are QUEUED rather than run, and drained when it resumes. With a delegate
+//! lane running, those requests still arrive here: the park's gate claim keeps
+//! the lane off that user's runs of the delegate, so the lane forwards them to
+//! the loop's ordinary path. That preserves the invariant the delegate author
+//! already relies on, and converts a node-wide stall into a wait for one user
+//! of one delegate, which is the correct semantics, not a compromise.
+//! Everything else on the node keeps running, other hosted users of the SAME
+//! delegate included. (Keyed by the delegate alone, as it first was, one user's
+//! slow subscribe made everybody using River on that node wait, and refused
+//! their requests once eight were queued.)
+//!
+//! On a node that is not hosted every run has user `None`, so there the
+//! exclusion is per delegate. Everywhere below, `this delegate is parked` means
+//! parked for the user in question.
 //!
 //! # What parking does NOT relax: `process()` stays globally serial
 //!
@@ -61,7 +68,7 @@
 //! > **At most one delegate `process()` executes node-wide at any instant, and
 //! > every one runs on the node's one delegate executor, under its lock. A
 //! > delegate's round-trip is never interleaved with another run of the same
-//! > delegate.**
+//! > delegate for the same hosted user.**
 //!
 //! Before the delegate lane (`super::delegate_lane`) the first sentence read
 //! "...and it always executes on the `contract_handling` loop", and was held
@@ -77,7 +84,8 @@
 //!
 //! What depends on the second sentence:
 //!
-//! * `DelegateContextCache` needs one round-trip per **delegate** in flight.
+//! * `DelegateContextCache` needs one round-trip per **delegate and user** in
+//!   flight.
 //!   On the loop, [`DelegateParkCtx`]'s exclusion supplies the parked half: a
 //!   request for a parked delegate is queued, not run. Between the loop and
 //!   the lane, `DelegateGate` supplies it: every loop entry into a delegate
@@ -134,13 +142,15 @@ use freenet_stdlib::prelude::{
     StateDelta, UpdateData, WrappedState,
 };
 
+use super::delegate_lane::RunKey;
 use super::executor::ExecutorError;
 
 use super::handler::{EventId, StashedResponder};
 use crate::client_events::ConnectionScope;
-use crate::wasm_runtime::UserSecretContext;
+use crate::wasm_runtime::{UserId, UserSecretContext};
 
-/// Node-wide cap on simultaneously parked delegates.
+/// Cap on simultaneously parked delegates on a node that is not hosted: on
+/// parks that belong to no hosted user.
 ///
 /// Each park holds a continuation, at most one stashed client responder and up
 /// to [`MAX_PENDING_PER_DELEGATE`] queued requests, so this bounds the whole
@@ -151,10 +161,45 @@ use crate::wasm_runtime::UserSecretContext;
 /// At the cap a new park is REFUSED and the caller falls back to answering the
 /// delegate inline (the pre-#5544 behaviour, stall included) rather than
 /// dropping the round-trip. Degrading to the old behaviour under an
-/// implausible flood is strictly better than losing a user's prompt.
+/// implausible flood is strictly better than losing a user's prompt. (Not for a
+/// hosted user's prompt: see [`MAX_PARKED_PER_HOSTED_USER`].)
 pub(super) const MAX_PARKED_DELEGATES: usize = 64;
 
-/// Cap on requests queued behind a single parked delegate.
+/// Node-wide cap on parks, all users together.
+///
+/// Parks are per delegate AND hosted user ([`RunKey`]), so on a hosted node
+/// their number grows with the users who are waiting at the same moment, not
+/// with the delegates registered, and [`MAX_PARKED_DELEGATES`] is too few. It is
+/// largest when many users arrive at once, as after a failover, each usually
+/// waiting a few hundredths of a second for a subscribe. What parks may hold is
+/// bounded separately, in bytes, by [`parked_budget_for`] (except the results
+/// of network GETs still in flight, #5551); this bounds the
+/// off-loop tasks, and with [`MAX_NETWORK_CONTRACT_OPS_PER_PARK`] the network
+/// operations they run (1024).
+pub(super) const MAX_PARKED_RUNS: usize = 256;
+
+/// Cap on one hosted user's parks, which are all of different delegates. Keeps
+/// one user from taking every slot of [`MAX_PARKED_RUNS`].
+///
+/// A hosted user's run that is refused a park does not show its prompt inline:
+/// that would hold the contract loop, and so every user, for up to
+/// `USER_INPUT_TIMEOUT`. The delegate is told the prompt was not answered.
+pub(super) const MAX_PARKED_PER_HOSTED_USER: usize = 16;
+
+/// One hosted user may hold at most the park byte budget divided by this, so
+/// that one user's large requests cannot use up what everybody's parks need.
+/// Half, so that a park whose upserts reserve the most they can
+/// ([`upsert_fetch_allowance`], a quarter of the budget in all) still fits.
+///
+/// The cost: an upsert refused a park runs inline on the contract loop, which
+/// holds up every user for up to 10 s if a related contract is missing. With the
+/// share, one user's second such park at the same moment (from another of their
+/// delegates) is already refused, where the node's budget alone would refuse the
+/// fourth. Without it, that user's parks could push everybody's upserts inline.
+const HOSTED_USER_BUDGET_DIVISOR: usize = 2;
+
+/// Cap on client requests queued behind a single park, and so per delegate and
+/// hosted user ([`RunKey`]): one user's requests never take another's places.
 ///
 /// Overflow is REJECTED, and the caller's responder is DROPPED so the client
 /// sees an error. It must NOT be answered with an empty `DelegateResponse`:
@@ -195,7 +240,9 @@ pub(super) const MAX_PENDING_NOTIFICATION_CONTRACTS: usize = 16;
 ///
 /// 4 is chosen so the node-wide worst case is of the same ORDER as the client
 /// path rather than a multiple of it: MAX_PARKED_DELEGATES (64) x 4 x 10 =
-/// 2560 ids in flight, against the client path's 256 x 10 = 2560.
+/// 2560 ids in flight, against the client path's 256 x 10 = 2560. (More parks
+/// fit on a hosted node, but each upsert reserves [`upsert_fetch_allowance`], so
+/// the byte budget stops at 16 upserts on any node.)
 ///
 /// Read as "matches", which it was, that is a stronger claim than the numbers
 /// support: the two are ADDITIVE, not alternatives — a node can be running the
@@ -225,18 +272,19 @@ pub(super) const MAX_DEFERRED_UPSERTS_PER_PARK: usize = 4;
 /// network GET, so the fan-out has to be capped where it is created. Node-wide
 /// worst case is `MAX_PARKED_DELEGATES` (64) x 4 = 256 delegate-originated
 /// network operations in flight, which matches the client path's
-/// `MAX_INFLIGHT_DEFERRALS` (256) rather than exceeding it.
+/// `MAX_INFLIGHT_DEFERRALS` (256) rather than exceeding it. On a hosted node it
+/// is `MAX_PARKED_RUNS` (256) x 4 = 1024, which takes at least 16 users.
 ///
 /// Over the cap the excess is REFUSED, never run inline. #5544's park-cap
 /// fallback to an inline wait is explicitly NOT inheritable here, and says so at
 /// its own call site: "inline" for a delegate GET means a sub-op GET on the
 /// serial `contract_handling` loop for up to 120 s, reachable by any delegate
-/// once the other 63 park slots are taken.
+/// once the park slots are taken.
 pub(super) const MAX_NETWORK_CONTRACT_OPS_PER_PARK: usize = 4;
 
 /// Node-wide cap on the bytes a park may hold (#5544 S4).
 ///
-/// `MAX_PARKED_DELEGATES` bounds the NUMBER of parks, which is not the same as
+/// `MAX_PARKED_RUNS` bounds the NUMBER of parks, which is not the same as
 /// bounding their footprint: `Continuation::inbound_so_far` carries
 /// `GetContractResponse`s holding full `WrappedState`s, so a count cap reads
 /// like a memory bound and is not one. This is the fourth instance of that
@@ -1181,7 +1229,7 @@ pub(super) struct Continuation {
     pub context: Option<Vec<u8>>,
 }
 
-/// One parked delegate.
+/// One parked run: a delegate, parked for one user.
 struct ParkEntry {
     /// Keeps the delegate lane off this delegate for as long as it is parked
     /// (`super::delegate_lane`). Released by the entry's drop, so every way a
@@ -1191,12 +1239,13 @@ struct ParkEntry {
     /// Identity of THIS park; see [`DelegateResume::epoch`].
     epoch: u64,
     parked_at: tokio::time::Instant,
-    /// Bytes retained by the OFF-LOOP TASK for this park — the prompts and the
-    /// deferred upserts it is holding. Not part of the continuation, but
+    /// Bytes this park was admitted with: the continuation's, and those the
+    /// OFF-LOOP TASK retains (the prompts and the deferred upserts it is
+    /// holding). The latter are not part of the continuation, but are
     /// retained for exactly as long, and each `PendingUpsert` can own a full
     /// state plus related contracts and code. Charged so the byte cap bounds
     /// what is actually held rather than only what this struct points at.
-    task_bytes: usize,
+    admitted_bytes: usize,
     /// Client requests, FIFO, capped by [`MAX_PENDING_PER_DELEGATE`]. Rejection
     /// is acceptable here precisely because the caller can be TOLD.
     pending_clients: VecDeque<PendingRun>,
@@ -1441,7 +1490,8 @@ pub(super) struct ResolvedContractOp {
 
 /// Sent from an off-loop task back to the `contract_handling` loop.
 pub(super) struct DelegateResume {
-    pub delegate_key: DelegateKey,
+    /// The delegate, and the user it was parked for.
+    pub run: RunKey,
     /// Which PARK this resume belongs to (#5544 H1).
     ///
     /// A park is identified by `(key, epoch)`, not by key alone. The TTL
@@ -1486,7 +1536,7 @@ pub(super) struct DelegateResume {
 /// takes the payload, so Drop sees `None`).
 ///
 /// The resume channel is unbounded, so both sends are non-blocking. Producers
-/// are bounded by [`MAX_PARKED_DELEGATES`], the receiver is the loop (which
+/// are bounded by [`MAX_PARKED_RUNS`], the receiver is the loop (which
 /// drains every iteration), and the task never reads what the loop produces —
 /// no cycle, per `channel-safety.md`'s carve-out.
 pub(super) struct ParkGuard {
@@ -1495,7 +1545,7 @@ pub(super) struct ParkGuard {
 
 struct ParkGuardPayload {
     resume_tx: tokio::sync::mpsc::UnboundedSender<DelegateResume>,
-    delegate_key: DelegateKey,
+    run: RunKey,
     epoch: u64,
     /// Prompt request ids this park owes a `UserResponse` for. A MULTISET:
     /// `request_id` is chosen by delegate WASM, so `[7, 7]` is reachable.
@@ -1540,7 +1590,7 @@ impl ParkGuard {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         resume_tx: tokio::sync::mpsc::UnboundedSender<DelegateResume>,
-        delegate_key: DelegateKey,
+        run: RunKey,
         epoch: u64,
         owed_prompts: Vec<u32>,
         owed_upserts: Vec<OwedUpsert>,
@@ -1552,7 +1602,7 @@ impl ParkGuard {
         Self {
             payload: Some(ParkGuardPayload {
                 resume_tx,
-                delegate_key,
+                run,
                 epoch,
                 owed_prompts,
                 owed_upserts,
@@ -1579,7 +1629,7 @@ impl ParkGuard {
     fn deliver(p: ParkGuardPayload, cause: ResumeCause) {
         let ParkGuardPayload {
             resume_tx,
-            delegate_key,
+            run,
             epoch,
             owed_prompts,
             owed_upserts,
@@ -1647,13 +1697,7 @@ impl ParkGuard {
         for request_id in owed_prompts {
             match answered.get_mut(&request_id) {
                 Some(n) if *n > 0 => *n -= 1,
-                _ => inbound.push(InboundDelegateMsg::UserResponse(
-                    freenet_stdlib::prelude::UserInputResponse {
-                        request_id,
-                        response: freenet_stdlib::prelude::ClientResponse::new(Vec::new()),
-                        context: DelegateContext::default(),
-                    },
-                )),
+                _ => inbound.push(unanswered_prompt(request_id)),
             }
         }
 
@@ -1672,7 +1716,7 @@ impl ParkGuard {
             .collect();
         if !unresolved_upserts.is_empty() {
             tracing::warn!(
-                delegate = %delegate_key,
+                delegate = %run.delegate(),
                 count = unresolved_upserts.len(),
                 "Off-loop delegate work ended without resolving every upsert; \
                  synthesizing failures so the delegate is told rather than left \
@@ -1704,7 +1748,7 @@ impl ParkGuard {
         }
         if !unresolved_contract_ops.is_empty() {
             tracing::warn!(
-                delegate = %delegate_key,
+                delegate = %run.delegate(),
                 count = unresolved_contract_ops.len(),
                 "Off-loop delegate work ended without resolving every network \
                  contract operation; synthesizing failures so the delegate is \
@@ -1714,7 +1758,7 @@ impl ParkGuard {
 
         if resume_tx
             .send(DelegateResume {
-                delegate_key: delegate_key.clone(),
+                run: run.clone(),
                 epoch,
                 cause,
                 inbound,
@@ -1726,7 +1770,7 @@ impl ParkGuard {
             .is_err()
         {
             tracing::debug!(
-                delegate = %delegate_key,
+                delegate = %run.delegate(),
                 "Delegate resume channel closed; contract-handling loop gone"
             );
         }
@@ -1737,7 +1781,7 @@ impl Drop for ParkGuard {
     fn drop(&mut self) {
         if let Some(p) = self.payload.take() {
             tracing::warn!(
-                delegate = %p.delegate_key,
+                delegate = %p.run.delegate(),
                 "Off-loop delegate task dropped before sending — delivering an \
                  empty resume so the park terminates, its pending queue drains \
                  and the parked client is answered exactly once (#5544)"
@@ -1747,12 +1791,22 @@ impl Drop for ParkGuard {
     }
 }
 
+/// The response for a prompt nobody answered: empty, which a delegate reads as
+/// a denial.
+pub(super) fn unanswered_prompt(request_id: u32) -> InboundDelegateMsg<'static> {
+    InboundDelegateMsg::UserResponse(freenet_stdlib::prelude::UserInputResponse {
+        request_id,
+        response: freenet_stdlib::prelude::ClientResponse::new(Vec::new()),
+        context: DelegateContext::default(),
+    })
+}
+
 /// Outcome of asking to park a delegate.
 pub(super) enum ParkAdmission {
     /// Parked. The caller must spawn the off-loop work with a [`ParkGuard`]
     /// carrying this `epoch`, so a stale resume can be told from a live one.
     Admitted { epoch: u64 },
-    /// Refused (node-wide cap). The caller keeps the old inline behaviour;
+    /// Refused (a count or byte cap). The caller keeps the old inline behaviour;
     /// the continuation is handed back so nothing is lost.
     Refused(Box<Continuation>),
 }
@@ -1774,9 +1828,9 @@ pub(super) enum QueueOutcome {
 pub(super) static QUEUED_CLIENT_RUNS: std::sync::LazyLock<dashmap::DashMap<DelegateKey, usize>> =
     std::sync::LazyLock::new(dashmap::DashMap::default);
 
-/// Loop-owned per-delegate park state.
+/// Loop-owned park state, per delegate and hosted user.
 pub(super) struct DelegateParkCtx {
-    parked: HashMap<DelegateKey, ParkEntry>,
+    parked: HashMap<RunKey, ParkEntry>,
     /// Running total of every retained payload across live parks (#5544 S4):
     /// continuations, off-loop task work, and queued pending runs.
     parked_bytes: usize,
@@ -1795,7 +1849,7 @@ pub(super) struct DelegateParkCtx {
     /// Kept here rather than threaded separately so every call site needs only
     /// a single `&mut DelegateParkCtx`.
     resume_tx: tokio::sync::mpsc::UnboundedSender<DelegateResume>,
-    /// The per-delegate exclusion shared with the delegate lane, when one is
+    /// The exclusion shared with the delegate lane, when one is
     /// running. Kept here because every loop path that starts a delegate run
     /// already holds `&mut DelegateParkCtx`.
     gate: Option<std::sync::Arc<super::delegate_lane::DelegateGate>>,
@@ -1803,7 +1857,7 @@ pub(super) struct DelegateParkCtx {
     /// unit inline (see the hop in `handle_delegate_with_contract_requests`).
     /// Non-empty means the current round-trip is nested inside another one,
     /// and each key here is mid-round-trip on this loop.
-    hop_unit_stack: Vec<DelegateKey>,
+    hop_unit_stack: Vec<RunKey>,
     /// Inter-delegate messages dropped because the target was mid-round-trip
     /// (parked, or nested in the hop that delivers it). Counted, not only
     /// logged.
@@ -1922,7 +1976,7 @@ impl DelegateParkCtx {
 
     /// Whether `key`'s round-trip is suspended in a hop running another
     /// delegate's lane unit, so running `key` now would clobber it.
-    pub(super) fn is_mid_hop(&self, key: &DelegateKey) -> bool {
+    pub(super) fn is_mid_hop(&self, key: &RunKey) -> bool {
         self.hop_unit_stack.contains(key)
     }
 
@@ -1930,7 +1984,7 @@ impl DelegateParkCtx {
     /// unit, for as long as the returned guard lives. RAII so an early return
     /// between entering and leaving cannot leave the stack non-empty, which
     /// would make every later hop look nested and drop it.
-    pub(super) fn enter_hop_unit(&mut self, caller: &DelegateKey) -> HopUnitScope<'_> {
+    pub(super) fn enter_hop_unit(&mut self, caller: &RunKey) -> HopUnitScope<'_> {
         self.hop_unit_stack.push(caller.clone());
         HopUnitScope { park: self }
     }
@@ -2025,10 +2079,36 @@ impl DelegateParkCtx {
         &self.resume_tx
     }
 
-    /// `true` if this delegate currently has a parked continuation, and so must
-    /// not be re-entered by a fresh request.
-    pub(super) fn is_parked(&self, key: &DelegateKey) -> bool {
+    /// `true` if this delegate currently has a parked continuation for this
+    /// user, and so must not be re-entered by that user's fresh request.
+    pub(super) fn is_parked(&self, key: &RunKey) -> bool {
         self.parked.contains_key(key)
+    }
+
+    /// How many more bytes `user` may have retained here: what is left of the
+    /// node's budget, and for a hosted user also of that user's share of it.
+    fn bytes_left_for(&self, user: Option<UserId>) -> usize {
+        let node = self.budget.saturating_sub(self.parked_bytes);
+        if user.is_none() {
+            return node;
+        }
+        let held = self
+            .parked
+            .iter()
+            .filter(|(key, _)| key.user() == user)
+            .map(|(_, entry)| entry.admitted_bytes.saturating_add(entry.pending_bytes))
+            .fold(0, usize::saturating_add);
+        node.min((self.budget / HOSTED_USER_BUDGET_DIVISOR).saturating_sub(held))
+    }
+
+    /// Whether one more park for `user` would pass a count cap.
+    fn park_slots_full(&self, user: Option<UserId>) -> bool {
+        let cap = match user {
+            Some(_) => MAX_PARKED_PER_HOSTED_USER,
+            None => MAX_PARKED_DELEGATES,
+        };
+        self.parked.len() >= MAX_PARKED_RUNS
+            || self.parked.keys().filter(|key| key.user() == user).count() >= cap
     }
 
     /// Snapshot of what has been turned away, by cause.
@@ -2046,7 +2126,7 @@ impl DelegateParkCtx {
     /// has the epoch from `ParkAdmission::Admitted` or the resume itself, and a
     /// helper that looked one up by key would defeat the identity check.
     #[cfg(test)]
-    pub(super) fn epoch_of(&self, key: &DelegateKey) -> Option<u64> {
+    pub(super) fn epoch_of(&self, key: &RunKey) -> Option<u64> {
         self.parked.get(key).map(|e| e.epoch)
     }
 
@@ -2055,15 +2135,15 @@ impl DelegateParkCtx {
         self.parked.len()
     }
 
-    /// Park `key`, or refuse at the node-wide cap.
+    /// Park `key`, or refuse at a count or byte cap.
     ///
-    /// A delegate that is already parked cannot park again — the exclusion
-    /// guarantees only one round-trip per delegate is ever in flight, so this
+    /// A key that is already parked cannot park again — the exclusion
+    /// guarantees only one round-trip per key is ever in flight, so this
     /// is unreachable by construction and is treated as a refusal rather than
     /// silently clobbering the live continuation.
     pub(super) fn park(
         &mut self,
-        key: DelegateKey,
+        key: RunKey,
         continuation: Continuation,
         // Bytes the off-loop task will retain for this park (see [`task_bytes`]).
         task_bytes: ByteCount,
@@ -2074,13 +2154,15 @@ impl DelegateParkCtx {
         // Keeping the newtype all the way to here is what makes a wrapping `+`
         // on contract-supplied lengths impossible rather than merely absent.
         let bytes = (continuation_bytes(&continuation) + task_bytes).get();
-        let over_bytes = self.parked_bytes.saturating_add(bytes) > self.budget;
-        if self.parked.len() >= MAX_PARKED_DELEGATES || self.parked.contains_key(&key) || over_bytes
-        {
+        let bytes_left = self.bytes_left_for(key.user());
+        let over_bytes = bytes > bytes_left;
+        let slots_full = self.park_slots_full(key.user());
+        if slots_full || self.parked.contains_key(&key) || over_bytes {
             tracing::warn!(
-                delegate = %key,
+                delegate = %key.delegate(),
+                hosted_user = ?key.user(),
                 parked = self.parked.len(),
-                limit = MAX_PARKED_DELEGATES,
+                slots_full,
                 parked_bytes = self.parked_bytes,
                 adding_bytes = bytes,
                 // The BUDGET and the RAM it was scaled from, together. On a
@@ -2091,6 +2173,9 @@ impl DelegateParkCtx {
                 // actually holds, and an operator seeing more inline fallback
                 // on a small VPS has to be able to find out why from one line.
                 byte_limit = self.budget,
+                // Less than `byte_limit - parked_bytes` when a hosted user's
+                // own share is what ran out.
+                bytes_left,
                 host_ram = self.host_ram,
                 over_bytes,
                 already_parked = self.parked.contains_key(&key),
@@ -2110,7 +2195,7 @@ impl DelegateParkCtx {
                 _lane_claim: lane_claim,
                 continuation,
                 epoch,
-                task_bytes: task_bytes.get(),
+                admitted_bytes: bytes,
                 parked_at: tokio::time::Instant::now(),
                 pending_clients: VecDeque::new(),
                 pending_notifications: HashMap::new(),
@@ -2126,7 +2211,8 @@ impl DelegateParkCtx {
     /// Caller must have checked [`is_parked`](Self::is_parked); queueing for an
     /// unparked delegate is a caller bug and is reported back as a rejection so
     /// the request is still answered.
-    pub(super) fn queue_pending(&mut self, key: &DelegateKey, req: PendingRun) -> QueueOutcome {
+    pub(super) fn queue_pending(&mut self, key: &RunKey, req: PendingRun) -> QueueOutcome {
+        let bytes_left = self.bytes_left_for(key.user());
         let parked_bytes = self.parked_bytes;
         let budget = self.budget;
         let Some(entry) = self.parked.get_mut(key) else {
@@ -2154,7 +2240,7 @@ impl DelegateParkCtx {
                     && entry.pending_notifications.len() >= MAX_PENDING_NOTIFICATION_CONTRACTS
                 {
                     tracing::info!(
-                        delegate = %key,
+                        delegate = %key.delegate(),
                         contract = %contract_id,
                         limit = MAX_PENDING_NOTIFICATION_CONTRACTS,
                         total_dropped = self.refused.notifications.saturating_add(1),
@@ -2168,12 +2254,9 @@ impl DelegateParkCtx {
                     }));
                 }
 
-                let projected = parked_bytes
-                    .saturating_add(bytes)
-                    .saturating_sub(superseded);
-                if projected > budget {
+                if bytes > bytes_left.saturating_add(superseded) {
                     tracing::info!(
-                        delegate = %key,
+                        delegate = %key.delegate(),
                         contract = %contract_id,
                         parked_bytes,
                         adding_bytes = bytes,
@@ -2198,7 +2281,7 @@ impl DelegateParkCtx {
                     entry.pending_bytes = entry.pending_bytes.saturating_sub(freed);
                     self.parked_bytes = self.parked_bytes.saturating_sub(freed);
                     tracing::debug!(
-                        delegate = %key,
+                        delegate = %key.delegate(),
                         contract = %contract_id,
                         "Coalesced a superseded notification behind a park"
                     );
@@ -2210,7 +2293,8 @@ impl DelegateParkCtx {
             client => {
                 if entry.pending_clients.len() >= MAX_PENDING_PER_DELEGATE {
                     tracing::warn!(
-                        delegate = %key,
+                        delegate = %key.delegate(),
+                        hosted_user = ?key.user(),
                         queued = entry.pending_clients.len(),
                         limit = MAX_PENDING_PER_DELEGATE,
                         total_refused = self.refused.client_requests.saturating_add(1),
@@ -2230,9 +2314,10 @@ impl DelegateParkCtx {
                 // local app pushing large ApplicationMessages behind a single
                 // park could disable parking for the whole node — reinstating
                 // the exact stall this change removes.
-                if parked_bytes.saturating_add(bytes) > budget {
+                if bytes > bytes_left {
                     tracing::warn!(
-                        delegate = %key,
+                        delegate = %key.delegate(),
+                        hosted_user = ?key.user(),
                         parked_bytes,
                         adding_bytes = bytes,
                         byte_limit = budget,
@@ -2248,7 +2333,7 @@ impl DelegateParkCtx {
                 entry.pending_clients.push_back(client);
                 #[cfg(test)]
                 QUEUED_CLIENT_RUNS
-                    .entry(key.clone())
+                    .entry(key.delegate().clone())
                     .and_modify(|n| *n += 1)
                     .or_insert(1);
                 QueueOutcome::Queued
@@ -2262,11 +2347,7 @@ impl DelegateParkCtx {
     /// the contract-handler channel, which the caller owns and this registry
     /// deliberately knows nothing about. A `None` responder (client already
     /// gone) is stored as-is: the park still has to terminate.
-    pub(super) fn attach_responder(
-        &mut self,
-        key: &DelegateKey,
-        responder: Option<StashedResponder>,
-    ) {
+    pub(super) fn attach_responder(&mut self, key: &RunKey, responder: Option<StashedResponder>) {
         match self.parked.get_mut(key) {
             Some(entry) => entry.continuation.responder = responder,
             None => {
@@ -2275,7 +2356,7 @@ impl DelegateParkCtx {
                 // else can end a park in between. Log rather than panic — a
                 // dropped response is recoverable, a panicked loop is not.
                 tracing::error!(
-                    delegate = %key,
+                    delegate = %key.delegate(),
                     "attach_responder for a delegate that is not parked; the \
                      client for this run will not be answered"
                 );
@@ -2299,14 +2380,14 @@ impl DelegateParkCtx {
     /// for the larger version of that distinction on the fetch path.
     pub(super) fn take_matching(
         &mut self,
-        key: &DelegateKey,
+        key: &RunKey,
         epoch: u64,
     ) -> Option<(Continuation, VecDeque<PendingRun>)> {
         match self.parked.get(key) {
             Some(entry) if entry.epoch == epoch => {}
             Some(entry) => {
                 tracing::warn!(
-                    delegate = %key,
+                    delegate = %key.delegate(),
                     stale_epoch = epoch,
                     live_epoch = entry.epoch,
                     "Dropping a STALE park resume: this delegate re-parked after \
@@ -2321,8 +2402,7 @@ impl DelegateParkCtx {
         self.parked.remove(key).map(|entry| {
             self.parked_bytes = self
                 .parked_bytes
-                .saturating_sub(continuation_bytes(&entry.continuation).get())
-                .saturating_sub(entry.task_bytes)
+                .saturating_sub(entry.admitted_bytes)
                 .saturating_sub(entry.pending_bytes);
             // Client requests first, then coalesced notifications. Clients have
             // a caller waiting on a response; notifications do not, and their
@@ -2419,9 +2499,9 @@ impl DelegateParkCtx {
         now: tokio::time::Instant,
         resume_rx: &mut tokio::sync::mpsc::UnboundedReceiver<DelegateResume>,
         already_delivered: &mut VecDeque<DelegateResume>,
-    ) -> Vec<(DelegateKey, u64)> {
+    ) -> Vec<(RunKey, u64)> {
         absorb_delivered(resume_rx, already_delivered);
-        let mut out: Vec<(DelegateKey, u64)> = self
+        let mut out: Vec<(RunKey, u64)> = self
             .parked
             .iter()
             .filter(|(_, entry)| now.duration_since(entry.parked_at) >= PARK_TTL)
@@ -2473,7 +2553,7 @@ impl DelegateParkCtx {
     /// impossibility.
     pub(super) fn should_force_resume(
         &self,
-        key: &DelegateKey,
+        key: &RunKey,
         epoch: u64,
         resume_rx: &mut tokio::sync::mpsc::UnboundedReceiver<DelegateResume>,
         already_delivered: &mut VecDeque<DelegateResume>,
@@ -2520,14 +2600,10 @@ fn absorb_delivered(
 /// one: matching on KEY alone is wrong, because a resume from an earlier park
 /// of the same delegate would shield the current one and disarm the backstop
 /// for exactly the delegate that has already needed it.
-fn resume_in_hand(
-    already_delivered: &VecDeque<DelegateResume>,
-    key: &DelegateKey,
-    epoch: u64,
-) -> bool {
+fn resume_in_hand(already_delivered: &VecDeque<DelegateResume>, key: &RunKey, epoch: u64) -> bool {
     already_delivered
         .iter()
-        .any(|resume| resume.epoch == epoch && &resume.delegate_key == key)
+        .any(|resume| resume.epoch == epoch && &resume.run == key)
 }
 
 #[cfg(test)]
@@ -2673,8 +2749,8 @@ mod tests {
                 "SendDelegateMessage",
                 OutboundDelegateMsg::SendDelegateMessage(
                     freenet_stdlib::prelude::DelegateMessage {
-                        target: key(1),
-                        sender: key(2),
+                        target: delegate(1),
+                        sender: delegate(2),
                         payload: vec![0u8; T_PAYLOAD],
                         context: t_ctx(),
                         processed: false,
@@ -2815,8 +2891,8 @@ mod tests {
             (
                 "DelegateMessage",
                 InboundDelegateMsg::DelegateMessage(freenet_stdlib::prelude::DelegateMessage {
-                    target: key(1),
-                    sender: key(2),
+                    target: delegate(1),
+                    sender: delegate(2),
                     payload: vec![0u8; T_PAYLOAD],
                     context: t_ctx(),
                     processed: false,
@@ -3160,7 +3236,7 @@ mod tests {
         use freenet_stdlib::prelude::{
             Delegate, DelegateCode, DelegateContainer, DelegateWasmAPIVersion,
         };
-        let key = key(1);
+        let key = delegate(1);
 
         let bare = DelegateRequest::ApplicationMessages {
             key: key.clone(),
@@ -3355,7 +3431,12 @@ mod tests {
         );
     }
 
-    fn key(byte: u8) -> DelegateKey {
+    /// A delegate run by the node itself, for no hosted user.
+    fn key(byte: u8) -> RunKey {
+        RunKey::node_local(&delegate(byte))
+    }
+
+    fn delegate(byte: u8) -> DelegateKey {
         DelegateKey::new(
             [byte; 32],
             freenet_stdlib::prelude::CodeHash::new([byte; 32]),
@@ -3387,7 +3468,7 @@ mod tests {
         PendingRun::Client {
             id: EventId { id: byte as u64 },
             req: DelegateRequest::ApplicationMessages {
-                key: key(byte),
+                key: delegate(byte),
                 params: Parameters::from(Vec::new()),
                 inbound: Vec::new(),
             },
@@ -3403,6 +3484,129 @@ mod tests {
     ) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         (DelegateParkCtx::new(tx), rx)
+    }
+
+    fn user(n: usize) -> UserSecretContext {
+        UserSecretContext::from_token(format!("park-user-{n}").as_bytes())
+    }
+
+    fn hosted(byte: u8, user: &UserSecretContext) -> RunKey {
+        RunKey::new(&delegate(byte), Some(user))
+    }
+
+    /// One hosted user's park and full queue leave another user of the same
+    /// delegate free to run, to park and to queue.
+    #[tokio::test]
+    async fn hosted_users_of_one_delegate_park_apart() {
+        let (mut ctx, _rx) = ctx();
+        let (a, b) = (hosted(1, &user(0)), hosted(1, &user(1)));
+        ctx.park(a.clone(), continuation(), ByteCount::default());
+        assert!(ctx.is_parked(&a));
+        assert!(!ctx.is_parked(&b), "B is not parked because A is");
+        for i in 0..MAX_PENDING_PER_DELEGATE {
+            ctx.queue_pending(&a, pending(i as u8));
+        }
+        assert!(matches!(
+            ctx.queue_pending(&a, pending(99)),
+            QueueOutcome::Rejected(_)
+        ));
+
+        assert!(matches!(
+            ctx.park(b.clone(), continuation(), ByteCount::default()),
+            ParkAdmission::Admitted { .. }
+        ));
+        assert!(matches!(
+            ctx.queue_pending(&b, pending(1)),
+            QueueOutcome::Queued
+        ));
+
+        let (_cont, queued) = ctx
+            .take_matching(&a, ctx.epoch_of(&a).expect("parked"))
+            .expect("A's park");
+        assert_eq!(queued.len(), MAX_PENDING_PER_DELEGATE);
+        assert!(ctx.is_parked(&b), "ending A's park must not end B's");
+    }
+
+    /// One hosted user can hold only some of the park slots, and all users
+    /// together no more than the node-wide cap.
+    #[tokio::test]
+    async fn park_slots_are_capped_per_hosted_user_and_in_all() {
+        let (mut ctx, _rx) = ctx();
+        let mut park = |d: usize, u: usize| {
+            matches!(
+                ctx.park(
+                    hosted(d as u8, &user(u)),
+                    continuation(),
+                    ByteCount::default()
+                ),
+                ParkAdmission::Admitted { .. }
+            )
+        };
+        let users = MAX_PARKED_RUNS / MAX_PARKED_PER_HOSTED_USER;
+        for u in 0..users {
+            for d in 0..MAX_PARKED_PER_HOSTED_USER {
+                assert!(park(d, u), "user {u} is under their cap at {d}");
+            }
+            assert!(
+                !park(MAX_PARKED_PER_HOSTED_USER, u),
+                "user {u} is at their cap"
+            );
+        }
+        assert!(!park(0, users), "the node is at its cap for a new user too");
+        assert_eq!(ctx.parked_count(), MAX_PARKED_RUNS);
+    }
+
+    /// One hosted user cannot use up the byte budget, with a park or with
+    /// queued requests, and what their parks held is given back in full.
+    #[tokio::test]
+    async fn one_hosted_user_gets_only_a_share_of_the_byte_budget() {
+        let (mut ctx, _rx) = ctx();
+        let share = ctx.budget / HOSTED_USER_BUDGET_DIVISOR;
+        let (a, b) = (user(0), user(1));
+        assert!(matches!(
+            ctx.park(hosted(1, &a), continuation(), ByteCount::new(share + 1)),
+            ParkAdmission::Refused(_)
+        ));
+        // Leaves A a little room, less than the request below.
+        assert!(matches!(
+            ctx.park(hosted(1, &a), continuation(), ByteCount::new(share - 4096)),
+            ParkAdmission::Admitted { .. }
+        ));
+        let big = || PendingRun::Client {
+            id: EventId { id: 1 },
+            req: DelegateRequest::ApplicationMessages {
+                key: delegate(1),
+                params: Parameters::from(vec![0u8; 8192]),
+                inbound: Vec::new(),
+            },
+            origin_contract: None,
+            connection_scope: ConnectionScope::Local,
+            user_context: None,
+        };
+        assert!(matches!(
+            ctx.queue_pending(&hosted(1, &a), big()),
+            QueueOutcome::Rejected(_)
+        ));
+        assert!(matches!(
+            ctx.park(hosted(2, &a), continuation(), ByteCount::new(8192)),
+            ParkAdmission::Refused(_)
+        ));
+
+        assert!(matches!(
+            ctx.park(hosted(1, &b), continuation(), ByteCount::new(8192)),
+            ParkAdmission::Admitted { .. }
+        ));
+        assert!(matches!(
+            ctx.queue_pending(&hosted(1, &b), big()),
+            QueueOutcome::Queued
+        ));
+
+        for user in [&a, &b] {
+            let key = hosted(1, user);
+            let epoch = ctx.epoch_of(&key).expect("parked");
+            assert!(ctx.take_matching(&key, epoch).is_some());
+        }
+        assert_eq!(ctx.parked_bytes, 0);
     }
 
     #[tokio::test]
@@ -3498,7 +3702,7 @@ mod tests {
         PendingRun::Notification {
             contract_id,
             req: DelegateRequest::ApplicationMessages {
-                key: key(1),
+                key: delegate(1),
                 params: Parameters::from(Vec::new()),
                 inbound: vec![InboundDelegateMsg::ContractNotification(
                     freenet_stdlib::prelude::ContractNotification {
@@ -3817,7 +4021,7 @@ mod tests {
              append-only, so a writer that died mid-push left it consistent, and \
              delivering what it holds is what this path exists to do",
         );
-        assert_eq!(resume.delegate_key, k);
+        assert_eq!(resume.run, k);
         assert_eq!(resume.epoch, 7);
         assert!(
             resume
@@ -4129,7 +4333,7 @@ mod tests {
         // Park #1's guard finally fires, and its resume lands in the buffer.
         let mut buffered: VecDeque<DelegateResume> = VecDeque::new();
         buffered.push_back(DelegateResume {
-            delegate_key: k.clone(),
+            run: k.clone(),
             epoch: first,
             cause: ResumeCause::Completed,
             inbound: vec![answer(1)],

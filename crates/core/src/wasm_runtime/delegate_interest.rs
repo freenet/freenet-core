@@ -185,7 +185,8 @@ fn record_batched_in(
 /// already held one for the pair. Since #5493 a `false` is reachable: the
 /// boot-time restore (`contract::delegate_restore`) takes and records a
 /// refcount off-loop, and a live re-subscribe from the delegate can take its
-/// own in the same window. A caller that sees `false` holds a refcount no hold
+/// own in the same window. On a hosted node two users' runs of one delegate can
+/// also subscribe to the same contract at once. A caller that sees `false` holds a refcount no hold
 /// accounts for and must give it back, or it leaks.
 ///
 /// `batch_release` (when `Some`) must do exactly what `release` does for each

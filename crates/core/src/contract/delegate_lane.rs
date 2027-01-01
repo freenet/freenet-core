@@ -44,25 +44,27 @@
 //!   lane's first `process()` result goes to the loop as a [`LaneUnit`] and the
 //!   loop continues the round-trip exactly as it would have, starting from
 //!   that result. Units are only such continuations: at most one per
-//!   delegate, and at most [`MAX_PENDING_UNITS`] in all, because the lane
+//!   [`RunKey`], and at most [`MAX_PENDING_UNITS`] in all, because the lane
 //!   checks that bound BEFORE starting a run; at the bound it forwards
 //!   instead, which is the pre-lane behaviour, not a refusal or a stall.
 //!
-//! # Per-delegate exclusion and order: [`DelegateGate`]
+//! # Exclusion and order: [`DelegateGate`]
 //!
-//! `DelegateContextCache` is last-write-wins per delegate (and hosted user), so
-//! a delegate's round-trip must never be interleaved with another run of the
-//! SAME delegate (see `delegate_park`'s module docs). Before this lane that was
-//! supplied by the serial loop plus the park registry. Now two tasks run
-//! delegates, so the gate supplies it between them. The lane runs delegate
-//! `D` only while `D` is entirely FREE:
+//! `DelegateContextCache` is last-write-wins per delegate and hosted user, so a
+//! round-trip must never be interleaved with another run of the SAME delegate
+//! for the SAME user (see `delegate_park`'s module docs). Before this lane that
+//! was supplied by the serial loop plus the park registry. Now two tasks run
+//! delegates, so the gate supplies it between them, keyed by that pair
+//! ([`RunKey`]). Below, `D` is a delegate as one user runs it; another user's
+//! runs of the same delegate are a different `D`. The lane runs `D` only while
+//! `D` is entirely FREE:
 //!
 //! * no loop CLAIM: the loop claims `D` around every delegate run it starts
 //!   (client request, contract notification, lifecycle run, park resume,
 //!   handed-off unit, inter-delegate hop target), and a park entry holds a
 //!   claim for as long as it lives;
 //! * no pending unit for `D`, and no loop claim waiting for a lane run of `D`;
-//! * no LOOP-OWNED request for `D` from the SAME USER: a request the lane
+//! * no LOOP-OWNED request for `D`: a request the lane
 //!   forwarded for `D` and the loop has not finished. The lane marks it before
 //!   forwarding; the mark is a [`LaneTicket`] carried INSIDE the forwarded
 //!   event, released wherever that event ends (the loop's `DelegateRequest`
@@ -75,15 +77,15 @@
 //!   different slots and may run in either order. Client delegate requests
 //!   are all sent `ClientLocal`, so in practice that is one slot.
 //!
-//! The mark is per (delegate key, hosted user), the finest scope the event
-//! carries: a `DelegateRequest` names no client or connection, only its user
+//! (Delegate key, hosted user) is the finest scope the event carries: a
+//! `DelegateRequest` names no client or connection, only its user
 //! (`user_context`, `None` on a node that is not hosted). Order is promised per
 //! client, every client belongs to one user, and `DelegateContextCache` is
-//! itself keyed by (delegate, user), so nothing needs one user's forwarded
-//! request to hold back another user's. On a hosted node that keeps one
-//! user's forward from sending every other user of a shared delegate key (the
-//! River chat delegate) to the loop. Exclusion between lane and loop RUNS
-//! stays per key. A forged node-only message is forwarded WITHOUT a mark: the
+//! itself keyed by (delegate, user), so nothing needs one user's run or
+//! forwarded request to hold back another user's. On a hosted node that keeps
+//! one user's wait from holding up every other user of a shared delegate key
+//! (the River chat delegate). `process()` calls themselves still run one at a
+//! time, under the executor's lock. A forged node-only message is forwarded WITHOUT a mark: the
 //! loop only refuses it, changing nothing a later request could observe.
 //!
 //! Claiming waits only for a lane run of `D` that is in progress (one
@@ -117,14 +119,8 @@
 //!   drain path for channels driven without `contract_handling` (tests, and
 //!   the window before the runner exists); not done, since the effect is
 //!   limited to start-up.
-//! * Exclusion (claims, parks, lane runs) is per delegate KEY, the same
-//!   granularity as the park registry: one user's round-trip on a shared
-//!   delegate key sends every other user's requests for that key to the loop
-//!   until it finishes. The loop-owned MARK is finer, per (key, user), since
-//!   that is all the ordering it protects needs: a user's later request
-//!   follows that user's forwarded one, and does not hold back other users.
-//! * On a node that is not hosted, every client has user `None`, so the
-//!   mark is effectively per key there: any client's forwarded request (a
+//! * On a node that is not hosted, every client has user `None`, so
+//!   exclusion and the mark are per delegate there: any client's forwarded request (a
 //!   registration, say) sends every client's requests for that delegate to
 //!   the loop until the loop has done it. That costs pre-lane latency, never
 //!   a refusal, and `delegate_lane_forwarded_loop_owned` shows it.
@@ -141,6 +137,47 @@ use tokio::sync::Notify;
 use super::ExecutorError;
 use super::handler::{ContractHandlerEvent, EventId};
 use crate::wasm_runtime::{UserId, UserSecretContext};
+
+/// What exclusion between delegate runs is keyed by: the delegate AND the
+/// hosted user the run belongs to (`None` on a node that is not hosted).
+///
+/// The state a round-trip must not have pulled out from under it is its
+/// `DelegateContextCache` entry, and there is one of those per delegate and
+/// user. So one user's round-trip has to keep out that user's other runs of the
+/// delegate, and nobody else's. Keyed by the delegate alone, as this was first
+/// written, one hosted user's slow subscribe made every user of River's shared
+/// delegate wait.
+///
+/// Used by [`DelegateGate`] and by the park registry (`delegate_park`), which
+/// must agree on it: a park entry holds its run's claim on the gate.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct RunKey {
+    delegate: DelegateKey,
+    user: Option<UserId>,
+}
+
+impl RunKey {
+    /// The key of a run of `delegate` for the user in `user_context`.
+    pub(crate) fn new(delegate: &DelegateKey, user_context: Option<&UserSecretContext>) -> Self {
+        Self {
+            delegate: delegate.clone(),
+            user: user_context.map(|u| *u.user_id()),
+        }
+    }
+
+    /// The key of a run the node starts itself, which belongs to no user.
+    pub(crate) fn node_local(delegate: &DelegateKey) -> Self {
+        Self::new(delegate, None)
+    }
+
+    pub(crate) fn delegate(&self) -> &DelegateKey {
+        &self.delegate
+    }
+
+    pub(crate) fn user(&self) -> Option<UserId> {
+        self.user
+    }
+}
 
 /// Requests the intake channel buffers before `try_send` refuses.
 pub(crate) const LANE_INTAKE_CAPACITY: usize = 128;
@@ -378,35 +415,40 @@ pub(crate) struct LaneUnit {
     pub(crate) priority: super::fair_queue::Priority,
 }
 
+impl LaneUnit {
+    pub(crate) fn run_key(&self) -> RunKey {
+        RunKey::new(&self.key, self.user_context.as_ref())
+    }
+}
+
+/// The state of one [`RunKey`]: a delegate as one user runs it.
 #[derive(Default, Debug)]
 struct Entry {
-    /// The lane is inside a `process()` call for this delegate.
+    /// The lane is inside a `process()` call for this key.
     lane_running: bool,
-    /// A [`LaneUnit`] for this delegate is waiting in `Inner::units`.
+    /// A [`LaneUnit`] for this key is waiting in `Inner::units`.
     unit_pending: bool,
     /// Live [`LoopClaim`]s (a park entry's included).
     loop_claims: usize,
     /// Loop claims waiting for a lane run to finish. While non-zero the lane
-    /// starts no new run of this delegate, so a burst of client requests
+    /// starts no new run of this key, so a burst of client requests
     /// cannot starve the loop's claim.
     loop_waiting: usize,
     /// How many of `loop_claims` are park entries ([`DelegateGate::hold`]),
     /// for telemetry only.
     park_holds: usize,
-    /// Requests for this delegate the lane forwarded and the loop has not
-    /// finished ([`LoopOwned`]), per hosted user. Blocks a lane run only for
-    /// the same user; see the module docs.
-    loop_owned: HashMap<Option<UserId>, usize>,
+    /// Requests for this key the lane forwarded and the loop has not finished
+    /// ([`LoopOwned`]); see the module docs.
+    loop_owned: usize,
 }
 
 impl Entry {
-    /// Nothing holds the delegate at all: the entry can be removed.
+    /// Nothing holds the key at all: the entry can be removed.
     fn is_clear(&self) -> bool {
-        self.runnable_by_lane() && self.loop_owned.is_empty()
+        self.runnable_by_lane() && self.loop_owned == 0
     }
 
-    /// Neither the lane nor the loop is running or holding the delegate
-    /// (per KEY: exclusion between runs).
+    /// Neither the lane nor the loop is running or holding the key.
     fn runnable_by_lane(&self) -> bool {
         !self.lane_running && !self.unit_pending && self.loop_claims == 0 && self.loop_waiting == 0
     }
@@ -414,30 +456,30 @@ impl Entry {
 
 #[derive(Default)]
 struct Inner {
-    entries: HashMap<DelegateKey, Entry>,
-    /// Units for the loop, oldest first. At most one per delegate and
+    entries: HashMap<RunKey, Entry>,
+    /// Units for the loop, oldest first. At most one per key and
     /// [`MAX_PENDING_UNITS`] in all.
     units: VecDeque<LaneUnit>,
 }
 
 impl Inner {
-    fn remove_if_clear(&mut self, key: &DelegateKey) {
+    fn remove_if_clear(&mut self, key: &RunKey) {
         if self.entries.get(key).is_some_and(Entry::is_clear) {
             self.entries.remove(key);
         }
     }
 
-    fn take_unit(&mut self, key: &DelegateKey) -> Option<LaneUnit> {
-        let pos = self.units.iter().position(|u| &u.key == key)?;
+    fn take_unit(&mut self, key: &RunKey) -> Option<LaneUnit> {
+        let pos = self.units.iter().position(|u| &u.run_key() == key)?;
         self.units.remove(pos)
     }
 }
 
-/// Per-delegate exclusion and order between the lane and the loop. See the
+/// Exclusion and order between the lane and the loop, per [`RunKey`]. See the
 /// module docs.
 ///
 /// One `std::sync::Mutex` over a `HashMap` rather than a `DashMap`: handing a
-/// unit off updates a delegate's entry and the cross-delegate unit queue
+/// unit off updates a key's entry and the unit queue shared by all keys
 /// together, and a claim reads both. The lock is never held across an
 /// `.await`, and each critical section is a few map operations.
 #[derive(Default)]
@@ -459,14 +501,10 @@ impl DelegateGate {
     }
 
     /// Wait until the lane is not running `key`, then claim it for the loop
-    /// and take the delegate's pending unit, if any.
+    /// and take the key's pending unit, if any.
     ///
-    /// The caller MUST run a returned unit before doing anything else with the
-    /// delegate: it is the continuation of a round-trip already in progress.
-    pub(crate) async fn claim(
-        self: &Arc<Self>,
-        key: &DelegateKey,
-    ) -> (LoopClaim, Option<LaneUnit>) {
+    /// The caller MUST run a returned unit before running the key again: it is the continuation of a round-trip already in progress.
+    pub(crate) async fn claim(self: &Arc<Self>, key: &RunKey) -> (LoopClaim, Option<LaneUnit>) {
         let waiting = self.wait_for_lane(key).await;
         let mut inner = self.lock();
         waiting.finish(&mut inner);
@@ -493,10 +531,7 @@ impl DelegateGate {
     /// another hop's unit run; see the hop in
     /// `handle_delegate_with_contract_requests`): `None` if the delegate has
     /// one, and nothing is claimed.
-    pub(crate) async fn claim_unless_pending(
-        self: &Arc<Self>,
-        key: &DelegateKey,
-    ) -> Option<LoopClaim> {
+    pub(crate) async fn claim_unless_pending(self: &Arc<Self>, key: &RunKey) -> Option<LoopClaim> {
         let waiting = self.wait_for_lane(key).await;
         let mut inner = self.lock();
         waiting.finish(&mut inner);
@@ -518,7 +553,7 @@ impl DelegateGate {
     /// again first); the caller ends that under the same lock it claims in.
     /// Cancellation-safe: dropping the future, or the returned token, ends the
     /// registration.
-    async fn wait_for_lane(self: &Arc<Self>, key: &DelegateKey) -> Waiting {
+    async fn wait_for_lane(self: &Arc<Self>, key: &RunKey) -> Waiting {
         let waiting = {
             let mut inner = self.lock();
             inner.entries.entry(key.clone()).or_default().loop_waiting += 1;
@@ -547,7 +582,7 @@ impl DelegateGate {
     /// Claim `key` for a PARK ENTRY, without waiting. Only for a caller that
     /// already holds a claim on it (the park is taken while its run holds
     /// one).
-    pub(crate) fn hold(self: &Arc<Self>, key: &DelegateKey) -> LoopClaim {
+    pub(crate) fn hold(self: &Arc<Self>, key: &RunKey) -> LoopClaim {
         let mut inner = self.lock();
         let entry = inner.entries.entry(key.clone()).or_default();
         debug_assert!(entry.loop_claims > 0, "hold() without a live loop claim");
@@ -568,16 +603,17 @@ impl DelegateGate {
         !self.lock().units.is_empty()
     }
 
-    /// The oldest waiting unit, with its delegate claimed for the loop.
+    /// The oldest waiting unit, with its key claimed for the loop.
     pub(crate) fn take_next_unit(self: &Arc<Self>) -> Option<(LoopClaim, LaneUnit)> {
         let mut inner = self.lock();
         let unit = inner.units.pop_front()?;
-        let entry = inner.entries.entry(unit.key.clone()).or_default();
+        let key = unit.run_key();
+        let entry = inner.entries.entry(key.clone()).or_default();
         entry.unit_pending = false;
         entry.loop_claims += 1;
         let claim = LoopClaim {
             gate: self.clone(),
-            key: unit.key.clone(),
+            key,
             park: false,
         };
         Some((claim, unit))
@@ -589,14 +625,9 @@ impl DelegateGate {
         self.units_ready.notified().await;
     }
 
-    /// Start a lane run of `key` for `user` if the delegate is free and the
-    /// unit bound has room (a run may hand off). `Err` says why to forward
-    /// instead.
-    fn try_begin_lane_run(
-        self: &Arc<Self>,
-        key: &DelegateKey,
-        user: Option<UserId>,
-    ) -> Result<LaneRun, ForwardReason> {
+    /// Start a lane run of `key` if it is free and the unit bound has room (a
+    /// run may hand off). `Err` says why to forward instead.
+    fn try_begin_lane_run(self: &Arc<Self>, key: &RunKey) -> Result<LaneRun, ForwardReason> {
         let mut inner = self.lock();
         if inner.units.len() >= MAX_PENDING_UNITS {
             return Err(ForwardReason::UnitBound);
@@ -606,7 +637,7 @@ impl DelegateGate {
             Some(ForwardReason::Parked)
         } else if !entry.runnable_by_lane() {
             Some(ForwardReason::Busy)
-        } else if entry.loop_owned.contains_key(&user) {
+        } else if entry.loop_owned > 0 {
             Some(ForwardReason::LoopOwned)
         } else {
             None
@@ -623,25 +654,18 @@ impl DelegateGate {
         })
     }
 
-    /// Mark `user`'s requests for `key` loop-owned until the returned guard is
-    /// dropped. Called BEFORE forwarding, so the loop cannot finish first.
-    fn mark_loop_owned(self: &Arc<Self>, key: &DelegateKey, user: Option<UserId>) -> LoopOwned {
+    /// Mark requests for `key` loop-owned until the returned guard is dropped.
+    /// Called BEFORE forwarding, so the loop cannot finish first.
+    fn mark_loop_owned(self: &Arc<Self>, key: &RunKey) -> LoopOwned {
         let mut inner = self.lock();
-        *inner
-            .entries
-            .entry(key.clone())
-            .or_default()
-            .loop_owned
-            .entry(user)
-            .or_default() += 1;
+        inner.entries.entry(key.clone()).or_default().loop_owned += 1;
         LoopOwned {
             gate: self.clone(),
             key: key.clone(),
-            user,
         }
     }
 
-    fn end_lane_run(&self, key: &DelegateKey, unit: Option<LaneUnit>) {
+    fn end_lane_run(&self, key: &RunKey, unit: Option<LaneUnit>) {
         let mut inner = self.lock();
         let handed_off = unit.is_some();
         if let Some(entry) = inner.entries.get_mut(key) {
@@ -659,16 +683,17 @@ impl DelegateGate {
         self.lane_run_ended.notify_waiters();
     }
 
+    /// Whether anything holds `key`, for any user.
     #[cfg(test)]
     pub(crate) fn is_tracking(&self, key: &DelegateKey) -> bool {
-        self.lock().entries.contains_key(key)
+        self.lock().entries.keys().any(|k| k.delegate() == key)
     }
 
     /// Leave `unit` pending for the loop, as the lane does after handing a
     /// round-trip off. The delegate must be free.
     #[cfg(test)]
     pub(crate) fn hand_off_for_test(self: &Arc<Self>, unit: LaneUnit) {
-        let key = unit.key.clone();
+        let key = unit.run_key();
         let mut inner = self.lock();
         let entry = inner.entries.entry(key).or_default();
         assert!(entry.is_clear(), "the delegate must be free");
@@ -678,15 +703,11 @@ impl DelegateGate {
         self.units_ready.notify_one();
     }
 
-    /// A loop-owned mark for `key` and `user`, as the lane makes when it
-    /// forwards a request.
+    /// A loop-owned mark for `key`, as the lane makes when it forwards a
+    /// request.
     #[cfg(test)]
-    pub(crate) fn ticket_for_test(
-        self: &Arc<Self>,
-        key: &DelegateKey,
-        user: Option<UserId>,
-    ) -> LaneTicket {
-        LaneTicket(Some(self.mark_loop_owned(key, user)))
+    pub(crate) fn ticket_for_test(self: &Arc<Self>, key: &RunKey) -> LaneTicket {
+        LaneTicket(Some(self.mark_loop_owned(key)))
     }
 
     #[cfg(test)]
@@ -698,7 +719,7 @@ impl DelegateGate {
 /// A loop claim waiting for a lane run to end. See [`DelegateGate::wait_for_lane`].
 struct Waiting {
     gate: Arc<DelegateGate>,
-    key: DelegateKey,
+    key: RunKey,
     done: bool,
 }
 
@@ -725,10 +746,10 @@ impl Drop for Waiting {
     }
 }
 
-/// The loop's hold on a delegate. While any is live the lane does not run it.
+/// The loop's hold on a [`RunKey`]. While any is live the lane does not run it.
 pub(crate) struct LoopClaim {
     gate: Arc<DelegateGate>,
-    key: DelegateKey,
+    key: RunKey,
     /// Taken by [`DelegateGate::hold`] for a park entry.
     park: bool,
 }
@@ -749,30 +770,24 @@ impl Drop for LoopClaim {
 /// A forwarded request's loop-owned mark. Carried in a [`LaneTicket`].
 pub(crate) struct LoopOwned {
     gate: Arc<DelegateGate>,
-    key: DelegateKey,
-    user: Option<UserId>,
+    key: RunKey,
 }
 
 impl Drop for LoopOwned {
     fn drop(&mut self) {
         let mut inner = self.gate.lock();
-        if let Some(entry) = inner.entries.get_mut(&self.key)
-            && let Some(count) = entry.loop_owned.get_mut(&self.user)
-        {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                entry.loop_owned.remove(&self.user);
-            }
+        if let Some(entry) = inner.entries.get_mut(&self.key) {
+            entry.loop_owned = entry.loop_owned.saturating_sub(1);
         }
         inner.remove_if_clear(&self.key);
     }
 }
 
-/// The lane's hold on a delegate for one `process()` call. Ends the run on
+/// The lane's hold on a [`RunKey`] for one `process()` call. Ends the run on
 /// drop, so a lane task that dies mid-call cannot leave the loop waiting.
 struct LaneRun {
     gate: Arc<DelegateGate>,
-    key: DelegateKey,
+    key: RunKey,
     ended: bool,
 }
 
@@ -959,8 +974,8 @@ fn forward_to_loop(
     let ticket = if reason == ForwardReason::Forged {
         LaneTicket::default()
     } else {
-        let user = request.user_context.as_ref().map(|u| *u.user_id());
-        LaneTicket(Some(gate.mark_loop_owned(&key, user)))
+        let run_key = RunKey::new(&key, request.user_context.as_ref());
+        LaneTicket(Some(gate.mark_loop_owned(&run_key)))
     };
     forward.forward(request, ticket);
 }
@@ -982,10 +997,10 @@ async fn serve(
     request: LaneRequest,
 ) {
     let key = request.req.key().clone();
-    let user = request.user_context.as_ref().map(|u| *u.user_id());
+    let run_key = RunKey::new(&key, request.user_context.as_ref());
     let run = match not_lane_runnable(&request) {
         Some(reason) => Err(reason),
-        None => gate.try_begin_lane_run(&key, user),
+        None => gate.try_begin_lane_run(&run_key),
     };
     let run = match run {
         Ok(run) => run,
@@ -1233,16 +1248,16 @@ mod tests {
     async fn a_loop_claim_excludes_the_lane_until_dropped() {
         let gate = DelegateGate::new();
         let k = key(1);
-        let (claim, pending) = gate.claim(&k).await;
+        let (claim, pending) = gate.claim(&RunKey::node_local(&k)).await;
         assert!(pending.is_none());
         assert!(
-            gate.try_begin_lane_run(&k, None).is_err(),
+            gate.try_begin_lane_run(&RunKey::node_local(&k)).is_err(),
             "claimed: lane must not run"
         );
         drop(claim);
         assert!(!gate.is_tracking(&k), "a clear entry is removed");
         let run = gate
-            .try_begin_lane_run(&k, None)
+            .try_begin_lane_run(&RunKey::node_local(&k))
             .expect("free after the claim drops");
         run.finish();
         assert!(!gate.is_tracking(&k));
@@ -1252,10 +1267,12 @@ mod tests {
     async fn a_claim_waits_for_the_lane_run_and_takes_its_handoff() {
         let gate = DelegateGate::new();
         let k = key(2);
-        let run = gate.try_begin_lane_run(&k, None).expect("free");
+        let run = gate
+            .try_begin_lane_run(&RunKey::node_local(&k))
+            .expect("free");
         let g2 = gate.clone();
         let k2 = k.clone();
-        let claim = tokio::spawn(async move { g2.claim(&k2).await });
+        let claim = tokio::spawn(async move { g2.claim(&RunKey::node_local(&k2)).await });
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!claim.is_finished(), "the claim must wait for the lane run");
         run.hand_off(unit(&k));
@@ -1274,21 +1291,23 @@ mod tests {
     async fn a_waiting_loop_claim_blocks_new_lane_runs() {
         let gate = DelegateGate::new();
         let k = key(3);
-        let run = gate.try_begin_lane_run(&k, None).expect("free");
+        let run = gate
+            .try_begin_lane_run(&RunKey::node_local(&k))
+            .expect("free");
         let g2 = gate.clone();
         let k2 = k.clone();
-        let claim = tokio::spawn(async move { g2.claim(&k2).await });
+        let claim = tokio::spawn(async move { g2.claim(&RunKey::node_local(&k2)).await });
         tokio::time::sleep(Duration::from_millis(20)).await;
         run.finish();
         // The lane may get here before the claimer wakes; it must not start
         // another run of the delegate ahead of the waiting claim.
-        assert!(gate.try_begin_lane_run(&k, None).is_err());
+        assert!(gate.try_begin_lane_run(&RunKey::node_local(&k)).is_err());
         let (c, _) = tokio::time::timeout(Duration::from_secs(5), claim)
             .await
             .unwrap()
             .unwrap();
         drop(c);
-        assert!(gate.try_begin_lane_run(&k, None).is_ok());
+        assert!(gate.try_begin_lane_run(&RunKey::node_local(&k)).is_ok());
     }
 
     #[tokio::test]
@@ -1296,23 +1315,37 @@ mod tests {
         let gate = DelegateGate::new();
         let k = key(4);
         gate.hand_off_for_test(unit(&k));
-        assert!(gate.claim_unless_pending(&k).await.is_none());
+        assert!(
+            gate.claim_unless_pending(&RunKey::node_local(&k))
+                .await
+                .is_none()
+        );
         let (claim, u) = gate.take_next_unit().expect("still pending");
         assert_eq!(u.key, k);
         drop(claim);
-        assert!(gate.claim_unless_pending(&k).await.is_some());
+        assert!(
+            gate.claim_unless_pending(&RunKey::node_local(&k))
+                .await
+                .is_some()
+        );
     }
 
     #[tokio::test]
     async fn a_cancelled_claim_does_not_keep_the_lane_off_the_delegate() {
         let gate = DelegateGate::new();
         let k = key(6);
-        let run = gate.try_begin_lane_run(&k, None).expect("free");
-        let waiting = tokio::time::timeout(Duration::from_millis(20), gate.claim(&k)).await;
+        let run = gate
+            .try_begin_lane_run(&RunKey::node_local(&k))
+            .expect("free");
+        let waiting = tokio::time::timeout(
+            Duration::from_millis(20),
+            gate.claim(&RunKey::node_local(&k)),
+        )
+        .await;
         assert!(waiting.is_err(), "the claim waits for the lane run");
         run.finish();
         assert!(
-            gate.try_begin_lane_run(&k, None).is_ok(),
+            gate.try_begin_lane_run(&RunKey::node_local(&k)).is_ok(),
             "a claim abandoned while waiting must not block the lane forever"
         );
     }
@@ -1331,7 +1364,7 @@ mod tests {
         let mut lane = Lane::start();
         let k = key(10);
         // The loop holds K (a notification run, say).
-        let (claim, _) = lane.gate.claim(&k).await;
+        let (claim, _) = lane.gate.claim(&RunKey::node_local(&k)).await;
         let (r1, _a1) = request(&k, 1);
         lane.tx.send(r1).await.unwrap();
         let (first, t1) = lane.next_forwarded().await;
@@ -1365,13 +1398,14 @@ mod tests {
     /// request for K does not send user B's request for K to the loop, while
     /// A's own later request for K still follows A's first.
     ///
-    /// FALSIFY: key the mark by delegate only (look up `loop_owned` without
-    /// the user); B's request is forwarded too.
+    /// FALSIFY: make `RunKey::new` ignore its user; B's request is forwarded
+    /// too.
     #[tokio::test]
     async fn one_users_forwarded_request_does_not_hold_back_another_user() {
         let mut lane = Lane::start();
         let k = key(11);
-        let (claim, _) = lane.gate.claim(&k).await;
+        let user_a = user(b"lane-user-a");
+        let (claim, _) = lane.gate.claim(&RunKey::new(&k, Some(&user_a))).await;
         let (mut a1, _x1) = request(&k, 1);
         a1.user_context = Some(user(b"lane-user-a"));
         lane.tx.send(a1).await.unwrap();
@@ -1808,11 +1842,11 @@ mod tests {
         use futures::FutureExt;
         let gate = DelegateGate::new();
         let k = key(7);
-        let (run_claim, _) = gate.claim(&k).await;
-        let _park = gate.hold(&k);
+        let (run_claim, _) = gate.claim(&RunKey::node_local(&k)).await;
+        let _park = gate.hold(&RunKey::node_local(&k));
         drop(run_claim);
         assert!(
-            gate.claim(&k).now_or_never().is_some(),
+            gate.claim(&RunKey::node_local(&k)).now_or_never().is_some(),
             "claiming a parked delegate must complete without suspending"
         );
     }
@@ -1821,10 +1855,60 @@ mod tests {
     async fn a_lane_run_dropped_mid_call_releases_the_delegate() {
         let gate = DelegateGate::new();
         let k = key(5);
-        drop(gate.try_begin_lane_run(&k, None).expect("free"));
-        let (_c, pending) = tokio::time::timeout(Duration::from_secs(5), gate.claim(&k))
-            .await
-            .expect("a dead lane run must not strand the loop");
+        drop(
+            gate.try_begin_lane_run(&RunKey::node_local(&k))
+                .expect("free"),
+        );
+        let (_c, pending) =
+            tokio::time::timeout(Duration::from_secs(5), gate.claim(&RunKey::node_local(&k)))
+                .await
+                .expect("a dead lane run must not strand the loop");
         assert!(pending.is_none());
+    }
+
+    /// One hosted user's park, and a round-trip the lane handed to the loop for
+    /// them, keep the lane off that user's runs of the delegate only.
+    ///
+    /// FALSIFY: make `RunKey::new` ignore its user.
+    #[tokio::test]
+    async fn one_hosted_users_run_does_not_hold_the_lane_off_another() {
+        let gate = DelegateGate::new();
+        let k = key(1);
+        let user_a = UserSecretContext::from_token(b"lane-user-a");
+        let user_b = UserSecretContext::from_token(b"lane-user-b");
+        let (a, b) = (
+            RunKey::new(&k, Some(&user_a)),
+            RunKey::new(&k, Some(&user_b)),
+        );
+
+        let (claim, _) = gate.claim(&a).await;
+        let park = gate.hold(&a);
+        drop(claim);
+        assert_eq!(
+            gate.try_begin_lane_run(&a).err(),
+            Some(ForwardReason::Parked)
+        );
+        gate.try_begin_lane_run(&b)
+            .expect("B's run is free while A is parked")
+            .finish();
+        drop(park);
+
+        for (run_key, user) in [(&a, &user_a), (&b, &user_b)] {
+            let run = gate.try_begin_lane_run(run_key).expect("free");
+            run.hand_off(LaneUnit {
+                user_context: Some(user.clone()),
+                ..unit(&k)
+            });
+            assert_eq!(
+                gate.try_begin_lane_run(run_key).err(),
+                Some(ForwardReason::Busy)
+            );
+        }
+        // Each claim takes its own user's unit, also out of turn.
+        for run_key in [&b, &a] {
+            let (_claim, unit) = gate.claim(run_key).await;
+            assert_eq!(unit.map(|u| u.run_key()).as_ref(), Some(run_key));
+        }
+        assert!(!gate.is_tracking(&k), "nothing is left behind");
     }
 }

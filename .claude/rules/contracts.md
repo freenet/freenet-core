@@ -681,10 +681,12 @@ MUST:
     network GET in place, bounded by RELATED_FETCH_TIMEOUT.
     Used by direct callers, and as a FALLBACK only: the delegate path
     reaches it when there is no parking context (direct unit-test calls)
-    or when a park was refused at the node-wide cap. Falling back means
+    or when a park was refused at a cap (node-wide, or one hosted user's
+    share). Falling back means
     accepting the loop stall the deferral exists to remove, which is the
     deliberate trade at that cap — losing a user's prompt or a delegate's
-    write would be worse.
+    write would be worse. Exception: a hosted user's PROMPT is answered as
+    unanswered instead, since the loop it would hold is every user's.
   * DELEGATE-DRIVEN PUTs AND UPDATEs USE THE DEFERRABLE PATH (#5544).
     They used to be listed above as non-deferrable, and were: the delegate
     arms called `upsert_contract_state` directly, so a related-contract

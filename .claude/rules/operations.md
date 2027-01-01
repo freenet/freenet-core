@@ -474,13 +474,13 @@ non-local scope or a hosted user, may fill only 7/8 of it,
 `LOCAL_INTAKE_RESERVE`; on a hosted node the reserve therefore protects only
 the operator's own local requests, and hosted users share the other 7/8 among
 themselves). The lane runs a request itself only when its
-delegate is free and fewer than `MAX_PENDING_UNITS` (16) continuations wait
+delegate is free for that hosted user and fewer than `MAX_PENDING_UNITS` (16) continuations wait
 for the loop; every other request it FORWARDS, unchanged (same id, priority,
 scope, user, responder), into this loop's admission lane for that priority
 (the client lane for a `ClientLocal` request), with `try_send`: a full lane
 answers the client with the typed `ContractQueueFull` refusal. The fair-queue
 bounds above (capacity, per-slot cap, `CLIENT_LOCAL_RESERVE`) and, for a
-parked delegate, the park's `queue_pending` cap and byte budget apply ONLY
+parked (delegate, user), the park's `queue_pending` cap and byte budget apply ONLY
 to forwarded requests; a request the lane runs never enters the fair queue.
 Keep tagging `DelegateRequest` ClientLocal at the send site: the tag rides
 through the lane. A forwarded request carries a `LaneTicket` marking its
@@ -496,8 +496,8 @@ the death (`delegate_lane_deaths`) and those requests
 without a ticket. Units (continuations of lane runs) run at the
 TOP of each loop iteration, ahead of the fair queue, at most
 `MAX_LANE_UNITS_PER_ITERATION` (4) per iteration; every `claim_delegate` and
-the inter-delegate hop may also run one pending unit for the delegate it
-claims.
+the inter-delegate hop may also run one pending unit for the (delegate,
+user) it claims.
 
 ## Critical Invariant: Initialize-Before-Send
 
