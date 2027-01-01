@@ -10258,6 +10258,11 @@ mod tests {
     /// big River room.
     const LARGE_SUMMARY_STATE: u8 = 0x4B;
     const LARGE_SUMMARY_LEN: usize = 43_000;
+    /// First byte of a stored state whose summary is just long enough to be
+    /// named by digest.
+    const AT_DIGEST_MIN_STATE: u8 = 0x4C;
+    /// The same, one byte too short.
+    const BELOW_DIGEST_MIN_STATE: u8 = 0x4D;
 
     /// What one inline leg puts on the wire for a peer of `version`, and the
     /// node-wide propagation counts after it. `peer_summary` is what we have
@@ -10394,13 +10399,56 @@ mod tests {
         assert_eq!(sender_summary_bytes, summary_of(&[1]).as_ref());
     }
 
+    /// The digest starts at exactly `DELTA_SUMMARY_DIGEST_MIN_LEN` bytes.
+    #[tokio::test]
+    async fn a_summary_is_named_by_digest_from_the_minimum_length_on() {
+        use crate::message::{DeltaOrFullState, NetMessage, NetMessageV1};
+        use crate::operations::update::UpdateMsg;
+
+        let floor = crate::node::DELTA_SUMMARY_DIGEST_MIN_VERSION;
+        let (at, digests) =
+            one_inline_leg("bq-digest-at", AT_DIGEST_MIN_STATE, floor, Some(DELTA_PEER)).await;
+        assert!(
+            matches!(
+                at,
+                NetMessage::V1(NetMessageV1::Update(UpdateMsg::BroadcastDeltaDigest { .. }))
+            ),
+            "expected BroadcastDeltaDigest, got {at:?}"
+        );
+        assert_eq!(digests, 1);
+
+        let (below, digests) = one_inline_leg(
+            "bq-digest-below",
+            BELOW_DIGEST_MIN_STATE,
+            floor,
+            Some(DELTA_PEER),
+        )
+        .await;
+        let NetMessage::V1(NetMessageV1::Update(UpdateMsg::BroadcastToV2 {
+            payload: DeltaOrFullState::Delta(_),
+            sender_summary_bytes,
+            ..
+        })) = below
+        else {
+            panic!("expected a delta with its summary, got {below:?}");
+        };
+        assert_eq!(
+            sender_summary_bytes.len(),
+            super::DELTA_SUMMARY_DIGEST_MIN_LEN - 1
+        );
+        assert_eq!(digests, 0);
+    }
+
     /// The stand-in contract's summary function: one byte naming the state,
-    /// or a large one for [`LARGE_SUMMARY_STATE`].
+    /// or a longer one for the three states named here.
     fn summary_of(state: &[u8]) -> StateSummary<'static> {
-        if state[0] == LARGE_SUMMARY_STATE {
-            return StateSummary::from(vec![0x5B; LARGE_SUMMARY_LEN]);
-        }
-        StateSummary::from(vec![0xA0 | state[0]])
+        let len = match state[0] {
+            LARGE_SUMMARY_STATE => LARGE_SUMMARY_LEN,
+            AT_DIGEST_MIN_STATE => super::DELTA_SUMMARY_DIGEST_MIN_LEN,
+            BELOW_DIGEST_MIN_STATE => super::DELTA_SUMMARY_DIGEST_MIN_LEN - 1,
+            first => return StateSummary::from(vec![0xA0 | first]),
+        };
+        StateSummary::from(vec![0x5B; len])
     }
 
     /// #5842: a full-state send must never record a summary NEWER than the
