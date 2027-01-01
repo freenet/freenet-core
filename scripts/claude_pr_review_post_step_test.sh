@@ -79,6 +79,7 @@ extract_script() {
           -e 's/\${{ github.run_id }}/99/g' \
           -e 's/\${{ github.event.pull_request.head.sha }}/abc/g' \
           -e 's/\${{ github.event.pull_request.number }}/1/g' \
+          -e 's/\${{ steps.rules.outputs.rule_names }}/git-workflow.md testing.md/g' \
     > "$2"
 }
 
@@ -210,6 +211,8 @@ const stale = { id: 5, body: STICKY + '\n### Rule Review: No issues found' };
     'no report text, no result entry': { outcome: 'success', exec: [{ type: 'assistant', message: { content: [] } }], outage: true },
     'no report text after a clean run': { outcome: 'success', exec: [okResult], outage: false },
     'whitespace-only report': { outcome: 'success', exec: [reportEntry('  \n '), okResult], outage: false },
+    'report without a warning-count marker': { outcome: 'success', exec: [reportEntry('### Rule Review: No issues found\n'), okResult], outage: false },
+    'report listing warnings without a marker': { outcome: 'success', exec: [reportEntry('#### Warnings\n- a\n- b\n'), okResult], outage: false },
     'final result is an error but a report exists': { outcome: 'success', exec: [reportEntry('Invalid API key'), ...resErr(1)], outage: true },
   };
   for (const [name, { outage, ...args }] of Object.entries(nonRuns)) {
@@ -232,7 +235,28 @@ const stale = { id: 5, body: STICKY + '\n### Rule Review: No issues found' };
   t('outage issue links the run', r.creates[0][2].includes('/actions/runs/99'));
   r = await run({ outcome: 'success', exec: okReport, comments: [stale] });
   t('review status links to the PR', r.statuses[0][3] === 'https://github.com/o/r/pull/1');
-  t('review comment carries the marker and the report', r.updates.length === 1 && r.updates[0][2].startsWith(STICKY) && r.updates[0][2].includes('No issues found'));
+  t('review comment carries the marker and the verdict', r.updates.length === 1 && r.updates[0][2].startsWith(STICKY) && r.updates[0][2].includes('Rule Review: No warnings'));
+
+  // --- the comment is short: verdict and rule names, plus the text of any warnings ---
+  // The model's other text (a summary in the heading, notes on what it checked, minor
+  // remarks) is never posted, whatever the prompt got it to write.
+  const CHATTER = ['CHATTY-HEADING', 'CHATTY-INTRO', 'CHATTY-NOTE', 'CHATTY-INFO', 'CHATTY-OUTRO'];
+  const chatty = (warnings, n) => '### Rule Review: CHATTY-HEADING\n\n**Files reviewed:** 2 (CHATTY-INTRO)\n\n' + warnings +
+    '#### Info\n- `src/a.rs:3`: CHATTY-INFO\n\n#### Checked\nCHATTY-OUTRO\n\n<!-- warning-count: ' + n + ' -->';
+  const leaked = body => CHATTER.filter(c => body.includes(c)).join(',');
+  const FOOTER = '---\n*Rule review against `.claude/rules/`. Only warnings are listed; they turn the `rule-review/warnings` status red.';
+  const QUIET = STICKY + '\n### Rule Review: No warnings\n\n**Rules checked:** git-workflow.md, testing.md\n\n' + FOOTER + '*';
+  r = await run({ outcome: 'success', exec: [reportEntry(chatty('#### Warnings\nNone.\n\n- CHATTY-NOTE\n\n', 0)), okResult] });
+  t('no warnings: the comment is exactly the verdict and the rule names', r.prComments.length === 1 && r.prComments[0][2] === QUIET, JSON.stringify(r.prComments));
+  r = await run({ outcome: 'success', exec: [reportEntry(chatty('#### Warnings\n- `src/a.rs:1`: first\n  continued\n- `src/b.rs:2`: second\n  # a <!-- b -->\n\n', 2)), okResult] });
+  t('warnings: the comment has the count and every warning in full', r.prComments.length === 1 && r.prComments[0][2].startsWith(STICKY + '\n### Rule Review: 2 warning(s)\n\n**Rules checked:** git-workflow.md, testing.md\n\n#### Warnings\n- `src/a.rs:1`: first\n  continued\n- `src/b.rs:2`: second\n  # a <!-- b -->\n\n' + FOOTER), JSON.stringify(r.prComments));
+  t('warnings: nothing outside the Warnings section is posted', r.prComments.length === 1 && leaked(r.prComments[0][2]) === '', JSON.stringify(r.prComments));
+  r = await run({ outcome: 'success', exec: [reportEntry('#### Warnings\n- last section\n\n<!-- warning-count: 1 -->'), okResult] });
+  t('warnings as the last section: posted without the count marker', r.prComments[0][2].includes('#### Warnings\n- last section\n\n---'), JSON.stringify(r.prComments));
+  r = await run({ outcome: 'success', exec: [reportEntry(chatty('', 2)), okResult] });
+  t('warnings counted but not listed: the comment says so, asks for a re-run and posts no other text', r.statuses[0][1] === 'failure' && /did not list/.test(r.prComments[0][2]) && r.prComments[0][2].includes('`claude-review`') && leaked(r.prComments[0][2]) === '', JSON.stringify(r.prComments));
+  r = await run({ outcome: 'success', exec: [reportEntry('CHATTY-NOTE'), okResult] });
+  t('no marker: the model text is not posted or annotated', !JSON.stringify(r.calls).includes('CHATTY-NOTE'), JSON.stringify(r.calls));
 
   // --- the LAST entries decide, not the first (real files have dozens of turns) ---
   r = await run({ outcome: 'success', exec: [reportEntry('Let me look at the diff'), reportEntry('#### Warnings\n- a\n<!-- warning-count: 1 -->'), okResult] });
@@ -249,10 +273,6 @@ const stale = { id: 5, body: STICKY + '\n### Rule Review: No issues found' };
   t('marker 0 next to bullets: the marker wins', r.statuses[0][1] === 'success', JSON.stringify(r.statuses));
   r = await run({ outcome: 'success', exec: [reportEntry('#### Warnings\n- a\n- b\n<!-- warning-count: 2 -->'), okResult] });
   t('warning-count marker 2: status FAILURE naming 2 warnings', r.statuses[0][1] === 'failure' && r.statuses[0][2].includes('2 warning(s)'), JSON.stringify(r.statuses));
-  r = await run({ outcome: 'success', exec: [reportEntry('#### Warnings\n- a\n- b\n- c\n'), okResult] });
-  t('no marker: the bullet-count fallback finds 3 warnings', r.statuses[0][1] === 'failure' && r.statuses[0][2].includes('3 warning(s)'), JSON.stringify(r.statuses));
-  r = await run({ outcome: 'success', exec: [reportEntry('### Rule Review: No issues found\n'), okResult] });
-  t('no marker, "no issues found": status success', r.statuses[0][1] === 'success');
 
   // --- sticky comment: refreshed in place, not duplicated ---------------------
   r = await run({ outcome: 'success', exec: okReport, comments: [stale] });
@@ -305,7 +325,7 @@ const stale = { id: 5, body: STICKY + '\n### Rule Review: No issues found' };
   t('review completed: every open outage issue is closed as completed', r.closes.length === 2 && r.closes.every(c => c[2] === 'closed' && c[3] === 'completed'));
   t('review completed: the status is set BEFORE any issue is touched', r.idx('status') !== -1 && r.idx('status') < r.idx('issue.update'));
 
-  r = await run({ outcome: 'success', exec: [reportEntry('x'), { type: 'result', is_error: true }], open: [bot(7)] });
+  r = await run({ outcome: 'success', exec: [okReport[0], { type: 'result', is_error: true }], open: [bot(7)] });
   t('final result is an error: outage issue is NOT closed and the status is not success', r.closes.length === 0 && r.statuses[0][1] === 'failure');
 
   r = await run({ outcome: 'success', exec: [okReport[0]], open: [bot(7)] });
@@ -342,7 +362,7 @@ const stale = { id: 5, body: STICKY + '\n### Rule Review: No issues found' };
     'subtype missing': { type: 'result', is_error: false, num_turns: 3 },
   };
   for (const [name, entry] of Object.entries(unclean)) {
-    r = await run({ outcome: 'success', exec: [reportEntry('Let me look at the diff'), entry], open: [bot(7)] });
+    r = await run({ outcome: 'success', exec: [okReport[0], entry], open: [bot(7)] });
     t(`result with ${name}: a non-run, not a green review`, r.statuses.length === 1 && r.statuses[0][1] === 'failure' && /did not run/i.test(r.statuses[0][2]), JSON.stringify(r.statuses));
     t(`result with ${name}: the outage issue is NOT closed`, r.closes.length === 0);
   }
@@ -479,6 +499,12 @@ mutate_and_expect_fail "a status description over the API's 140-character limit"
     "s/const NOT_RUN_TEXT = '/const NOT_RUN_TEXT = '$LONG_TEXT/" "description over 140"
 mutate_and_expect_fail "warnings never turn the status red" \
     "s/const state = hasWarnings ? 'failure' : 'success';/const state = 'success';/" "warning-count marker 2"
+mutate_and_expect_fail "the model's whole report is posted when there are no warnings" \
+    "s/await postStickyComment(marker + '\\\\n' + body);/await postStickyComment(marker + '\\\\n' + body + report);/" "exactly the verdict and the rule names"
+mutate_and_expect_fail "the model's whole report is posted as the warnings" \
+    "s/const warningText = (section \&\& section\[1\].trim())/const warningText = report/" "nothing outside the Warnings section"
+mutate_and_expect_fail "a report without a warning count reads as no warnings" \
+    "s/const warningCount = parseInt(markerMatch\[1\], 10);/const warningCount = markerMatch ? parseInt(markerMatch[1], 10) : 0;/; s/if (!markerMatch) {/if (false) {/" "report without a warning-count marker: status is FAILURE"
 mutate_and_expect_fail "one locked outage issue strands the others" \
     "/closing outage issue #/,/^              }\$/ { s/await bestEffort(\`closing outage issue #\${issue.number}\`, async () => {/await (async () => {/; s/^                });\$/                })();/; }" "one outage issue cannot be closed"
 
