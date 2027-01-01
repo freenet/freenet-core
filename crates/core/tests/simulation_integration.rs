@@ -9521,35 +9521,26 @@ fn test_gateway_zombie_sweep_keeps_unjoined_peers_live_link() {
 }
 
 // =============================================================================
-// A Joiner Only Its Gateway Can Reach Gets a Ring Connection (#6247)
+// A Gateway Does Not Take a Joiner Merely Because Nobody Else Can (#6813)
 // =============================================================================
 
-/// Regression test for #6247: a joiner whose hole punches to every acceptor
-/// fail, and that its gateway can reach, must not be left with no ring
-/// connection while the gateway has room.
+/// A gateway keeps only the ring connections its own admission rule chooses. A
+/// joiner whose hole punches to every acceptor fail stays on a transient
+/// connection, even while the gateway has room.
 ///
-/// **The bug.** The gateway is the joiner's first hop and holds a direct
-/// transport to it. When the gateway is not at the CONNECT's terminus (the
-/// usual case: the joiner targets a location away from the gateway's), it
-/// forwards the request to a closer peer, and on every `ConnectFailed` it
-/// re-routes to another one. It never accepts the joiner itself, and once its
-/// re-route budget is spent it rejects. A joiner behind a NAT that drops every
-/// peer's punch therefore ends with zero ring connections, although the
-/// gateway, which it can reach, has room. Seen on the netcheck getter on
-/// 2026-12-01 and 2026-12-07: gw2 held it as a transient connection at about
-/// 100 of 200 ring connections and never promoted it.
+/// 0.2.175 to 1.0.3 made an exception for such joiners (#6247, #6735). They
+/// came to hold about half of a production gateway's ring connections, which
+/// kept it full.
 ///
 /// **The scenario.** 1 gateway + 8 nodes with `max_connections` 12, so the
 /// gateway always has room. Node 8 is cut off from every other regular node
 /// (a permanent partition), so every acceptor it is offered fails, as a
 /// punch-dropping NAT would make it, while the gateway can still reach it.
-/// The gateway PUTs a contract and node 8 then GETs it.
 ///
-/// **What is checked.** Node 8 ends the run with a ring connection (which can
-/// only be the gateway, the one peer it can reach), its GET delivers the
-/// state, and the gateway stays within `max_connections`.
+/// **What is checked.** The other nodes join, and node 8, whose only possible
+/// ring peer is the gateway, ends the run with no ring connection.
 #[test_log::test]
-fn test_unreachable_joiner_gets_gateway_ring_connection() {
+fn test_gateway_does_not_take_an_unreachable_joiner() {
     use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation, register_crdt_contract};
     use freenet::simulation::{FaultConfig, Partition};
 
@@ -9587,31 +9578,22 @@ fn test_unreachable_joiner_gets_gateway_ring_connection() {
         .collect();
     sim.with_fault_injection(
         FaultConfig::builder()
-            .partition(Partition::new([stranded_addr].into_iter().collect(), others).permanent(0))
+            .partition(
+                Partition::new([stranded_addr].into_iter().collect(), others.clone()).permanent(0),
+            )
             .build(),
     );
 
     let contract = SimOperation::create_test_contract(0x62);
-    let contract_id = *contract.key().id();
-    register_crdt_contract(contract_id);
-    let operations = vec![
-        ScheduledOperation::new(
-            NodeLabel::gateway(NETWORK_NAME, 0),
-            SimOperation::Put {
-                contract: contract.clone(),
-                state: SimOperation::create_crdt_state(1, 0x62),
-                subscribe: true,
-            },
-        ),
-        ScheduledOperation::new(
-            NodeLabel::node(NETWORK_NAME, STRANDED_NODE),
-            SimOperation::Get {
-                contract_id,
-                return_contract_code: true,
-                subscribe: false,
-            },
-        ),
-    ];
+    register_crdt_contract(*contract.key().id());
+    let operations = vec![ScheduledOperation::new(
+        NodeLabel::gateway(NETWORK_NAME, 0),
+        SimOperation::Put {
+            contract,
+            state: SimOperation::create_crdt_state(1, 0x62),
+            subscribe: true,
+        },
+    )];
 
     let result = sim.run_controlled_simulation(
         SEED,
@@ -9625,16 +9607,6 @@ fn test_unreachable_joiner_gets_gateway_ring_connection() {
         result.turmoil_result.err()
     );
 
-    // `connection_count` reads 0 when unstamped, so require that the snapshot
-    // mechanism stamped other nodes, or the check below could fail for a
-    // reason unrelated to joining.
-    assert!(
-        result
-            .topology_snapshots
-            .iter()
-            .any(|snap| snap.peer_addr != stranded_addr && snap.connection_count > 0),
-        "no node's snapshot carries a connection count"
-    );
     let count_of = |addr: SocketAddr| {
         result
             .topology_snapshots
@@ -9642,184 +9614,20 @@ fn test_unreachable_joiner_gets_gateway_ring_connection() {
             .find(|snap| snap.peer_addr == addr)
             .map(|snap| snap.connection_count)
     };
-    // The partition leaves the gateway as the only peer node 8 can reach, so
-    // any ring connection it holds is to the gateway: the first-hop fallback.
-    let stranded_connections = count_of(stranded_addr);
-    assert!(
-        stranded_connections.is_some_and(|n| n > 0),
-        "node {STRANDED_NODE}, reachable only by the gateway, must end with a ring \
-         connection while the gateway has room; got {stranded_connections:?} (#6247)"
-    );
-
-    let key = contract.key();
-    let stranded_has_state = result
-        .node_storages
-        .get(&NodeLabel::node(NETWORK_NAME, STRANDED_NODE))
-        .is_some_and(|s| s.get_stored_state(&key).is_some());
-    assert!(
-        stranded_has_state,
-        "node {STRANDED_NODE}'s GET must deliver the state through its gateway connection"
-    );
-}
-
-/// #6735: a late zero-connection joiner arriving into a saturated ring where
-/// every non-gateway relay is full must still be admitted by its first hop
-/// (gateway) once its CONNECTs are repeatedly `Rejected`, while the gateway
-/// itself has room below the first-hop fallback fill ceiling (3/4 of
-/// `max_connections`).
-///
-/// Shape: 1 gateway (`max_connections = 12`, fallback ceiling 9) and 7 regular
-/// nodes (`max_connections = 3`, `min_connections = 3`) on loopback (note:
-/// loopback exempts `UNREACHABLE_JOINER_PER_SOURCE = 2`; on a real non-loopback
-/// CGNAT IPv4 address the gateway admits at most 2 peers per source), UDP
-/// gateway joins. `should_accept` stops accepting once
-/// `open + 1 >= max_connections`, so regular peers saturate at 2 connections
-/// (`PEER_MAX_CONNECTIONS - 1`). Nodes 1..=6 start at t = 0 and fill their
-/// caps; node 7 starts at t = 60 s when every early peer is full and the
-/// gateway still has spare slots below its 3/4 fallback ceiling. Without the
-/// #6735 fix, every relay returns `Rejected` and the gateway forwards without
-/// taking the late joiner itself; with the fix, the gateway admits node 7 after
-/// `UNREACHABLE_JOINER_MIN_REPORTS` (3) rejected transactions.
-#[test]
-fn test_late_joiner_in_saturated_ring_gets_gateway_ring_connection() {
-    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation, register_crdt_contract};
-
-    const SEED: u64 = 0x6735_0000_0001;
-    const NETWORK_NAME: &str = "saturated-late-joiner-gw";
-    const NUM_NODES: usize = 7;
-    const LATE_NODE: usize = 7;
-    const PEER_MAX_CONNECTIONS: usize = 3;
-    const PEER_ACCEPT_CAP: usize = PEER_MAX_CONNECTIONS - 1;
-    const GW_MAX_CONNECTIONS: usize = 12;
-    const LATE_START_DELAY: Duration = Duration::from_secs(60);
-    const LATE_JOIN_BUDGET: Duration = Duration::from_secs(120);
-
-    setup_deterministic_state(SEED);
-    let rt = create_runtime();
-    let mut sim = rt.block_on(async {
-        SimNetwork::new(
-            NETWORK_NAME,
-            1,                    // gateways
-            NUM_NODES,            // nodes
-            7,                    // ring_max_htl
-            3,                    // rnd_if_htl_above
-            PEER_MAX_CONNECTIONS, // max_connections
-            PEER_MAX_CONNECTIONS, // min_connections (early peers actively fill to cap)
-            SEED,
-        )
-        .await
-    });
-    sim.with_gateway_max_connections(GW_MAX_CONNECTIONS);
-    // Match #6735's motivating production shape (unmarked gateways joined over
-    // legacy UDP, as in `joiners_behind_one_address_recover_from_saturation_on_udp_gateway_joins`).
-    sim.with_unmarked_gateways();
-    sim.with_start_backoff(Duration::ZERO);
-    sim.with_controlled_op_interval(Duration::from_secs(5));
-    let late_label = NodeLabel::node(NETWORK_NAME, LATE_NODE);
-    let gw_label = NodeLabel::gateway(NETWORK_NAME, 0);
-    let late_addr = sim.node_address(&late_label).expect("late joiner address");
-    let gw_addr = sim.node_address(&gw_label).expect("gateway address");
-    let early_addrs: Vec<SocketAddr> = (1..LATE_NODE)
-        .map(|i| {
-            sim.node_address(&NodeLabel::node(NETWORK_NAME, i))
-                .expect("early node address")
-        })
-        .collect();
-    sim.with_node_start_delay(late_label.clone(), LATE_START_DELAY);
-    sim.wait_for_join_convergence_before_ops(1.0, LATE_START_DELAY + LATE_JOIN_BUDGET);
-
-    let contract = SimOperation::create_test_contract(0x67);
-    let contract_id = *contract.key().id();
-    register_crdt_contract(contract_id);
-    let operations = vec![
-        ScheduledOperation::new(
-            gw_label.clone(),
-            SimOperation::Put {
-                contract: contract.clone(),
-                state: SimOperation::create_crdt_state(1, 0x67),
-                subscribe: true,
-            },
-        ),
-        ScheduledOperation::new(
-            late_label.clone(),
-            SimOperation::Get {
-                contract_id,
-                return_contract_code: true,
-                subscribe: false,
-            },
-        ),
-    ];
-
-    let result = sim.run_controlled_simulation(
-        SEED,
-        operations,
-        LATE_START_DELAY + LATE_JOIN_BUDGET + Duration::from_secs(90),
-        Duration::from_secs(30),
-    );
-    assert!(
-        result.turmoil_result.is_ok(),
-        "simulation failed: {:?}",
-        result.turmoil_result.err()
-    );
-
-    let count_of = |addr: SocketAddr| {
-        result
-            .topology_snapshots
-            .iter()
-            .find(|snap| snap.peer_addr == addr)
-            .map(|snap| snap.connection_count)
-    };
-    let gw_conns = count_of(gw_addr).expect("gateway topology snapshot");
-    let late_conns = count_of(late_addr).unwrap_or(0);
-    let early_full = early_addrs
-        .iter()
-        .filter(|&&addr| count_of(addr).is_some_and(|n| n >= PEER_ACCEPT_CAP))
-        .count();
-
-    // Non-vacuity premise: every early peer is full at PEER_ACCEPT_CAP
-    // (`should_accept` stops accepting once `open + 1 >= max_connections`),
-    // the gateway has >= 3 peers (so Kleinberg filter / forwarding is active)
-    // while staying within its 3/4 fallback ceiling (9), and convergence did
-    // not finish before the late joiner actually started.
+    // Non-vacuity: `connection_count` reads 0 when unstamped, so every other
+    // node must carry a count, which also shows the network formed.
+    for addr in &others {
+        assert!(
+            count_of(*addr).is_some_and(|n| n > 0),
+            "premise: reachable node {addr} must have joined, got {:?}",
+            count_of(*addr)
+        );
+    }
     assert_eq!(
-        early_full,
-        LATE_NODE - 1,
-        "premise: all early peers must saturate at accept cap {PEER_ACCEPT_CAP} \
-         (full={early_full}/{}; gw_conns={gw_conns}, late_conns={late_conns})",
-        LATE_NODE - 1,
-    );
-    assert!(
-        (3..=GW_MAX_CONNECTIONS * 3 / 4).contains(&gw_conns),
-        "premise: gateway must have >= 3 ring peers and stay within its 3/4 fallback ceiling \
-         (gw_conns={gw_conns}, max={GW_MAX_CONNECTIONS})"
-    );
-    let convergence = result
-        .join_convergence
-        .as_ref()
-        .expect("join convergence recorded");
-    assert!(
-        convergence.waited >= LATE_START_DELAY - Duration::from_secs(5),
-        "premise: late joiner delay must take effect (waited={:?}, expected >= ~{LATE_START_DELAY:?})",
-        convergence.waited,
-    );
-    assert!(
-        convergence.reached && late_conns > 0,
-        "late joiner {late_label} must join within {LATE_JOIN_BUDGET:?} after starting at \
-         {LATE_START_DELAY:?} (reached={}, waited={:?}, late_conns={late_conns}, \
-         gw_conns={gw_conns}, early_full={early_full}/{}) (#6735)",
-        convergence.reached,
-        convergence.waited,
-        LATE_NODE - 1,
-    );
-
-    let key = contract.key();
-    let late_has_state = result
-        .node_storages
-        .get(&late_label)
-        .is_some_and(|s| s.get_stored_state(&key).is_some());
-    assert!(
-        late_has_state,
-        "late joiner {late_label}'s GET must deliver the state through its promoted gateway connection (#6735)"
+        count_of(stranded_addr),
+        Some(0),
+        "node {STRANDED_NODE} can reach only the gateway, which must not give it a \
+         ring connection its own admission rule did not choose (#6813)"
     );
 }
 

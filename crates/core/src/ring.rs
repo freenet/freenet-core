@@ -115,8 +115,6 @@ pub(crate) use connection_manager::{
 };
 // Address-scope classifier, shared with the CONNECT relay's scope rule (#6378).
 pub(crate) use connection_manager::is_non_global_observed_ip;
-// First-hop fallback threshold and cause for stranded joiners (#6247, #6735).
-pub(crate) use connection_manager::{FirstHopFallbackCause, UNREACHABLE_JOINER_MIN_REPORTS};
 // Nearest-neighbor ring lattice (successor+predecessor base edges).
 // `nn_lattice_active_for` is the full activation gate — the flag AND the
 // minimum-degree floor (`NN_LATTICE_MIN_MAX_CONNECTIONS`) — used by the
