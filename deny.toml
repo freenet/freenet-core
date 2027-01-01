@@ -2,7 +2,10 @@
 # See: https://embarkstudios.github.io/cargo-deny/
 
 [advisories]
-# Weekly non-blocking advisory check in .github/workflows/cargo-deny.yml.
+# Only for a local `cargo deny check`. The advisory check that counts is the
+# daily .github/workflows/rustsec-watch.yml, and accepted advisories go, with a
+# reason and an expiry, in scripts/rustsec-baseline.tsv, not in `ignore` here:
+# it also covers the quinn fork, which cargo-deny cannot see.
 # Keep unmaintained and yanked notices non-blocking so unrelated transitive
 # crate metadata changes do not drown out real vulnerability advisories.
 yanked = "warn"

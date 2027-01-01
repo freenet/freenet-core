@@ -334,8 +334,8 @@ jobs:
         run: bash scripts/check-windows-crt-imports_test.sh
 
       # Which RustSec findings gate the advisory watch (rustsec-watch.yml):
-      # the WASM runtime and the QUIC/TLS stack gate, a baseline entry is
-      # tolerated through its expiry and fails after it. Runs the real
+      # every crate gates, a baseline entry is tolerated through its expiry
+      # and fails after it, and `list` answers for a release tag. Runs the real
       # script, so it needs the same pinned cargo-audit as the watch.
       - name: Install cargo-audit for the RustSec watch self-test
         uses: taiki-e/install-action@v2

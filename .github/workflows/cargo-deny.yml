@@ -1,7 +1,7 @@
 name: Cargo Deny
 
-# Dependency ban, license and source enforcement, plus weekly advisory
-# visibility (deny.toml).
+# Dependency ban, license and source enforcement (deny.toml). RustSec
+# advisories are watched daily by rustsec-watch.yml, not here.
 #
 #   pull_request / push to main: deterministic
 #       `cargo deny --locked check bans licenses sources`, enforcing the
@@ -9,8 +9,6 @@ name: Cargo Deny
 #       source policy in deny.toml without fetching RustSec advisory databases
 #       or stalling unrelated PRs.
 #   merge_group: same checks, so the required context reports in the merge queue.
-#   schedule / workflow_dispatch: also runs `advisories` in non-blocking
-#       advisory-only mode so newly disclosed RustSec CVEs are surfaced weekly.
 #
 # Blocking status: the job fails the PR check, but it only BLOCKS merging once
 # its context ("Check bans, licenses and sources") is listed as required in the
@@ -19,8 +17,6 @@ name: Cargo Deny
 # .github/scripts/check_required_check_path_filters.py so that linter guards it.
 
 on:
-  schedule:
-    - cron: "23 6 * * 1"
   push:
     # A push run to main gates nothing, so this filter is only a cost saver.
     # LICENSE.md files are listed because cargo-deny infers the AGPL license of
@@ -69,25 +65,3 @@ jobs:
 
       - name: Check bans, licenses and sources
         run: cargo deny --locked check bans licenses sources
-
-  advisories:
-    name: Weekly RustSec advisories (advisory-only)
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.100.1
-
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-deny@0.22.2
-
-      - name: Check RustSec advisories (non-blocking)
-        continue-on-error: true
-        run: cargo deny --locked check advisories
