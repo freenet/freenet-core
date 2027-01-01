@@ -689,23 +689,11 @@ fn the_installed_app_is_found_through_the_command_line_link() {
 
 // ── The real launchctl calls, against a stand-in ──
 
-/// In the GUI session and outside it, as when it was loaded over SSH.
-#[test]
-fn agents_are_queried_and_booted_out_by_label_wherever_they_are() {
+/// An executable `launchctl` in `dir` that runs the shell script `body`.
+fn fake_launchctl(dir: &Path, body: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
-    let tmp = tempfile::tempdir().unwrap();
-    let script = tmp.path().join("launchctl");
-    let log = tmp.path().join("log");
-    std::fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\ncase \"$*\" in\n\
-             print\\ gui/*/org.freenet.Freenet | print\\ user/*/org.freenet.node) exit 0;;\n\
-             bootout*) echo \"$*\" >> '{}';;\nesac\nexit 113\n",
-            log.display()
-        ),
-    )
-    .unwrap();
+    let script = dir.join("launchctl");
+    std::fs::write(&script, format!("#!/bin/sh\n{body}")).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     // Another test's fork can briefly hold the file open for writing.
     for _ in 0..100 {
@@ -716,6 +704,129 @@ fn agents_are_queried_and_booted_out_by_label_wherever_they_are() {
             Ok(_) | Err(_) => break,
         }
     }
+    script
+}
+
+const PRINT_RUNNING: &str =
+    "gui/501/org.freenet.node = {\n\tstate = running\n\n\tpid = 4242\n\tlast exit code = 0\n}";
+const PRINT_STOPPED: &str =
+    "gui/501/org.freenet.node = {\n\tstate = not running\n\n\tlast exit code = 0\n}";
+
+/// Runs `start_agent` against a launchd in which `bootstrap` and `kickstart` end
+/// with the given shell commands, and the agent is loaded if `print` has output.
+/// Returns the result and the launchctl calls, in order.
+fn start_agent_with(
+    bootstrap: &str,
+    print: Option<&str>,
+    kickstart: &str,
+) -> (Result<(), String>, Vec<String>) {
+    use crate::commands::service::macos::start_agent;
+    let tmp = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("log");
+    let print = print.map_or("exit 113".to_string(), |out| {
+        format!("cat <<'EOF'\n{out}\nEOF\nexit 0")
+    });
+    let script = fake_launchctl(
+        tmp.path(),
+        &format!(
+            "[ $# -gt 0 ] && echo \"$*\" >> '{}'\ncase \"$1\" in\n\
+             bootstrap) {bootstrap};;\nkickstart) {kickstart};;\nprint) {print};;\nesac\n",
+            log.display()
+        ),
+    );
+    let result = start_agent(script.as_os_str(), "gui/501", Path::new("/agent.plist"));
+    let calls = std::fs::read_to_string(&log).unwrap();
+    (
+        result.map_err(|e| e.to_string()),
+        calls.lines().map(str::to_string).collect(),
+    )
+}
+
+const BOOTSTRAP: &str = "bootstrap gui/501 /agent.plist";
+const KICKSTART: &str = "kickstart gui/501/org.freenet.node";
+const PRINT: &str = "print gui/501/org.freenet.node";
+const ERROR_5: &str = "echo 'Bootstrap failed: 5: Input/output error' >&2; exit 5";
+
+/// `bootstrap` only says that the agent is loaded already. It used to be
+/// reported as started while it stayed stopped.
+#[test]
+fn starting_a_loaded_but_stopped_agent_kickstarts_it() {
+    let (result, calls) = start_agent_with(ERROR_5, Some(PRINT_STOPPED), "exit 0");
+    assert_eq!(result, Ok(()));
+    // No `-k`: that would restart a node that is running.
+    assert_eq!(calls, [BOOTSTRAP, PRINT, KICKSTART]);
+}
+
+#[test]
+fn starting_an_agent_that_was_not_loaded_only_loads_it() {
+    let (result, calls) = start_agent_with("exit 0", Some(PRINT_RUNNING), "exit 1");
+    assert_eq!(result, Ok(()));
+    assert_eq!(calls, [BOOTSTRAP]);
+}
+
+#[test]
+fn an_agent_that_does_not_load_is_not_kickstarted() {
+    let (result, calls) = start_agent_with(ERROR_5, None, "exit 0");
+    let error = result.unwrap_err();
+    assert!(error.contains("Bootstrap failed: 5"), "{error}");
+    assert_eq!(calls, [BOOTSTRAP, PRINT]);
+}
+
+/// That the agent is loaded must not turn this failure into success, too.
+#[test]
+fn a_failed_kickstart_of_a_stopped_agent_is_reported() {
+    let kickstart = "echo 'Could not kickstart service: 37' >&2; exit 37";
+    let (result, _) = start_agent_with(ERROR_5, Some(PRINT_STOPPED), kickstart);
+    let error = result.unwrap_err();
+    assert!(error.contains("loaded but stopped"), "{error}");
+    assert!(error.contains("Could not kickstart service: 37"), "{error}");
+}
+
+#[test]
+fn a_failed_kickstart_of_a_running_agent_is_success() {
+    let (result, _) = start_agent_with(ERROR_5, Some(PRINT_RUNNING), "exit 37");
+    assert_eq!(result, Ok(()));
+}
+
+#[test]
+fn the_agents_pid_is_read_only_from_its_own_line() {
+    use crate::commands::service::macos::running_agent_pid;
+    assert_eq!(running_agent_pid(PRINT_RUNNING), Some(4242));
+    assert_eq!(running_agent_pid(PRINT_STOPPED), None);
+    assert_eq!(running_agent_pid(""), None);
+    assert_eq!(running_agent_pid("\tlast pid = 7\n\tpid = (none)\n"), None);
+}
+
+/// A disabled node idles, so there is no dashboard to send anyone to.
+#[test]
+fn the_started_message_says_when_the_node_is_disabled() {
+    use crate::commands::daemon_control::write_disabled_marker;
+    use crate::commands::service::macos::started_message;
+    let tmp = tempfile::tempdir().unwrap();
+    for message in [started_message(None), started_message(Some(tmp.path()))] {
+        assert!(message.contains("http://127.0.0.1:7509/"), "{message}");
+        assert!(!message.contains("disabled"), "{message}");
+    }
+    write_disabled_marker(tmp.path()).unwrap();
+    let message = started_message(Some(tmp.path()));
+    assert!(message.contains("freenet service enable"), "{message}");
+    assert!(!message.contains("7509"), "{message}");
+}
+
+/// In the GUI session and outside it, as when it was loaded over SSH.
+#[test]
+fn agents_are_queried_and_booted_out_by_label_wherever_they_are() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("log");
+    let script = fake_launchctl(
+        tmp.path(),
+        &format!(
+            "case \"$*\" in\n\
+             print\\ gui/*/org.freenet.Freenet | print\\ user/*/org.freenet.node) exit 0;;\n\
+             bootout*) echo \"$*\" >> '{}';;\nesac\nexit 113\n",
+            log.display()
+        ),
+    );
     let never = || false;
     let ops = UnixMacServiceOps {
         processes: UnixOrphanReapOps::new(tmp.path(), &never),

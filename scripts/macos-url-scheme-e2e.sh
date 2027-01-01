@@ -732,6 +732,21 @@ agent_gone() { # <what was done>
 }
 cli_bin service restart || fail "service restart failed on the install.sh agent"
 wait_for 120 node_answers || fail "the install.sh agent did not restart its node"
+# An agent that exited cleanly stays loaded, and start must run it again.
+launchctl stop "$OLD_AGENT" || fail "launchctl stop failed on the install.sh agent"
+agent_stopped() { ! pgrep -f "$BIN network|freenet-service-wrapper\.sh" >/dev/null; }
+wait_for 60 agent_stopped || fail "the install.sh agent did not stop"
+launchctl print "gui/$(id -u)/$OLD_AGENT" >/dev/null 2>&1 || fail "launchctl stop unloaded the install.sh agent"
+cli_bin service start || fail "service start failed on a loaded but stopped agent"
+wait_for 120 node_answers || fail "service start did not start a loaded but stopped agent"
+# It leaves a running node alone.
+old_node="$(pgrep -f "$BIN network" | xargs)"
+cli_bin service start || fail "service start failed on a running agent"
+said 'http://127.0.0.1:7509/' || fail "service start did not name the dashboard"
+sleep 5
+[[ "$(pgrep -f "$BIN network" | xargs || true)" == "$old_node" ]] \
+    || fail "service start replaced the running node ($old_node)"
+echo "ok - service start runs a loaded but stopped agent and leaves a running one alone"
 # Running install.sh again restarts the loaded agent, so its node is a new process.
 old_node="$(pgrep -f "$BIN network" | xargs)"
 FREENET_INSTALL_SH_LIB=1 sh -c '. "$1"; os=macos; restart_loaded_macos_agent "$2"' \
@@ -746,6 +761,9 @@ cli_bin service disable || fail "service disable failed on the install.sh agent"
 said 'the node is now idle' || fail "service disable did not restart the install.sh agent"
 wait_for 60 pgrep -f "$BIN network" || fail "the install.sh agent did not come back with an idle node"
 idle_node="$(pgrep -f "$BIN network" | xargs)"
+cli_bin service start || fail "service start failed on the disabled install.sh agent"
+said 'the node is disabled' || fail "service start does not say that the node is disabled"
+if said 7509; then fail "service start names the dashboard of a disabled node"; fi
 for _ in $(seq 1 30); do # longer than a node takes to open its port
     if node_answers; then fail "the install.sh agent's node serves after service disable"; fi
     sleep 2

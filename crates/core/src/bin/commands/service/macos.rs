@@ -1124,62 +1124,83 @@ fn gui_domain_target() -> String {
     format!("gui/{uid}")
 }
 
-/// Whether the Freenet agent is currently present in the user's GUI domain.
-///
-/// `launchctl print` exits 0 when the service exists in the domain and non-zero
-/// (with "Could not find service ... in domain") when it does not. This is the
-/// ground truth used to disambiguate launchd's opaque errno 5 — see
-/// [`reconcile_launchctl_failure`].
-#[cfg(target_os = "macos")]
-fn service_is_loaded() -> bool {
-    std::process::Command::new("launchctl")
-        .arg("print")
-        .arg(format!("{}/org.freenet.node", gui_domain_target()))
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+/// The pid of an agent's process in the output of `launchctl print <service>`,
+/// which has a `pid = <n>` line only while the agent runs.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub(super) fn running_agent_pid(print_output: &str) -> Option<u32> {
+    print_output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("pid = ")?.trim().parse().ok())
 }
 
-/// Run `launchctl <subcommand> gui/<uid> <plist>`, then resolve the result
-/// against the observed end state.
+/// Load the agent in `plist_path` into `domain` (such as `gui/501`) and make
+/// sure that it runs.
 ///
-/// `desired_loaded` is the state the caller wants to end up in: `true` for
-/// `bootstrap`, `false` for `bootout`. When launchd reports failure we re-probe
-/// the domain rather than trusting the errno, because macOS returns the same
-/// opaque `5: Input/output error` for a genuine failure and for a no-op.
-#[cfg(target_os = "macos")]
-fn run_launchctl(
-    subcommand: &str,
+/// `bootstrap` starts an agent that was not loaded (`RunAtLoad`) but fails
+/// without touching one that was. Such an agent can be stopped: launchd does not
+/// restart it after a clean exit (`KeepAlive.SuccessfulExit=false`), as after
+/// `launchctl stop` or when the wrapper script gives up on a failing node. So a
+/// loaded agent also gets a `kickstart`, without `-k`, which would restart a
+/// running node.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub(super) fn start_agent(
+    launchctl: &std::ffi::OsStr,
+    domain: &str,
     plist_path: &Path,
-    desired_loaded: bool,
-) -> Result<LaunchctlOutcome> {
-    let output = std::process::Command::new("launchctl")
-        .arg(subcommand)
-        .arg(gui_domain_target())
-        .arg(plist_path)
-        .output()
-        .with_context(|| format!("Failed to run `launchctl {subcommand}`"))?;
+) -> Result<()> {
+    let run = |args: &[&std::ffi::OsStr]| {
+        std::process::Command::new(launchctl)
+            .args(args)
+            .output()
+            .with_context(|| format!("Failed to run `launchctl {}`", args[0].to_string_lossy()))
+    };
+    let classify = |output: &std::process::Output| {
+        classify_launchctl(
+            output.status.code(),
+            &String::from_utf8_lossy(&output.stderr),
+        )
+    };
+    let service = format!("{domain}/org.freenet.node");
+    // `launchctl print` exits 0 when the service exists in the domain and
+    // non-zero when it does not. This is the ground truth that disambiguates
+    // launchd's opaque errno 5: see `reconcile_launchctl_failure`.
+    let print = || run(&["print".as_ref(), service.as_ref()]);
 
-    let outcome = classify_launchctl(
-        output.status.code(),
-        &String::from_utf8_lossy(&output.stderr),
-    );
-
+    // `bootstrap`, not the deprecated `load`: against a live agent, `load` and
+    // `unload` print an error while still exiting 0 (#4900).
+    let bootstrap = run(&["bootstrap".as_ref(), domain.as_ref(), plist_path.as_ref()])?;
     // Only a clean exit is trusted outright; anything else is checked against
     // reality before being reported to the operator as an error.
-    Ok(match outcome {
-        LaunchctlOutcome::Ok => LaunchctlOutcome::Ok,
-        LaunchctlOutcome::AlreadyInState => LaunchctlOutcome::AlreadyInState,
-        LaunchctlOutcome::Failed(reason) => {
-            match reconcile_launchctl_failure(desired_loaded, service_is_loaded()) {
-                // Genuinely failed: keep launchd's own message, which is more
-                // specific than our end-state summary.
-                LaunchctlOutcome::Failed(_) => LaunchctlOutcome::Failed(reason),
-                LaunchctlOutcome::AlreadyInState => LaunchctlOutcome::AlreadyInState,
-                LaunchctlOutcome::Ok => LaunchctlOutcome::Ok,
-            }
-        }
-    })
+    let LaunchctlOutcome::Failed(reason) = classify(&bootstrap) else {
+        return Ok(());
+    };
+    let loaded = print().is_ok_and(|output| output.status.success());
+    if let LaunchctlOutcome::Failed(_) = reconcile_launchctl_failure(true, loaded) {
+        // Keep launchd's own message, which is more specific than our
+        // end-state summary.
+        anyhow::bail!(
+            "Failed to start service: {reason}\n\
+             Try `launchctl bootstrap gui/$(id -u) {}` for richer errors.",
+            plist_path.display()
+        );
+    }
+
+    let LaunchctlOutcome::Failed(reason) =
+        classify(&run(&["kickstart".as_ref(), service.as_ref()])?)
+    else {
+        return Ok(());
+    };
+    // Being loaded does not excuse this failure, but a running process does.
+    let running = print().is_ok_and(|output| {
+        output.status.success()
+            && running_agent_pid(&String::from_utf8_lossy(&output.stdout)).is_some()
+    });
+    anyhow::ensure!(
+        running,
+        "Failed to start service: it is loaded but stopped, and launchd did not start it: \
+         {reason}\nTry `freenet service restart`."
+    );
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -1192,8 +1213,23 @@ pub(super) fn start_service(system: bool) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 fn print_started() {
-    println!("Freenet service started.");
-    println!("Open http://127.0.0.1:7509/ in your browser to view your Freenet dashboard.");
+    // Neither the agent nor the app passes the node a `--config-dir`, so the
+    // default directory is the one it reads. Looked up without creating it.
+    let config_dir = crate::commands::open_link::default_config_dir();
+    println!("{}", started_message(config_dir.as_deref()));
+}
+
+/// What to say once the service runs. A node disabled in `config_dir` idles, so
+/// it serves no dashboard.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub(super) fn started_message(config_dir: Option<&Path>) -> &'static str {
+    if config_dir.is_some_and(crate::commands::daemon_control::is_daemon_disabled) {
+        "Freenet service started, but the node is disabled: it stays idle and off the network.\n\
+         Run `freenet service enable` to turn it back on."
+    } else {
+        "Freenet service started.\n\
+         Open http://127.0.0.1:7509/ in your browser to view your Freenet dashboard."
+    }
 }
 
 /// `start_service` without the user-facing success banner, so callers that
@@ -1238,20 +1274,11 @@ fn start(target: StartTarget) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 fn start_legacy_agent() -> Result<()> {
-    let plist_path = legacy_plist_path()?;
-
-    // `bootstrap`, not the deprecated `load`: against a live agent, `load` and
-    // `unload` print an error while still exiting 0 (#4900).
-    match run_launchctl("bootstrap", &plist_path, true)? {
-        LaunchctlOutcome::Ok | LaunchctlOutcome::AlreadyInState => Ok(()),
-        LaunchctlOutcome::Failed(reason) => {
-            anyhow::bail!(
-                "Failed to start service: {reason}\n\
-                 Try `launchctl bootstrap gui/$(id -u) {}` for richer errors.",
-                plist_path.display()
-            )
-        }
-    }
+    start_agent(
+        std::ffi::OsStr::new("launchctl"),
+        &gui_domain_target(),
+        &legacy_plist_path()?,
+    )
 }
 
 #[cfg(target_os = "macos")]
