@@ -335,6 +335,23 @@ fn install_record(result: &Result<InstallOutcome>) -> InstallRecord {
     }
 }
 
+/// What `freenet update` itself returns for the outcome of an install attempt,
+/// and so its exit status. A skipped bundle update is an error: the run
+/// wrapper reads exit 0 as "installed" ([`classify_update_subprocess`]), and
+/// would report success, clear the update-failure count and restart.
+fn install_exit(result: Result<InstallOutcome>) -> Result<()> {
+    match result? {
+        InstallOutcome::Installed => Ok(()),
+        // The binary on disk changed, so the run wrapper does have to restart
+        // into it. While the other update still runs, `run_async` has already
+        // exited with [`EXIT_CODE_ALREADY_UP_TO_DATE`].
+        InstallOutcome::OtherUpdate { .. } => Ok(()),
+        InstallOutcome::BundleSkipped { reason, .. } => {
+            anyhow::bail!("the app bundle update was not installed: {reason}")
+        }
+    }
+}
+
 /// The meter an updater run's downloads charge to the node's daily byte
 /// budget, which staging shares (#5799), or `None` when that budget is
 /// already spent and the run is `limited`. Only a run the supervisor started
@@ -502,17 +519,17 @@ fn is_release_verification_failure(err: &anyhow::Error) -> bool {
 
 /// Outcome of [`UpdateCommand::download_and_install`] that the caller needs to
 /// drive the per-target-version install-failure gate (#4073). A plain `Ok(())`
-/// is ambiguous on macOS: the bundle path returns `Ok(())` BOTH on a real
-/// install (handled by exiting the process) and on a DMG-swap *failure* that is
-/// deliberately swallowed to avoid corrupting the signed bundle. The caller must
-/// not treat the latter as a success (which would clear the gate and let a
-/// failing DMG retry forever), so we distinguish them explicitly.
+/// would be ambiguous on macOS, where a failed DMG-swap ends the attempt early
+/// instead of replacing the binary inside the signed bundle. The caller must
+/// not treat that as a success: it would clear the gate, let a failing DMG
+/// retry forever, and exit 0 as if the update were installed
+/// ([`install_exit`]). So we distinguish them explicitly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum InstallOutcome {
     /// A new binary/bundle was actually installed: clear the install-failure gate.
     Installed,
-    /// The macOS DMG-swap failed and was swallowed (return `Ok` to protect the
-    /// signed bundle) — NO update was installed. `verification_failure` is true
+    /// The macOS DMG-swap failed and the signed bundle was left alone: NO
+    /// update was installed. `verification_failure` is true
     /// when the cause was a deterministic DMG checksum/signature failure (counts
     /// toward the gate) and false for a transient failure (leaves the gate
     /// unchanged so a flaky network does not gate a good release).
@@ -904,7 +921,7 @@ impl UpdateCommand {
         // install clears the counter (we have moved forward).
         //
         // On the macOS DMG-swap path `download_and_install` exits the process on
-        // success and never returns here; a swallowed bundle FAILURE returns
+        // success and never returns here; a bundle FAILURE returns
         // `BundleSkipped { verification_failure }`, which carries the same
         // deterministic-vs-transient distinction.
         let install_result = self
@@ -940,7 +957,7 @@ impl UpdateCommand {
             InstallRecord::CoolDown(error) => note_install_failure(latest_version, &error),
             InstallRecord::Hold(error) => exit_for_spent_budget(latest_version, &error),
         }
-        install_result.map(|_| ())
+        install_exit(install_result)
     }
 
     /// Install `release` over `current_exe`, the binary this process was started
@@ -1046,8 +1063,8 @@ impl UpdateCommand {
                     // whether the cause was a deterministic DMG checksum,
                     // signature, or binary version failure (counts toward the
                     // gate, #4073) vs a transient one (leaves the gate
-                    // unchanged), even though we exit 0 to protect the signed
-                    // bundle.
+                    // unchanged). Returning here is what protects the signed
+                    // bundle; `install_exit` still makes the process fail.
                     let verification_failure = is_release_verification_failure(&e);
                     return Ok(InstallOutcome::BundleSkipped {
                         verification_failure,
@@ -6043,7 +6060,7 @@ done
             .split_once(".download_and_install(&latest, current_version, &install_target, &meter)")
             .expect("download_and_install call site not found");
         let (matchbody, _) = run_async
-            .split_once("install_result.map(|_| ())")
+            .split_once("install_exit(install_result)")
             .expect("end of install-result match not found");
 
         // Which outcome is which is decided by `install_record`, tested by
@@ -6701,6 +6718,31 @@ done
         assert!(holds_on_skip(false));
     }
 
+    /// A macOS app update that installed nothing must fail `freenet update`.
+    /// Exit 0 means "installed" to the run wrapper, which then reported
+    /// success, cleared the update-failure count and restarted the old version.
+    #[test]
+    fn a_skipped_bundle_update_is_not_reported_as_installed() {
+        assert!(install_exit(Ok(InstallOutcome::Installed)).is_ok());
+        assert!(
+            install_exit(Ok(InstallOutcome::OtherUpdate {
+                replaced: true,
+                reason: "other".into(),
+            }))
+            .is_ok()
+        );
+        for verification_failure in [true, false] {
+            let err = install_exit(Ok(InstallOutcome::BundleSkipped {
+                verification_failure,
+                reason: "hdiutil attach failed".into(),
+            }))
+            .expect_err("nothing was installed");
+            assert!(err.to_string().contains("hdiutil attach failed"), "{err}");
+        }
+        let err = install_exit(Err(anyhow::anyhow!("disk full"))).unwrap_err();
+        assert_eq!(err.to_string(), "disk full");
+    }
+
     /// A failed install records its error against the release and writes
     /// the line the supervisor's log shows; without a state directory it
     /// still writes the line, with no streak.
@@ -6795,7 +6837,8 @@ done
             "if!replaced{std::process::exit(EXIT_CODE_ALREADY_UP_TO_DATE);}",
             "InstallRecord::Gate=>super::rollback::record_install_failure(latest_version),",
             "InstallRecord::CoolDown(error)=>note_install_failure(latest_version,&error),\
-             InstallRecord::Hold(error)=>exit_for_spent_budget(latest_version,&error),}install_result",
+             InstallRecord::Hold(error)=>exit_for_spent_budget(latest_version,&error),}\
+             install_exit(install_result)",
             // #5799: the shared byte budget is consulted before the asset
             // list is requested, and a staged copy still installs.
             "letmeter=matchupdater_meter_at(super::auto_update::state_dir().as_deref(),\
