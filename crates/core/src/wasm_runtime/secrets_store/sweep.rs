@@ -30,7 +30,7 @@ use std::{
     // file-name epoch_ms values that must remain meaningful across process
     // restarts. TimeSource returns simulation-relative Duration, which has
     // no stable epoch and can't be compared to persisted timestamps.
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use freenet_stdlib::prelude::*;
@@ -561,6 +561,58 @@ pub struct SweepOutcome {
     /// far since the previous sweep (suspected forward clock jump / long
     /// suspend). No reclaim happened.
     pub skipped_gap: bool,
+    /// `true` if the pass was skipped, or stopped part way, because permission
+    /// to delete was missing (see [`sweep_permission`]). Users reclaimed before
+    /// it went away are still counted in `reclaimed`.
+    pub no_permission: bool,
+}
+
+/// A permission file older than this no longer allows the sweep to delete.
+///
+/// Whoever refreshes the file vouches for the moment it was written, so this is
+/// also how long the sweep may act on copies that have since drifted apart. Long
+/// enough to ride out a few slow rounds of a checker that runs every few
+/// seconds, and short next to the days a user must be away to be eligible.
+pub const SWEEP_PERMISSION_MAX_AGE: Duration = Duration::from_secs(120);
+
+/// Whether the permission file allows the sweep to delete right now; the error
+/// names the file and says why not.
+///
+/// For a node whose user data is copied to and from another node. A visit to the
+/// other node reaches this one only as a copied `.last_seen`, so after an outage
+/// or while copying is broken this node would delete a user who is active over
+/// there, and the deletion would be copied too. Something outside the node
+/// watches the copying and refreshes the file only while nothing is missing.
+///
+/// Every doubt means no, including a modification time in the future: after the
+/// clock was set back, such a file would otherwise stay valid for a long time.
+///
+/// This can hold back reclaim for as long as the file is not refreshed. That is
+/// the operator's explicit choice, no user can influence it, and every skipped
+/// pass is logged as a warning.
+pub(super) fn sweep_permission(file: &Path) -> Result<(), String> {
+    check_permission_file(file).map_err(|why| format!("permission file {}: {why}", file.display()))
+}
+
+fn check_permission_file(file: &Path) -> Result<(), String> {
+    let meta = fs::metadata(file).map_err(|e| format!("cannot read it: {e}"))?;
+    if !meta.is_file() {
+        return Err("it is not a regular file".into());
+    }
+    let modified = meta
+        .modified()
+        .map_err(|e| format!("cannot read its modification time: {e}"))?;
+    // Read the clock AFTER the file, so that a refresh in between cannot look
+    // like a time in the future. Wall-clock, since file times are.
+    match SystemTime::now().duration_since(modified) {
+        Ok(age) if age <= SWEEP_PERMISSION_MAX_AGE => Ok(()),
+        Ok(age) => Err(format!(
+            "it was last refreshed {} seconds ago, and {} is the limit",
+            age.as_secs(),
+            SWEEP_PERMISSION_MAX_AGE.as_secs()
+        )),
+        Err(_) => Err("its modification time is in the future".into()),
+    }
 }
 
 /// Discover hosted users that exist on disk under `<base>/<delegate>/users/<uid>/`
@@ -660,6 +712,12 @@ fn discover_unmarked_users_and_clean_legacy_snapshots(base_path: &Path, now: u64
 ///     the blast radius of a clock fault that slips past the gap detector (e.g.
 ///     a skew already present at the FIRST post-restart sweep, where there is no
 ///     `prev_sweep_now`) and, via `capped`, surfaces the anomaly.
+///   * PERMISSION: `permission` is asked before the pass does anything and again
+///     before each user, and a refusal ends the pass. It is asked BEFORE the
+///     user's marker is read: permission means that the marker copied from the
+///     other node had arrived by then, which says nothing about a marker read
+///     earlier. Always `Ok` unless the operator configured a permission file
+///     ([`sweep_permission`]).
 ///
 /// `now`/`ttl`/`prev_sweep_now`/`max_gap_secs`/`max_reclaims` are all parameters
 /// so the testable core is deterministic (no real clock or consts buried
@@ -667,6 +725,7 @@ fn discover_unmarked_users_and_clean_legacy_snapshots(base_path: &Path, now: u64
 /// previous pass's `now`, `sweep_interval * SWEEP_MAX_GAP_INTERVAL_MULTIPLE`,
 /// and [`MAX_RECLAIMS_PER_SWEEP`]. `ttl == 0` is a no-op (callers also gate on
 /// `ttl > 0`).
+#[allow(clippy::too_many_arguments)]
 pub fn reclaim_inactive_users(
     base_path: &Path,
     db: &Storage,
@@ -675,6 +734,7 @@ pub fn reclaim_inactive_users(
     prev_sweep_now: Option<u64>,
     max_gap_secs: u64,
     max_reclaims: usize,
+    permission: &dyn Fn() -> Result<(), String>,
 ) -> SweepOutcome {
     // Defense in depth: a zero TTL means "disabled" and must never reclaim.
     // The spawn site already gates on this, but a direct call must be safe too.
@@ -704,8 +764,24 @@ pub fn reclaim_inactive_users(
                 reclaimed: 0,
                 capped: false,
                 skipped_gap: true,
+                no_permission: false,
             };
         }
+    }
+
+    // PERMISSION, after the gap detector so that a pass skipped here has still
+    // checked the clock and moves its baseline on: otherwise a few hours without
+    // permission would look like a clock jump. Before the discovery below, which
+    // would stamp a user whose own marker is still on its way from the other node.
+    if let Err(reason) = permission() {
+        tracing::warn!(
+            reason,
+            "inactive-user sweep: no permission to delete, so this pass is skipped"
+        );
+        return SweepOutcome {
+            no_permission: true,
+            ..SweepOutcome::default()
+        };
     }
 
     // Clean legacy per-user `.snapshots/` trees and seed `.last_seen = now`
@@ -714,6 +790,7 @@ pub fn reclaim_inactive_users(
 
     let mut reclaimed = 0usize;
     let mut capped = false;
+    let mut no_permission = false;
     // Load the user-secrets index ONCE per pass and group by user, so each
     // reclaim uses pre-resolved rows instead of re-reading the whole table
     // (O(T) per pass, not O(R×T)). A read error bails the whole pass (retries
@@ -729,6 +806,16 @@ pub fn reclaim_inactive_users(
         // cap (treated as unbounded) for direct/test callers that want no limit.
         if max_reclaims > 0 && reclaimed >= max_reclaims {
             capped = true;
+            break;
+        }
+        // Ask again for each user, and before reading the marker (see above).
+        if let Err(reason) = permission() {
+            tracing::warn!(
+                reason,
+                reclaimed,
+                "inactive-user sweep: permission to delete ended, so this pass stops here"
+            );
+            no_permission = true;
             break;
         }
         // RE-READ the marker right before deciding — this is the reconnect-race
@@ -763,6 +850,7 @@ pub fn reclaim_inactive_users(
         reclaimed,
         capped,
         skipped_gap: false,
+        no_permission,
     }
 }
 
@@ -789,6 +877,9 @@ pub fn should_spawn_inactive_user_sweep(hosted_mode: bool, ttl_secs: u64) -> boo
 /// `Storage` handle (a cheap `Arc` clone) is moved into the task; it is the
 /// SAME shared ReDb the executors use, so there is no second `Database` open.
 ///
+/// With a `permission_file`, each pass deletes only while [`sweep_permission`]
+/// allows it.
+///
 /// Returns `None` when `ttl == 0` (sweep disabled) so the caller stores no
 /// handle. A zero/oversmall `sweep_interval` is floored to 1s.
 #[must_use = "the returned JoinHandle must be retained so the sweep is aborted on shutdown"]
@@ -797,6 +888,7 @@ pub fn spawn_inactive_user_sweep(
     db: Storage,
     ttl_secs: u64,
     sweep_interval_secs: u64,
+    permission_file: Option<PathBuf>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     if ttl_secs == 0 {
         // Disabled: do not spawn. (Belt-and-suspenders; the node-side gate
@@ -816,6 +908,7 @@ pub fn spawn_inactive_user_sweep(
             sweep_interval_secs = interval.as_secs(),
             max_gap_secs,
             max_reclaims_per_sweep = MAX_RECLAIMS_PER_SWEEP,
+            permission_file = ?permission_file,
             "Inactive-user reclaim sweep started (hosted mode)"
         );
         let mut ticker = tokio::time::interval(interval);
@@ -836,6 +929,7 @@ pub fn spawn_inactive_user_sweep(
             // can't stall other tasks.
             let base = base_path.clone();
             let storage = db.clone();
+            let permission_file = permission_file.clone();
             let result = tokio::task::spawn_blocking(move || {
                 reclaim_inactive_users(
                     &base,
@@ -845,6 +939,7 @@ pub fn spawn_inactive_user_sweep(
                     prev_sweep_now,
                     max_gap_secs,
                     MAX_RECLAIMS_PER_SWEEP,
+                    &|| permission_file.as_deref().map_or(Ok(()), sweep_permission),
                 )
             })
             .await;

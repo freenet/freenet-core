@@ -995,6 +995,7 @@ impl RuntimePool {
                 shared_state_store.storage(),
                 config.per_user_inactive_ttl_secs,
                 config.inactive_user_sweep_interval_secs,
+                config.inactive_user_sweep_permission_file.clone(),
             )
             .map(|handle| {
                 let mut guard = crate::util::AbortOnDrop::new();
