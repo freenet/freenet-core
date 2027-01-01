@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 publish = false
-description = "Signs freenet-core release manifests with the hybrid (Ed25519 + ML-DSA-87) signature set the auto-updater verifies"
+description = "Signs freenet-core release manifests and the gateway list with the hybrid (Ed25519 + ML-DSA-87) signature sets that nodes verify"
 repository = "https://github.com/freenet/freenet-core"
 license = "MIT OR Apache-2.0"
 
@@ -20,6 +20,7 @@ freenet-crypto = "=0.1.1"
 getrandom = "0.3"
 hex = { workspace = true }
 sha2 = { workspace = true }
+toml = { workspace = true }
 zeroize = "1.8"
 
 [dev-dependencies]

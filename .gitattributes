@@ -8,3 +8,5 @@ scripts/testdata/release-keys/** -text
 # scripts/check-no-testing-feature.sh) must keep LF endings so `set -euo
 # pipefail` and heredoc delimiters are not broken by CRLF checkouts.
 *.sh text eol=lf
+# #6565: the signed gateway list and its key set are byte-exact too.
+crates/core/src/config/gateway-list/** -text

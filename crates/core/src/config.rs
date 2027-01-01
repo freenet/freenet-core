@@ -24,6 +24,7 @@ use crate::{
     },
 };
 
+mod gateway_index;
 pub(crate) mod kek;
 /// Used by the `freenet` binary's `service report`; not a stable API.
 #[doc(hidden)]
@@ -114,6 +115,8 @@ const QUALIFIER: &str = "";
 const ORGANIZATION: &str = "The Freenet Project Inc";
 const APPLICATION: &str = "Freenet";
 
+/// The list of gateways a node fetches at every start. Used only if its
+/// signature verifies (see [`gateway_index`]).
 const FREENET_GATEWAYS_INDEX: &str = "https://freenet.org/keys/gateways.toml";
 
 /// Official gateways compiled into the binary as `("host:port", X25519 public
@@ -122,9 +125,9 @@ const FREENET_GATEWAYS_INDEX: &str = "https://freenet.org/keys/gateways.toml";
 /// deduplicated against the cached index by [`Address`] equality and
 /// `Address::Hostname` never equals the same gateway as `Address::Host`.
 ///
-/// Used only when the remote index was fetched and returned nothing, merged
-/// AFTER the on-disk `gateways.toml` cache (the cache wins on an address
-/// collision). A successful fetch never consults this list, so the remote index
+/// Used only when the remote index gave nothing (unreachable, not validly
+/// signed, or without a usable entry), merged AFTER the on-disk `gateways.toml`
+/// cache (the cache wins on an address collision). A successful fetch never consults this list, so the remote index
 /// stays authoritative and a gateway is still retired by editing the index.
 ///
 /// Without it, a first boot with the index unreachable refuses to start, and a
@@ -1018,8 +1021,12 @@ impl ConfigArgs {
 
     /// Parse the command line arguments and return the configuration.
     pub async fn build(self) -> anyhow::Result<Config> {
-        self.build_with_gateway_sources(FREENET_GATEWAYS_INDEX, FALLBACK_GATEWAYS)
-            .await
+        self.build_with_gateway_sources(
+            FREENET_GATEWAYS_INDEX,
+            gateway_index::KEYSET,
+            FALLBACK_GATEWAYS,
+        )
+        .await
     }
 
     /// Build the configuration, fetching the remote gateway index from
@@ -1030,19 +1037,29 @@ impl ConfigArgs {
     /// URL so the remote-fetch path is exercised deterministically without
     /// reaching out to `freenet.org` (which would be slow and flaky in CI).
     ///
+    /// The index must be signed with the test key, see
+    /// [`gateway_index::test_signing`].
+    ///
     /// Uses NO compiled-in fallback gateways, so a test that drives the fetch
     /// into failure never ends up dialing the production gateways.
     #[cfg(test)]
     async fn build_with_gateways_index(self, gateways_index: &str) -> anyhow::Result<Config> {
-        self.build_with_gateway_sources(gateways_index, &[]).await
+        self.build_with_gateway_sources(
+            gateways_index,
+            &gateway_index::test_signing::TEST_KEYSET,
+            &[],
+        )
+        .await
     }
 
     /// Build the configuration from the remote index at `gateways_index`,
-    /// with `fallback_gateways` (see [`FALLBACK_GATEWAYS`]) merged in after
-    /// the on-disk cache when that fetch returns nothing.
+    /// which must be signed by `index_keyset`, with `fallback_gateways` (see
+    /// [`FALLBACK_GATEWAYS`]) merged in after the on-disk cache when that fetch
+    /// returns nothing.
     async fn build_with_gateway_sources(
         mut self,
         gateways_index: &str,
+        index_keyset: &[u8],
         fallback_gateways: &[(&str, &str)],
     ) -> anyhow::Result<Config> {
         let cli_roles = CliRoles {
@@ -1591,11 +1608,16 @@ impl ConfigArgs {
             && gateways_file_is_empty_list(&gateways_file))
         .then(|| gateways_file.clone());
 
+        // Recorded for `Config::log_gateway_index_error`, for the same reason.
+        let mut gateway_index_error = None;
+
         // In Local mode, skip all gateway loading since we don't connect to external peers
         let remotely_loaded_gateways = if mode == OperationMode::Local {
             Gateways::default()
         } else if !self.network_api.skip_load_from_network {
-            match load_gateways_from_index(gateways_index, &config_paths.secrets_dir).await {
+            match load_gateways_from_index(gateways_index, index_keyset, &config_paths.secrets_dir)
+                .await
+            {
                 Ok(load) => {
                     let cache = fs::read_to_string(&gateways_file)
                         .ok()
@@ -1610,6 +1632,7 @@ impl ConfigArgs {
                         index = gateways_index,
                         "Failed to load gateways from index"
                     );
+                    gateway_index_error = Some(format!("{error:#}"));
                     Gateways::default()
                 }
             }
@@ -2037,6 +2060,7 @@ impl ConfigArgs {
                 skip_load_from_network: self.network_api.skip_load_from_network,
                 dropped_persisted_loopback: dropped_persisted_network_loopback,
                 ignored_empty_gateways_file,
+                gateway_index_error,
             },
             ws_api: WebsocketApiConfig {
                 address: ws_api_address,
@@ -4063,6 +4087,22 @@ impl Config {
         }
     }
 
+    /// Warn that this boot did not use the remote gateway list (#6565). Without
+    /// this, a list with a bad signature would go unnoticed: the node starts
+    /// normally on the gateways it already had.
+    ///
+    /// **Call this AFTER [`set_logger`]**, for the same reason as
+    /// [`Config::log_client_api_exposure`].
+    pub fn log_gateway_index_error(&self) {
+        if let Some(error) = &self.network_api.gateway_index_error {
+            tracing::warn!(
+                error = %error,
+                "The gateway list from the Freenet website was not used. This node \
+                 uses the gateways it already knew and the ones built into this release"
+            );
+        }
+    }
+
     /// Report what `build()` decided about config.toml on this boot: a
     /// format-1 `compile-isolation = "off"` read as the old default, and a
     /// rewrite of the file that failed.
@@ -5072,6 +5112,12 @@ pub struct NetworkApiConfig {
     /// installed, so [`Config::log_ignored_empty_gateways_file`] reports it.
     #[serde(skip)]
     pub ignored_empty_gateways_file: Option<PathBuf>,
+
+    /// Why this boot did not use the remote gateway list, if it asked for it:
+    /// unreachable, or not validly signed (#6565). Recorded for
+    /// [`Config::log_gateway_index_error`], like the field above.
+    #[serde(skip)]
+    pub gateway_index_error: Option<String>,
 }
 
 impl NetworkApiConfig {
@@ -9342,35 +9388,48 @@ pub fn set_logger(
         .expect("failed tracing initialization")
 }
 
+/// One entry of the remote gateway index.
+struct IndexEntry {
+    /// As written in the index: `public_key_path` is not a local file yet.
+    gateway: GatewayConfig,
+    /// The gateway's X25519 key, from the entry's own `key` field, or why there
+    /// is none.
+    key: anyhow::Result<TransportPublicKey>,
+}
+
 /// Parse the remote gateway index, dropping an entry that does not deserialize
 /// instead of rejecting the whole index.
 ///
 /// The index is shared by every node, so a single malformed entry (a gateway
 /// added without its `public_key`, say) would otherwise make every peer ignore
-/// the update. The strict whole-document parse is tried first; the per-entry
-/// fallback runs only for a document that is valid TOML with a `gateways`
-/// array. A document-level failure (not TOML, or no `gateways` array) is still
-/// an error, never swallowed into an empty list. (A hand-edited local
+/// the update. A document-level failure (not TOML, or no `gateways` array) is
+/// still an error, never swallowed into an empty list. (A hand-edited local
 /// `gateways.toml` is deliberately NOT parsed this way: see
 /// [`parse_gateways_toml`].)
-fn parse_index_tolerating_bad_entries(content: &str, source: &str) -> anyhow::Result<Gateways> {
-    let strict_error = match parse_gateways_toml(content, source) {
-        Ok(gateways) => return Ok(gateways),
-        Err(e) => e,
-    };
+fn parse_index_tolerating_bad_entries(
+    content: &str,
+    source: &str,
+) -> anyhow::Result<Vec<IndexEntry>> {
     let table: toml::Table = toml::from_str(content)?;
     let Some(toml::Value::Array(entries)) = table.get("gateways") else {
-        return Err(strict_error.into());
+        anyhow::bail!("{source} has no `gateways` array");
     };
-    let mut gateways = Vec::with_capacity(entries.len());
+    let mut parsed = Vec::with_capacity(entries.len());
     for (index, entry) in entries.iter().enumerate() {
         let mut single = toml::Table::new();
         single.insert("gateways".into(), toml::Value::Array(vec![entry.clone()]));
-        let parsed = toml::to_string(&single)
+        let gateways = toml::to_string(&single)
             .map_err(anyhow::Error::from)
             .and_then(|doc| parse_gateways_toml(&doc, source).map_err(anyhow::Error::from));
-        match parsed {
-            Ok(mut one) => gateways.append(&mut one.gateways),
+        match gateways {
+            Ok(one) => parsed.extend(one.gateways.into_iter().map(|gateway| {
+                let key = entry
+                    .get("key")
+                    .and_then(toml::Value::as_str)
+                    .ok_or_else(|| anyhow::anyhow!("the entry has no `key`"))
+                    .and_then(|text| Ok(TransportPublicKey::from_text(text)?));
+                IndexEntry { gateway, key }
+            })),
             // The address (when there is one) and position identify the entry;
             // the raw entry is not logged, so a bad one cannot flood the log.
             Err(error) => tracing::warn!(
@@ -9384,100 +9443,54 @@ fn parse_index_tolerating_bad_entries(content: &str, source: &str) -> anyhow::Re
             ),
         }
     }
-    Ok(Gateways { gateways })
+    Ok(parsed)
 }
 
-/// Why fetching one index gateway's key failed. The two are logged apart: a
-/// local disk problem is the operator's to fix, a bad remote key is not.
-enum IndexKeyError {
-    /// The key could not be fetched, or what was served is not a usable key.
-    Unusable(anyhow::Error),
-    /// The key was fetched and is valid but could not be stored locally.
-    LocalWrite(anyhow::Error),
-}
-
-/// A key file already in `pub_keys_dir` for this gateway that holds a valid
-/// X25519 key, from an earlier successful fetch.
-fn cached_gateway_key(gateway: &GatewayConfig, pub_keys_dir: &Path) -> Option<PathBuf> {
-    let path = pub_keys_dir.join(gateway.public_key_path.file_name()?);
-    let content = fs::read_to_string(&path).ok()?;
-    TransportPublicKey::from_text(&content)
-        .is_ok()
-        .then_some(path)
-}
-
-/// Fetch one index gateway's public key into `pub_keys_dir` and return the
-/// local path. The body is validated BEFORE it is written, so a bad response
-/// can never overwrite a good cached key of the same name.
-async fn fetch_index_gateway_key(
-    client: &reqwest::Client,
-    base_url: &reqwest::Url,
+/// Store an index gateway's key in `pub_keys_dir`, where `NodeConfig` reads
+/// gateway keys from, and return the file's path.
+///
+/// Written as hex whatever the index spells: a release before base58 support
+/// (crash-loop rollback can reinstall one) reads this cache and understands only
+/// hex. A file that already holds the key is left alone, so a directory that has
+/// become read-only does not cost a node its gateways.
+fn store_index_gateway_key(
     gateway: &GatewayConfig,
+    key: &TransportPublicKey,
     pub_keys_dir: &Path,
-) -> Result<PathBuf, IndexKeyError> {
-    use IndexKeyError::{LocalWrite, Unusable};
-    let public_key_url = base_url
-        .join(&gateway.public_key_path.to_string_lossy())
-        .map_err(|e| Unusable(e.into()))?;
-    let content = async {
-        client
-            .get(public_key_url)
-            .send()
-            .await?
-            .error_for_status()?
-            .bytes()
-            .await
-    }
-    .await
-    .map_err(|e| Unusable(e.into()))?;
+) -> anyhow::Result<PathBuf> {
     let file_name = gateway
         .public_key_path
         .file_name()
-        .ok_or_else(|| Unusable(anyhow::anyhow!("Invalid public key path")))?;
-
-    // Validate the public key (X25519, 32 bytes, hex or base58)
-    let text = std::str::from_utf8(&content)
-        .map_err(|_| Unusable(anyhow::anyhow!("public key is not valid UTF-8")))?
-        .trim();
-    // Legacy RSA PEM keys are not usable; the gateway needs to move to X25519.
-    if text.starts_with("-----BEGIN") {
-        return Err(Unusable(anyhow::anyhow!(
-            "legacy RSA PEM public key format; gateway needs to be updated to X25519"
-        )));
+        .ok_or_else(|| anyhow::anyhow!("Invalid public key path"))?;
+    let path = pub_keys_dir.join(file_name);
+    let key_hex = hex::encode(key.as_bytes());
+    if fs::read_to_string(&path).is_ok_and(|cached| cached == key_hex) {
+        return Ok(path);
     }
-    let key = TransportPublicKey::from_text(text).map_err(|e| Unusable(e.into()))?;
-
-    // Cached as hex whatever the index served: a release before base58
-    // support (crash-loop rollback can reinstall one) reads this cache and
-    // understands only hex.
-    let local_path = pub_keys_dir.join(file_name);
-    fs::write(&local_path, hex::encode(key.as_bytes())).map_err(|e| {
-        LocalWrite(
-            anyhow::Error::new(e)
-                .context(format!("failed writing gateway pubkey to {local_path:?}")),
-        )
+    fs::write(&path, key_hex).map_err(|e| {
+        anyhow::Error::new(e).context(format!("failed writing gateway pubkey to {path:?}"))
     })?;
-    Ok(local_path)
+    Ok(path)
 }
 
 /// What [`load_gateways_from_index`] found.
 struct IndexLoad {
     /// Gateways whose key is usable locally.
     gateways: Gateways,
-    /// Index entries skipped because no usable key could be obtained for them,
-    /// with the index's own key path. The caller uses these to keep a cached
-    /// entry for the same address rather than shrink the cache.
+    /// Index entries skipped because their key is missing or malformed, or could
+    /// not be stored locally, with the index's own key path. The caller uses
+    /// these to keep a cached entry for the same address rather than shrink the
+    /// cache.
     unusable: Vec<GatewayConfig>,
 }
 
-/// Maximum number of key fetches in flight at once. Each has its own 30 s HTTP
-/// timeout, so an index of up to this many gateways costs at most one timeout
-/// in the worst case instead of one per gateway.
-const INDEX_KEY_FETCH_CONCURRENCY: usize = 8;
-
-async fn load_gateways_from_index(url: &str, pub_keys_dir: &Path) -> anyhow::Result<IndexLoad> {
-    use futures::StreamExt;
-
+/// Fetch the remote gateway index, check its signature against `keyset`, and
+/// store its gateways' keys in `pub_keys_dir`.
+async fn load_gateways_from_index(
+    url: &str,
+    keyset: &[u8],
+    pub_keys_dir: &Path,
+) -> anyhow::Result<IndexLoad> {
     // Use an explicit timeout so the node doesn't hang indefinitely when the
     // network is unavailable (e.g., immediately after a Windows restart before
     // the network stack is ready). See #3716, #3717.
@@ -9486,97 +9499,45 @@ async fn load_gateways_from_index(url: &str, pub_keys_dir: &Path) -> anyhow::Res
         .timeout(std::time::Duration::from_secs(30))
         .build()?;
 
-    let response = client
-        .get(url)
-        .send()
-        .await?
-        .error_for_status()?
-        .text()
-        .await?;
+    let index = gateway_index::fetch_verified(&client, url, keyset).await?;
+    let mut gateways = Vec::new();
+    let mut unusable = Vec::new();
     // Name the remote index, not a local file: a duplicate spelling published
     // there would otherwise have every node on the network tell its operator to
     // go edit an innocent gateways.toml, on every boot.
-    let mut gateways: Gateways = parse_index_tolerating_bad_entries(&response, url)?;
-    let mut base_url = reqwest::Url::parse(url)?;
-    base_url.set_path("");
-
-    // One gateway whose key cannot be fetched or validated (a 404 for a gateway
-    // the index lists before its key is served, a truncated body, a timeout)
-    // must not fail the whole load: every peer would then keep its stale cache,
-    // so a single bad entry would block the update for the entire network. Each
-    // entry is resolved on its own. If its fetch fails but an earlier fetch left
-    // a valid key file, that key is reused; otherwise just that entry is skipped.
-    let resolved = futures::stream::iter(std::mem::take(&mut gateways.gateways))
-        .map(|mut gateway| {
-            let (client, base_url) = (&client, &base_url);
-            async move {
-                gateway.location = None; // always ignore any location from files if set, it should be derived from IP
-                match fetch_index_gateway_key(client, base_url, &gateway, pub_keys_dir).await {
-                    Ok(local_path) => Ok((gateway, local_path)),
-                    Err(error) => {
-                        let (what, error) = match error {
-                            IndexKeyError::Unusable(e) => (
-                                "Gateway key from the remote index could not be fetched or is invalid",
-                                e,
-                            ),
-                            IndexKeyError::LocalWrite(e) => (
-                                "Could not store a fetched gateway key on the local disk",
-                                e,
-                            ),
-                        };
-                        tracing::warn!(
-                            address = ?gateway.address,
-                            public_key_path = ?gateway.public_key_path,
-                            error = %format!("{error:#}"),
-                            "{what}"
-                        );
-                        match cached_gateway_key(&gateway, pub_keys_dir) {
-                            Some(local_path) => {
-                                tracing::warn!(
-                                    address = ?gateway.address,
-                                    cached_key = ?local_path,
-                                    "Using the previously cached key for this gateway"
-                                );
-                                Ok((gateway, local_path))
-                            }
-                            None => {
-                                tracing::warn!(
-                                    address = ?gateway.address,
-                                    "Skipping gateway from the remote index: no usable key"
-                                );
-                                Err(gateway)
-                            }
-                        }
-                    }
-                }
-            }
-        })
-        .buffered(INDEX_KEY_FETCH_CONCURRENCY)
-        .collect::<Vec<_>>()
-        .await;
-
-    let mut valid_gateways = Vec::with_capacity(resolved.len());
-    let mut unusable = Vec::new();
-    for outcome in resolved {
-        match outcome {
-            Ok((mut gateway, local_path)) => {
+    for IndexEntry { mut gateway, key } in parse_index_tolerating_bad_entries(&index, url)? {
+        gateway.location = None; // always ignore any location from files if set, it should be derived from IP
+        // One bad entry must not fail the whole load: every peer would then
+        // keep its stale cache, so a single mistake would block the update for
+        // the entire network.
+        match key.and_then(|key| store_index_gateway_key(&gateway, &key, pub_keys_dir)) {
+            Ok(local_path) => {
                 gateway.public_key_path = local_path;
-                valid_gateways.push(gateway);
+                gateways.push(gateway);
             }
-            Err(gateway) => unusable.push(gateway),
+            Err(error) => {
+                tracing::warn!(
+                    address = ?gateway.address,
+                    error = %format!("{error:#}"),
+                    "Skipping gateway from the remote index: no usable key"
+                );
+                unusable.push(gateway);
+            }
         }
     }
-
-    gateways.gateways = valid_gateways;
-    Ok(IndexLoad { gateways, unusable })
+    Ok(IndexLoad {
+        gateways: Gateways { gateways },
+        unusable,
+    })
 }
 
 /// Keep, in the set that will replace and be saved over the local cache, the
 /// cached entry for every address the index listed but whose key was unusable
-/// this time (a transient timeout, or a key not deployed yet).
+/// this time (a mistake in its entry, or a failed write to the local disk).
 ///
 /// Without this a partial index would shrink the cache: a gateway that is fine
-/// but whose key host hiccuped once would be dropped from `gateways.toml`.
+/// but whose entry was published with a typo would be dropped from
+/// `gateways.toml`.
 /// Only applies when at least one index gateway was usable; if none was, the
 /// caller falls back to the cache (and the compiled-in list) as a whole.
 fn keep_cached_entries_for_unusable(
@@ -11537,7 +11498,7 @@ shutdown-drain-secs = 42
         let source = include_str!("config.rs");
         // Assembled at runtime: spelled out as a literal, the needle would
         // appear in this test's own text and match itself. (It did.)
-        let needle = format!("parse_index_tolerating_bad_entries(&response, {})", "url");
+        let needle = format!("parse_index_tolerating_bad_entries(&index, {})", "url");
         assert!(
             source.contains(&needle),
             "load_gateways_from_index must pass the index URL as the source \
@@ -15509,6 +15470,7 @@ shutdown-drain-secs = 42
                 // serde-skip: a per-boot migration record, never persisted.
                 dropped_persisted_loopback: None,
                 ignored_empty_gateways_file: None,
+                gateway_index_error: None,
             },
             ws_api: WebsocketApiConfig {
                 // Deliberately NOT an auto-derivable address: this guard is
@@ -15871,6 +15833,7 @@ shutdown-drain-secs = 42
             skip_load_from_network,
             dropped_persisted_loopback: _, // serde-skip: per-boot migration record
             ignored_empty_gateways_file: _, // serde-skip: per-boot warning record
+            gateway_index_error: _,        // serde-skip: per-boot warning record
         } = network_api;
         assert_eq!(address, seed.network_api.address, "network_api.address");
         assert_eq!(port, seed.network_api.port, "network_api.port");
@@ -16443,158 +16406,251 @@ shutdown-drain-secs = 42
         );
     }
 
+    /// Serve `doc` at `path` with a signature by the test key beside it.
+    fn expect_signed_index(server: &Server, path: &str, doc: &str) {
+        expect_index(server, path, doc, gateway_index::test_signing::sign(doc));
+    }
+
+    fn expect_index(server: &Server, path: &str, doc: &str, sigset: Vec<u8>) {
+        server.expect(
+            Expectation::matching(request::path(path.to_string()))
+                .times(1..)
+                .respond_with(status_code(200).body(doc.to_string())),
+        );
+        server.expect(
+            Expectation::matching(request::path(format!("{path}.sigset")))
+                .times(1..)
+                .respond_with(status_code(200).body(sigset)),
+        );
+    }
+
+    async fn load_test_index(server: &Server, pub_keys_dir: &Path) -> anyhow::Result<IndexLoad> {
+        load_gateways_from_index(
+            &server.url_str("/gateways"),
+            &gateway_index::test_signing::TEST_KEYSET,
+            pub_keys_dir,
+        )
+        .await
+    }
+
+    /// An index entry carrying its key, as published.
+    fn index_entry(host: &str, file: &str, key: &str) -> String {
+        format!(
+            "[[gateways]]\naddress = {{ hostname = \"{host}\" }}\n\
+             public_key = \"/keys/{file}\"\nkey = \"{key}\"\n\n"
+        )
+    }
+
+    /// The server has no expectation for `/keys/gw.pub`, so this also fails if
+    /// the node fetches the unsigned key file.
     #[tokio::test]
     async fn test_load_gateways_from_index() {
+        let key = random_key_hex();
         let server = Server::run();
-        server.expect(
-            Expectation::matching(all_of!(request::method("GET"), request::path("/gateways")))
-                .respond_with(status_code(200).body(
-                    r#"
-                    [[gateways]]
-                    address = { hostname = "example.com" }
-                    public_key = "/path/to/public_key.pem"
-                    "#,
-                )),
+        expect_signed_index(
+            &server,
+            "/gateways",
+            &index_entry("example.com", "gw.pub", &key),
         );
 
-        let url = server.url_str("/gateways");
-
-        // Generate a valid X25519 public key in hex format
-        let keypair = TransportKeypair::new();
-        let key_hex = hex::encode(keypair.public().as_bytes());
-        server.expect(
-            Expectation::matching(request::path("/path/to/public_key.pem"))
-                .respond_with(status_code(200).body(key_hex)),
-        );
-
-        let pub_keys_dir = tempfile::tempdir().unwrap();
-        let gateways = load_gateways_from_index(&url, pub_keys_dir.path())
-            .await
-            .unwrap()
-            .gateways;
+        let dir = tempfile::tempdir().unwrap();
+        let gateways = load_test_index(&server, dir.path()).await.unwrap().gateways;
 
         assert_eq!(gateways.gateways.len(), 1);
         assert_eq!(
             gateways.gateways[0].address,
             Address::Hostname("example.com".to_string())
         );
-        assert_eq!(
-            gateways.gateways[0].public_key_path,
-            pub_keys_dir.path().join("public_key.pem")
+        let path = dir.path().join("gw.pub");
+        assert_eq!(gateways.gateways[0].public_key_path, path);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), key);
+    }
+
+    /// #6565: a list that is changed, signed by someone else, or not signed at
+    /// all is an error and leaves no key behind.
+    #[tokio::test]
+    async fn load_gateways_from_index_refuses_a_list_without_a_valid_signature() {
+        let good = index_entry("good.example.com", "gw.pub", &random_key_hex());
+        let forged = index_entry("evil.example.com", "gw.pub", &random_key_hex());
+        let others =
+            gateway_index::test_signing::sign_with(8, b"freenet-core gateway list v1", &forged);
+        for (why, sigset) in [
+            (
+                "changed after signing",
+                gateway_index::test_signing::sign(&good),
+            ),
+            ("signed by another key", others),
+            ("empty signature", Vec::new()),
+        ] {
+            let server = Server::run();
+            expect_index(&server, "/gateways", &forged, sigset);
+            let dir = tempfile::tempdir().unwrap();
+            let Err(err) = load_test_index(&server, dir.path()).await else {
+                panic!("{why}: the list was accepted");
+            };
+            assert!(
+                err.to_string().contains("not validly signed"),
+                "{why}: {err:#}"
+            );
+            assert!(!dir.path().join("gw.pub").exists(), "{why}");
+        }
+
+        // No signature file at all.
+        let server = Server::run();
+        server.expect(
+            Expectation::matching(request::path("/gateways"))
+                .times(..)
+                .respond_with(status_code(200).body(forged)),
         );
-        assert!(pub_keys_dir.path().join("public_key.pem").exists());
+        server.expect(
+            Expectation::matching(request::path("/gateways.sigset")).respond_with(status_code(404)),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_test_index(&server, dir.path()).await.is_err());
+    }
+
+    /// #6565, end to end: a node offered a forged list starts on its cached and
+    /// compiled-in gateways, keeps its cache, and says why.
+    #[tokio::test]
+    async fn a_forged_index_leaves_the_node_on_its_known_gateways() {
+        let dir = tempfile::tempdir().unwrap();
+        write_cached_gateways(dir.path(), &[("gw-a.example:31337", "cached_a.pub")]);
+        let forged = index_entry("evil.example:31337", "cached_a.pub", &random_key_hex());
+        let server = Server::run();
+        expect_index(
+            &server,
+            "/gateways.toml",
+            &forged,
+            gateway_index::test_signing::sign("another list"),
+        );
+        let key_b = random_key_hex();
+
+        let cfg = plain_peer_args(dir.path())
+            .build_with_gateway_sources(
+                &server.url_str("/gateways.toml"),
+                &gateway_index::test_signing::TEST_KEYSET,
+                &one_fallback(&key_b),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            cfg.gateways.iter().map(|g| &g.address).collect::<Vec<_>>(),
+            vec![
+                &Address::Hostname("gw-a.example:31337".to_string()),
+                &Address::Hostname("gw-b.example:31338".to_string()),
+            ]
+        );
+        let saved = fs::read_to_string(dir.path().join("gateways.toml")).unwrap();
+        assert!(!saved.contains("evil"), "{saved}");
+
+        let (logs, guard) = crate::util::test_log_capture::install();
+        cfg.log_gateway_index_error();
+        drop(guard);
+        let logs = logs.lock().unwrap().clone();
+        assert!(
+            logs.iter()
+                .any(|l| l.starts_with("WARN") && l.contains("not validly signed")),
+            "captured: {logs:?}"
+        );
+    }
+
+    /// The list signed with the real key loads through the production key set
+    /// and names the gateways compiled into this build, so neither copy was
+    /// mistyped.
+    #[tokio::test]
+    async fn the_signed_production_list_matches_the_compiled_in_gateways() {
+        let server = Server::run();
+        expect_index(
+            &server,
+            "/gateways",
+            include_str!("config/gateway-list/gateways.toml"),
+            include_bytes!("config/gateway-list/gateways.toml.sigset").to_vec(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let load = load_gateways_from_index(
+            &server.url_str("/gateways"),
+            gateway_index::KEYSET,
+            dir.path(),
+        )
+        .await
+        .unwrap();
+        assert!(load.unusable.is_empty());
+        let listed: Vec<_> = load
+            .gateways
+            .gateways
+            .iter()
+            .map(|g| {
+                let Address::Hostname(host) = &g.address else {
+                    panic!("unexpected address {:?}", g.address);
+                };
+                (
+                    host.clone(),
+                    fs::read_to_string(&g.public_key_path).unwrap(),
+                )
+            })
+            .collect();
+        let compiled: Vec<_> = FALLBACK_GATEWAYS
+            .iter()
+            .map(|(host, key)| (host.to_string(), key.to_string()))
+            .collect();
+        assert_eq!(listed, compiled);
     }
 
     /// One gateway whose key cannot be used must not poison the whole index:
     /// the others are still loaded (and so still replace the local cache).
-    /// Before, a single 404 aborted `load_gateways_from_index`, and a newly
-    /// added gateway whose key was not served yet kept every peer on its
-    /// stale cache.
     #[tokio::test]
     async fn load_gateways_from_index_skips_a_bad_entry() {
+        let good = random_key_hex();
+        let good_two = random_key_hex();
+        let doc = [
+            toml_entry("missing-key.example.com", Some("/keys/missing.pub")),
+            index_entry(
+                "short-key.example.com",
+                "short.pub",
+                &hex::encode([1u8; 31]),
+            ),
+            index_entry("good.example.com", "good.pub", &good),
+            index_entry("not-hex.example.com", "not_hex.pub", "zz-not-hex"),
+            toml_entry("no-key-path.example.com", None),
+            index_entry("good-two.example.com", "good_two.pub", &good_two),
+        ]
+        .concat();
         let server = Server::run();
-        server.expect(
-            Expectation::matching(all_of!(request::method("GET"), request::path("/gateways")))
-                .times(1..)
-                .respond_with(status_code(200).body(
-                    r#"
-                    [[gateways]]
-                    address = { hostname = "missing-key.example.com" }
-                    public_key = "/keys/missing.pub"
+        expect_signed_index(&server, "/gateways", &doc);
 
-                    [[gateways]]
-                    address = { hostname = "short-key.example.com" }
-                    public_key = "/keys/short.pub"
+        let dir = tempfile::tempdir().unwrap();
+        // A bad key must not overwrite a good cached one of the same name.
+        std::fs::write(dir.path().join("not_hex.pub"), &good).unwrap();
 
-                    [[gateways]]
-                    address = { hostname = "good.example.com" }
-                    public_key = "/keys/good.pub"
-
-                    [[gateways]]
-                    address = { hostname = "not-hex.example.com" }
-                    public_key = "/keys/not_hex.pub"
-
-                    [[gateways]]
-                    address = { hostname = "no-key-field.example.com" }
-
-                    [[gateways]]
-                    address = { hostname = "good-two.example.com" }
-                    public_key = "/keys/good_two.pub"
-                    "#,
-                )),
-        );
-        let good_hex = hex::encode(TransportKeypair::new().public().as_bytes());
-        let good_two_hex = hex::encode(TransportKeypair::new().public().as_bytes());
-        server.expect(
-            Expectation::matching(request::path("/keys/missing.pub"))
-                .times(1..)
-                .respond_with(status_code(404)),
-        );
-        server.expect(
-            Expectation::matching(request::path("/keys/short.pub"))
-                .times(1..)
-                .respond_with(status_code(200).body(hex::encode([1u8; 31]))),
-        );
-        server.expect(
-            Expectation::matching(request::path("/keys/good.pub"))
-                .times(1..)
-                .respond_with(status_code(200).body(good_hex.clone())),
-        );
-        server.expect(
-            Expectation::matching(request::path("/keys/not_hex.pub"))
-                .times(1..)
-                .respond_with(status_code(200).body("zz-not-hex")),
-        );
-        server.expect(
-            Expectation::matching(request::path("/keys/good_two.pub"))
-                .times(1..)
-                .respond_with(status_code(200).body(good_two_hex.clone())),
-        );
-
-        let pub_keys_dir = tempfile::tempdir().unwrap();
-        // A previously cached good key under a name that a bad key then reuses
-        // must survive: a rejected body must not overwrite it.
-        std::fs::write(pub_keys_dir.path().join("not_hex.pub"), &good_hex).unwrap();
-
-        let gateways = load_gateways_from_index(&server.url_str("/gateways"), pub_keys_dir.path())
+        let load = load_test_index(&server, dir.path())
             .await
-            .expect("one bad entry must not fail the whole index")
-            .gateways;
-        let hosts: Vec<_> = gateways
-            .gateways
-            .iter()
-            .map(|gw| gw.address.clone())
-            .collect();
+            .expect("one bad entry must not fail the whole index");
+        let hosts = |gateways: &[GatewayConfig]| -> Vec<Address> {
+            gateways.iter().map(|g| g.address.clone()).collect()
+        };
+        let host = |name: &str| Address::Hostname(format!("{name}.example.com"));
         assert_eq!(
-            hosts,
-            vec![
-                Address::Hostname("good.example.com".to_string()),
-                // Served a bad body, but an earlier fetch left a valid key:
-                // that one is reused.
-                Address::Hostname("not-hex.example.com".to_string()),
-                Address::Hostname("good-two.example.com".to_string()),
-            ]
+            hosts(&load.gateways.gateways),
+            [host("good"), host("good-two")]
         );
         assert_eq!(
-            std::fs::read_to_string(pub_keys_dir.path().join("not_hex.pub")).unwrap(),
-            good_hex,
-            "a rejected key body must not overwrite the cached key file"
+            hosts(&load.unusable),
+            [host("missing-key"), host("short-key"), host("not-hex")]
         );
-        // The usable keys were actually stored where the entries point.
-        for (gw, expected) in gateways
-            .gateways
-            .iter()
-            .zip([&good_hex, &good_hex, &good_two_hex])
-        {
+        for (gw, expected) in load.gateways.gateways.iter().zip([&good, &good_two]) {
             assert_eq!(
                 &std::fs::read_to_string(&gw.public_key_path).unwrap(),
                 expected
             );
-            assert_eq!(gw.public_key_path.parent().unwrap(), pub_keys_dir.path());
+            assert_eq!(gw.public_key_path.parent().unwrap(), dir.path());
         }
-        // Rejected bodies left nothing behind for the entries that had no cache.
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("not_hex.pub")).unwrap(),
+            good
+        );
         for name in ["missing.pub", "short.pub"] {
-            assert!(!pub_keys_dir.path().join(name).exists(), "{name}");
+            assert!(!dir.path().join(name).exists(), "{name}");
         }
     }
 
@@ -16604,28 +16660,48 @@ shutdown-drain-secs = 42
     #[tokio::test]
     async fn load_gateways_from_index_all_bad_yields_empty() {
         let server = Server::run();
-        server.expect(
-            Expectation::matching(request::path("/gateways"))
-                .times(1..)
-                .respond_with(status_code(200).body(
-                    r#"
-                    [[gateways]]
-                    address = { hostname = "a.example.com" }
-                    public_key = "/keys/a.pub"
-                    "#,
-                )),
+        expect_signed_index(
+            &server,
+            "/gateways",
+            &toml_entry("a.example.com", Some("/keys/a.pub")),
         );
-        server.expect(
-            Expectation::matching(request::path("/keys/a.pub"))
-                .times(1..)
-                .respond_with(status_code(404)),
-        );
-        let pub_keys_dir = tempfile::tempdir().unwrap();
-        let gateways = load_gateways_from_index(&server.url_str("/gateways"), pub_keys_dir.path())
-            .await
-            .unwrap()
-            .gateways;
-        assert!(gateways.gateways.is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let load = load_test_index(&server, dir.path()).await.unwrap();
+        assert!(load.gateways.gateways.is_empty());
+    }
+
+    /// A key that changed in the list replaces the cached one, and a key that
+    /// did not needs no write, so it survives a directory that cannot be
+    /// written to.
+    #[test]
+    fn store_index_gateway_key_replaces_only_a_different_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = parse_index_tolerating_bad_entries(
+            &toml_entry("a.example.com", Some("/keys/a.pub")),
+            "idx",
+        )
+        .unwrap()
+        .remove(0)
+        .gateway;
+        let (old, new) = (TransportKeypair::new(), TransportKeypair::new());
+        for key in [&old, &new] {
+            let path = store_index_gateway_key(&gateway, key.public(), dir.path()).unwrap();
+            assert_eq!(
+                fs::read_to_string(path).unwrap(),
+                hex::encode(key.public().as_bytes())
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.path().join("a.pub");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+            store_index_gateway_key(&gateway, new.public(), dir.path())
+                .expect("an unchanged key needs no write");
+        }
+        store_index_gateway_key(&gateway, new.public(), &dir.path().join("gone"))
+            .expect_err("a key that cannot be stored is an error");
     }
 
     fn toml_entry(host: &str, key: Option<&str>) -> String {
@@ -16659,9 +16735,8 @@ shutdown-drain-secs = 42
         let parsed = parse_index_tolerating_bad_entries(mixed, "idx").unwrap();
         assert_eq!(
             parsed
-                .gateways
                 .iter()
-                .map(|g| g.address.clone())
+                .map(|e| e.gateway.address.clone())
                 .collect::<Vec<_>>(),
             vec![
                 Address::Hostname("a.example.com".to_string()),
@@ -16669,16 +16744,17 @@ shutdown-drain-secs = 42
             ]
         );
 
-        // A fully valid index takes the strict path unchanged.
+        // A fully valid index, including a field this release does not know
+        // (`pq_key_hash` is reserved for #6567).
         let ok = format!(
             "{}{}",
             toml_entry("a.example.com", Some("/k/a.pub")),
-            toml_entry("b.example.com", Some("/k/b.pub"))
+            toml_entry("b.example.com", Some("/k/b.pub\"\npq_key_hash = \"00ff"))
         );
+        assert!(ok.contains("\npq_key_hash = \"00ff\"\n"));
         assert_eq!(
             parse_index_tolerating_bad_entries(&ok, "idx")
                 .unwrap()
-                .gateways
                 .len(),
             2
         );
@@ -16687,15 +16763,14 @@ shutdown-drain-secs = 42
         assert!(
             parse_index_tolerating_bad_entries(&none, "idx")
                 .unwrap()
-                .gateways
                 .is_empty()
         );
     }
 
-    /// A partial index (a key that 404s or timed out this time) must not shrink
-    /// the cache: build keeps the previously fetched key, and the saved
-    /// `gateways.toml` still lists the gateway. A brand-new gateway whose key is
-    /// not served yet is simply not added.
+    /// A partial index (an entry published with a broken key) must not shrink
+    /// the cache: build keeps the cached entry and its key, and the saved
+    /// `gateways.toml` still lists the gateway. A brand-new gateway with a broken
+    /// key is simply not added.
     #[tokio::test]
     async fn a_partial_index_does_not_shrink_the_gateway_cache() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -16712,34 +16787,25 @@ shutdown-drain-secs = 42
             network_api: NetworkArgs::default(),
             ..Default::default()
         };
-        let index_doc = ["a", "b", "c", "d"]
-            .iter()
-            .map(|n| toml_entry(&format!("{n}.example.com"), Some(&format!("/k/{n}.pub"))))
-            .collect::<String>();
         let keys: Vec<String> = (0..3)
             .map(|_| hex::encode(TransportKeypair::new().public().as_bytes()))
             .collect();
         let host = |n: &str| Address::Hostname(format!("{n}.example.com"));
 
-        // Boot 1: A, B, C are served; D does not exist yet.
+        let index_doc = |c_key: &str| {
+            [
+                ("a", keys[0].as_str()),
+                ("b", &keys[1]),
+                ("c", c_key),
+                ("d", "broken"),
+            ]
+            .map(|(n, key)| index_entry(&format!("{n}.example.com"), &format!("{n}.pub"), key))
+            .concat()
+        };
+
+        // Boot 1: A, B and C are good; D's key is broken.
         let server1 = Server::run();
-        server1.expect(
-            Expectation::matching(request::path("/idx"))
-                .times(1..)
-                .respond_with(status_code(200).body(index_doc.clone())),
-        );
-        for (n, key) in ["a", "b", "c"].iter().zip(&keys) {
-            server1.expect(
-                Expectation::matching(request::path(format!("/k/{n}.pub")))
-                    .times(1..)
-                    .respond_with(status_code(200).body(key.clone())),
-            );
-        }
-        server1.expect(
-            Expectation::matching(request::path("/k/d.pub"))
-                .times(1..)
-                .respond_with(status_code(404)),
-        );
+        expect_signed_index(&server1, "/idx", &index_doc(&keys[2]));
         let first = args()
             .build_with_gateways_index(&server1.url_str("/idx"))
             .await
@@ -16756,27 +16822,9 @@ shutdown-drain-secs = 42
         let cached = parse_gateways_toml(&cached_file, "gateways.toml").unwrap();
         assert_eq!(cached.gateways.len(), 3);
 
-        // Boot 2: C's key now 404s (and D's still does).
+        // Boot 2: C's key is broken too.
         let server2 = Server::run();
-        server2.expect(
-            Expectation::matching(request::path("/idx"))
-                .times(1..)
-                .respond_with(status_code(200).body(index_doc)),
-        );
-        for (n, key) in ["a", "b"].iter().zip(&keys) {
-            server2.expect(
-                Expectation::matching(request::path(format!("/k/{n}.pub")))
-                    .times(1..)
-                    .respond_with(status_code(200).body(key.clone())),
-            );
-        }
-        for n in ["c", "d"] {
-            server2.expect(
-                Expectation::matching(request::path(format!("/k/{n}.pub")))
-                    .times(1..)
-                    .respond_with(status_code(404)),
-            );
-        }
+        expect_signed_index(&server2, "/idx", &index_doc("broken"));
         let second = args()
             .build_with_gateways_index(&server2.url_str("/idx"))
             .await
@@ -16788,7 +16836,7 @@ shutdown-drain-secs = 42
                 .map(|g| g.address.clone())
                 .collect::<Vec<_>>(),
             vec![host("a"), host("b"), host("c")],
-            "C keeps its cached key; new, unserved D is not added"
+            "C keeps its cached key; new, broken D is not added"
         );
         let c = second
             .gateways
@@ -17131,13 +17179,17 @@ shutdown-drain-secs = 42
     }
 
     #[tokio::test]
-    #[ignore = "Requires gateway keys to be updated to X25519 format (issue #2531)"]
+    #[ignore = "Reads the live list on freenet.org"]
     async fn test_remote_freenet_gateways() {
         let tmp_dir = tempfile::tempdir().unwrap();
-        let gateways = load_gateways_from_index(FREENET_GATEWAYS_INDEX, tmp_dir.path())
-            .await
-            .unwrap()
-            .gateways;
+        let gateways = load_gateways_from_index(
+            FREENET_GATEWAYS_INDEX,
+            gateway_index::KEYSET,
+            tmp_dir.path(),
+        )
+        .await
+        .unwrap()
+        .gateways;
         assert!(!gateways.gateways.is_empty());
 
         for gw in gateways.gateways {
@@ -17433,73 +17485,24 @@ shutdown-drain-secs = 42
         assert!(parse_gateway("192.168.1.1:31337,", tmp_dir.path()).is_err());
     }
 
-    /// The cached index key check accepts a base58 file as well as a hex one
-    /// an older release wrote (trailing newline, uppercase), and still refuses
-    /// a key of the wrong length in either encoding.
-    #[test]
-    fn cached_gateway_key_accepts_base58_and_legacy_hex() {
-        let dir = tempfile::tempdir().unwrap();
-        let key = TransportKeypair::new();
-        let key_bytes = key.public().as_bytes();
-        let files = [
-            ("hex.pub", format!("{}\n", hex::encode(key_bytes)), true),
-            ("upper.pub", hex::encode_upper(key_bytes), true),
-            ("b58.pub", bs58::encode(key_bytes).into_string(), true),
-            (
-                "short_b58.pub",
-                bs58::encode([7u8; 31]).into_string(),
-                false,
-            ),
-            ("short_hex.pub", hex::encode([7u8; 31]), false),
-            ("garbage.pub", "zz-not-a-key".to_string(), false),
-        ];
-        for (name, content, usable) in files {
-            std::fs::write(dir.path().join(name), content).unwrap();
-            let gateway = GatewayConfig {
-                address: Address::Hostname("gw.example.com".to_string()),
-                public_key_path: PathBuf::from(format!("/keys/{name}")),
-                location: None,
-                native: false,
-                ipv6: None,
-            };
-            assert_eq!(
-                cached_gateway_key(&gateway, dir.path()),
-                usable.then(|| dir.path().join(name)),
-                "{name}"
-            );
-        }
-    }
-
-    /// An index that serves a base58 key is usable, and the copy cached
+    /// An index that lists a base58 key is usable, and the copy cached
     /// locally is hex so a rolled-back release can still read the cache.
     #[tokio::test]
     async fn load_gateways_from_index_accepts_base58_key_and_caches_hex() {
-        let server = Server::run();
-        server.expect(
-            Expectation::matching(all_of!(request::method("GET"), request::path("/gateways")))
-                .respond_with(status_code(200).body(
-                    r#"
-                    [[gateways]]
-                    address = { hostname = "example.com" }
-                    public_key = "/keys/gw.pub"
-                    "#,
-                )),
-        );
         let keypair = TransportKeypair::new();
         let key_b58 = bs58::encode(keypair.public().as_bytes()).into_string();
-        server.expect(
-            Expectation::matching(request::path("/keys/gw.pub"))
-                .respond_with(status_code(200).body(format!("{key_b58}\n"))),
+        let server = Server::run();
+        expect_signed_index(
+            &server,
+            "/gateways",
+            &index_entry("example.com", "gw.pub", &key_b58),
         );
 
-        let pub_keys_dir = tempfile::tempdir().unwrap();
-        let gateways = load_gateways_from_index(&server.url_str("/gateways"), pub_keys_dir.path())
-            .await
-            .unwrap()
-            .gateways;
+        let dir = tempfile::tempdir().unwrap();
+        let gateways = load_test_index(&server, dir.path()).await.unwrap().gateways;
 
         assert_eq!(gateways.gateways.len(), 1, "the base58 key must be usable");
-        let cached = std::fs::read_to_string(pub_keys_dir.path().join("gw.pub")).unwrap();
+        let cached = std::fs::read_to_string(dir.path().join("gw.pub")).unwrap();
         assert_eq!(cached, hex::encode(keypair.public().as_bytes()));
     }
 
@@ -17905,7 +17908,11 @@ shutdown-drain-secs = 42
     async fn build_capturing(args: ConfigArgs, fallback: &[(&str, &str)]) -> (Config, Vec<String>) {
         let (logs, guard) = crate::util::test_log_capture::install();
         let cfg = args
-            .build_with_gateway_sources("http://127.0.0.1:9/unused", fallback)
+            .build_with_gateway_sources(
+                "http://127.0.0.1:9/unused",
+                &gateway_index::test_signing::TEST_KEYSET,
+                fallback,
+            )
             .await
             .unwrap();
         drop(guard);
@@ -17986,24 +17993,15 @@ shutdown-drain-secs = 42
         fs::write(&file, "gateways = []\n").unwrap();
 
         let server = Server::run();
-        server.expect(
-            Expectation::matching(all_of!(request::method("GET"), request::path("/gateways")))
-                .respond_with(status_code(200).body(
-                    r#"
-                    [[gateways]]
-                    address = { hostname = "example.com" }
-                    public_key = "/path/to/public_key.pem"
-                    "#,
-                )),
-        );
-        server.expect(
-            Expectation::matching(request::path("/path/to/public_key.pem"))
-                .respond_with(status_code(200).body(random_key_hex())),
+        expect_signed_index(
+            &server,
+            "/gateways",
+            &index_entry("example.com", "gw.pub", &random_key_hex()),
         );
         let url = server.url_str("/gateways");
 
         let cfg = plain_peer_args(dir.path())
-            .build_with_gateway_sources(&url, &[])
+            .build_with_gateway_sources(&url, &gateway_index::test_signing::TEST_KEYSET, &[])
             .await
             .unwrap();
 
@@ -18077,7 +18075,11 @@ shutdown-drain-secs = 42
         let mut args = plain_peer_args(dir.path());
         args.mode = Some(OperationMode::Local);
         let cfg = args
-            .build_with_gateway_sources("http://127.0.0.1:9/unused", &[])
+            .build_with_gateway_sources(
+                "http://127.0.0.1:9/unused",
+                &gateway_index::test_signing::TEST_KEYSET,
+                &[],
+            )
             .await
             .unwrap();
         assert!(cfg.gateways.is_empty());
@@ -18094,9 +18096,13 @@ shutdown-drain-secs = 42
         let before = fs::read_to_string(dir.path().join("gateways.toml")).unwrap();
         let mut args = plain_peer_args(dir.path());
         args.mode = Some(OperationMode::Local);
-        args.build_with_gateway_sources("http://127.0.0.1:9/unused", &[])
-            .await
-            .unwrap();
+        args.build_with_gateway_sources(
+            "http://127.0.0.1:9/unused",
+            &gateway_index::test_signing::TEST_KEYSET,
+            &[],
+        )
+        .await
+        .unwrap();
         assert_eq!(
             fs::read_to_string(dir.path().join("gateways.toml")).unwrap(),
             before
@@ -18114,7 +18120,7 @@ shutdown-drain-secs = 42
         args.network_api.public_port = Some(31337);
         let (_server, index_url) = failing_gateways_index_server();
         let cfg = args
-            .build_with_gateway_sources(&index_url, &[])
+            .build_with_gateway_sources(&index_url, &gateway_index::test_signing::TEST_KEYSET, &[])
             .await
             .unwrap();
         assert!(cfg.is_gateway);
@@ -18133,7 +18139,7 @@ shutdown-drain-secs = 42
         args.network_api.public_port = Some(31337);
         let (_server, index_url) = failing_gateways_index_server();
         let cfg = args
-            .build_with_gateway_sources(&index_url, &[])
+            .build_with_gateway_sources(&index_url, &gateway_index::test_signing::TEST_KEYSET, &[])
             .await
             .unwrap();
         assert!(!cfg.is_gateway);
@@ -18153,7 +18159,7 @@ shutdown-drain-secs = 42
         args.network_api.public_address = Some("198.51.100.7".parse().unwrap());
         args.network_api.public_port = Some(31337);
         let (_server, index_url) = failing_gateways_index_server();
-        args.build_with_gateway_sources(&index_url, &[])
+        args.build_with_gateway_sources(&index_url, &gateway_index::test_signing::TEST_KEYSET, &[])
             .await
             .unwrap();
         assert_eq!(
@@ -18168,7 +18174,11 @@ shutdown-drain-secs = 42
         let dir = tempfile::tempdir().unwrap();
         let key = random_key_hex();
         let cfg = plain_peer_args(dir.path())
-            .build_with_gateway_sources("http://127.0.0.1:9/unused", &one_fallback(&key))
+            .build_with_gateway_sources(
+                "http://127.0.0.1:9/unused",
+                &gateway_index::test_signing::TEST_KEYSET,
+                &one_fallback(&key),
+            )
             .await
             .unwrap();
         assert_eq!(cfg.gateways.len(), 1);
@@ -18200,6 +18210,7 @@ shutdown-drain-secs = 42
                 })
         };
         let logger = at_statement("freenet::config::set_logger(");
+        at_statement("config.log_gateway_index_error();");
         let report = at_statement("config.log_ignored_empty_gateways_file();");
         let node = at_statement("run(config).await");
         assert!(
@@ -18280,7 +18291,11 @@ shutdown-drain-secs = 42
             let fallback = [("gw-a.example:31337", key.as_str())];
 
             let cfg = plain_peer_args(dir)
-                .build_with_gateway_sources(&index_url, &fallback)
+                .build_with_gateway_sources(
+                    &index_url,
+                    &gateway_index::test_signing::TEST_KEYSET,
+                    &fallback,
+                )
                 .await
                 .unwrap_or_else(|e| {
                     panic!("{label}: a peer with a compiled-in fallback must start: {e}")
@@ -18317,7 +18332,11 @@ shutdown-drain-secs = 42
         ];
 
         let cfg = plain_peer_args(dir)
-            .build_with_gateway_sources(&index_url, &fallback)
+            .build_with_gateway_sources(
+                &index_url,
+                &gateway_index::test_signing::TEST_KEYSET,
+                &fallback,
+            )
             .await
             .unwrap();
 
@@ -18383,7 +18402,11 @@ shutdown-drain-secs = 42
         let fallback = [("gw-a.example:31337", key.as_str())];
 
         let cfg = args
-            .build_with_gateway_sources(&index_url, &fallback)
+            .build_with_gateway_sources(
+                &index_url,
+                &gateway_index::test_signing::TEST_KEYSET,
+                &fallback,
+            )
             .await
             .unwrap();
 
@@ -18401,29 +18424,21 @@ shutdown-drain-secs = 42
         let temp_dir = tempfile::tempdir().unwrap();
         let dir = temp_dir.path();
         let server = Server::run();
-        server.expect(
-            Expectation::matching(request::path("/gateways.toml")).respond_with(
-                status_code(200).body(
-                    r#"
-                    [[gateways]]
-                    public_key = "keys/gw-c.pub"
-
-                    [gateways.address]
-                    hostname = "gw-c.example:31337"
-                    "#,
-                ),
-            ),
-        );
-        server.expect(
-            Expectation::matching(request::path("/keys/gw-c.pub"))
-                .respond_with(status_code(200).body(random_key_hex())),
+        expect_signed_index(
+            &server,
+            "/gateways.toml",
+            &index_entry("gw-c.example:31337", "gw-c.pub", &random_key_hex()),
         );
         let index_url = server.url_str("/gateways.toml");
         let key_b = random_key_hex();
         let fallback = [("gw-b.example:31338", key_b.as_str())];
 
         let cfg = plain_peer_args(dir)
-            .build_with_gateway_sources(&index_url, &fallback)
+            .build_with_gateway_sources(
+                &index_url,
+                &gateway_index::test_signing::TEST_KEYSET,
+                &fallback,
+            )
             .await
             .unwrap();
 
@@ -18446,7 +18461,11 @@ shutdown-drain-secs = 42
         let fallback = [("gw-b.example:31338", key_b.as_str())];
 
         let cfg = args
-            .build_with_gateway_sources("http://127.0.0.1:9/unused", &fallback)
+            .build_with_gateway_sources(
+                "http://127.0.0.1:9/unused",
+                &gateway_index::test_signing::TEST_KEYSET,
+                &fallback,
+            )
             .await
             .unwrap();
 

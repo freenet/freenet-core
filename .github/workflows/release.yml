@@ -192,6 +192,11 @@ jobs:
           fi
           bash scripts/check-release-keys.sh
 
+      # #6565. Nodes ignore a gateway list they cannot verify.
+      - name: Verify the signature of the gateway list on freenet.org
+        if: steps.mode.outputs.live == 'true'
+        run: bash scripts/check-gateway-list.sh
+
       - name: Resolve + validate version
         id: validate
         env:

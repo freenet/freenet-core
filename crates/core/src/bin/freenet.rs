@@ -2869,6 +2869,9 @@ fn run_node(config_args: ConfigArgs) -> anyhow::Result<()> {
         // Same reason: the empty-gateways.toml warning (#5552) is recorded by
         // `build()`, which then overwrites the file.
         config.log_ignored_empty_gateways_file();
+        // Same reason: a gateway list that could not be fetched, or whose
+        // signature is bad (#6565), is recorded by `build()`.
+        config.log_gateway_index_error();
         // Same reason: a legacy `compile-isolation = "off"` read as the default,
         // or a failed config.toml rewrite, is recorded by `build()`.
         config.log_config_file_notes();

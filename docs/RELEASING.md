@@ -119,6 +119,50 @@ The same job signs the committed release fixture and a sample manifest with
 to verify against the committed `release-keyset.bin`, and uploads them as the
 `release-signing-dry-run` artifact.
 
+### Signing the gateway list (#6565)
+
+New nodes find the network through the list of gateways at
+`https://freenet.org/keys/gateways.toml`. It lives in `freenet/web`, in
+`hugo-site/static/keys/`. Nodes use it only if `gateways.toml.sigset` beside it
+holds valid Ed25519 and ML-DSA-87 signatures over its exact bytes. Otherwise they
+use the gateways they already know and the ones compiled in
+(`FALLBACK_GATEWAYS`), and log a warning. The verifier and the format are
+described in `crates/core/src/config/gateway_index.rs`.
+
+**To change the list** (any byte of it, comments included):
+
+1. Open a PR in `freenet/web` that edits `gateways.toml`. Each entry needs the
+   gateway's X25519 key twice: as `key`, and in the file that `public_key` names,
+   which nodes from before the signature read.
+2. Once the list is reviewed, sign it. Use the commit SHA of the PR, and the
+   `sha256sum` of the file you reviewed:
+
+   ```
+   gh workflow run sign-gateway-list.yml -R freenet/freenet-core --ref main \
+     -f web_ref=<commit> -f list_sha256=<digest>
+   ```
+
+3. Download the `signed-gateway-list` artifact of that run, commit its
+   `gateways.toml.sigset` beside the list in the same PR, and merge.
+
+The website caches each file for up to 10 minutes, so for that long a node may
+get one new file and one old one. It then falls back as above.
+
+`release.yml` runs `scripts/check-gateway-list.sh` and refuses a release while the
+list on freenet.org is not validly signed.
+
+**The key.** `FREENET_GATEWAY_LIST_SIGNING_SEED` (a repo secret, 64 hex characters)
+signs only this list. Its public half is
+`crates/core/src/config/gateway-list/keyset.bin`. To replace it, run
+`freenet-release-sign new-seed` and `keyset --derive-ed25519`, set the secret,
+commit the new `keyset.bin`, and sign `gateway-list/gateways.toml` again (a test
+verifies it). Sign the published list with the new key just before the release
+that carries it. Installed nodes refuse that list until they update, and use the
+gateways they know meanwhile.
+
+Replace the key if it leaks, and also if a listed gateway's private key leaks:
+signatures do not expire, so an old list that names the gateway stays valid.
+
 ### Hybrid release signing (#6564)
 
 Every release publishes `SHA256SUMS.txt.sigset` beside `SHA256SUMS.txt` and the
