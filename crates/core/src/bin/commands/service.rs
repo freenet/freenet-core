@@ -398,6 +398,14 @@ pub(super) fn legacy_migration_marker_path() -> Option<PathBuf> {
     dirs::data_local_dir().map(|d| d.join("freenet").join(".legacy-migration-complete"))
 }
 
+/// Path of the marker a first launch from the disk image leaves so that the
+/// installed app still registers Launch at Login. See
+/// `launch_at_login::claim_launch_at_login_onboarding`.
+#[allow(dead_code)]
+pub(super) fn launch_at_login_pending_marker_path() -> Option<PathBuf> {
+    dirs::data_local_dir().map(|d| d.join("freenet").join(".launch-at-login-pending"))
+}
+
 /// Path of the CLI-symlink setup marker (`freenet`/`fdev` on `PATH` via
 /// `/usr/local/bin`). Same reasoning as `legacy_migration_marker_path`: a
 /// user who already onboarded via an older DMG has the first-run marker set
@@ -738,9 +746,12 @@ pub use macos::stop_and_remove_service;
 
 // Re-exports for tray.rs (Launch at Login toggle and state query).
 #[cfg(target_os = "macos")]
+pub(crate) use cli_symlinks::is_durable_app_path;
+#[cfg(target_os = "macos")]
 pub(crate) use launch_at_login::{
     ToggleLaunchAtLoginOutcome, disable_launch_at_login, enable_launch_at_login,
-    is_launch_at_login_enabled, toggle_launch_at_login_outcome,
+    explain_launch_at_login_needs_install, is_launch_at_login_enabled,
+    toggle_launch_at_login_outcome,
 };
 // For freenet.rs and uninstall.rs, which have to run on every platform.
 pub(crate) use launch_at_login::{is_macos_app_launch, macos_app_bundle_path};
@@ -1894,13 +1905,92 @@ mod tests {
     #[test]
     fn toggle_launch_at_login_outcome_inverts_current_state() {
         assert_eq!(
-            toggle_launch_at_login_outcome(false),
+            toggle_launch_at_login_outcome(false, true),
             ToggleLaunchAtLoginOutcome::Enable
         );
         assert_eq!(
-            toggle_launch_at_login_outcome(true),
+            toggle_launch_at_login_outcome(true, true),
             ToggleLaunchAtLoginOutcome::Disable
         );
+    }
+
+    #[test]
+    fn toggle_from_a_temporary_copy_can_only_disable() {
+        assert_eq!(
+            toggle_launch_at_login_outcome(false, false),
+            ToggleLaunchAtLoginOutcome::RefuseTemporaryCopy
+        );
+        assert_eq!(
+            toggle_launch_at_login_outcome(true, false),
+            ToggleLaunchAtLoginOutcome::Disable
+        );
+    }
+
+    /// The markers of one user, and a launch of the app against them.
+    #[cfg(unix)]
+    struct Onboarding {
+        _tmp: tempfile::TempDir,
+        first_run: PathBuf,
+        pending: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl Onboarding {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            Self {
+                first_run: tmp.path().join("freenet/.first-run-complete"),
+                pending: tmp.path().join("freenet/.launch-at-login-pending"),
+                _tmp: tmp,
+            }
+        }
+
+        fn launch(&self, durable: bool, already_enabled: bool) -> Option<bool> {
+            let claimed = claim_launch_at_login_onboarding(
+                durable,
+                &self.first_run,
+                &self.pending,
+                already_enabled,
+                |_| {},
+            );
+            // Every launch ends with the dashboard opening.
+            mark_first_run_complete_at(&self.first_run).unwrap();
+            claimed
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_launch_from_the_disk_image_leaves_registration_to_the_installed_app() {
+        let user = Onboarding::new();
+        assert_eq!(user.launch(false, false), None);
+        assert_eq!(user.launch(false, false), None);
+        assert_eq!(user.launch(true, false), Some(true));
+        // Once only: the user may have turned Launch at Login off since.
+        assert_eq!(user.launch(true, false), Some(false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_launch_of_the_installed_app_registers_once() {
+        let user = Onboarding::new();
+        assert_eq!(user.launch(true, false), Some(true));
+        assert_eq!(user.launch(true, false), Some(false));
+    }
+
+    /// Someone who turned Launch at Login off and later opens a new disk image
+    /// has made their choice, and so has someone for whom it is already on.
+    #[cfg(unix)]
+    #[test]
+    fn disk_image_launch_leaves_nothing_pending_for_an_existing_user() {
+        let onboarded = Onboarding::new();
+        assert_eq!(onboarded.launch(true, false), Some(true));
+        assert_eq!(onboarded.launch(false, false), None);
+        assert_eq!(onboarded.launch(true, false), Some(false));
+
+        let enabled = Onboarding::new();
+        assert_eq!(enabled.launch(false, true), None);
+        assert_eq!(enabled.launch(true, false), Some(false));
     }
 
     #[test]
@@ -1980,6 +2070,8 @@ mod tests {
         assert_ne!(first_run, legacy_migration);
         assert_ne!(first_run, cli_symlinks);
         assert_ne!(legacy_migration, cli_symlinks);
+        let launch_at_login_pending = launch_at_login_pending_marker_path().unwrap();
+        assert!(![first_run, legacy_migration, cli_symlinks].contains(&launch_at_login_pending));
     }
 
     /// `unit_memory_max` at its boundaries: 2 GiB floor (also for unknown

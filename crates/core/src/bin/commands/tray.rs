@@ -726,15 +726,18 @@ mod platform {
                         // the service module. On any failure we log and
                         // refresh the check-state from the filesystem so
                         // the UI reflects reality rather than intent.
+                        let exe = std::env::current_exe();
                         let outcome = super::super::service::toggle_launch_at_login_outcome(
                             super::super::service::is_launch_at_login_enabled(),
+                            exe.as_deref()
+                                .map_or(true, super::super::service::is_durable_app_path),
                         );
                         let result = match outcome {
-                            super::super::service::ToggleLaunchAtLoginOutcome::Enable => {
-                                match std::env::current_exe() {
-                                    Ok(p) => super::super::service::enable_launch_at_login(&p),
-                                    Err(e) => Err(e),
-                                }
+                            super::super::service::ToggleLaunchAtLoginOutcome::Enable => exe
+                                .and_then(|p| super::super::service::enable_launch_at_login(&p)),
+                            super::super::service::ToggleLaunchAtLoginOutcome::RefuseTemporaryCopy => {
+                                super::super::service::explain_launch_at_login_needs_install();
+                                Ok(())
                             }
                             super::super::service::ToggleLaunchAtLoginOutcome::Disable => {
                                 super::super::service::disable_launch_at_login()

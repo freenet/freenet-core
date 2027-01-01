@@ -22,6 +22,8 @@
 #      its node (#5321).
 #   6. `freenet service status`, `stop`, `start`, `restart`, `disable`, `uninstall` and
 #      `freenet uninstall` act on the running app, and so does Quit in its menu.
+#   7. the app run from its disk image registers nothing that would break when
+#      the image is ejected, and the installed app still registers itself.
 #
 # The icon checks only prove anything on macOS 26 or later, so it fails on
 # anything older.
@@ -804,5 +806,35 @@ sh "$REPO/scripts/uninstall.sh" --purge || fail "uninstall.sh failed on the inst
 if node_answers; then fail "uninstall.sh left the install.sh agent's node running"; fi
 [[ ! -e "$HOME/Library/LaunchAgents/org.freenet.node.plist" ]] || fail "uninstall.sh left the old agent"
 echo "ok - the service commands and uninstall.sh act on the install.sh agent"
+
+# 7. A first launch from the disk image. Ejecting the image would break a
+# Launch-at-Login agent or a link on PATH naming that copy, so it must leave both
+# to the installed app, although it may complete the first-run onboarding.
+wait_for 30 nothing_running || fail "Freenet still runs after uninstall.sh"
+launchctl bootout "$AGENT" >/dev/null 2>&1 || true
+rm -f "$PLIST" "$STATE/.first-run-complete" "$STATE/.cli-symlinks-setup-attempted" "$UPDATER_LOG"
+mkdir -p "$OUT/dmg" "$OUT/mnt"
+ditto "$OUT/Freenet.app" "$OUT/dmg/Freenet.app"
+hdiutil create -quiet -volname Freenet -srcfolder "$OUT/dmg" -format UDZO "$OUT/Freenet.dmg" \
+    || fail "could not create a disk image"
+hdiutil attach -quiet -nobrowse -readonly -mountpoint "$OUT/mnt" "$OUT/Freenet.dmg" \
+    || fail "could not mount the disk image"
+DATA_DIR="$OUT/data" CONFIG_DIR="$OUT/config" FREENET_TELEMETRY_ENABLED=false \
+    "$OUT/mnt/Freenet.app/Contents/MacOS/freenet-bin" > "$OUT/from-dmg.log" 2>&1 &
+wait_for 60 wrapper_logged 'Launch at Login left unchanged' \
+    || fail "the app did not notice that it runs from its disk image"
+wait_for 30 wrapper_logged 'CLI symlink setup skipped' \
+    || fail "the app on the disk image did not skip the links on PATH"
+wait_for 120 node_answers || fail "the app on the disk image did not start its node"
+[[ ! -e "$PLIST" ]] || fail "the app on the disk image registered itself for Launch at Login"
+[[ ! -L /usr/local/bin/freenet ]] || fail "the app on the disk image linked itself on PATH"
+stop_app
+hdiutil detach -quiet -force "$OUT/mnt" || fail "could not eject the disk image"
+touch "$STATE/.first-run-complete" # written only if the node started within 30s
+start_from_finder
+wait_for 30 agent_starts_the_binary \
+    || fail "the installed app did not register for Launch at Login after a launch from the disk image"
+stop_app
+echo "ok - the app on its disk image leaves Launch at Login to the installed app"
 
 echo "All macOS app checks passed."
