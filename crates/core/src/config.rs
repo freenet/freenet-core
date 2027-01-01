@@ -270,6 +270,20 @@ pub struct ConfigArgs {
     )]
     pub inactive_user_sweep_interval_secs: Option<u64>,
 
+    /// A file that gives the inactive-user reclaim sweep permission to delete.
+    /// When set, the sweep deletes nobody unless this file exists and was
+    /// modified within the last 2 minutes; it checks before each pass and
+    /// before each deletion. For a node whose user data is copied to and from
+    /// another node: whatever watches the copying refreshes the file only while
+    /// both copies are known to be the same, so a visit to the other node that
+    /// has not arrived here yet cannot get a user deleted. Keep the file outside
+    /// the copied folder. Default: unset, and the sweep needs no permission.
+    #[arg(
+        long = "inactive-user-sweep-permission-file",
+        env = "INACTIVE_USER_SWEEP_PERMISSION_FILE"
+    )]
+    pub inactive_user_sweep_permission_file: Option<PathBuf>,
+
     /// Byte budget for the compiled-WASM contract module cache. The delegate
     /// cache gets a quarter of this on top, so the combined ceiling is about
     /// 1.25 times the value you set. When a cache would exceed its budget on
@@ -443,6 +457,7 @@ impl Default for ConfigArgs {
             local_delegate_secret_quota_bytes: None,
             per_user_inactive_ttl_secs: None,
             inactive_user_sweep_interval_secs: None,
+            inactive_user_sweep_permission_file: None,
             module_cache_budget_bytes: None,
             compile_isolation: None,
             enable_event_log: None,
@@ -1444,6 +1459,9 @@ impl ConfigArgs {
                 .get_or_insert(cfg.per_user_inactive_ttl_secs);
             self.inactive_user_sweep_interval_secs
                 .get_or_insert(cfg.inactive_user_sweep_interval_secs);
+            if let Some(file) = cfg.inactive_user_sweep_permission_file {
+                self.inactive_user_sweep_permission_file.get_or_insert(file);
+            }
             // #4864 and desktop-memory-profile upgrade migration:
             // 1. An existing node whose config.toml was auto-written on a >12 GiB
             //    box carries the old 1.5 GiB clamp (1_610_612_736).
@@ -2157,6 +2175,7 @@ impl ConfigArgs {
                     v
                 }
             },
+            inactive_user_sweep_permission_file: self.inactive_user_sweep_permission_file,
             module_cache_budget_bytes: self.module_cache_budget_bytes.unwrap_or_else(|| {
                 let profile = MemoryProfile::from_roles(
                     self.network_api.is_gateway,
@@ -2731,6 +2750,15 @@ pub struct Config {
         rename = "inactive-user-sweep-interval"
     )]
     pub inactive_user_sweep_interval_secs: u64,
+    /// When set, the inactive-user sweep deletes only while this file exists
+    /// and was modified within the last 2 minutes. `None`: no permission
+    /// needed.
+    #[serde(
+        default,
+        rename = "inactive-user-sweep-permission-file",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub inactive_user_sweep_permission_file: Option<PathBuf>,
     /// Byte budget for the compiled-WASM **contract** module cache. The
     /// delegate cache gets a fraction of this
     /// (`DELEGATE_MODULE_CACHE_BUDGET_DIVISOR`), so the combined ceiling is
@@ -10308,6 +10336,7 @@ max-hosting-disk = 23456789
 per-user-secret-quota = 4194305
 per-user-inactive-ttl = 2592001
 inactive-user-sweep-interval = 3601
+inactive-user-sweep-permission-file = "/tmp/freenet-5124/sweep-permission"
 module-cache-budget-bytes = 4294967296
 compile-isolation = "dry-run"
 enable-event-log = true
@@ -15395,6 +15424,7 @@ shutdown-drain-secs = 42
             local_delegate_secret_quota_bytes: None,
             per_user_inactive_ttl_secs: None,
             inactive_user_sweep_interval_secs: None,
+            inactive_user_sweep_permission_file: None,
             module_cache_budget_bytes: None,
             compile_isolation: None,
             enable_event_log: None,
@@ -15562,6 +15592,7 @@ shutdown-drain-secs = 42
             local_delegate_secret_quota_bytes: 5_432_109,
             per_user_inactive_ttl_secs: 1_234_567,
             inactive_user_sweep_interval_secs: 7_200,
+            inactive_user_sweep_permission_file: Some("/run/example/may-delete".into()),
             module_cache_budget_bytes: 987_654_321,
             // `off` written in the current format: the one value that must
             // survive here and is dropped from a legacy file.
@@ -15755,6 +15786,7 @@ shutdown-drain-secs = 42
             local_delegate_secret_quota_bytes,
             per_user_inactive_ttl_secs,
             inactive_user_sweep_interval_secs,
+            inactive_user_sweep_permission_file,
             module_cache_budget_bytes,
             compile_isolation,
             config_format,
@@ -15807,6 +15839,10 @@ shutdown-drain-secs = 42
         assert_eq!(
             inactive_user_sweep_interval_secs, seed.inactive_user_sweep_interval_secs,
             "inactive_user_sweep_interval_secs"
+        );
+        assert_eq!(
+            inactive_user_sweep_permission_file, seed.inactive_user_sweep_permission_file,
+            "inactive_user_sweep_permission_file: losing it would let the sweep delete ungated"
         );
         assert_eq!(
             module_cache_budget_bytes, seed.module_cache_budget_bytes,

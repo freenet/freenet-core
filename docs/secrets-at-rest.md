@@ -591,6 +591,21 @@ the delegate runs, and no run on a hosted node reads the node-local
 namespace. On a node that is not hosted none of this applies: every run
 uses the node-local namespace.
 
+### Deleting inactive users when two nodes share the data
+
+A hosted node deletes the data of a user who has stayed away for
+`--per-user-inactive-ttl` seconds (30 days by default). It knows of visits
+only through the `users/<user_id>/.last_seen` files in its own secrets
+directory. If an external tool copies the `users` folders between two nodes,
+let only one of them delete (set the TTL to `0` on the other), and give that
+one `--inactive-user-sweep-permission-file <path>`. It then deletes only while
+that file exists and was modified within the last 2 minutes. Whatever watches
+the copying should refresh the file only while it knows that nothing is
+missing. Otherwise, after an outage, the node would delete users who had been
+active on the other node, and the deletion would be copied there. Keep the
+file outside the copied folders. A pass without permission is skipped with a
+warning in the log.
+
 ### The gate
 
 With hosted mode on, the per-user token is honored ONLY over a

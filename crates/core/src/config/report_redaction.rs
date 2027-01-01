@@ -118,6 +118,7 @@ pub const KNOWN_REDACTED_CONFIG_KEYS: &[(&str, &str)] = &[
     ("config-dir", "path"),
     ("log-dir", "path"),
     ("wasmtime-cache-dir", "path"),
+    ("inactive-user-sweep-permission-file", "path"),
     ("telemetry-endpoint", "a URL, which can carry credentials"),
     ("otel-endpoint", "a URL, which can carry credentials"),
 ];

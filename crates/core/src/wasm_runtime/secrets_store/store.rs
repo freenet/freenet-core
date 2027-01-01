@@ -5212,6 +5212,8 @@ mod test {
     use super::super::sweep::{
         // Private helpers exposed pub(super) for this test module
         LAST_SEEN_FILE,
+        SWEEP_PERMISSION_MAX_AGE,
+        SweepOutcome,
         enumerate_marked_users,
         read_user_last_seen,
         reclaim_inactive_users,
@@ -5219,7 +5221,9 @@ mod test {
         should_spawn_inactive_user_sweep,
         spawn_inactive_user_sweep,
         stamp_user_last_seen,
+        sweep_permission,
         user_activity_dir,
+        wall_clock_unix_secs,
     };
     use super::super::user::{user_dek_secret, user_id};
 
@@ -11976,7 +11980,7 @@ mod test {
     /// tests. `prev_sweep_now = None`, `max_gap = 0` (detector off),
     /// `max_reclaims = 0` (unbounded).
     fn reclaim_all(base: &Path, db: &Storage, now: u64, ttl: u64) -> usize {
-        reclaim_inactive_users(base, db, now, ttl, None, 0, 0).reclaimed
+        reclaim_inactive_users(base, db, now, ttl, None, 0, 0, &|| Ok(())).reclaimed
     }
 
     /// A user whose `.last_seen` is older than the TTL is reclaimed, and EVERY
@@ -12607,12 +12611,173 @@ mod test {
         let base = temp_dir.path().to_path_buf();
         let db = create_test_db(temp_dir.path()).await;
         assert!(
-            spawn_inactive_user_sweep(base.clone(), db.clone(), 0, 3_600).is_none(),
+            spawn_inactive_user_sweep(base.clone(), db.clone(), 0, 3_600, None).is_none(),
             "ttl == 0 => no sweep task spawned"
         );
-        let handle = spawn_inactive_user_sweep(base, db, 30 * 86_400, 3_600);
+        let handle = spawn_inactive_user_sweep(base, db, 30 * 86_400, 3_600, None);
         assert!(handle.is_some(), "non-zero ttl spawns a task");
         handle.unwrap().abort();
+    }
+
+    /// A node dir with one over-TTL user per seed, for the permission tests.
+    async fn store_with_expired_users(
+        root: &Path,
+        seeds: &[u8],
+        now: u64,
+        ttl: u64,
+    ) -> (PathBuf, Storage, DelegateKey, Vec<UserId>) {
+        let secrets_dir = root.join("s");
+        std::fs::create_dir_all(&secrets_dir).unwrap();
+        let db = create_test_db(root).await;
+        let mut store =
+            SecretsStore::new(secrets_dir.clone(), Default::default(), db.clone()).unwrap();
+        let delegate = Delegate::from((&vec![90].into(), &vec![].into()));
+        let mut ids = Vec::new();
+        for seed in seeds {
+            let (id, dek) = fresh_user(&secrets_dir, *seed);
+            let secret = SecretsId::new(vec![*seed]);
+            store_one_user_secret(&mut store, delegate.key(), &id, &dek, &secret, b"p");
+            assert!(stamp_user_last_seen(&secrets_dir, &id, now - ttl - 1, 0));
+            ids.push(id);
+        }
+        (secrets_dir, db, delegate.key().clone(), ids)
+    }
+
+    /// Without permission a pass changes nothing at all: nobody is deleted, and
+    /// a user without a marker is not stamped either, as their real marker may
+    /// still be on its way from the other node. With permission it deletes.
+    #[tokio::test]
+    async fn sweep_without_permission_changes_nothing() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (now, ttl) = (10_000_000, 30 * 86_400);
+        let (base, db, delegate, ids) =
+            store_with_expired_users(temp_dir.path(), &[0x91, 0x92], now, ttl).await;
+        let (expired, unmarked) = (ids[0], ids[1]);
+        std::fs::remove_dir_all(user_activity_dir(&base, &unmarked)).unwrap();
+
+        let refused =
+            reclaim_inactive_users(&base, &db, now, ttl, None, 0, 0, &|| Err("no".into()));
+        assert_eq!(
+            refused,
+            SweepOutcome {
+                no_permission: true,
+                ..Default::default()
+            }
+        );
+        assert!(scope_user_dir(&base, &delegate, &expired).exists());
+        assert!(
+            db.get_user_secrets_index(&delegate, expired.as_bytes())
+                .unwrap()
+                .is_some()
+        );
+        assert!(!user_activity_dir(&base, &unmarked).exists());
+
+        let allowed = reclaim_inactive_users(&base, &db, now, ttl, None, 0, 0, &|| Ok(()));
+        assert_eq!((allowed.reclaimed, allowed.no_permission), (1, false));
+        assert!(!scope_user_dir(&base, &delegate, &expired).exists());
+        assert!(scope_user_dir(&base, &delegate, &unmarked).exists());
+    }
+
+    /// Permission that ends during a pass spares everyone not yet deleted.
+    #[tokio::test]
+    async fn sweep_stops_when_permission_ends_during_a_pass() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (now, ttl) = (10_000_000, 30 * 86_400);
+        let (base, db, delegate, ids) =
+            store_with_expired_users(temp_dir.path(), &[0x93, 0x94, 0x95], now, ttl).await;
+
+        // Yes for the start of the pass and for the first user, then no.
+        let asked = std::cell::Cell::new(0);
+        let permission = || {
+            asked.set(asked.get() + 1);
+            if asked.get() <= 2 {
+                Ok(())
+            } else {
+                Err("copying broke".to_string())
+            }
+        };
+        let out = reclaim_inactive_users(&base, &db, now, ttl, None, 0, 0, &permission);
+        assert_eq!((out.reclaimed, out.no_permission), (1, true));
+        let left = ids
+            .iter()
+            .filter(|id| scope_user_dir(&base, &delegate, id).exists())
+            .count();
+        assert_eq!(left, 2);
+    }
+
+    /// A visit that is copied in just before permission is given counts: the
+    /// marker must be read after asking, not before.
+    #[tokio::test]
+    async fn sweep_reads_the_last_visit_after_asking_for_permission() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (now, ttl) = (10_000_000, 30 * 86_400);
+        let (base, db, delegate, ids) =
+            store_with_expired_users(temp_dir.path(), &[0x96], now, ttl).await;
+
+        let asked = std::cell::Cell::new(0);
+        let permission = || {
+            asked.set(asked.get() + 1);
+            if asked.get() == 2 {
+                assert!(stamp_user_last_seen(&base, &ids[0], now, 0));
+            }
+            Ok(())
+        };
+        let out = reclaim_inactive_users(&base, &db, now, ttl, None, 0, 0, &permission);
+        assert_eq!(asked.get(), 2, "once for the pass, once for the user");
+        assert_eq!(out.reclaimed, 0);
+        assert!(scope_user_dir(&base, &delegate, &ids[0]).exists());
+    }
+
+    /// The file allows deletion only while it exists and is fresh. A time in the
+    /// future (the clock was set back) is no permission.
+    #[test]
+    fn sweep_permission_needs_a_fresh_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("may-delete");
+        assert!(sweep_permission(&path).is_err(), "missing");
+        assert!(sweep_permission(dir.path()).is_err(), "a directory");
+
+        let file = std::fs::File::create(&path).unwrap();
+        assert_eq!(sweep_permission(&path), Ok(()), "just written");
+
+        let margin = std::time::Duration::from_secs(60);
+        let now = std::time::SystemTime::now();
+        file.set_modified(now - (SWEEP_PERMISSION_MAX_AGE - margin))
+            .unwrap();
+        assert_eq!(sweep_permission(&path), Ok(()), "within the limit");
+        file.set_modified(now - (SWEEP_PERMISSION_MAX_AGE + std::time::Duration::from_secs(1)))
+            .unwrap();
+        assert!(sweep_permission(&path).is_err(), "too old");
+        file.set_modified(now + margin).unwrap();
+        assert!(sweep_permission(&path).is_err(), "in the future");
+    }
+
+    /// The background task itself obeys the file: nothing is deleted while it is
+    /// missing, and the same task deletes once it appears.
+    #[tokio::test]
+    async fn spawned_sweep_waits_for_the_permission_file() {
+        use std::time::Duration;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let ttl = 30 * 86_400;
+        let (base, db, delegate, ids) =
+            store_with_expired_users(temp_dir.path(), &[0x97], wall_clock_unix_secs(), ttl).await;
+        let user_dir = scope_user_dir(&base, &delegate, &ids[0]);
+        let file = temp_dir.path().join("may-delete");
+
+        let sweep = spawn_inactive_user_sweep(base, db, ttl, 2, Some(file.clone())).unwrap();
+        // Long enough for two passes.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(user_dir.exists(), "deleted without permission");
+
+        std::fs::write(&file, "").unwrap();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while user_dir.exists() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("deletes once the file is there");
+        sweep.abort();
     }
 
     /// TTL BOUNDARY (pins the strict `>`): three users at age = ttl-1, ttl, and
@@ -12753,7 +12918,7 @@ mod test {
         }
 
         // First pass: cap=3, no gap detector. Exactly 3 reclaimed, capped=true.
-        let out = reclaim_inactive_users(&secrets_dir, &db, now, ttl, None, 0, cap);
+        let out = reclaim_inactive_users(&secrets_dir, &db, now, ttl, None, 0, cap, &|| Ok(()));
         assert_eq!(out.reclaimed, cap, "first pass reclaims exactly the cap");
         assert!(out.capped, "cap was hit => capped flag set (warn path)");
         assert!(!out.skipped_gap);
@@ -12761,7 +12926,7 @@ mod test {
         assert_eq!(remaining, total - cap, "M users survive the first pass");
 
         // Second pass drains the rest (idempotent deferral); below cap now.
-        let out2 = reclaim_inactive_users(&secrets_dir, &db, now, ttl, None, 0, cap);
+        let out2 = reclaim_inactive_users(&secrets_dir, &db, now, ttl, None, 0, cap, &|| Ok(()));
         assert_eq!(
             out2.reclaimed,
             total - cap,
@@ -12808,7 +12973,16 @@ mod test {
         let max_gap = 8 * 3_600u64; // 8h
         // `now` jumps 60 days ahead of the previous sweep — way beyond max_gap.
         let now = prev + 60 * 86_400;
-        let out = reclaim_inactive_users(&secrets_dir, &db, now, ttl, Some(prev), max_gap, 256);
+        let out = reclaim_inactive_users(
+            &secrets_dir,
+            &db,
+            now,
+            ttl,
+            Some(prev),
+            max_gap,
+            256,
+            &|| Ok(()),
+        );
         assert!(
             out.skipped_gap,
             "implausible forward jump must skip the pass"
@@ -12823,8 +12997,16 @@ mod test {
         // past prev. They were stamped recently so still spared by TTL, but the
         // pass RUNS (skipped_gap=false).
         let normal_now = prev + 3_600;
-        let out2 =
-            reclaim_inactive_users(&secrets_dir, &db, normal_now, ttl, Some(prev), max_gap, 256);
+        let out2 = reclaim_inactive_users(
+            &secrets_dir,
+            &db,
+            normal_now,
+            ttl,
+            Some(prev),
+            max_gap,
+            256,
+            &|| Ok(()),
+        );
         assert!(!out2.skipped_gap, "a normal interval gap does not skip");
         Ok(())
     }
@@ -13184,7 +13366,8 @@ mod test {
 
         let now = 8_500_000_000u64;
         // 1. ttl == 0 must be a complete no-op: no marker seeded, no legacy snaps removed.
-        let out_zero = reclaim_inactive_users(&secrets_dir, &db, now, 0, None, 0, usize::MAX);
+        let out_zero =
+            reclaim_inactive_users(&secrets_dir, &db, now, 0, None, 0, usize::MAX, &|| Ok(()));
         assert_eq!(out_zero.reclaimed, 0);
         assert_eq!(read_user_last_seen(&secrets_dir, &uid), None);
         assert!(legacy_snaps.exists());
@@ -13198,6 +13381,7 @@ mod test {
             Some(now),
             100,
             usize::MAX,
+            &|| Ok(()),
         );
         assert!(out_gap.skipped_gap);
         assert_eq!(out_gap.reclaimed, 0);
