@@ -169,7 +169,7 @@ async function run({ outcome, exec, open = [], comments = [], throwOn = [], thro
   const core = { error: m => calls.push(['core.error', m]), warning: m => calls.push(['core.warning', m]) };
   let threw = null;
   const ctx = { repo: { owner: 'o', repo: 'r' }, issue: { number: 1 } };
-  const origLog = console.log; console.log = () => {};
+  const origLog = console.log; console.log = (...a) => calls.push(['console.log', ...a]);
   try { await new AsyncFn('github', 'context', 'core', 'require', src)(github, ctx, core, require); }
   catch (e) { threw = e; }
   console.log = origLog;
@@ -248,7 +248,31 @@ const stale = { id: 5, body: STICKY + '\n### Rule Review: No issues found' };
   const QUIET = STICKY + '\n### Rule Review: No warnings\n\n**Rules checked:** git-workflow.md, testing.md\n\n' + FOOTER + '*';
   r = await run({ outcome: 'success', exec: [reportEntry(chatty('#### Warnings\nNone.\n\n- CHATTY-NOTE\n\n', 0)), okResult] });
   t('no warnings: the comment is exactly the verdict and the rule names', r.prComments.length === 1 && r.prComments[0][2] === QUIET, JSON.stringify(r.prComments));
+  t('no warnings: the status text is fixed, and no model text is in any annotation or log line', r.statuses[0][2] === 'No warnings found' && leaked(JSON.stringify(r.calls)) === '', JSON.stringify(r.calls));
+  // What may follow the list, and how the list itself may be written.
+  for (const [name, after] of Object.entries({
+    'a paragraph': 'CHATTY-OUTRO',
+    'a rule and a bold summary': '---\n**Summary:** CHATTY-OUTRO',
+    'a bold heading': '**Info**\n- CHATTY-INFO',
+    'a level 1 heading': '# Summary\n- CHATTY-INFO',
+    'a level 3 heading': '### Info\n- CHATTY-INFO',
+  })) {
+    r = await run({ outcome: 'success', exec: [reportEntry('#### Warnings\n- one\n\n' + after + '\n\n<!-- warning-count: 1 -->'), okResult] });
+    t(`warnings followed by ${name}: only the list is posted`, r.prComments[0][2].includes('#### Warnings\n- one\n\n---\n*Rule review'), JSON.stringify(r.prComments));
+  }
+  for (const [name, text, list] of [
+    ['a level 2 heading', '## Warnings\n- one\n- two', '- one\n- two'],
+    ['a bold heading', '**Warnings**\n\n- one\n- two', '- one\n- two'],
+    ['an emoji in the heading', '#### \u26a0\ufe0f Warnings\n1. one\n2. two', '1. one\n2. two'],
+    ['two sections, the first empty', '#### Warnings\nNone.\n\n#### Warnings (testing)\n- one\n- two', '- one\n- two'],
+    ['an unindented continuation', '#### Warnings\n- one\ngoes on\n- two', '- one\ngoes on\n- two'],
+    ['a code block with a heading in it', '#### Warnings\n- one\n\n```md\n## Problem\ntext\n```\n\n- two', '- one\n\n```md\n## Problem\ntext\n```\n\n- two'],
+  ]) {
+    r = await run({ outcome: 'success', exec: [reportEntry(text + '\n\n<!-- warning-count: 2 -->'), okResult] });
+    t(`warnings with ${name}: every warning is posted`, r.prComments[0][2].includes('#### Warnings\n' + list + '\n\n---\n*Rule review'), JSON.stringify(r.prComments));
+  }
   r = await run({ outcome: 'success', exec: [reportEntry(chatty('#### Warnings\n- `src/a.rs:1`: first\n  continued\n- `src/b.rs:2`: second\n  # a <!-- b -->\n\n', 2)), okResult] });
+  t('warnings: no other model text in any status, annotation or log line', leaked(JSON.stringify(r.calls)) === '', JSON.stringify(r.calls));
   t('warnings: the comment has the count and every warning in full', r.prComments.length === 1 && r.prComments[0][2].startsWith(STICKY + '\n### Rule Review: 2 warning(s)\n\n**Rules checked:** git-workflow.md, testing.md\n\n#### Warnings\n- `src/a.rs:1`: first\n  continued\n- `src/b.rs:2`: second\n  # a <!-- b -->\n\n' + FOOTER), JSON.stringify(r.prComments));
   t('warnings: nothing outside the Warnings section is posted', r.prComments.length === 1 && leaked(r.prComments[0][2]) === '', JSON.stringify(r.prComments));
   r = await run({ outcome: 'success', exec: [reportEntry('#### Warnings\n- last section\n\n<!-- warning-count: 1 -->'), okResult] });
@@ -270,7 +294,9 @@ const stale = { id: 5, body: STICKY + '\n### Rule Review: No issues found' };
   r = await run({ outcome: 'success', exec: [reportEntry('#### Warnings\n<!-- warning-count: 3 -->'), okResult] });
   t('marker 3 with no bullets: the marker wins', r.statuses[0][1] === 'failure' && r.statuses[0][2].includes('3 warning(s)'), JSON.stringify(r.statuses));
   r = await run({ outcome: 'success', exec: [reportEntry('#### Warnings\n- a\n- b\n<!-- warning-count: 0 -->'), okResult] });
-  t('marker 0 next to bullets: the marker wins', r.statuses[0][1] === 'success', JSON.stringify(r.statuses));
+  t('marker 0 next to listed warnings: no verdict, so not a green review', r.statuses[0][1] === 'failure' && /did not run/i.test(r.statuses[0][2]), JSON.stringify(r.statuses));
+  r = await run({ outcome: 'success', exec: [reportEntry('#### Warnings\n- asserts on `<!-- warning-count: 0 -->`\n- b\n\n<!-- warning-count: 2 -->'), okResult] });
+  t('a warning that quotes the count marker: the last marker is the verdict and no warning is lost', r.statuses[0][1] === 'failure' && r.statuses[0][2].includes('2 warning(s)') && r.prComments[0][2].includes('- asserts on `<!-- warning-count: 0 -->`\n- b\n\n---'), JSON.stringify(r.calls));
   r = await run({ outcome: 'success', exec: [reportEntry('#### Warnings\n- a\n- b\n<!-- warning-count: 2 -->'), okResult] });
   t('warning-count marker 2: status FAILURE naming 2 warnings', r.statuses[0][1] === 'failure' && r.statuses[0][2].includes('2 warning(s)'), JSON.stringify(r.statuses));
 
@@ -502,7 +528,15 @@ mutate_and_expect_fail "warnings never turn the status red" \
 mutate_and_expect_fail "the model's whole report is posted when there are no warnings" \
     "s/await postStickyComment(marker + '\\\\n' + body);/await postStickyComment(marker + '\\\\n' + body + report);/" "exactly the verdict and the rule names"
 mutate_and_expect_fail "the model's whole report is posted as the warnings" \
-    "s/const warningText = (section \&\& section\[1\].trim())/const warningText = report/" "nothing outside the Warnings section"
+    "s/const warningText = warningList /const warningText = report /" "nothing outside the Warnings section"
+mutate_and_expect_fail "the first quoted count marker is taken as the verdict" \
+    "s/warning-count:\(.*\)\.pop();/warning-count:\1.shift();/" "the last marker is the verdict"
+mutate_and_expect_fail "listed warnings next to a count of 0 read as clean" \
+    "s/if (warningCount === 0 \&\& warningList) {/if (false) {/" "marker 0 next to listed warnings"
+mutate_and_expect_fail "the report reaches the public log" \
+    "s/^            await setStatus(state, description,/            console.log(report);\n&/" "annotation or log line"
+mutate_and_expect_fail "the report reaches the status text" \
+    "s/: 'No warnings found';/: 'No warnings found' + report.slice(0, 60);/" "the status text is fixed"
 mutate_and_expect_fail "a report without a warning count reads as no warnings" \
     "s/const warningCount = parseInt(markerMatch\[1\], 10);/const warningCount = markerMatch ? parseInt(markerMatch[1], 10) : 0;/; s/if (!markerMatch) {/if (false) {/" "report without a warning-count marker: status is FAILURE"
 mutate_and_expect_fail "one locked outage issue strands the others" \

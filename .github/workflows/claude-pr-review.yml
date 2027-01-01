@@ -6,8 +6,8 @@ name: Claude PR Rule Review
 # check is the JOB "Claude Rule Review", which stays green.
 #
 # The comment is short by design: the verdict, the names of the rules checked,
-# and the text of any warnings. The post step builds it and drops everything else
-# the model wrote, so it does not depend on the model following the prompt.
+# and the list of any warnings. The post step builds it and drops what the model
+# wrote outside that list, whether or not the model followed the prompt.
 #
 # Enforcement layers (defense-in-depth):
 # 1. Agent rules (.claude/rules/testing.md) — make agents write better code
@@ -20,10 +20,11 @@ name: Claude PR Rule Review
 # When the reviewer cannot run (#5628): the review step is continue-on-error and
 # only the JOB is required, so a broken reviewer never blocks merge. But a PR
 # that was not reviewed must not look like one that was. Every way of not
-# running (step failed, unreadable execution file, no report, a report without
-# its warning count, a final error result) sets `rule-review/warnings` to
-# FAILURE ("did not run"), replaces any stale sticky comment, and, if the run ended within about a turn or left nothing
-# readable (an outage PR content is unlikely to cause), opens one tracking issue that the
+# running (step failed, unreadable execution file, no report, a report whose
+# warning count is missing or contradicts its list, a final error result) sets
+# `rule-review/warnings` to FAILURE ("did not run"), replaces any stale sticky
+# comment, and, if the run ended within about a turn or left nothing readable
+# (an outage PR content is unlikely to cause), opens one tracking issue that the
 # next completed review closes. Dedup is by creator + marker and is not atomic:
 # every run that starts before the first issue exists can open its own (the next
 # completed review closes them all), and a flaky reviewer opens and closes it
@@ -824,8 +825,8 @@ jobs:
             }, 'error');
 
             // EVERY way of not running (step failed, unreadable file, no report, no
-            // warning count, a final error result) goes through here, so each one:
-            // sets the red status first (the primary signal), replaces any stale
+            // usable warning count, a final error result) goes through here, so each
+            // one: sets the red status first (the primary signal), replaces any stale
             // sticky review comment (so an old "No warnings" cannot sit beside a red
             // status), and reports the outage.
             const notReviewedBody = marker + '\n' +
@@ -896,21 +897,48 @@ jobs:
               return;
             }
 
-            // The marker <!-- warning-count: N --> is the verdict. Without it there
-            // is none, and the comment would not show the text that says otherwise,
-            // so never guess one from the prose.
-            const markerMatch = report.match(/<!--\s*warning-count:\s*(\d+)\s*-->/);
+            // The LAST marker <!-- warning-count: N --> is the verdict (a warning may
+            // quote one). Without it there is none, and the comment would not show
+            // the text that says otherwise, so never guess one from the prose.
+            const markerMatch = [...report.matchAll(/<!--\s*warning-count:\s*(\d+)\s*-->/g)].pop();
             if (!markerMatch) {
               await reportNotRun(NOT_RUN_TEXT, { detail: 'the report has no warning-count marker', systemic: false });
               return;
             }
             const warningCount = parseInt(markerMatch[1], 10);
+
+            // The list under the Warnings heading: items, their continuation lines
+            // and code blocks. It is the only model text that is ever posted, so a
+            // paragraph or another section after the list is left out.
+            const kept = [];
+            let inWarnings = false;
+            let inCode = false;
+            let afterText = false;
+            for (const line of report.slice(0, markerMatch.index).split(/\r?\n/)) {
+              const fence = /^\s*(```|~~~)/.test(line);
+              if (!inCode && /^(#{1,6}\s|\*\*[^*]+\*\*:?\s*$)/.test(line)) {
+                inWarnings = /^\W*Warnings?\b/i.test(line);
+                afterText = false;
+              } else if (inWarnings && !inCode && /^(none|no warnings)( found)?\.?\s*$/i.test(line)) {
+                inWarnings = false;
+              } else if (inWarnings) {
+                const item = /^([-*+]|\d+[.)])\s/.test(line);
+                const more = kept.length > 0 && (inCode || fence || afterText || /^(\s|$)/.test(line));
+                if (item || more) kept.push(line);
+                afterText = (item || more) && line.trim() !== '' && !fence;
+              }
+              if (fence) inCode = !inCode;
+            }
+            const warningList = kept.join('\n').trim();
+            if (warningCount === 0 && warningList) {
+              await reportNotRun(NOT_RUN_TEXT, { detail: 'the report lists warnings but counts none', systemic: false });
+              return;
+            }
             const hasWarnings = warningCount > 0;
 
-            // Of the model's own text, only the Warnings section is ever posted.
-            const section = report.match(/^####\s+Warnings?\b[^\n]*\n([\s\S]*?)(?=^#{2,4}\s|<!--\s*warning-count|(?![\s\S]))/im);
-            const warningText = (section && section[1].trim()) ||
-              'The reviewer counted warnings but did not list them. Add the `claude-review` label to run it again.';
+            const warningText = warningList ||
+              'The reviewer counted warnings but did not list them in the expected form. ' +
+              'To run it again, add the `claude-review` label (remove it first if it is already there).';
             const body = `### Rule Review: ${hasWarnings ? `${warningCount} warning(s)` : 'No warnings'}\n\n` +
               '**Rules checked:** ' + '${{ steps.rules.outputs.rule_names }}'.split(' ').join(', ') + '\n\n' +
               (hasWarnings ? `#### Warnings\n${warningText}\n\n` : '') +
