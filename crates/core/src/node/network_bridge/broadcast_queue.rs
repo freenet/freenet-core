@@ -4441,8 +4441,8 @@ mod queue {
         /// A round of updates to many peers goes out at the full rate of the
         /// idle share, without a stop each time the round's own bytes fill a
         /// measurement. The next round, after a quiet pause, starts at once.
-        /// FALSIFY: in `uplink_busy_for`, do not subtract `own_bytes`, or call
-        /// every window older than `UPLINK_WINDOW_MAX` busy.
+        /// FALSIFY: in `count_others`, set `own` to 0, or in `uplink_busy_for`
+        /// call every window older than `UPLINK_WINDOW_MAX` busy.
         #[tokio::test(start_paused = true)]
         #[serial_test::serial(broadcast_queue_depth_gauge)]
         async fn a_round_of_idle_legs_goes_out_without_a_stop() {
