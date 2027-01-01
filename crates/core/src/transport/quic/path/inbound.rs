@@ -49,7 +49,8 @@
 //!   carry what the UDP transport sends as transport-internal streams. The
 //!   budget may be the peer's UDP connection's own (`QuicPath::with_budget`);
 //!   charges here are keyed `InboundKey::Quic` and `InboundKey::QuicShort`,
-//!   so they never meet the UDP side's `InboundKey::Udp` ones.
+//!   so they never replace the UDP side's `InboundKey::Udp` ones. UDP
+//!   admission reads the `Quic` ones, to refuse a stream id held here.
 //! - A refusal is counted by reason in the shared `InboundStreamOutcome`
 //!   counters (path and process-wide) and the stream is stopped
 //!   (STOP_SENDING, [`stop_code`]), which tells the sender; nothing more is

@@ -240,7 +240,9 @@ impl ChargeOverhead {
 
 /// What a charge is held under. The variant names the path that charged
 /// it, so charges from a UDP connection and a QUIC path sharing one budget
-/// never meet, whatever their numeric ids.
+/// are separate, whatever their numeric ids. A stream id held under one
+/// path's key is refused on the other: UDP admission and
+/// `InboundDispatch::take_stream` each look for the other's key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(in crate::transport) enum InboundKey {
     /// A stream of the UDP connection, by its stream id.

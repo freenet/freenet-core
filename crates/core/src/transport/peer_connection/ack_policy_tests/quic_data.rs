@@ -474,6 +474,71 @@ fn a_stream_id_used_on_the_path_is_refused_on_udp_and_on_the_path_again() {
     );
 }
 
+/// A UDP fragment with the id of a QUIC stream that `recv` has not taken yet, so
+/// the id is not in `completed_inbound_streams`, is refused, and the QUIC stream is
+/// delivered whole.
+#[test]
+fn a_udp_fragment_does_not_displace_a_quic_stream_still_in_the_channel() {
+    run(
+        "quic-data-both-queued",
+        QuicPathLimits::DEFAULT,
+        |mut rig| async move {
+            let id = StreamId::next();
+            let payload = bytes_of(50);
+            rig.path
+                .send_stream(id, Some(b"meta"), payload.clone())
+                .await;
+            rig.path.settle(Duration::from_millis(100)).await;
+            assert_eq!(rig.budget().0, 1, "premise: arrived");
+            assert!(!rig.e.conn.dispatch.completed_inbound_streams.contains(&id));
+
+            feed(&mut rig.e, fragment(id, 100, 1)).await;
+            assert!(holds_no_state(&rig.e, id));
+            assert_eq!(rig.outcome(O::StreamIdOnBothPaths), 1);
+
+            assert_eq!(rig.recv_soon().await.as_deref(), Some(&b"meta"[..]));
+            let stream = claim((&rig.registry, rig.peer_addr()), id).await;
+            assert_eq!(stream.assemble().await.unwrap(), payload.to_vec());
+            assert_eq!(rig.outcome(O::StreamIdOnBothPaths), 1);
+        },
+    );
+}
+
+/// An unclaimed QUIC stream keeps its place in the registry when a UDP fragment
+/// arrives with its id after `completed_inbound_streams` has forgotten the id.
+#[test]
+fn a_udp_fragment_does_not_displace_an_unclaimed_quic_stream_whose_id_was_forgotten() {
+    run(
+        "quic-data-both-forgotten",
+        QuicPathLimits::DEFAULT,
+        |mut rig| async move {
+            let id = StreamId::next();
+            let payload = bytes_of(50);
+            rig.path.send_stream(id, None, payload.clone()).await;
+            while rig.registry.orphan_count() == 0 {
+                assert!(rig.recv_soon().await.is_none());
+            }
+            for _ in 0..COMPLETED_STREAM_MEMORY.get() {
+                rig.e
+                    .conn
+                    .dispatch
+                    .completed_inbound_streams
+                    .put(StreamId::next(), ());
+            }
+            assert!(
+                !rig.e.conn.dispatch.completed_inbound_streams.contains(&id),
+                "premise: forgotten"
+            );
+
+            feed(&mut rig.e, fragment(id, 100, 1)).await;
+            assert!(holds_no_state(&rig.e, id));
+            assert_eq!(rig.outcome(O::StreamIdOnBothPaths), 1);
+            let stream = claim((&rig.registry, rig.peer_addr()), id).await;
+            assert_eq!(stream.assemble().await.unwrap(), payload.to_vec());
+        },
+    );
+}
+
 /// `recv` is dropped while it waits, then polled again once something has
 /// arrived. A cancelled one loses nothing and repeats nothing: Shorts and a
 /// Stream's metadata all come out, once each. The test counts the polls that

@@ -295,7 +295,8 @@ labelled_counters! {
         /// Evicted: past its age limit.
         EvictedAge => "evicted_age",
         /// A QUIC stream cancelled because its id was already used, on either
-        /// path. Only a faulty peer or a bug sends one.
+        /// path, or a UDP stream refused because a QUIC stream holds its id.
+        /// Only a faulty peer or a bug sends one.
         StreamIdOnBothPaths => "stream_id_on_both_paths",
         /// Neither a refusal nor an eviction, and not a limit being hit: a
         /// complete stream, of either path, still held past its age limit by a
