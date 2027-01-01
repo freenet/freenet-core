@@ -161,10 +161,7 @@ use crate::message::{InnerMessage, NodeEvent, Transaction};
 use crate::node::OpManager;
 use crate::node::network_status::StartupRoundOutcome;
 use crate::operations::OpError;
-use crate::ring::{
-    FirstHopFallbackCause, KnownPeerKeyLocation, PeerAddr, PeerKeyLocation,
-    UNREACHABLE_JOINER_MIN_REPORTS,
-};
+use crate::ring::{KnownPeerKeyLocation, PeerAddr, PeerKeyLocation};
 use crate::router::{EstimatorType, IsotonicEstimator, IsotonicEvent};
 use crate::transport::TransportKeypair;
 use crate::util::{Contains, IterExt};
@@ -581,29 +578,10 @@ pub(crate) trait RelayContext {
     /// address must be known before acceptance decisions can be made.
     fn should_accept(&self, joiner: &KnownPeerKeyLocation) -> bool;
 
-    /// Cause-tagged first-hop fallback admission check for a joiner this node
-    /// reaches directly after repeated failed-acceptor reports
-    /// (`ConnectFailed`, #6247) or downstream rejections (`Rejected`, #6735)
-    /// ([`RelayState::accept_unreachable_joiner`] /
-    /// [`RelayState::accept_rejected_joiner`]). Skips the topology filter
-    /// of [`Self::should_accept`] and keeps its hard limits; see
-    /// `ConnectionManager::should_accept_first_hop_fallback`.
-    fn should_accept_first_hop_fallback(
-        &self,
-        joiner: &KnownPeerKeyLocation,
-        cause: FirstHopFallbackCause,
-    ) -> bool;
-
     /// `None` for a joiner that can be in the ring with this node. For one that
     /// has only IPv6 while this node is in the IPv4 ring (#7074), whether this
     /// node can serve it as a leaf over the connection it holds to it.
     fn leaf_admission(&self, joiner_addr: SocketAddr) -> Option<bool>;
-
-    /// Records a first-hop fallback failure report (`ConnectFailed` or
-    /// `Rejected`) for the joiner at `joiner_addr` and returns its reports in
-    /// the current window, kept across the joiner's transactions (#6247,
-    /// #6735); see `ConnectionManager::record_unreachable_joiner_report`.
-    fn record_unreachable_joiner_report(&self, joiner_addr: SocketAddr) -> u32;
 
     /// Choose the next hop for the request, avoiding peers already visited
     /// and peers `scope` excludes (#6378).
@@ -1113,109 +1091,6 @@ impl RelayState {
         self.reject_retries = self.reject_retries.saturating_add(1);
     }
 
-    /// The first hop's fallback for a joiner that cannot reach an acceptor
-    /// (#6247) or whose downstream relays repeatedly reject it (#6735).
-    ///
-    /// A first hop that is not the CONNECT's terminus (a gateway, usually,
-    /// for a joiner targeting a location away from it) forwards the request
-    /// and re-routes it after each `ConnectFailed` or `Rejected`, and never
-    /// accepts the joiner itself. A joiner behind a NAT that drops every
-    /// peer's hole punch, or a late joiner arriving into a saturated ring
-    /// where every relay is full, then ends with no ring connection even
-    /// though this node, which it reaches directly, has room. So each backed
-    /// failure (`ConnectFailed` for an acceptor whose answer this relay passed
-    /// upstream, or a failed transaction that saw a real downstream `Rejected`
-    /// with non-degenerate routing budgets and no relayed `Response`) is
-    /// recorded against the joiner across its transactions; once the joiner
-    /// has `UNREACHABLE_JOINER_MIN_REPORTS` reports in the window, this node
-    /// accepts it itself if [`RelayContext::should_accept_first_hop_fallback`]
-    /// admits it.
-    ///
-    /// `backed` is the caller's proof that the failure came from a real
-    /// downstream interaction: on `ConnectFailed`, a relayed acceptor answer
-    /// backs one report; on `Rejected`, a real (non-synthetic) downstream
-    /// `Rejected` with `initial_ttl >= max_ttl.min(MIN_REJECTED_FALLBACK_TTL)`
-    /// (and `>= 2`), `initial_uphill_budget >= MIN_REJECTED_FALLBACK_UPHILL_BUDGET`,
-    /// `initial_visited_bits <= MAX_REJECTED_FALLBACK_VISITED_BITS`, and no
-    /// relayed `Response` backs at most one report per failed transaction.
-    ///
-    /// Only the first hop does this: the node that filled in the joiner's
-    /// address from the packet source (the joiner is its upstream) and holds a
-    /// transport to it, so the connection exists already and only needs
-    /// promoting. A node further along never takes this path. On
-    /// `ConnectFailed`, re-routing to other acceptors continues as before; on
-    /// `Rejected`, this runs only after all normal retry/accept options are
-    /// exhausted, right before sending `Rejected` upstream.
-    pub(crate) fn accept_unreachable_joiner<C: RelayContext>(
-        &mut self,
-        ctx: &C,
-        backed: bool,
-    ) -> Option<AcceptOutcome> {
-        self.accept_first_hop_fallback(ctx, backed, FirstHopFallbackCause::UnreachableAcceptor)
-    }
-
-    /// First-hop fallback entry point for repeated downstream `Rejected`
-    /// replies (#6735), sharing the same report table and hard admission
-    /// bounds as [`Self::accept_unreachable_joiner`] while tagging logs and
-    /// counters with [`FirstHopFallbackCause::RepeatedRejected`].
-    pub(crate) fn accept_rejected_joiner<C: RelayContext>(
-        &mut self,
-        ctx: &C,
-        backed: bool,
-    ) -> Option<AcceptOutcome> {
-        self.accept_first_hop_fallback(ctx, backed, FirstHopFallbackCause::RepeatedRejected)
-    }
-
-    fn accept_first_hop_fallback<C: RelayContext>(
-        &mut self,
-        ctx: &C,
-        backed: bool,
-        cause: FirstHopFallbackCause,
-    ) -> Option<AcceptOutcome> {
-        if self.accepted_locally || !backed {
-            return None;
-        }
-        let joiner = KnownPeerKeyLocation::try_from(&self.request.joiner).ok()?;
-        if joiner.socket_addr() != self.upstream_addr
-            || !ctx.holds_transport_to(&self.request.joiner)
-        {
-            return None;
-        }
-        let reports = ctx.record_unreachable_joiner_report(joiner.socket_addr());
-        if reports < UNREACHABLE_JOINER_MIN_REPORTS {
-            return None;
-        }
-        // The native plan is read before the admission, as
-        // `plan_acceptance` reads it without UDP: the admission reserves a
-        // connection slot a decline would have to give back. Holding a
-        // transport to the joiner means the decision is never `Native`, so
-        // in practice nothing is declined here.
-        let own_key = ctx.self_location().pub_key().clone();
-        let plan = self.plan_native(ctx, &own_key);
-        if plan.declined().is_some() || !ctx.should_accept_first_hop_fallback(&joiner, cause) {
-            return None;
-        }
-        self.accepted_locally = true;
-        let acceptor = PeerKeyLocation::with_unknown_addr(own_key);
-        let (native_decision, native_arm, native_admission) = self.native_decision(ctx, plan);
-        tracing::debug!(
-            joiner_pub_key = %self.request.joiner.pub_key(),
-            joiner_addr = %self.upstream_addr,
-            ?cause,
-            reports,
-            "connect: first hop accepting stranded joiner locally (#6247, #6735)"
-        );
-        Some(AcceptOutcome {
-            response: ConnectResponse {
-                acceptor,
-                native_decision,
-            },
-            joiner: self.request.joiner.clone(),
-            native_arm,
-            native_admission,
-        })
-    }
-
     /// Record a downstream `ConnectMsg::ConnectFailed` re-route before
     /// re-running [`Self::handle_request`] (#6512).
     pub(crate) fn record_connect_failed(&mut self) {
@@ -1428,7 +1303,8 @@ impl RelayState {
             if self.accepted_locally {
                 return actions;
             }
-            // Read before accepting, as `accept_first_hop_fallback` does.
+            // Read before accepting: a decline must come before anything is
+            // committed to the joiner.
             let own_key = ctx.self_location().pub_key().clone();
             let plan = self.plan_native(ctx, &own_key);
             if can_serve && joiner_addr == Some(self.upstream_addr) && plan.declined().is_none() {
@@ -1751,7 +1627,8 @@ impl<'a> RelayEnv<'a> {
 }
 
 /// Acceptor answers a relay passed upstream in one CONNECT transaction, each
-/// able to back one failed-acceptor report (#6247).
+/// able to back one failed-acceptor report, which scores that acceptor
+/// (`ConnectionManager::record_acceptor_outcome`).
 ///
 /// A report counts only if it names an acceptor whose answer this relay
 /// relayed, and each answer backs one report. That stops a `ConnectFailed`
@@ -1760,8 +1637,7 @@ impl<'a> RelayEnv<'a> {
 /// the relay's driver only from a peer the relay forwarded the request to
 /// (`dispatch::waiter_for_message`), so the joiner cannot supply the answers
 /// itself. What this cannot stop is a joiner that lies about a punch to an
-/// acceptor that really answered, or a downstream peer that invents answers;
-/// the admission's own limits bound both.
+/// acceptor that really answered, or a downstream peer that invents answers.
 ///
 /// Only a report from the joiner's side uses an answer up
 /// (`WaiterReply::UpstreamConnectFailed`), since that side made the punch.
@@ -1797,11 +1673,10 @@ impl RelayedAcceptors {
     }
 }
 
-/// The checks [`RelayEnv::should_accept_first_hop_fallback`] makes before
-/// the connection manager's admission (#6247, #6735): the operator blocklist
-/// binds here as it does in `should_accept`, and the joiner must have a
-/// transport at its own address on this node.
-fn unreachable_joiner_gate(
+/// What an IPv6-only joiner must pass before this node serves it as a leaf
+/// (#7074): the operator blocklist binds here as it does in `should_accept`,
+/// and the joiner must have a transport at its own address on this node.
+fn leaf_joiner_gate(
     blocked: Option<&std::collections::HashSet<SocketAddr>>,
     addr: SocketAddr,
     transport_at_addr: bool,
@@ -1880,23 +1755,6 @@ impl RelayContext for RelayEnv<'_> {
             .should_accept(location, addr)
     }
 
-    fn should_accept_first_hop_fallback(
-        &self,
-        joiner: &KnownPeerKeyLocation,
-        cause: FirstHopFallbackCause,
-    ) -> bool {
-        let addr = joiner.socket_addr();
-        let connections = &self.op_manager.ring.connection_manager;
-        unreachable_joiner_gate(
-            self.op_manager.blocked_addresses.as_deref(),
-            addr,
-            // A transport at the joiner's address itself, not merely a ring
-            // connection to its key (`holds_transport_to` accepts either): the
-            // admission promotes the connection this node already holds.
-            connections.has_open_transport(addr) || connections.is_transient(addr),
-        ) && connections.should_accept_first_hop_fallback(joiner.location(), addr, cause)
-    }
-
     fn leaf_admission(&self, joiner_addr: SocketAddr) -> Option<bool> {
         let own = self.self_location.socket_addr()?;
         if !crate::ring::leaves::is_leaf_pair(own, joiner_addr) {
@@ -1908,20 +1766,13 @@ impl RelayContext for RelayEnv<'_> {
         Some(
             connections.serves_as_leaf(joiner_addr)
                 && !connections.is_leaf(joiner_addr)
-                && unreachable_joiner_gate(
+                && leaf_joiner_gate(
                     self.op_manager.blocked_addresses.as_deref(),
                     joiner_addr,
                     holds_transport,
                 )
                 && connections.has_room_for_leaf(joiner_addr).is_ok(),
         )
-    }
-
-    fn record_unreachable_joiner_report(&self, joiner_addr: SocketAddr) -> u32 {
-        self.op_manager
-            .ring
-            .connection_manager
-            .record_unreachable_joiner_report(joiner_addr)
     }
 
     fn select_next_hop(
@@ -5574,15 +5425,8 @@ mod tests {
         /// Admit native setups through this real admission state instead of
         /// `admission`, so a test can see slots taken and released.
         real_admission: Option<std::sync::Arc<native::NativeConnectState>>,
-        /// What `should_accept_first_hop_fallback` answers (#6247, #6735).
-        accept_unreachable: bool,
         /// Whether an IPv6-only joiner finds a free leaf slot here (#7074).
         leaf_room: bool,
-        /// Last [`FirstHopFallbackCause`] passed to `should_accept_first_hop_fallback`.
-        last_fallback_cause: std::cell::Cell<Option<FirstHopFallbackCause>>,
-        /// Failed-acceptor reports recorded for the joiner so far, as the
-        /// connection manager would count them across transactions.
-        unreachable_reports: std::cell::Cell<u32>,
     }
 
     impl TestRelayContext {
@@ -5600,25 +5444,12 @@ mod tests {
                 ignore_scope: false,
                 should_accept_calls: std::cell::Cell::new(0),
                 real_admission: None,
-                accept_unreachable: true,
                 leaf_room: true,
-                last_fallback_cause: std::cell::Cell::new(None),
-                unreachable_reports: std::cell::Cell::new(0),
             }
         }
 
         fn real_admission(mut self, state: std::sync::Arc<native::NativeConnectState>) -> Self {
             self.real_admission = Some(state);
-            self
-        }
-
-        fn accept_unreachable(mut self, accept: bool) -> Self {
-            self.accept_unreachable = accept;
-            self
-        }
-
-        fn unreachable_reports(self, reports: u32) -> Self {
-            self.unreachable_reports.set(reports);
             self
         }
 
@@ -5705,24 +5536,9 @@ mod tests {
             self.accept
         }
 
-        fn should_accept_first_hop_fallback(
-            &self,
-            _joiner: &KnownPeerKeyLocation,
-            cause: FirstHopFallbackCause,
-        ) -> bool {
-            self.last_fallback_cause.set(Some(cause));
-            self.accept_unreachable
-        }
-
         fn leaf_admission(&self, joiner_addr: SocketAddr) -> Option<bool> {
             crate::ring::leaves::is_leaf_pair(self.self_loc.socket_addr()?, joiner_addr)
                 .then_some(self.leaf_room)
-        }
-
-        fn record_unreachable_joiner_report(&self, _joiner_addr: SocketAddr) -> u32 {
-            let n = self.unreachable_reports.get() + 1;
-            self.unreachable_reports.set(n);
-            n
         }
 
         fn select_next_hop(
@@ -5817,14 +5633,6 @@ mod tests {
         }
     }
 
-    /// A first hop's relay state: the joiner's address is the upstream, filled
-    /// in from the packet source as `handle_request` does.
-    fn first_hop_state(upstream: &str) -> RelayState {
-        let mut state = relay_state_from(upstream);
-        state.request.joiner.set_addr(state.upstream_addr);
-        state
-    }
-
     /// #7074: a gateway in the IPv4 ring takes an IPv6-only joiner itself at
     /// once, although it has closer peers and its topology filter would refuse,
     /// and never forwards it: no peer of that ring could connect to it. Without
@@ -5875,153 +5683,20 @@ mod tests {
         assert!(actions.forward.is_some() && actions.rejected.is_none());
     }
 
-    /// #6247: the first hop takes a joiner its acceptors could not reach once
-    /// the joiner has `UNREACHABLE_JOINER_MIN_REPORTS` backed reports, and not
-    /// before; and only once per transaction.
-    #[test]
-    fn first_hop_accepts_unreachable_joiner_at_the_report_threshold() {
-        let self_loc = peer_at("203.0.113.10:31337");
-        let ctx = TestRelayContext::new(self_loc.clone()).holds_transport(true);
-        let mut state = first_hop_state("198.51.100.20:40000");
-
-        for report in 1..UNREACHABLE_JOINER_MIN_REPORTS {
-            assert!(
-                state.accept_unreachable_joiner(&ctx, true).is_none(),
-                "no accept at report {report}"
-            );
-            assert!(!state.accepted_locally);
-        }
-        let accept = state
-            .accept_unreachable_joiner(&ctx, true)
-            .expect("accepts at the threshold");
-        assert_eq!(
-            ctx.unreachable_reports.get(),
-            UNREACHABLE_JOINER_MIN_REPORTS
-        );
-        assert!(state.accepted_locally);
-        assert_eq!(
-            ctx.last_fallback_cause.get(),
-            Some(FirstHopFallbackCause::UnreachableAcceptor),
-            "accept_unreachable_joiner must pass FirstHopFallbackCause::UnreachableAcceptor"
-        );
-        assert_eq!(accept.response.acceptor.pub_key(), self_loc.pub_key());
-        assert_eq!(accept.joiner.socket_addr(), Some(state.upstream_addr));
-        assert!(
-            state.accept_unreachable_joiner(&ctx, true).is_none(),
-            "accepts at most once per transaction"
-        );
-
-        // #6735: accept_rejected_joiner passes FirstHopFallbackCause::RepeatedRejected.
-        let mut rejected_state = first_hop_state("198.51.100.21:40000");
-        assert!(
-            rejected_state.accept_rejected_joiner(&ctx, true).is_some(),
-            "accept_rejected_joiner accepts once at threshold"
-        );
-        assert_eq!(
-            ctx.last_fallback_cause.get(),
-            Some(FirstHopFallbackCause::RepeatedRejected),
-            "accept_rejected_joiner must pass FirstHopFallbackCause::RepeatedRejected"
-        );
-    }
-
-    /// #6247: a `ConnectFailed` this node relayed no acceptor answer for is
-    /// not counted, since the joiner can send one at will.
-    #[test]
-    fn unbacked_connect_failed_is_not_counted() {
-        let ctx = TestRelayContext::new(peer_at("203.0.113.10:31337"))
-            .holds_transport(true)
-            .unreachable_reports(UNREACHABLE_JOINER_MIN_REPORTS - 1);
-        let mut state = first_hop_state("198.51.100.20:40000");
-        for _ in 0..UNREACHABLE_JOINER_MIN_REPORTS {
-            assert!(state.accept_unreachable_joiner(&ctx, false).is_none());
-        }
-        assert_eq!(
-            ctx.unreachable_reports.get(),
-            UNREACHABLE_JOINER_MIN_REPORTS - 1,
-            "an unbacked report was recorded"
-        );
-        assert!(!state.accepted_locally);
-    }
-
-    /// #6247: a node further along the route never takes the joiner this way
-    /// (it does not reach the joiner directly), and records nothing.
-    #[test]
-    fn non_first_hop_never_accepts_unreachable_joiner() {
-        let ctx = TestRelayContext::new(peer_at("203.0.113.10:31337"))
-            .holds_transport(true)
-            .unreachable_reports(UNREACHABLE_JOINER_MIN_REPORTS);
-        let mut state = relay_state_from("198.51.100.20:40000");
-        state
-            .request
-            .joiner
-            .set_addr("192.0.2.30:50000".parse().unwrap());
-        assert!(state.accept_unreachable_joiner(&ctx, true).is_none());
-        assert_eq!(
-            ctx.unreachable_reports.get(),
-            UNREACHABLE_JOINER_MIN_REPORTS
-        );
-        assert!(!state.accepted_locally);
-    }
-
-    /// #6247: no transport to the joiner, or the connection manager refuses
-    /// (no room, source bound, rate, blocklist), means no accept.
-    #[test]
-    fn first_hop_unreachable_joiner_accept_respects_transport_and_admission() {
-        let self_loc = peer_at("203.0.113.10:31337");
-        let mut state = first_hop_state("198.51.100.20:40000");
-        let no_transport = TestRelayContext::new(self_loc.clone())
-            .unreachable_reports(UNREACHABLE_JOINER_MIN_REPORTS);
-        assert!(
-            state
-                .accept_unreachable_joiner(&no_transport, true)
-                .is_none()
-        );
-        assert_eq!(
-            no_transport.unreachable_reports.get(),
-            UNREACHABLE_JOINER_MIN_REPORTS,
-            "a report was recorded for a joiner this node holds no transport to"
-        );
-        let refused = TestRelayContext::new(self_loc)
-            .holds_transport(true)
-            .unreachable_reports(UNREACHABLE_JOINER_MIN_REPORTS)
-            .accept_unreachable(false);
-        assert!(state.accept_unreachable_joiner(&refused, true).is_none());
-        assert!(!state.accepted_locally);
-    }
-
-    /// #6247: a first hop that already accepted the joiner does not accept
-    /// it again, by this path or by `handle_request` on a later re-route.
-    #[test]
-    fn first_hop_that_already_accepted_does_not_accept_again() {
-        let ctx = TestRelayContext::new(peer_at("203.0.113.10:31337"))
-            .holds_transport(true)
-            .unreachable_reports(UNREACHABLE_JOINER_MIN_REPORTS);
-        let mut state = first_hop_state("198.51.100.20:40000");
-        state
-            .accept_unreachable_joiner(&ctx, true)
-            .expect("accepts at the threshold");
-        assert!(state.accept_unreachable_joiner(&ctx, true).is_none());
-        let actions = run_relay(&mut state, &ctx);
-        assert!(
-            actions.accept.is_none(),
-            "handle_request accepted a joiner this node had already accepted"
-        );
-    }
-
-    /// #6247: the relay-level gate refuses a blocked joiner and one with no
+    /// The leaf gate refuses a blocked joiner and one with no
     /// transport at its own address.
     #[test]
-    fn unreachable_joiner_gate_checks_blocklist_and_transport() {
+    fn leaf_joiner_gate_checks_blocklist_and_transport() {
         let addr: SocketAddr = "198.51.100.20:40000".parse().unwrap();
         let other: SocketAddr = "198.51.100.21:40000".parse().unwrap();
         let blocked: std::collections::HashSet<SocketAddr> = [addr].into_iter().collect();
-        assert!(unreachable_joiner_gate(None, addr, true));
-        assert!(!unreachable_joiner_gate(None, addr, false));
-        assert!(!unreachable_joiner_gate(Some(&blocked), addr, true));
-        assert!(unreachable_joiner_gate(Some(&blocked), other, true));
+        assert!(leaf_joiner_gate(None, addr, true));
+        assert!(!leaf_joiner_gate(None, addr, false));
+        assert!(!leaf_joiner_gate(Some(&blocked), addr, true));
+        assert!(leaf_joiner_gate(Some(&blocked), other, true));
     }
 
-    /// #6247: each relayed acceptor answer backs exactly one report naming
+    /// Each relayed acceptor answer backs exactly one report naming
     /// that acceptor. An echo of the same report (a `ConnectFailed` sent back
     /// up from downstream) and a report naming an acceptor whose answer was
     /// never relayed are not backed.
@@ -6046,7 +5721,7 @@ mod tests {
         assert!(!relayed.take_backing(b));
     }
 
-    /// #6247: a downstream peer sending many answers cannot grow the record
+    /// A downstream peer sending many answers cannot grow the record
     /// past its bound.
     #[test]
     fn relayed_acceptors_stay_bounded() {
