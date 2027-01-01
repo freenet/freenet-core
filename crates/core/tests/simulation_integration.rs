@@ -3764,6 +3764,103 @@ fn test_pr2763_crdt_convergence_with_resync() {
     // Clean up
 }
 
+/// Updates converge between nodes that name their summary by digest
+/// on a delta broadcast (`UpdateMsg::BroadcastDeltaDigest`) and one too old to
+/// read it. Three nodes write in turn, the old one among them, and every write
+/// has to reach all. The writes do not overlap, so the digests match; the
+/// unit tests in `operations/update/op_ctx_task.rs` cover those that differ.
+#[test_log::test]
+fn test_delta_summary_digest_converges_with_an_older_peer() {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation, register_crdt_contract};
+
+    const SEED: u64 = 0x1347_D16E_0001;
+    const NETWORK_NAME: &str = "delta-summary-digest-mixed";
+    const NODES: usize = 3;
+    const ROUNDS: u64 = 6;
+
+    GlobalTestMetrics::reset();
+    setup_deterministic_state(SEED);
+    let rt = create_runtime();
+    let (min, real) = (
+        SimNetwork::min_compatible_protocol_version(),
+        SimNetwork::real_protocol_version(),
+    );
+    assert!(min < real, "no older version to advertise");
+
+    let (sim, logs_handle) = rt.block_on(async {
+        let mut sim = SimNetwork::new(NETWORK_NAME, 1, NODES, 7, 3, 10, 2, SEED).await;
+        sim.with_delta_summary_digest_floor(real);
+        sim.with_node_advertised_version(&NodeLabel::node(NETWORK_NAME, 1), min);
+        let logs_handle = sim.event_logs_handle();
+        (sim, logs_handle)
+    });
+
+    let contract = SimOperation::create_test_contract(0x47);
+    let contract_id = *contract.key().id();
+    let key = contract.key();
+    register_crdt_contract(contract_id);
+
+    let gateway = NodeLabel::gateway(NETWORK_NAME, 0);
+    let mut operations = vec![ScheduledOperation::new(
+        gateway.clone(),
+        SimOperation::Put {
+            contract,
+            state: SimOperation::create_crdt_state(1, 0x10),
+            subscribe: true,
+        },
+    )];
+    for i in 1..=NODES {
+        operations.push(ScheduledOperation::new(
+            NodeLabel::node(NETWORK_NAME, i),
+            SimOperation::Subscribe { contract_id },
+        ));
+    }
+    let writers = [
+        gateway,
+        NodeLabel::node(NETWORK_NAME, 1),
+        NodeLabel::node(NETWORK_NAME, 2),
+    ];
+    for write in 0..ROUNDS * writers.len() as u64 {
+        operations.push(ScheduledOperation::new(
+            writers[write as usize % writers.len()].clone(),
+            SimOperation::Update {
+                key,
+                data: SimOperation::create_crdt_state(write + 2, 0x20 + write as u8),
+            },
+        ));
+    }
+
+    let final_states = sim.final_state_handle();
+    let result = sim.run_controlled_simulation(
+        SEED,
+        operations,
+        Duration::from_secs(240),
+        Duration::from_secs(90),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
+    let (digests, deltas, full) = (
+        GlobalTestMetrics::delta_digest_sends(),
+        GlobalTestMetrics::delta_sends(),
+        GlobalTestMetrics::full_state_sends(),
+    );
+    println!("digest {digests} of {deltas} deltas, {full} full states");
+    assert_eq!(convergence.total_contracts(), 1);
+    assert!(
+        convergence.is_converged(),
+        "diverged: {:?}",
+        convergence.diverged
+    );
+    assert!(digests > 0, "new peers must be sent digests");
+    assert!(digests < deltas, "the old peer must be sent the summary");
+}
+
 /// Regression test for the #4233 full-state broadcast storm (issue #4145).
 ///
 /// ## What this guards

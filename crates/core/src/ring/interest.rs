@@ -735,6 +735,15 @@ const SUMMARY_NOTIFY_THROTTLE_CACHE_SIZE: usize = 4096;
 /// Minimum interval between proactive summary notifications for the same contract.
 const SUMMARY_NOTIFY_MIN_INTERVAL: Duration = Duration::from_millis(100);
 
+/// Least time between two requests to one peer for its summary of a contract
+/// after its broadcast's digest did not match ours.
+pub(crate) const DIGEST_SUMMARY_REQUEST_PEER_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Least time between two such requests for one contract, to any peer. Each
+/// reply carries a whole summary, so this bounds what mismatches can cost: a
+/// 43 KB summary every 10 s is about 4 KB/s.
+pub(crate) const DIGEST_SUMMARY_REQUEST_CONTRACT_INTERVAL: Duration = Duration::from_secs(10);
+
 /// Bound on the number of peers tracked by the periodic summary rotation
 /// cursor (#5155; every peer since #5238, not just the full-bytes minority).
 /// Keyed by remote peer, so it MUST be bounded — see the per-key-collection
@@ -1693,6 +1702,10 @@ pub struct InterestManager<T: TimeSource> {
     /// it without bound. See [`InterestManager::begin_resync_request`] and
     /// issue #4857.
     resync_request_throttle: Mutex<LruCache<(ContractKey, SocketAddr), Instant>>,
+    /// When this node last asked for a summary because a broadcast's digest
+    /// did not match, per (contract, peer) and, under `None`, per contract.
+    /// See [`Self::begin_digest_summary_request`].
+    digest_summary_request_throttle: Mutex<LruCache<(ContractKey, Option<SocketAddr>), Instant>>,
 
     /// Records discarded by `record_summary_cursor`'s advance check: a stale,
     /// duplicate, or boundary-straddling window that would have mis-charged the
@@ -1926,6 +1939,10 @@ impl<T: TimeSource + Sync> InterestManager<T> {
             pending_removals: crate::util::compact_decision_dashmap(),
             resync_retry_slots: Arc::new(AtomicUsize::new(0)),
             resync_request_throttle: Mutex::new(LruCache::sparse(
+                NonZeroUsize::new(RESYNC_THROTTLE_CACHE_SIZE)
+                    .expect("RESYNC_THROTTLE_CACHE_SIZE must be > 0"),
+            )),
+            digest_summary_request_throttle: Mutex::new(LruCache::sparse(
                 NonZeroUsize::new(RESYNC_THROTTLE_CACHE_SIZE)
                     .expect("RESYNC_THROTTLE_CACHE_SIZE must be > 0"),
             )),
@@ -3324,6 +3341,18 @@ impl<T: TimeSource + Sync> InterestManager<T> {
             .unwrap_or_default()
     }
 
+    /// Whether the summary cached for `peer` has this digest.
+    pub(crate) fn peer_summary_has_digest(
+        &self,
+        contract: &ContractKey,
+        peer: &PeerKey,
+        digest: &SummaryDigest,
+    ) -> bool {
+        // Hash outside the shard guard: a summary can be megabytes.
+        self.get_peer_summary(contract, peer)
+            .is_some_and(|summary| summary_digest(summary.as_ref()) == *digest)
+    }
+
     /// Get the peer's cached summary for a contract.
     pub fn get_peer_summary(
         &self,
@@ -3737,6 +3766,38 @@ impl<T: TimeSource + Sync> InterestManager<T> {
         }
         throttle.put(key, now);
         Some(now + RESYNC_REQUEST_MIN_INTERVAL)
+    }
+
+    /// Whether to ask `target` for its summary of `contract` after its
+    /// broadcast named a digest that is not ours. Records the request when it
+    /// returns `true`.
+    ///
+    /// The digest proves that the two sides differ but not how. Usually both
+    /// are just mid-update, but the sender may have missed an update that we
+    /// believe it holds, and then our next delta to it would leave that update
+    /// out. Its summary settles which, through the usual `Summaries` handling.
+    pub(crate) fn begin_digest_summary_request(
+        &self,
+        contract: &ContractKey,
+        target: SocketAddr,
+    ) -> bool {
+        let now = self.time_source.now();
+        let mut throttle = self.digest_summary_request_throttle.lock();
+        let recent = |at: Option<&Instant>, interval| {
+            at.is_some_and(|&last| now.saturating_duration_since(last) < interval)
+        };
+        if recent(
+            throttle.peek(&(*contract, None)),
+            DIGEST_SUMMARY_REQUEST_CONTRACT_INTERVAL,
+        ) || recent(
+            throttle.peek(&(*contract, Some(target))),
+            DIGEST_SUMMARY_REQUEST_PEER_INTERVAL,
+        ) {
+            return false;
+        }
+        throttle.put((*contract, None), now);
+        throttle.put((*contract, Some(target)), now);
+        true
     }
 
     /// Try to reserve a slot for a queue-full-resync retry task (#4862 P1).
@@ -10865,6 +10926,33 @@ mod tests {
             manager.begin_resync_request(&contract, addr).is_some(),
             "ResyncRequest must be allowed again once RESYNC_REQUEST_MIN_INTERVAL has elapsed"
         );
+    }
+
+    /// Digest mismatches ask one peer at most once a minute and one contract's
+    /// peers at most once every 10 seconds; contracts do not share a limit.
+    #[test]
+    fn digest_summary_requests_are_limited_per_peer_and_per_contract() {
+        let (manager, time) = make_manager();
+        let (a, b) = (make_contract_key(1), make_contract_key(2));
+        let peer: SocketAddr = "127.0.0.1:5001".parse().unwrap();
+        let other: SocketAddr = "127.0.0.1:5002".parse().unwrap();
+        let ask = |key, to| manager.begin_digest_summary_request(key, to);
+
+        assert!(ask(&a, peer));
+        assert!(!ask(&a, other), "contract limit");
+        assert!(ask(&b, peer), "another contract");
+
+        time.advance_time(DIGEST_SUMMARY_REQUEST_CONTRACT_INTERVAL);
+        assert!(!ask(&a, peer), "peer limit");
+        assert!(
+            ask(&a, other),
+            "a refusal must not restart the contract limit"
+        );
+
+        time.advance_time(
+            DIGEST_SUMMARY_REQUEST_PEER_INTERVAL - DIGEST_SUMMARY_REQUEST_CONTRACT_INTERVAL,
+        );
+        assert!(ask(&a, peer));
     }
 
     /// #4864 round-6 item 2: the begin/cancel reservation-commit semantics.

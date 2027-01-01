@@ -796,6 +796,9 @@ pub(crate) struct ConnectionManager {
     /// Test-only override for the streamed large broadcast delta version floor.
     /// `None` in production (`STREAM_DELTA_MIN_VERSION`).
     stream_delta_floor_override: Option<(u8, u8, u16)>,
+    /// Test-only override for the delta summary-digest version floor. `None` in
+    /// production (`DELTA_SUMMARY_DIGEST_MIN_VERSION`).
+    delta_summary_digest_floor_override: Option<(u8, u8, u16)>,
     /// Transient connections keyed by socket address.
     transient_connections: Arc<DashMap<SocketAddr, TransientEntry>>,
     /// Addresses of the transports the network bridge holds open, whether or
@@ -1061,6 +1064,7 @@ impl ConnectionManager {
         cm.code_hash_first_floor_override = config.code_hash_first_floor_override;
         cm.plumtree_floor_override = config.plumtree_floor_override;
         cm.stream_delta_floor_override = config.stream_delta_floor_override;
+        cm.delta_summary_digest_floor_override = config.delta_summary_digest_floor_override;
         cm
     }
 
@@ -1119,6 +1123,7 @@ impl ConnectionManager {
             code_hash_first_floor_override: None,
             plumtree_floor_override: None,
             stream_delta_floor_override: None,
+            delta_summary_digest_floor_override: None,
             transient_connections: Arc::new(crate::util::compact_dashmap()),
             open_transports: Arc::new(crate::util::CompactDashSet::new()),
             remote_gateway_addrs: Arc::new(HashSet::new()),
@@ -2280,6 +2285,17 @@ impl ConnectionManager {
             .stream_delta_floor_override
             .unwrap_or(crate::node::STREAM_DELTA_MIN_VERSION);
         crate::node::version_supports_stream_delta(self.remote_version(addr), floor)
+    }
+
+    /// Whether the peer at `addr` understands an inline delta that names the
+    /// sender's summary by digest (`UpdateMsg::BroadcastDeltaDigest`).
+    /// Fail-closed on unknown or pre-floor versions; fallback is the full
+    /// summary on `BroadcastTo` / `BroadcastToV2`.
+    pub(crate) fn supports_delta_summary_digest(&self, addr: SocketAddr) -> bool {
+        let floor = self
+            .delta_summary_digest_floor_override
+            .unwrap_or(crate::node::DELTA_SUMMARY_DIGEST_MIN_VERSION);
+        crate::node::version_supports_delta_summary_digest(self.remote_version(addr), floor)
     }
 
     pub fn own_location(&self) -> PeerKeyLocation {
@@ -6961,6 +6977,48 @@ mod tests {
             "STREAM_DELTA_MIN_VERSION ({:?}) must stay strictly above {LAST_RELEASE_WITHOUT_VARIANTS:?}",
             crate::node::STREAM_DELTA_MIN_VERSION,
         );
+    }
+
+    #[test]
+    fn supports_delta_summary_digest_is_fail_closed_and_respects_floor_override() {
+        let floor = crate::node::DELTA_SUMMARY_DIGEST_MIN_VERSION;
+        let mut cm = make_connection_manager(Some(make_addr(9460)), 1, 10, false);
+        let peer = make_addr(9461);
+        assert!(!cm.supports_delta_summary_digest(peer), "unknown version");
+        cm.record_remote_version(peer, Some((1, 0, 3)));
+        assert!(!cm.supports_delta_summary_digest(peer), "1.0.3 lacks it");
+        cm.record_remote_version(peer, Some(floor));
+        assert!(cm.supports_delta_summary_digest(peer), "at the floor");
+
+        cm.delta_summary_digest_floor_override = Some((floor.0, floor.1, floor.2 + 1));
+        assert!(
+            !cm.supports_delta_summary_digest(peer),
+            "below the override"
+        );
+    }
+
+    #[test]
+    fn delta_summary_digest_floor_tracks_the_shipping_release() {
+        let current = crate::node::parse_crate_version(env!("CARGO_PKG_VERSION"));
+        let floor = crate::node::DELTA_SUMMARY_DIGEST_MIN_VERSION;
+        match crate::node::DELTA_SUMMARY_DIGEST_SHIPPED_IN {
+            None => assert!(
+                floor > current,
+                "DELTA_SUMMARY_DIGEST_MIN_VERSION is {floor:?} but crate is at {current:?} \
+                 and DELTA_SUMMARY_DIGEST_SHIPPED_IN is None. Set it to Some({floor:?}) if \
+                 shipping in this release, or raise the floor."
+            ),
+            Some(shipped) => {
+                assert_eq!(shipped, floor, "marker and floor must be equal");
+                assert!(shipped <= (current.0, current.1, current.2 + 1));
+            }
+        }
+    }
+
+    #[test]
+    fn delta_summary_digest_floor_stays_above_every_release_without_the_variant() {
+        const LAST_RELEASE_WITHOUT_VARIANT: (u8, u8, u16) = (1, 0, 3);
+        assert!(crate::node::DELTA_SUMMARY_DIGEST_MIN_VERSION > LAST_RELEASE_WITHOUT_VARIANT);
     }
 
     /// Companion to the marker guard: the floor must never drop to or below a

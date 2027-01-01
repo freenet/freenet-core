@@ -7044,6 +7044,29 @@ pub(crate) fn target_list_for(
     ))
 }
 
+/// Shortest summary that an inline delta names by digest instead of carrying.
+/// The bytes always tell the receiver more, and below this they cost at most
+/// one more packet.
+pub(crate) const DELTA_SUMMARY_DIGEST_MIN_LEN: usize = 1024;
+
+/// The digest to send `peer_addr` in place of `summary` on an inline delta, or
+/// `None` to send the summary itself: the peer is too old to read a digest
+/// (`UpdateMsg::BroadcastDeltaDigest`), or `summary` is absent or shorter than
+/// `min_len`.
+pub(crate) fn delta_summary_digest_for(
+    op_manager: &OpManager,
+    peer_addr: std::net::SocketAddr,
+    summary: Option<&freenet_stdlib::prelude::StateSummary<'_>>,
+    min_len: usize,
+) -> Option<crate::ring::interest::SummaryDigest> {
+    let summary = summary.filter(|s| s.as_ref().len() >= min_len)?;
+    op_manager
+        .ring
+        .connection_manager
+        .supports_delta_summary_digest(peer_addr)
+        .then(|| crate::ring::interest::summary_digest(summary.as_ref()))
+}
+
 /// Whether a computed delta of `delta_len` bytes requires streaming rather
 /// than an inline message for a stored state of `state_len` bytes.
 ///
@@ -8165,11 +8188,34 @@ pub(super) async fn broadcast_to_single_peer(
         }
         send_res
     } else {
-        let msg = match target_list_for(op_manager, &update_tx, peer_addr, &peer_key, &fanout) {
-            Some(covered) => UpdateMsg::BroadcastToV2 {
+        let covered = target_list_for(op_manager, &update_tx, peer_addr, &peer_key, &fanout);
+        // Chosen after every `.await` of this leg, from the peer's version now.
+        let digest = if matches!(&payload, LegPayload::Delta(_)) {
+            delta_summary_digest_for(
+                op_manager,
+                peer_addr,
+                sent_summary.as_ref(),
+                DELTA_SUMMARY_DIGEST_MIN_LEN,
+            )
+        } else {
+            None
+        };
+        let msg = match (covered, digest, payload.into_wire()) {
+            (covered, Some(digest), crate::message::DeltaOrFullState::Delta(delta)) => {
+                UpdateMsg::BroadcastDeltaDigest {
+                    id: update_tx,
+                    key,
+                    delta,
+                    sender_summary_digest: digest,
+                    // Naming nobody is what the legacy `BroadcastTo` says.
+                    covered: covered
+                        .unwrap_or_else(crate::ring::broadcast_coverage::CoveredPeers::empty),
+                }
+            }
+            (Some(covered), _, payload) => UpdateMsg::BroadcastToV2 {
                 id: update_tx,
                 key,
-                payload: payload.into_wire(),
+                payload,
                 sender_summary_bytes: sent_summary
                     .as_ref()
                     .map(|s| s.as_ref().to_vec())
@@ -8178,16 +8224,17 @@ pub(super) async fn broadcast_to_single_peer(
             },
             // See the streaming twin: the legacy arm is the untouched original
             // expression, deliberately duplicated rather than factored.
-            None => UpdateMsg::BroadcastTo {
+            (None, _, payload) => UpdateMsg::BroadcastTo {
                 id: update_tx,
                 key,
-                payload: payload.into_wire(),
+                payload,
                 sender_summary_bytes: sent_summary
                     .as_ref()
                     .map(|s| s.as_ref().to_vec())
                     .unwrap_or_default(),
             },
         };
+        let sent_digest = matches!(&msg, UpdateMsg::BroadcastDeltaDigest { .. });
         // Measure full inline wire size (payload + sender_summary_bytes +
         // covered peer list + framing) before moving the message into the
         // transport send so contracts with large summaries cannot bypass #5057.
@@ -8236,6 +8283,9 @@ pub(super) async fn broadcast_to_single_peer(
             op_manager
                 .interest_manager
                 .record_state_delivered(&key, &peer_key);
+            if sent_digest {
+                record_propagation_event(op_manager, key.id(), PropagationEvent::SentDeltaDigest);
+            }
             record_propagation_event(
                 op_manager,
                 key.id(),
@@ -10341,9 +10391,201 @@ mod tests {
         (sent, recorded, s1, s2)
     }
 
-    /// The stand-in contract's summary function: one byte naming the state.
+    /// First byte of a stored state whose summary is as large as the one of a
+    /// big River room.
+    const LARGE_SUMMARY_STATE: u8 = 0x4B;
+    const LARGE_SUMMARY_LEN: usize = 43_000;
+    /// First byte of a stored state whose summary is just long enough to be
+    /// named by digest.
+    const AT_DIGEST_MIN_STATE: u8 = 0x4C;
+    /// The same, one byte too short.
+    const BELOW_DIGEST_MIN_STATE: u8 = 0x4D;
+
+    /// What one inline leg puts on the wire for a peer of `version`, and the
+    /// node-wide propagation counts after it. `peer_summary` is what we have
+    /// cached for the peer.
+    async fn one_inline_leg(
+        id: &str,
+        first_byte: u8,
+        version: (u8, u8, u16),
+        peer_summary: Option<&[u8]>,
+    ) -> (crate::message::NetMessage, u64) {
+        use crate::node::network_bridge::p2p_protoc::{P2pBridge, P2pBridgeEvent};
+        use crate::operations::update::propagation_stats::PropagationEvent;
+
+        // Below the 8 KiB from which a full state is offered before it is sent.
+        let stored = freenet_stdlib::prelude::WrappedState::new(vec![first_byte; 4_096]);
+        let node = one_peer_node(id, stored.clone(), true).await;
+        let addr = node.target.socket_addr().expect("peer addr");
+        node.op_manager
+            .ring
+            .connection_manager
+            .record_remote_version(addr, Some(version));
+        if let Some(summary) = peer_summary {
+            node.op_manager.interest_manager.upsert_peer_summary_from(
+                &node.key,
+                &node.peer_key,
+                StateSummary::from(summary.to_vec()),
+                crate::ring::interest::SummaryPopulationSource::Delivery,
+            );
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
+        let bridge = P2pBridge::new_for_test(tx, node.op_manager.clone());
+        super::broadcast_to_single_peer(
+            &bridge,
+            &node.op_manager,
+            node.key,
+            stored,
+            node.target.clone(),
+            None,
+            std::sync::Arc::new(vec![node.target.pub_key().clone()]),
+        )
+        .await;
+        let P2pBridgeEvent::Message(_, msg) = rx.try_recv().expect("one message sent") else {
+            panic!("expected an inline message");
+        };
+        let digests = node
+            .op_manager
+            .payload_mix
+            .propagation_event_for_test(PropagationEvent::SentDeltaDigest);
+        node.handler.abort();
+        (*msg, digests)
+    }
+
+    /// A small delta must not drag a summary many times its size along to a
+    /// peer that can read a digest, and must still do so for one that cannot.
+    #[tokio::test]
+    async fn inline_delta_names_a_large_summary_by_digest_only_to_peers_that_read_it() {
+        use crate::message::{DeltaOrFullState, NetMessage, NetMessageV1};
+        use crate::operations::update::UpdateMsg;
+
+        let floor = crate::node::DELTA_SUMMARY_DIGEST_MIN_VERSION;
+        let large = summary_of(&[LARGE_SUMMARY_STATE]);
+
+        let (msg, digests) = one_inline_leg(
+            "bq-digest-new",
+            LARGE_SUMMARY_STATE,
+            floor,
+            Some(DELTA_PEER),
+        )
+        .await;
+        let wire = bincode::serialized_size(&msg).expect("size");
+        let NetMessage::V1(NetMessageV1::Update(UpdateMsg::BroadcastDeltaDigest {
+            delta,
+            sender_summary_digest,
+            ..
+        })) = msg
+        else {
+            panic!("expected BroadcastDeltaDigest, got {msg:?}");
+        };
+        assert_eq!(delta, vec![0xD1, 0xD2]);
+        assert_eq!(
+            sender_summary_digest,
+            crate::ring::interest::summary_digest(large.as_ref())
+        );
+        assert!(wire < 1_024, "delta + digest took {wire} bytes");
+        assert_eq!(digests, 1);
+
+        let (msg, digests) = one_inline_leg(
+            "bq-digest-old",
+            LARGE_SUMMARY_STATE,
+            (1, 0, 3),
+            Some(DELTA_PEER),
+        )
+        .await;
+        let NetMessage::V1(NetMessageV1::Update(UpdateMsg::BroadcastToV2 {
+            payload: DeltaOrFullState::Delta(_),
+            sender_summary_bytes,
+            ..
+        })) = msg
+        else {
+            panic!("1.0.3 cannot decode a digest, got {msg:?}");
+        };
+        assert_eq!(sender_summary_bytes, large.as_ref());
+        assert_eq!(digests, 0);
+    }
+
+    /// A full state keeps its summary, and so does a delta whose summary is
+    /// too short to be worth replacing.
+    #[tokio::test]
+    async fn full_states_and_short_summaries_keep_the_summary_bytes() {
+        use crate::message::{DeltaOrFullState, NetMessage, NetMessageV1};
+        use crate::operations::update::UpdateMsg;
+
+        let floor = crate::node::DELTA_SUMMARY_DIGEST_MIN_VERSION;
+        let (full, _) = one_inline_leg("bq-digest-full", LARGE_SUMMARY_STATE, floor, None).await;
+        let NetMessage::V1(NetMessageV1::Update(UpdateMsg::BroadcastToV2 {
+            payload: DeltaOrFullState::FullState(_),
+            sender_summary_bytes,
+            ..
+        })) = full
+        else {
+            panic!("expected a full state with its summary, got {full:?}");
+        };
+        assert_eq!(sender_summary_bytes.len(), LARGE_SUMMARY_LEN);
+
+        let (short, _) = one_inline_leg("bq-digest-short", 1, floor, Some(DELTA_PEER)).await;
+        let NetMessage::V1(NetMessageV1::Update(UpdateMsg::BroadcastToV2 {
+            payload: DeltaOrFullState::Delta(_),
+            sender_summary_bytes,
+            ..
+        })) = short
+        else {
+            panic!("expected a delta with its summary, got {short:?}");
+        };
+        assert_eq!(sender_summary_bytes, summary_of(&[1]).as_ref());
+    }
+
+    /// The digest starts at exactly `DELTA_SUMMARY_DIGEST_MIN_LEN` bytes.
+    #[tokio::test]
+    async fn a_summary_is_named_by_digest_from_the_minimum_length_on() {
+        use crate::message::{DeltaOrFullState, NetMessage, NetMessageV1};
+        use crate::operations::update::UpdateMsg;
+
+        let floor = crate::node::DELTA_SUMMARY_DIGEST_MIN_VERSION;
+        let (at, digests) =
+            one_inline_leg("bq-digest-at", AT_DIGEST_MIN_STATE, floor, Some(DELTA_PEER)).await;
+        assert!(
+            matches!(
+                at,
+                NetMessage::V1(NetMessageV1::Update(UpdateMsg::BroadcastDeltaDigest { .. }))
+            ),
+            "expected BroadcastDeltaDigest, got {at:?}"
+        );
+        assert_eq!(digests, 1);
+
+        let (below, digests) = one_inline_leg(
+            "bq-digest-below",
+            BELOW_DIGEST_MIN_STATE,
+            floor,
+            Some(DELTA_PEER),
+        )
+        .await;
+        let NetMessage::V1(NetMessageV1::Update(UpdateMsg::BroadcastToV2 {
+            payload: DeltaOrFullState::Delta(_),
+            sender_summary_bytes,
+            ..
+        })) = below
+        else {
+            panic!("expected a delta with its summary, got {below:?}");
+        };
+        assert_eq!(
+            sender_summary_bytes.len(),
+            super::DELTA_SUMMARY_DIGEST_MIN_LEN - 1
+        );
+        assert_eq!(digests, 0);
+    }
+
+    /// The stand-in contract's summary function: one byte naming the state,
+    /// or a longer one for the three states named here.
     fn summary_of(state: &[u8]) -> StateSummary<'static> {
-        StateSummary::from(vec![0xA0 | state[0]])
+        let len = match state[0] {
+            LARGE_SUMMARY_STATE => LARGE_SUMMARY_LEN,
+            AT_DIGEST_MIN_STATE => super::DELTA_SUMMARY_DIGEST_MIN_LEN,
+            BELOW_DIGEST_MIN_STATE => super::DELTA_SUMMARY_DIGEST_MIN_LEN - 1,
+            first => return StateSummary::from(vec![0xA0 | first]),
+        };
+        StateSummary::from(vec![0x5B; len])
     }
 
     /// #5842: a full-state send must never record a summary NEWER than the

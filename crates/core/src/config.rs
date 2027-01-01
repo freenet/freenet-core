@@ -8516,6 +8516,7 @@ std::thread_local! {
     /// rather than inferred from the total (#5510).
     static GLOBAL_DELTA_FAILURE_RESYNCS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static GLOBAL_DELTA_SENDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static GLOBAL_DELTA_DIGEST_SENDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static GLOBAL_DELTA_SEND_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Fan-out legs skipped because the peer's cached summary already matched
     /// ours (the pre-existing mechanism, counted for #5147 diagnosis).
@@ -8656,6 +8657,7 @@ impl GlobalTestMetrics {
         GLOBAL_RESYNC_REQUESTS.with(|c| c.set(0));
         GLOBAL_DELTA_FAILURE_RESYNCS.with(|c| c.set(0));
         GLOBAL_DELTA_SENDS.with(|c| c.set(0));
+        GLOBAL_DELTA_DIGEST_SENDS.with(|c| c.set(0));
         GLOBAL_DELTA_SEND_BYTES.with(|c| c.set(0));
         GLOBAL_FANOUT_SUMMARY_SKIPS.with(|c| c.set(0));
         GLOBAL_BROADCAST_TARGETS_SUPPRESSED.with(|c| c.set(0));
@@ -8923,6 +8925,17 @@ impl GlobalTestMetrics {
         GLOBAL_DELTA_SEND_BYTES.with(|c| c.set(c.get() + payload_bytes as u64));
     }
 
+    /// Record a delta send that named our summary by digest. Also counted by
+    /// [`Self::delta_sends`].
+    pub fn record_delta_digest_send() {
+        GLOBAL_DELTA_DIGEST_SENDS.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Delta sends that named our summary by digest, since last reset.
+    pub fn delta_digest_sends() -> u64 {
+        GLOBAL_DELTA_DIGEST_SENDS.with(|c| c.get())
+    }
+
     /// Returns the total number of delta sends since last reset.
     pub fn delta_sends() -> u64 {
         GLOBAL_DELTA_SENDS.with(|c| c.get())
@@ -9011,8 +9024,8 @@ impl GlobalTestMetrics {
     }
 
     /// A proactive summary notification skipped `n` advertised co-hosts,
-    /// because the broadcast to them already carried the summary in
-    /// `sender_summary_bytes` (#4965).
+    /// because the broadcast to them already carried the summary, or its
+    /// digest (#4965).
     ///
     /// Exists because the simulation-level effect of that exclusion is NOT
     /// visible in `delta_sends` / `full_state_sends`: measured on the co-host

@@ -102,16 +102,16 @@ const TOP_K: usize = 8;
 /// capacity, rather than letting a key churn grow the map without bound.
 /// 4096 is comfortably above the active-contract count of a busy gateway.
 /// Each entry is at most [`MAX_COUNTERS_SIZE`] plus its key (pinned by
-/// `a_tracked_contract_stays_within_its_memory_bound`), about 2.0 MB of
+/// `a_tracked_contract_stays_within_its_memory_bound`), about 2.2 MB of
 /// entries at the cap. A hash table holds 4096 entries in 8192 buckets
 /// (hashbrown's 7/8 load factor rounds up to the next power of two), so the
-/// map is about 4.1 MB at the cap.
+/// map is about 4.5 MB at the cap.
 const MAX_TRACKED_CONTRACTS: usize = 4096;
 
 /// Upper bound on `size_of::<ContractCounters>()` and
 /// `size_of::<ContractSummary>()`, for the memory estimate above.
 #[cfg(test)]
-const MAX_COUNTERS_SIZE: usize = 472;
+const MAX_COUNTERS_SIZE: usize = 512;
 
 /// One countable thing that happened to an UPDATE's propagation for a
 /// contract, other than the fan-out target resolution `record_broadcast`
@@ -286,12 +286,23 @@ pub(crate) enum PropagationEvent {
     /// A leg of a contract in debt to its #5057 byte budget was sent anyway,
     /// on the node's idle upload capacity (#6854).
     BudgetIdleSend,
+    /// A delta leg named our summary by digest instead of carrying it. Counted
+    /// as well as `SentDelta`.
+    SentDeltaDigest,
+    /// Receiver: after the merge the summary cached for the sender is the one
+    /// whose digest it named (ours, or the one already cached).
+    RxDigestMatch,
+    /// Receiver: after the merge the sender had named neither our summary nor
+    /// its cached one, so the sender's cached summary was left as it was.
+    RxDigestMismatch,
+    /// Receiver: a mismatch for which the sender was asked for its summary.
+    RxDigestAsked,
 }
 
 impl PropagationEvent {
     /// Every event, in reporting order. Kept in lockstep with
     /// [`Self::index`] by `propagation_events_are_densely_indexed`.
-    pub(crate) const ALL: [PropagationEvent; 50] = [
+    pub(crate) const ALL: [PropagationEvent; 54] = [
         PropagationEvent::ClientOriginated,
         PropagationEvent::SentDelta,
         PropagationEvent::SentFull,
@@ -342,6 +353,10 @@ impl PropagationEvent {
         PropagationEvent::SkipPreEnqueueConverged,
         PropagationEvent::SuppressedFreshInstallBroadcast,
         PropagationEvent::BudgetIdleSend,
+        PropagationEvent::SentDeltaDigest,
+        PropagationEvent::RxDigestMatch,
+        PropagationEvent::RxDigestMismatch,
+        PropagationEvent::RxDigestAsked,
     ];
 
     pub(crate) const COUNT: usize = Self::ALL.len();
@@ -398,6 +413,10 @@ impl PropagationEvent {
             PropagationEvent::SkipPreEnqueueConverged => 47,
             PropagationEvent::SuppressedFreshInstallBroadcast => 48,
             PropagationEvent::BudgetIdleSend => 49,
+            PropagationEvent::SentDeltaDigest => 50,
+            PropagationEvent::RxDigestMatch => 51,
+            PropagationEvent::RxDigestMismatch => 52,
+            PropagationEvent::RxDigestAsked => 53,
         }
     }
 
@@ -412,6 +431,9 @@ impl PropagationEvent {
                 | PropagationEvent::RxAlreadyApplied
                 | PropagationEvent::RxBackoff
                 | PropagationEvent::RxNotHosted
+                | PropagationEvent::RxDigestMatch
+                | PropagationEvent::RxDigestMismatch
+                | PropagationEvent::RxDigestAsked
         )
     }
 
@@ -484,6 +506,10 @@ impl PropagationEvent {
                 "suppressed_fresh_install_broadcast"
             }
             PropagationEvent::BudgetIdleSend => "budget_idle_send",
+            PropagationEvent::SentDeltaDigest => "sent_delta_digest",
+            PropagationEvent::RxDigestMatch => "rx_digest_match",
+            PropagationEvent::RxDigestMismatch => "rx_digest_mismatch",
+            PropagationEvent::RxDigestAsked => "rx_digest_asked",
         }
     }
 }
@@ -1044,6 +1070,21 @@ impl UpdatePropagationStats {
                 window_s = SUMMARY_WINDOW.as_secs(),
                 phase = "summary_budget",
                 "update_propagation_summary budget"
+            );
+        }
+
+        let sent_delta_digest = e.get(PropagationEvent::SentDeltaDigest);
+        let rx_digest_match = e.get(PropagationEvent::RxDigestMatch);
+        let rx_digest_mismatch = e.get(PropagationEvent::RxDigestMismatch);
+        if sent_delta_digest > 0 || rx_digest_match > 0 || rx_digest_mismatch > 0 {
+            tracing::info!(
+                sent_delta_digest,
+                rx_digest_match,
+                rx_digest_mismatch,
+                rx_digest_asked = e.get(PropagationEvent::RxDigestAsked),
+                window_s = SUMMARY_WINDOW.as_secs(),
+                phase = "summary_digest",
+                "update_propagation_summary digest"
             );
         }
 
@@ -1963,6 +2004,9 @@ mod tests {
                     | PropagationEvent::RxAlreadyApplied
                     | PropagationEvent::RxBackoff
                     | PropagationEvent::RxNotHosted
+                    | PropagationEvent::RxDigestMatch
+                    | PropagationEvent::RxDigestMismatch
+                    | PropagationEvent::RxDigestAsked
             );
             assert_eq!(ev.is_received(), rx, "{ev:?}");
         }

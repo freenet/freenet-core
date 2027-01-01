@@ -233,7 +233,7 @@
 //!   throttle: honest broadcasts were refused, the sender recorded them
 //!   as delivered, and the two peers diverged permanently. Broadcasts
 //!   therefore get their own, still-bounded interval, uniform across the
-//!   five broadcast opcodes so switching opcode gains nothing. The
+//!   six broadcast opcodes so switching opcode gains nothing. The
 //!   sender-side half of the doc's design is still unbuilt, and pacing
 //!   there would reduce these refusals rather than widen the allowance.
 
@@ -430,8 +430,9 @@ pub(crate) enum UpdateClass {
     /// Charged against [`MIN_UPDATE_INTERVAL`].
     Request,
     /// `BroadcastTo` / `BroadcastToV2` / `BroadcastToStreaming` /
-    /// `BroadcastToStreamingV2`: co-host mesh fan-out. Charged against
-    /// [`MIN_BROADCAST_INTERVAL`], UNIFORMLY across all four so switching
+    /// `BroadcastToStreamingV2` / `BroadcastToDeltaStreaming` /
+    /// `BroadcastDeltaDigest`: co-host mesh fan-out. Charged against
+    /// [`MIN_BROADCAST_INTERVAL`], UNIFORMLY across all six so switching
     /// broadcast opcode gains nothing.
     Broadcast,
     /// `PutMsg::ProbeReconcile`: the delta half of a summary-first PUT,
@@ -1037,7 +1038,7 @@ impl UpdateRateLimiter {
     ) -> RateLimitDecision {
         let now = self.time_source.now();
         // The window this message is measured against. Uniform across the
-        // five broadcast opcodes, so switching opcode gains nothing; see
+        // six broadcast opcodes, so switching opcode gains nothing; see
         // [`UpdateClass`].
         let min_interval = self.interval_for(class);
         let key = (sender, contract);
@@ -1946,12 +1947,13 @@ mod tests {
             "UpdateMsg::BroadcastToStreaming{..}",
             "UpdateMsg::BroadcastToStreamingV2{..}",
             "UpdateMsg::BroadcastToDeltaStreaming{..}",
+            "UpdateMsg::BroadcastDeltaDigest{..}",
         ] {
             assert_eq!(
                 class_at(opcode),
                 "Broadcast",
                 "broadcast opcode `{opcode}` must be charged to the Broadcast \
-                 class: the five broadcast opcodes MUST share one budget so \
+                 class: the six broadcast opcodes MUST share one budget so \
                  switching between them gains nothing (#5510)"
             );
         }
@@ -2000,8 +2002,8 @@ mod tests {
 
         let variants = body.matches("UpdateMsg::").count();
         assert_eq!(
-            variants, 11,
-            "the classifier must name all eleven UpdateMsg variants explicitly, found \
+            variants, 12,
+            "the classifier must name all twelve UpdateMsg variants explicitly, found \
              {variants}. Fewer means a variant is being matched by something other \
              than its own name — which is a catch-all however it is spelled"
         );
@@ -3379,6 +3381,7 @@ mod tests {
             "UpdateMsg::BroadcastPrune {",
             "UpdateMsg::BroadcastGraft {",
             "UpdateMsg::BroadcastToDeltaStreaming {",
+            "UpdateMsg::BroadcastDeltaDigest {",
         ] {
             assert!(
                 block.contains(variant),
