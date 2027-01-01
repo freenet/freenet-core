@@ -4,7 +4,7 @@
 #
 # The node binary is NOT rebuilt here. It is the exact statically-linked musl
 # artifact published on the GitHub release, verified against that release's
-# SHA256SUMS.txt manifest and the manifest's ed25519 signature.
+# SHA256SUMS.txt manifest and the manifest's signatures.
 #
 # Rebuilding from source would produce a second, independently-built binary that
 # can silently drift from the one the release pipeline signed and exercised in
@@ -27,15 +27,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
-        openssl \
     && rm -rf /var/lib/apt/lists/*
-
-# Public half of the release-signing key. The private half exists only as the
-# FREENET_RELEASE_SIGNING_KEY CI secret. Pinned against the copy compiled into
-# the node by `release_pubkey_matches_docker_image_key` in
-# crates/core/src/bin/commands/update.rs, so a key rotation that misses this
-# file fails CI rather than breaking image builds with a bad signature.
-COPY release-signing-key.der /etc/freenet/release-signing-key.der
 
 RUN set -eu; \
     case "${TARGETARCH:-amd64}" in \
@@ -53,26 +45,29 @@ RUN set -eu; \
     echo "Fetching ${asset} from ${base}"; \
     curl -fsSL --retry 5 --retry-delay 2 -o "${asset}" "${base}/${asset}"; \
     curl -fsSL --retry 5 --retry-delay 2 -o SHA256SUMS.txt "${base}/SHA256SUMS.txt"; \
-    # Signature handling mirrors the node's own updater, which sets
-    # REQUIRE_RELEASE_SIGNATURE = true: every release must publish a valid
-    # SHA256SUMS.txt.sig. The manifest is the trust root here, since
-    # `sha256sum -c` is only as good as the SHA256SUMS.txt it reads. Any
-    # non-200 status (including 404, 403 rate limits, proxy/TLS errors, or DNS
-    # blips) aborts the build so no unverified image can be produced.
-    sig_status="$(curl -sSL --retry 3 --retry-delay 2 \
-        -o SHA256SUMS.txt.sig -w '%{http_code}' \
-        "${base}/SHA256SUMS.txt.sig" || echo 000)"; \
-    case "${sig_status}" in \
-        200) \
-            openssl pkeyutl -verify -pubin -keyform DER \
-                -inkey /etc/freenet/release-signing-key.der \
-                -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig; \
-            echo "Release manifest signature verified"; \
-            echo verified > /tmp/signature-status ;; \
-        *) \
-            echo "ERROR: could not fetch SHA256SUMS.txt.sig (HTTP ${sig_status}); refusing to build an unverified image" >&2; \
-            exit 1 ;; \
+    curl -fsSL --retry 5 --retry-delay 2 -o SHA256SUMS.txt.sigset "${base}/SHA256SUMS.txt.sigset"; \
+    # The manifest is the trust root here: `sha256sum -c` is only as good as the
+    # SHA256SUMS.txt it reads. Like the node's own updater, require both its
+    # Ed25519 and its post-quantum ML-DSA-87 signature. Debian's openssl cannot
+    # check the second, so a pinned Freenet release checks both. It is trusted
+    # because its archive has the SHA-256 below. The same pins are in
+    # scripts/install.sh, which explains them; scripts/test-install-sh.sh fails
+    # if they differ. Any failure stops the build.
+    verifier_version='1.0.3'; \
+    case "$(uname -m)" in \
+        x86_64) verifier_target='x86_64-unknown-linux-musl'; verifier_sha256='7ee84517ae6ac28bbca5551b4eda224289fe386af52e1655d7d588a69d48444d' ;; \
+        aarch64) verifier_target='aarch64-unknown-linux-musl'; verifier_sha256='e06d86b50cecf8320deaff25bb2f87b309d6b7cee04986436fd02f9a9610db20' ;; \
+        *) echo "no release verifier for build machine: $(uname -m)" >&2; exit 1 ;; \
     esac; \
+    mkdir /tmp/verifier; \
+    curl -fsSL --retry 5 --retry-delay 2 -o /tmp/verifier/verifier.tar.gz \
+        "${FREENET_RELEASE_BASE_URL}/download/v${verifier_version}/freenet-${verifier_target}.tar.gz"; \
+    echo "${verifier_sha256}  /tmp/verifier/verifier.tar.gz" | sha256sum -c -; \
+    tar xzf /tmp/verifier/verifier.tar.gz -C /tmp/verifier; \
+    chmod 0755 /tmp/verifier/freenet; \
+    /tmp/verifier/freenet verify-release /tmp \
+        || { echo "ERROR: the signatures of SHA256SUMS.txt are not good; refusing to build an unverified image" >&2; exit 1; }; \
+    echo verified > /tmp/signature-status; \
     # Reduce the manifest to our one asset with an exact filename match on $2
     # (stripping optional binary-mode '*'), asserting exactly one line matches
     # before running sha256sum -c.

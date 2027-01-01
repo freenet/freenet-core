@@ -26,10 +26,6 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 AUTO_UPDATE_SH="$SCRIPT_DIR/../gateway-auto-update.sh"
-# Captured before sourcing: the sourced script assigns its own SCRIPT_DIR.
-REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-UPDATE_RS="$REPO_ROOT/crates/core/src/bin/commands/update.rs"
-DOCKER_KEY_DER="$REPO_ROOT/docker/freenet-node/release-signing-key.der"
 
 if [[ ! -f "$AUTO_UPDATE_SH" ]]; then
     echo "FAIL: $AUTO_UPDATE_SH not found" >&2
@@ -101,9 +97,6 @@ source "$AUTO_UPDATE_SH"
 
 # Functions log to stderr; keep the test output readable by routing there.
 exec 3>&2
-
-# The trusted key as the script ships it, before any test replaces it.
-PROD_PUBKEY_HEX="$RELEASE_PUBKEY_HEX"
 
 # ── verify_service_active ────────────────────────────────────────────
 
@@ -375,34 +368,6 @@ else
     fail "schedule_companion_restart: a failed queue must not be reported as success"
 fi
 
-# ── release key: one copy, matching the node's ───────────────────────
-
-# The key must live in exactly one assignment, and that assignment must not
-# read the environment (an env-supplied trusted key on a root script is a
-# bypass).
-key_lines=$(grep -cE '^RELEASE_PUBKEY_HEX=' "$AUTO_UPDATE_SH")
-if [[ "$key_lines" == 1 ]] && grep -qE '^RELEASE_PUBKEY_HEX="[0-9a-f]{64}"$' "$AUTO_UPDATE_SH"; then
-    pass "release key: one literal assignment, not taken from the environment"
-else
-    fail "release key: expected exactly one RELEASE_PUBKEY_HEX=\"<64 hex>\" line, found $key_lines (or a non-literal value)"
-fi
-
-# FREENET_RELEASE_PUBKEY's byte array in update.rs, as lowercase hex.
-rs_hex=$(awk '/^const FREENET_RELEASE_PUBKEY: \[u8; 32\] = \[/ { f = 1; next } f && /^\];/ { exit } f' "$UPDATE_RS" \
-    | grep -oE '0x[0-9a-fA-F]{2}' | sed 's/^0x//' | tr -d '\n' | tr 'A-F' 'a-f')
-if [[ ${#rs_hex} == 64 && "$rs_hex" == "$PROD_PUBKEY_HEX" ]]; then
-    pass "release key: matches FREENET_RELEASE_PUBKEY in update.rs"
-else
-    fail "release key: gateway-auto-update.sh has '$PROD_PUBKEY_HEX' but update.rs FREENET_RELEASE_PUBKEY is '$rs_hex'; a key rotation missed a copy"
-fi
-
-der_hex=$(tail -c 32 "$DOCKER_KEY_DER" 2>/dev/null | od -An -v -tx1 | tr -d ' \n')
-if [[ "$der_hex" == "$PROD_PUBKEY_HEX" ]]; then
-    pass "release key: matches docker/freenet-node/release-signing-key.der"
-else
-    fail "release key: docker release-signing-key.der carries '$der_hex', script has '$PROD_PUBKEY_HEX'"
-fi
-
 # ── get_latest_version: no GitHub API call needed ────────────────────
 #
 # api.github.com allows 60 anonymous calls an hour per IP address. nova shares
@@ -567,22 +532,32 @@ fi
 # must exit non-zero, never reach the deploy script, and leave INSTALL_PATH
 # untouched.
 #
-# Fixtures are signed with a throwaway ed25519 key generated here. The script's
-# trusted key is replaced by assigning RELEASE_PUBKEY_HEX in THIS shell after
-# sourcing; nothing a caller of the installed script controls can do that.
+# A stand-in for the freenet binary "signs" a manifest with its checksum, so these
+# cases cover who is asked and what happens with each answer. The signatures
+# themselves are checked by the real binary, in release_keys.rs.
 
 E2E="$TMP/e2e"
 FIX="$E2E/release"
-mkdir -p "$E2E/bin" "$E2E/scriptdir" "$E2E/installed" "$E2E/build" "$FIX" \
+PIN="$E2E/pinned"
+mkdir -p "$E2E/bin" "$E2E/scriptdir" "$E2E/installed" "$E2E/build" "$FIX" "$PIN" \
     || { echo "FAIL: could not create $E2E" >&2; exit 1; }
 
-if ! openssl genpkey -algorithm ed25519 -out "$E2E/test.key" 2>/dev/null \
-    || ! openssl genpkey -algorithm ed25519 -out "$E2E/other.key" 2>/dev/null; then
-    echo "FAIL: openssl cannot generate ed25519 keys; the verification tests cannot run" >&2
-    exit 1
+# make_freenet <path> <version> <good|old|mute>: `old` has no verify-release, `mute`
+# ignores its arguments and exits 0.
+make_freenet() {
+    cat > "$1" <<EOF
+#!/bin/bash
+if [[ "\$1" != verify-release || "$3" == mute ]]; then
+    echo "Freenet version: $2"
+    exit 0
 fi
-TEST_PUBKEY_HEX=$(openssl pkey -in "$E2E/test.key" -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n')
-[[ ${#TEST_PUBKEY_HEX} == 64 ]] || { echo "FAIL: could not derive the test public key" >&2; exit 1; }
+[[ "$3" == good ]] || exit 2
+[[ "\$(cat "\$2/SHA256SUMS.txt.sigset")" == "signed \$(cksum < "\$2/SHA256SUMS.txt")" ]] || exit 1
+echo "OK: SHA256SUMS.txt.sigset in \$2 verified by the release key set (Ed25519 + ML-DSA-87)"
+EOF
+    chmod +x "$1"
+}
+sign_manifest() { echo "signed $(cksum < "$1/SHA256SUMS.txt")" > "$1/SHA256SUMS.txt.sigset"; }
 
 ASSET="freenet-$(detect_arch)-unknown-linux-musl.tar.gz"
 
@@ -590,8 +565,7 @@ ASSET="freenet-$(detect_arch)-unknown-linux-musl.tar.gz"
 make_archive() {
     local v="$1" d="$E2E/build-$1"
     mkdir -p "$d" || return 1
-    printf '#!/bin/bash\necho "Freenet version: %s"\n' "$v" > "$d/freenet"
-    chmod +x "$d/freenet"
+    make_freenet "$d/freenet" "$v" good
     tar -czf "$E2E/archive-$v.tar.gz" -C "$d" freenet
 }
 for v in 0.2.999 0.2.998 0.2.5 0.2.999-rc1; do
@@ -601,8 +575,14 @@ cp "$E2E/archive-0.2.999.tar.gz" "$E2E/good.tar.gz"
 GOOD_SHA=$(sha256sum "$E2E/good.tar.gz" | awk '{print $1}')
 OTHER_LINE="$(printf '%064d' 0)  fdev-$(detect_arch)-unknown-linux-musl.tar.gz"
 
+# The pinned verifier: mode 0644 in its archive, like a real release.
+make_freenet "$E2E/build/freenet" 1.0.3 good
+chmod 0644 "$E2E/build/freenet"
+tar -czf "$PIN/$ASSET" -C "$E2E/build" freenet || { echo "FAIL: could not build the pinned verifier" >&2; exit 1; }
+PIN_SHA=$(sha256sum < "$PIN/$ASSET" | awk '{print $1}')
+
 # curl stub: logs its argv (one line per call), then copies $FIX/<basename of
-# the URL> to the -o path, or fails like `curl --fail` on a 404.
+# the URL> ($PIN for the pinned release) to the -o path, or fails like `curl --fail` on a 404.
 cat > "$E2E/bin/curl" <<EOF
 #!/bin/bash
 printf '%s\n' "\$*" >> "$E2E/curl-argv"
@@ -616,6 +596,7 @@ while [[ \$# -gt 0 ]]; do
     esac
 done
 src="$FIX/\${url##*/}"
+[[ "\$url" != https://github.com/freenet/freenet-core/releases/download/v1.0.3/* ]] || src="$PIN/\${url##*/}"
 [[ -f "\$src" ]] || exit 22
 cp "\$src" "\$out"
 EOF
@@ -628,33 +609,31 @@ cp "\$2" "$E2E/installed/freenet" && touch "$E2E/deployed"
 EOF
 chmod +x "$E2E/scriptdir/deploy-local-gateway.sh"
 
-# write_release <sums content> [archive]: the archive plus a manifest signed by test.key.
+# write_release <sums content> [archive]: the archive plus a signed manifest.
 write_release() {
     rm -f "$FIX"/*
     cp "${2:-$E2E/good.tar.gz}" "$FIX/$ASSET"
     printf '%s\n' "$1" > "$FIX/SHA256SUMS.txt"
-    openssl pkeyutl -sign -inkey "$E2E/test.key" -rawin \
-        -in "$FIX/SHA256SUMS.txt" -out "$FIX/SHA256SUMS.txt.sig"
+    sign_manifest "$FIX"
 }
 
 # Per-run knobs; ru_reset restores the defaults (an upgrade 0.2.1 -> 0.2.999).
 ru_reset() {
-    RU_KEY="$TEST_PUBKEY_HEX" RU_INSTALLED=0.2.1 RU_TARGET=0.2.999
+    RU_VERIFY=good RU_PIN_SHA="$PIN_SHA" RU_INSTALLED=0.2.1 RU_TARGET=0.2.999
     RU_FORCE=false RU_ALLOW=false RU_SUDO_USER="" RU_DLDIR="" RU_DELAY=0
 }
 ru_reset
 
 # run_update: one full main() run with the RU_* knobs. Prints its exit code.
 run_update() {
-    printf '#!/bin/bash\necho "Freenet version: %s"\n' "$RU_INSTALLED" > "$E2E/installed/freenet"
-    chmod +x "$E2E/installed/freenet"
+    make_freenet "$E2E/installed/freenet" "$RU_INSTALLED" "$RU_VERIFY"
     rm -f "$E2E/deployed" "$E2E/curl-argv" "$E2E/slept"
     : > "$E2E/log"
     echo "active" > "$TMP/service-state"
     (
         # shellcheck disable=SC2030,SC2031  # subshell-local on purpose
         PATH="$E2E/bin:$PATH"
-        RELEASE_PUBKEY_HEX="$RU_KEY"
+        release_verifier_sha256() { echo "$RU_PIN_SHA"; }
         SCRIPT_DIR="$E2E/scriptdir"
         INSTALL_PATH="$E2E/installed/freenet"
         DOWNLOAD_DIR="$RU_DLDIR"
@@ -703,7 +682,7 @@ expect_refused() {
 write_release "$(printf '%s  %s\n%s' "$GOOD_SHA" "$ASSET" "$OTHER_LINE")"
 rc=$(run_update)
 expect_installed "good signature + good hash" "$rc" 0.2.999
-if grep -qF "SHA256SUMS.txt signature verified" "$E2E/log" \
+if grep -qF "SHA256SUMS.txt signatures verified by $E2E/installed/freenet" "$E2E/log" \
     && grep -qF "sha256 matches the signed manifest" "$E2E/log"; then
     pass "verify: a successful install logs both verification steps"
 else
@@ -786,43 +765,59 @@ else
     pass "freenet-gw2-update.service: survives stopping its gateway"
 fi
 
-# (2) The same, correctly signed release under the SHIPPED key: refused. Proves
-# the trusted key is the production one unless this harness replaces it.
-RU_KEY="$PROD_PUBKEY_HEX"
+# (2) An installed gateway that cannot check the signatures: the pinned release does.
+for RU_VERIFY in old mute; do
+    rc=$(run_update)
+    expect_installed "installed freenet is '$RU_VERIFY', the pinned verifier decides" "$rc" 0.2.999
+    pinned=$(grep -cE -- '--fail .*--proto =https --proto-redir =https --max-filesize [0-9]+ --max-time [0-9]+ .*/v1\.0\.3/' "$E2E/curl-argv" || true)
+    if [[ "$pinned" == 1 ]] && grep -qF "signatures verified by the pinned verifier" "$E2E/log"; then
+        pass "verify: '$RU_VERIFY' -> one hardened download of the pinned verifier, and the log says who verified"
+    else
+        fail "verify: '$RU_VERIFY' should fetch the pinned verifier once and log it (fetched $pinned)"; dump_log
+    fi
+done
+RU_VERIFY=old RU_PIN_SHA=$(printf '%064d' 5)
 rc=$(run_update)
-expect_refused "manifest signed by a key other than the release key" "$rc"
+expect_refused "pinned verifier with another hash" "$rc" "the pinned verifier has sha256 $PIN_SHA"
+ru_reset
+RU_VERIFY=old
+mv "$PIN/$ASSET" "$PIN/away"
+rc=$(run_update)
+expect_refused "pinned verifier cannot be downloaded" "$rc" "could not download the pinned verifier"
+mv "$PIN/away" "$PIN/$ASSET"
 ru_reset
 
-# (2b) Executed (not sourced), with RELEASE_PUBKEY_HEX EXPORTED as the test
-# key: the environment must not replace the shipped key, so the test-signed
-# release is refused. Runs a copy beside a fake deploy script, so a failure
-# here can never reach the real deploy-local-gateway.sh.
+# (2b) Executed (not sourced), with the pins EXPORTED: the environment must not
+# replace the shipped ones, so the stand-in verifier is refused by its hash. Runs a
+# copy beside a fake deploy script, so a failure here can never reach the real
+# deploy-local-gateway.sh.
 mkdir -p "$E2E/copy"
 cp "$AUTO_UPDATE_SH" "$E2E/copy/gateway-auto-update.sh"
 cp "$E2E/scriptdir/deploy-local-gateway.sh" "$E2E/copy/"
-printf '#!/bin/bash\necho "Freenet version: 0.2.1"\n' > "$E2E/installed/freenet"
+make_freenet "$E2E/installed/freenet" 0.2.1 old
 rm -f "$E2E/deployed"
 # `|| rc=$?`: sourcing the script turned on errexit in this shell.
 rc=0
-# shellcheck disable=SC2031  # PATH here is the parent shell's, as intended
-env -u SUDO_USER PATH="$E2E/bin:$PATH" RELEASE_PUBKEY_HEX="$TEST_PUBKEY_HEX" \
-    INSTALL_PATH="$E2E/installed/freenet" LOG_FILE="$E2E/exec.log" \
-    SYSTEMD_UNIT_ROOTS="$E2E/no-units" \
-    bash "$E2E/copy/gateway-auto-update.sh" --force --target-version v0.2.999 > /dev/null 2> "$E2E/log" || rc=$?
-expect_refused "exported RELEASE_PUBKEY_HEX on direct execution" "$rc" "signature is INVALID for release key $PROD_PUBKEY_HEX"
+(
+    # shellcheck disable=SC2317  # exported, for the script to ignore
+    release_verifier_sha256() { echo "$PIN_SHA"; }
+    export -f release_verifier_sha256
+    # shellcheck disable=SC2030,SC2031  # PATH here is the parent shell's, as intended
+    env -u SUDO_USER PATH="$E2E/bin:$PATH" RELEASE_VERIFIER_VERSION=9.9.9 PIN_SHA="$PIN_SHA" \
+        INSTALL_PATH="$E2E/installed/freenet" LOG_FILE="$E2E/exec.log" \
+        SYSTEMD_UNIT_ROOTS="$E2E/no-units" \
+        bash "$E2E/copy/gateway-auto-update.sh" --force --target-version v0.2.999 > /dev/null 2> "$E2E/log"
+) || rc=$?
+expect_refused "exported pins on direct execution" "$rc" "the pinned verifier has sha256 $PIN_SHA, expected "
 
-# (3) Bad signature: signed by a different key.
+# (3) Bad signature, whoever is asked.
 write_release "$(printf '%s  %s' "$GOOD_SHA" "$ASSET")"
-openssl pkeyutl -sign -inkey "$E2E/other.key" -rawin \
-    -in "$FIX/SHA256SUMS.txt" -out "$FIX/SHA256SUMS.txt.sig"
-rc=$(run_update)
-expect_refused "signature by the wrong key" "$rc"
-
-# (3b) A 65-byte signature (valid one plus a trailing byte).
-write_release "$(printf '%s  %s' "$GOOD_SHA" "$ASSET")"
-printf 'x' >> "$FIX/SHA256SUMS.txt.sig"
-rc=$(run_update)
-expect_refused "65-byte signature" "$rc" "is 65 bytes, expected a 64-byte"
+echo "signed 1 2" > "$FIX/SHA256SUMS.txt.sigset"
+for RU_VERIFY in good old mute; do
+    rc=$(run_update)
+    expect_refused "wrong signature (installed freenet is '$RU_VERIFY')" "$rc" "signatures of SHA256SUMS.txt could not be verified"
+done
+ru_reset
 
 # (4) SHA256SUMS.txt altered after signing (hash rewritten to the tampered
 # archive's, which is what an attacker serving their own binary would do).
@@ -838,9 +833,9 @@ expect_refused "archive hash mismatch" "$rc"
 
 # (6) Missing signature file.
 write_release "$(printf '%s  %s' "$GOOD_SHA" "$ASSET")"
-rm -f "$FIX/SHA256SUMS.txt.sig"
+rm -f "$FIX/SHA256SUMS.txt.sigset"
 rc=$(run_update)
-expect_refused "missing SHA256SUMS.txt.sig" "$rc"
+expect_refused "missing SHA256SUMS.txt.sigset" "$rc"
 
 # (7) Signed manifest with no line for the archive. The near-miss names (a
 # suffix and a prefix of the real one) must not be taken as a match.
@@ -868,27 +863,6 @@ write_release "$(printf '%s  %s' "$GOOD_SHA" "$ASSET")"
 rm -f "$FIX/SHA256SUMS.txt"
 rc=$(run_update)
 expect_refused "missing SHA256SUMS.txt" "$rc"
-
-# (10) OpenSSL too old for `pkeyutl -rawin`, or not OpenSSL at all: refused
-# up front by check_dependencies, before any download.
-write_release "$(printf '%s  %s' "$GOOD_SHA" "$ASSET")"
-REAL_OPENSSL=$(command -v openssl)
-for fake in "OpenSSL 1.1.1w  11 Sep 2023" "LibreSSL 3.8.2"; do
-    cat > "$E2E/bin/openssl" <<EOF
-#!/bin/bash
-[[ "\$1" == version ]] && { echo "$fake"; exit 0; }
-exec "$REAL_OPENSSL" "\$@"
-EOF
-    chmod +x "$E2E/bin/openssl"
-    rc=$(run_update)
-    expect_refused "openssl reporting '$fake'" "$rc" "need OpenSSL >= 3.0"
-    if [[ ! -s "$E2E/curl-argv" ]]; then
-        pass "verify: openssl '$fake' is refused before any download"
-    else
-        fail "verify: openssl '$fake' must be refused before downloading"
-    fi
-done
-rm -f "$E2E/bin/openssl"
 
 # (11) Replay: an OLDER release's archive, correctly signed, served under the
 # requested tag. The asset name carries no version, so only the binary's own
@@ -1013,10 +987,10 @@ vd_setup() {
     rm -rf "$VD"; mkdir -p "$VD"
     cp "$E2E/good.tar.gz" "$VD/$ASSET"
     printf '%s\n' "$1" > "$VD/SHA256SUMS.txt"
-    openssl pkeyutl -sign -inkey "$E2E/test.key" -rawin \
-        -in "$VD/SHA256SUMS.txt" -out "$VD/SHA256SUMS.txt.sig"
+    sign_manifest "$VD"
 }
-RELEASE_PUBKEY_HEX="$TEST_PUBKEY_HEX"
+make_freenet "$E2E/installed/freenet" 0.2.1 good
+INSTALL_PATH="$E2E/installed/freenet"
 vd_setup "$(printf '%s  %s' "$GOOD_SHA" "$ASSET")"
 if verify_release_download "$VD" "$ASSET" 2> /dev/null; then
     pass "verify_release_download: good manifest -> 0"
@@ -1025,19 +999,12 @@ else
 fi
 vd_setup "x"; : > "$VD/SHA256SUMS.txt"
 vd_case "empty manifest" "SHA256SUMS.txt is missing or empty"
-vd_setup "$(printf '%s  %s' "$GOOD_SHA" "$ASSET")"; rm -f "$VD/SHA256SUMS.txt.sig"
-vd_case "missing signature" "SHA256SUMS.txt.sig is missing"
+vd_setup "$(printf '%s  %s' "$GOOD_SHA" "$ASSET")"; rm -f "$VD/SHA256SUMS.txt.sigset"
+vd_case "missing signature" "SHA256SUMS.txt.sigset is missing"
 vd_setup "$(printf '%s  %s' "${GOOD_SHA:0:63}" "$ASSET")"
 vd_case "hash of the wrong length" "malformed hash"
 vd_setup "$(printf '%sz  %s' "${GOOD_SHA:0:63}" "$ASSET")"
 vd_case "hash with a non-hex digit" "malformed hash"
-if [[ -z "$(find "$VD" -name '*.der')" ]]; then
-    pass "verify_release_download: the trusted key is never written into the download dir"
-else
-    fail "verify_release_download: a key file was left in the download dir"
-fi
-RELEASE_PUBKEY_HEX="$PROD_PUBKEY_HEX"
-
 # ── result ────────────────────────────────────────────────────────────
 
 if (( FAILURES > 0 )); then

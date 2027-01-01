@@ -447,7 +447,7 @@ jobs:
           python3 -c 'import sys; print(f"TIMING mac_install_sh_s={round(float(sys.argv[2])-float(sys.argv[1]), 2)}")' "$t0" "$t1"
 
           if ! grep -q 'Release manifest signature verified\.' "$SH_HOME/install.log"; then
-            echo "::error::install.sh did not verify the Ed25519 release manifest signature"
+            echo "::error::install.sh did not verify the release manifest signatures"
             exit 1
           fi
 

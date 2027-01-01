@@ -259,8 +259,9 @@ config, data, bin, log and home directories writable by that user first.
 
 The image does **not** compile Freenet. It downloads the statically linked musl
 binary from the matching GitHub release, verifies it against the release's
-`SHA256SUMS.txt`, and verifies that manifest against the ed25519 release-signing
-key in [release-signing-key.der](release-signing-key.der).
+`SHA256SUMS.txt`, and verifies the Ed25519 and post-quantum ML-DSA-87 signatures of
+that manifest (`SHA256SUMS.txt.sigset`) with `freenet verify-release` of a pinned
+release. Releases before 0.2.172 have no such signatures and cannot be built.
 
 That means the container runs the *same* artifact the release pipeline signed
 and exercised in its auto-update canary, rather than a separately built binary
@@ -271,7 +272,7 @@ To build locally:
 
 ```bash
 docker build docker/freenet-node \
-  --build-arg FREENET_VERSION=v0.2.132 \
+  --build-arg FREENET_VERSION=v1.0.3 \
   -t freenet-node:local
 ```
 

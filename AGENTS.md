@@ -329,7 +329,10 @@ cascade to fire automatically.
   key set baked into the binary for BOTH Ed25519 and ML-DSA-87
   (`crates/core/src/bin/commands/update/release_keys.rs`, `REQUIRED`). The
   auto-updater, the staging cache and the setup wizard read ONLY this
-  (`REQUIRE_RELEASE_SIGNATURE = true`). The **release** key set
+  (`REQUIRE_RELEASE_SIGNATURE = true`), and so do `scripts/install.sh`,
+  `scripts/gateway-auto-update.sh` and the Docker builds, through
+  `freenet verify-release` of a pinned release (`docs/RELEASING.md`, "The pinned
+  release verifier"). The **release** key set
   (`release-keys/release-keyset.bin`) is the Ed25519 key of
   `FREENET_RELEASE_SIGNING_KEY` plus an ML-DSA-87 key derived from
   `FREENET_RELEASE_PQ_SIGNING_SEED`. The **recovery** key set
@@ -337,12 +340,11 @@ cascade to fire automatically.
   used only if the release key material is lost (`docs/RELEASING.md`,
   "Recovery signing" and "Rotation after a loss").
 - `SHA256SUMS.txt.sshsig`: the same Ed25519 key's OpenSSH SSHSIG signature
-  (namespace `freenet-release`, `scripts/release-sshsig-sign.sh`), which
-  `scripts/install.sh` verifies with `ssh-keygen -Y verify` when OpenSSL >= 3.0
-  is unavailable.
+  (namespace `freenet-release`, `scripts/release-sshsig-sign.sh`), for copies of
+  `install.sh` from 1.0.3 and older on systems without OpenSSL >= 3.0.
 - `SHA256SUMS.txt.sig`: the raw Ed25519 signature, for nodes older than #6564,
-  `scripts/install.sh`, `scripts/install.ps1`, `scripts/gateway-auto-update.sh`,
-  the Docker builds, and `.github/workflows/install-e2e.yml`. Keep it published
+  `scripts/install.ps1`, copies of `install.sh` and `gateway-auto-update.sh` from
+  1.0.3 and older, and `.github/workflows/install-e2e.yml`. Keep it published
   and correct: rolling back to a pre-#6564 release means Ed25519-only checks.
 
 **Main refuses every release until the key ceremony is done.** While
@@ -363,9 +365,7 @@ Rules that are easy to break:
 Rotating the Ed25519 key means updating the secret AND every copy of the public
 key: the baked-in `FREENET_RELEASE_PUBKEY`, the Ed25519 entry of
 `release-keyset.bin` (re-derive it, then re-sign `release-keys/fixture/release`
-through the `verify-signing-key` job), `docker/freenet-node/release-signing-key.der` (also read by `.github/workflows/install-e2e.yml`),
-`docker/freenet-gateway/release-signing-key.der`, `RELEASE_PUBKEY_HEX` in
-`scripts/gateway-auto-update.sh`, `RELEASE_PUBKEY_HEX` and `RELEASE_PUBKEY_SSH_ED25519` in `scripts/install.sh`,
+through the `verify-signing-key` job), `docker/freenet-node/release-signing-key.der` (read by `cross-compile.yml`, `install-e2e.yml` and `scripts/release-sshsig-verify.sh`),
 `$releasePubkeyHex` in `scripts/install.ps1`, and `EXPECTED_PUBKEY_HEX` in
 `.github/workflows/cross-compile.yml` (plus syncing the mirrored copies of
 `install.sh` and `install.ps1` in `freenet/web` under `hugo-site/static/`;

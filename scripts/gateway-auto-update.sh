@@ -36,22 +36,23 @@ GITHUB_REPO="${GITHUB_REPO:-freenet/freenet-core}"
 # user running this script and mode 0700 (see prepare_download_dir).
 DOWNLOAD_DIR="${DOWNLOAD_DIR:-}"
 LOG_FILE="${LOG_FILE:-/var/log/freenet-auto-update.log}"
-# Ed25519 public key that signs every release's SHA256SUMS.txt, as 64 hex
-# characters (the raw 32-byte key). The ONE copy in this script.
+# The installed gateway binary checks the signatures of a new release (Ed25519 and
+# ML-DSA-87, `freenet verify-release`). When it is missing, too old or damaged, this
+# release does it instead, and is trusted because its archive has the SHA-256 below.
+# The same pins are in scripts/install.sh, which explains them;
+# scripts/test-install-sh.sh fails if they differ.
 #
-# It MUST equal FREENET_RELEASE_PUBKEY in crates/core/src/bin/commands/update.rs
-# (the key the node's own auto-updater trusts) and the key that
-# cross-compile.yml's "Sign SHA256SUMS.txt (ed25519)" step signs with (also
-# copied in docker/freenet-node/release-signing-key.der and
-# docker/freenet-gateway/release-signing-key.der). Rotating the release
-# key means changing all of them; gateway-auto-update_test.sh fails if this
-# copy drifts from update.rs or the docker copy.
-#
-# Assigned unconditionally, never from the environment: a root script whose
-# trusted key could be supplied by an env var would accept any release an
-# attacker cared to sign. The test harness replaces it only after `source`-ing
-# this file into its own shell, which is not a path production can take.
-RELEASE_PUBKEY_HEX="eb2986604e34a3f985279a7e70852f3764d3347fe82074d92b1e4bc6336f8664"
+# Assigned unconditionally, never from the environment: a root script whose trust
+# could be supplied by an env var would accept any release an attacker cared to
+# sign.
+RELEASE_VERIFIER_VERSION="1.0.3"
+release_verifier_sha256() {
+    case "$1" in
+        x86_64-unknown-linux-musl) echo "7ee84517ae6ac28bbca5551b4eda224289fe386af52e1655d7d588a69d48444d" ;;
+        aarch64-unknown-linux-musl) echo "e06d86b50cecf8320deaff25bb2f87b309d6b7cee04986436fd02f9a9610db20" ;;
+        *) return 1 ;;
+    esac
+}
 
 # systemd unit (without .service) this run deploys to AND independently
 # confirms is active afterwards. Used both as deploy-local-gateway.sh's
@@ -199,9 +200,9 @@ Security:
   - Reads the latest version from the GitHub release page, not the rate-limited
     API, which is only a fallback
   - Downloads from official GitHub releases only
-  - Verifies the release's SHA256SUMS.txt signature against the release
-    signing key built into this script, then the archive's hash against it,
-    BEFORE extracting or installing anything (requires OpenSSL >= 3.0).
+  - Verifies the Ed25519 and post-quantum ML-DSA-87 signatures of the release's
+    SHA256SUMS.txt with the installed freenet (or a pinned release of it), then
+    the archive's hash, BEFORE extracting or installing anything.
     There is no flag to skip this.
   - Verifies architecture compatibility
 
@@ -293,22 +294,15 @@ check_dependencies() {
     fi
 }
 
-# OpenSSL >= 3.0 (raw ed25519 `pkeyutl -rawin`) and sha256sum.
+# Both are in coreutils.
 check_verification_tools() {
-    if ! command -v openssl &> /dev/null; then
-        log ERROR "Release verification: openssl not found (need OpenSSL >= 3.0); install it with: sudo apt install openssl"
-        return 1
-    fi
-    local ossl_name ossl_ver
-    read -r ossl_name ossl_ver _ <<< "$(openssl version 2>/dev/null)"
-    if [[ "$ossl_name" != "OpenSSL" ]] || [[ ! "$ossl_ver" =~ ^([0-9]+)\. ]] || (( BASH_REMATCH[1] < 3 )); then
-        log ERROR "Release verification: need OpenSSL >= 3.0 for raw ed25519 verification, found '${ossl_name:-?} ${ossl_ver:-?}'"
-        return 1
-    fi
-    if ! command -v sha256sum &> /dev/null; then
-        log ERROR "Release verification: sha256sum not found"
-        return 1
-    fi
+    local tool
+    for tool in sha256sum timeout; do
+        if ! command -v "$tool" &> /dev/null; then
+            log ERROR "Release verification: $tool not found"
+            return 1
+        fi
+    done
 }
 
 # Get current installed version
@@ -504,7 +498,7 @@ download_release() {
     # The signed checksum manifest from the SAME release.
     local release_base="https://github.com/$GITHUB_REPO/releases/download/v${version}"
     local f
-    for f in SHA256SUMS.txt SHA256SUMS.txt.sig; do
+    for f in SHA256SUMS.txt SHA256SUMS.txt.sigset; do
         if ! curl --fail -sSL --proto =https --proto-redir =https \
                 --max-filesize 1048576 --max-time 120 \
                 -o "$DOWNLOAD_DIR/$f" "$release_base/$f"; then
@@ -553,35 +547,47 @@ download_release() {
     echo "$binary_path"
 }
 
-# Write the trusted release key to <out> as a DER SubjectPublicKeyInfo: the
-# fixed 12-byte ed25519 header followed by the raw 32-byte key.
-write_release_pubkey_der() {
-    local out="$1"
-    if [[ ! "$RELEASE_PUBKEY_HEX" =~ ^[0-9a-f]{64}$ ]]; then
-        log ERROR "Release verification: built-in release public key is malformed"
+# manifest_verified_by <freenet binary> <dir>: 0 if that binary says that the
+# signatures in <dir> are good. Its words are checked too, not only its exit status,
+# because the binary may be old or damaged.
+manifest_verified_by() {
+    local out
+    out=$(timeout 60 "$1" verify-release "$2" 2>/dev/null </dev/null) || return 1
+    [[ "$out" == *"OK: SHA256SUMS.txt.sigset in "* ]]
+}
+
+# fetch_pinned_verifier <dir>: download the pinned release, check its SHA-256, and
+# extract it to <dir>/freenet.
+fetch_pinned_verifier() {
+    local dir="$1" triple want got
+    triple="$(detect_arch)-unknown-linux-musl" || return 1
+    want=$(release_verifier_sha256 "$triple") || return 1
+    if ! curl --fail -sSL --proto =https --proto-redir =https \
+            --max-filesize 209715200 --max-time 900 -o "$dir/verifier.tar.gz" \
+            "https://github.com/freenet/freenet-core/releases/download/v${RELEASE_VERIFIER_VERSION}/freenet-${triple}.tar.gz"; then
+        log ERROR "Release verification: could not download the pinned verifier (Freenet $RELEASE_VERIFIER_VERSION)"
         return 1
     fi
-    local hex="302a300506032b6570032100${RELEASE_PUBKEY_HEX}" esc="" i
-    for (( i = 0; i < ${#hex}; i += 2 )); do
-        esc+="\\x${hex:i:2}"
-    done
-    # shellcheck disable=SC2059  # esc is built only from validated hex digits
-    printf "$esc" > "$out"
+    got=$(sha256sum < "$dir/verifier.tar.gz") || return 1
+    if [[ "${got%% *}" != "$want" ]]; then
+        log ERROR "Release verification: the pinned verifier has sha256 ${got%% *}, expected $want"
+        return 1
+    fi
+    tar -xzf "$dir/verifier.tar.gz" -C "$dir" && chmod +x "$dir/freenet"
 }
 
 # verify_release_download <dir> <asset_name>
 #
 # Returns 0 only when ALL of these hold:
-#   - OpenSSL >= 3.0 is installed (needed for raw ed25519 `pkeyutl -rawin`);
-#   - <dir>/SHA256SUMS.txt.sig is a valid ed25519 signature over the exact bytes
-#     of <dir>/SHA256SUMS.txt under RELEASE_PUBKEY_HEX (cross-compile.yml signs
-#     with `openssl pkeyutl -sign -rawin`);
+#   - <dir>/SHA256SUMS.txt.sigset holds good Ed25519 and ML-DSA-87 signatures of
+#     <dir>/SHA256SUMS.txt by a release key set, according to the installed freenet
+#     or, if that one cannot confirm it, the pinned verifier;
 #   - the verified manifest has exactly one line naming <asset_name>;
 #   - the sha256 of <dir>/<asset_name> equals the hash on that line.
 # Every failure logs its reason and returns non-zero.
 verify_release_download() {
     local dir="$1" asset="$2"
-    local sums="$dir/SHA256SUMS.txt" sig="$dir/SHA256SUMS.txt.sig" archive="$dir/$asset"
+    local sums="$dir/SHA256SUMS.txt" sigset="$dir/SHA256SUMS.txt.sigset" archive="$dir/$asset"
 
     check_verification_tools || return 1
 
@@ -589,35 +595,31 @@ verify_release_download() {
         log ERROR "Release verification: SHA256SUMS.txt is missing or empty"
         return 1
     fi
-    if [[ ! -f "$sig" ]]; then
-        log ERROR "Release verification: SHA256SUMS.txt.sig is missing"
-        return 1
-    fi
-    local sig_size
-    sig_size=$(wc -c < "$sig")
-    if (( sig_size != 64 )); then
-        log ERROR "Release verification: SHA256SUMS.txt.sig is ${sig_size} bytes, expected a 64-byte ed25519 signature"
+    if [[ ! -s "$sigset" ]]; then
+        log ERROR "Release verification: SHA256SUMS.txt.sigset is missing or empty"
         return 1
     fi
 
-    # The trusted key goes in its own private directory, never next to the
-    # downloaded files.
-    local keydir sig_ok=false
-    if ! keydir=$(mktemp -d); then
-        log ERROR "Release verification: could not create a directory for the release key"
-        return 1
+    if [[ -x "$INSTALL_PATH" ]] && manifest_verified_by "$INSTALL_PATH" "$dir"; then
+        log INFO "Release verification: SHA256SUMS.txt signatures verified by $INSTALL_PATH"
+    else
+        log WARN "Release verification: $INSTALL_PATH cannot confirm the signatures; asking the pinned verifier (Freenet $RELEASE_VERIFIER_VERSION)"
+        # Its own directory, never next to the downloaded files.
+        local verifier_dir verified=false
+        if ! verifier_dir=$(mktemp -d); then
+            log ERROR "Release verification: could not create a directory for the verifier"
+            return 1
+        fi
+        if fetch_pinned_verifier "$verifier_dir" && manifest_verified_by "$verifier_dir/freenet" "$dir"; then
+            verified=true
+        fi
+        rm -rf "$verifier_dir"
+        if [[ "$verified" != true ]]; then
+            log ERROR "Release verification: the signatures of SHA256SUMS.txt could not be verified"
+            return 1
+        fi
+        log INFO "Release verification: SHA256SUMS.txt signatures verified by the pinned verifier"
     fi
-    if write_release_pubkey_der "$keydir/release-pubkey.der" \
-        && openssl pkeyutl -verify -pubin -keyform DER -inkey "$keydir/release-pubkey.der" -rawin \
-            -in "$sums" -sigfile "$sig" > /dev/null 2>&1; then
-        sig_ok=true
-    fi
-    rm -rf "$keydir"
-    if [[ "$sig_ok" != true ]]; then
-        log ERROR "Release verification: SHA256SUMS.txt signature is INVALID for release key $RELEASE_PUBKEY_HEX"
-        return 1
-    fi
-    log INFO "Release verification: SHA256SUMS.txt signature verified (release key ${RELEASE_PUBKEY_HEX:0:16}...)"
 
     # Exact filename match on the second field (sha256sum's binary-mode `*`
     # prefix tolerated). A substring or prefix match could pick up another

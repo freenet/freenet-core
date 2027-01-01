@@ -129,9 +129,9 @@ the Matrix secrets are absent — useful while bootstrapping.
    (or `scripts/install-auto-update.sh`), or by hand:
    `sudo install -m 0755 -o root -g root scripts/gateway-auto-update.sh
    scripts/deploy-local-gateway.sh /usr/local/bin/`.
-2. **OpenSSL >= 3.0** (`openssl version`). `gateway-auto-update.sh` verifies
-   each release's signed `SHA256SUMS.txt` with `openssl pkeyutl -rawin`, and
-   refuses every update, before downloading, if OpenSSL is missing or older.
+2. **`curl`, `jq` and coreutils.** `gateway-auto-update.sh` checks the signatures
+   of each release with the installed freenet, or with a pinned release that it
+   downloads if that one cannot ([details](RELEASING.md#the-pinned-release-verifier)).
 3. **Caddy** (or another TLS terminator) already running and serving
    `*.locut.us`. Caddyfile snippet in
    [`scripts/release-agent/Caddyfile.snippet`](../scripts/release-agent/Caddyfile.snippet).

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regression tests for docker/freenet-gateway/ Dockerfile, release-signing key
+# Regression tests for docker/freenet-gateway/ Dockerfile, release-signature check
 # parity, docker-compose.yml, and freenet-gateway-startup.sh.
 #
 # Run manually: bash docker/freenet-gateway/gateway-docker_test.sh
@@ -7,13 +7,10 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 DOCKERFILE="$SCRIPT_DIR/Dockerfile"
 COMPOSE="$SCRIPT_DIR/docker-compose.yml"
 STARTUP="$SCRIPT_DIR/freenet-gateway-startup.sh"
 KEYGEN="$SCRIPT_DIR/generate-keypair.sh"
-GW_KEY="$SCRIPT_DIR/release-signing-key.der"
-NODE_KEY="$REPO_ROOT/docker/freenet-node/release-signing-key.der"
 
 WORK="$(mktemp -d)"
 cleanup() {
@@ -67,11 +64,8 @@ check "Dockerfile does not run cargo install" \
 check "Dockerfile declares ARG FREENET_VERSION" \
     "$(grep -cE '^[[:space:]]*ARG[[:space:]]+FREENET_VERSION=' <<< "$DOCKERFILE_CODE" || true)" "1"
 
-check "Dockerfile copies release-signing-key.der into /etc/freenet/" \
-    "$(grep -cE '^[[:space:]]*COPY[[:space:]]+release-signing-key\.der[[:space:]]+/etc/freenet/release-signing-key\.der[[:space:]]*$' <<< "$DOCKERFILE_CODE" || true)" "1"
-
-check "Dockerfile verifies SHA256SUMS.txt.sig with openssl pkeyutl" \
-    "$(grep -cF 'openssl pkeyutl -verify -pubin -keyform DER' <<< "$DOCKERFILE_CODE" || true)" "1"
+check "Dockerfile verifies SHA256SUMS.txt.sigset with freenet verify-release" \
+    "$(grep -cF '/tmp/verifier/freenet verify-release /tmp' <<< "$DOCKERFILE_CODE" || true)" "1"
 
 check "Dockerfile verifies SHA256SUMS.txt checksum with sha256sum -c" \
     "$(grep -cF 'sha256sum -c asset.sha256' <<< "$DOCKERFILE_CODE" || true)" "1"
@@ -87,7 +81,7 @@ check "Dockerfile copies verified signature-status marker to runtime stage" \
 
 # Verify signature check occurs strictly before sha256sum -c and tarball extraction
 # using comment-stripped code so prose comments cannot satisfy the ordering check.
-sig_line="$(grep -nF 'openssl pkeyutl -verify' <<< "$DOCKERFILE_CODE" | head -n 1 | cut -d: -f1 || true)"
+sig_line="$(grep -nF 'freenet verify-release' <<< "$DOCKERFILE_CODE" | head -n 1 | cut -d: -f1 || true)"
 sha_line="$(grep -nF 'sha256sum -c asset.sha256' <<< "$DOCKERFILE_CODE" | head -n 1 | cut -d: -f1 || true)"
 # shellcheck disable=SC2016  # literal match for ${asset} in Dockerfile
 tar_line="$(grep -nF 'tar xzf "${asset}"' <<< "$DOCKERFILE_CODE" | head -n 1 | cut -d: -f1 || true)"
@@ -141,21 +135,6 @@ check "Dockerfile does not reference /root/" \
 
 check "generate-keypair.sh does not default to /root/" \
     "$(grep -cF '/root/' "$KEYGEN" || true)" "0"
-
-# 3. Release signing key parity with docker/freenet-node/release-signing-key.der
-check "gateway release-signing-key.der exists as a regular file (not symlink)" \
-    "$([[ -f "$GW_KEY" && ! -L "$GW_KEY" ]] && echo yes || echo no)" "yes"
-
-if [[ -f "$GW_KEY" && -f "$NODE_KEY" ]]; then
-    check "gateway release-signing-key.der is 44 bytes (Ed25519 SPKI DER)" \
-        "$(wc -c < "$GW_KEY" | tr -d ' ')" "44"
-    check "gateway release-signing-key.der matches docker/freenet-node/release-signing-key.der" \
-        "$(cmp -s "$GW_KEY" "$NODE_KEY" && echo yes || echo no)" "yes"
-    check "gateway release-signing-key.der is a valid DER public key for openssl" \
-        "$(openssl pkey -pubin -inform DER -in "$GW_KEY" -noout >/dev/null 2>&1 && echo yes || echo no)" "yes"
-else
-    check "gateway and node release-signing-key.der both exist" "no" "yes"
-fi
 
 # 4. docker-compose.yml non-root and valid IP invariants
 COMPOSE_CODE="$(grep -vE '^[[:space:]]*#' "$COMPOSE")"
