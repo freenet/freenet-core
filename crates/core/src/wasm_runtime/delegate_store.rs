@@ -4,12 +4,7 @@ use freenet_stdlib::prelude::{
     DelegateWasmAPIVersion, Parameters,
 };
 use moka::sync::Cache as MokaCache;
-use std::{
-    fs::File,
-    io::{Read, Write},
-    path::PathBuf,
-    sync::Arc,
-};
+use std::{fs::File, io::Read, path::PathBuf, sync::Arc};
 
 use crate::contract::delegate_capabilities::MAX_STORED_PARAMS_BYTES;
 use crate::contract::storages::Storage;
@@ -19,8 +14,8 @@ use super::RuntimeResult;
 /// Registration record version for .reg files
 const REG_FILE_VERSION: u8 = 1;
 
-/// In the name of a temporary `.reg` record (`ensure_reg_file`), which never
-/// ends in `.reg` itself.
+/// In the name of a temporary `.reg` record (`write_file_atomically` on a
+/// `.reg` path), which never ends in `.reg` itself.
 const REG_TMP_MARKER: &str = ".reg.tmp-";
 
 /// Delegate instance index (`DelegateKey -> CodeHash`) shared across every pool
@@ -94,9 +89,10 @@ impl DelegateStore {
     /// idempotently, so it does not matter which executor is constructed first.
     /// See [`SharedDelegateIndex`] and [`SharedDelegateCodeCache`].
     ///
-    /// `clean_tmp_records`: whether to delete temporary `.reg` records left
-    /// by a crash mid-repair. Only a store built where no `ensure_reg_file`
-    /// can be in flight may do it; see the comment at the deletion.
+    /// `clean_tmp_records`: whether to delete temporary `.reg` records and
+    /// `.wasm` blobs left by a crash mid-write. Only a store built where no
+    /// registration or repair can be in flight may do it; see the comment at
+    /// the deletion.
     pub fn new_with_shared(
         delegates_dir: PathBuf,
         db: Storage,
@@ -148,10 +144,10 @@ impl DelegateStore {
         if let Ok(dir) = std::fs::read_dir(&delegates_dir) {
             for entry in dir.flatten() {
                 let path = entry.path();
-                // A temporary record left by a crash mid-repair
-                // (`ensure_reg_file`). Never a record itself, so it is
-                // skipped either way. Deleting it is safe only where no
-                // `ensure_reg_file` can be in flight on this directory.
+                // A temporary record or code blob left by a crash mid-write
+                // (`ensure_reg_file`, `store_delegate`). Never a record
+                // itself, so it is skipped either way. Deleting it is safe
+                // only where neither can be in flight on this directory.
                 // Registration and repair run on the node's one delegate
                 // executor, under its lock, possibly on the delegate lane
                 // while the loop builds a CONTRACT executor's store. So only
@@ -159,10 +155,11 @@ impl DelegateStore {
                 // pool start-up before the lane exists, or as a replacement
                 // while its lock is held. Contract executors' stores pass
                 // `false` (`SharedStores::clean_delegate_tmp_records`).
-                if path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.contains(REG_TMP_MARKER))
+                if super::is_temporary_code_file(&path)
+                    || path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.contains(REG_TMP_MARKER))
                 {
                     if clean_tmp_records {
                         drop(std::fs::remove_file(&path));
@@ -299,6 +296,19 @@ impl DelegateStore {
             tracing::warn!("unsupported delegate container version for key `{key}`");
             return None;
         };
+        // Loading hashes the bytes but does not compare the result with
+        // anything, so a damaged blob loads without error. Do not cache or run
+        // it; registering the delegate again replaces it (`store_delegate`).
+        if delegate_code.hash() != &code_hash {
+            tracing::warn!(
+                delegate = %key,
+                expected = %code_hash,
+                actual = %delegate_code.hash(),
+                path = %delegate_code_path.display(),
+                "Delegate .wasm blob on disk is damaged; not serving it"
+            );
+            return None;
+        }
         tracing::debug!("loaded `{key}` from path");
         let delegate = Delegate::from((&delegate_code, &params.clone().into_owned()));
         self.delegate_cache
@@ -478,10 +488,21 @@ impl DelegateStore {
         let delegate_path = self.delegates_dir.join(key_path).with_extension("wasm");
 
         // Early return if file exists on disk - but ensure index and .reg are updated
-        if let Ok((code, _ver)) = DelegateCode::load_versioned_from_path(delegate_path.as_path()) {
-            self.ensure_index_entry(key, code_hash, &params)?;
-            self.delegate_cache.insert(*code_hash, Arc::new(code));
-            return Ok(());
+        if let Ok((on_disk, _ver)) = DelegateCode::load_versioned_from_path(&delegate_path) {
+            if on_disk.hash() == code_hash {
+                self.ensure_index_entry(key, code_hash, &params)?;
+                self.delegate_cache.insert(*code_hash, Arc::new(on_disk));
+                return Ok(());
+            }
+            // Damaged, for example cut short by a crash or a full disk while a
+            // release that wrote blobs in place was saving it.
+            tracing::warn!(
+                delegate = %key,
+                expected = %code_hash,
+                actual = %on_disk.hash(),
+                path = %delegate_path.display(),
+                "Replacing a damaged delegate .wasm blob"
+            );
         }
 
         // Write order: WASM -> .reg -> ReDb -> in-memory -> cache.
@@ -492,9 +513,7 @@ impl DelegateStore {
             .code()
             .to_bytes_versioned(version)
             .map_err(|e| anyhow::anyhow!(e))?;
-        let mut file = File::create(&delegate_path)?;
-        file.write_all(output.as_slice())?;
-        file.sync_all()?;
+        super::write_file_atomically(&delegate_path, &output)?;
 
         ensure_reg_file(&self.delegates_dir, key, code_hash, &params)?;
 
@@ -794,25 +813,9 @@ fn ensure_reg_file(
         }
     }
 
-    // A name no other writer uses, so two concurrent registrations cannot
-    // interleave in one temporary file. It does not end in `.reg`, so the
-    // start-up scan never reads one left behind by a crash; it deletes it.
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let tmp_path = delegates_dir.join(format!(
-        "{}{REG_TMP_MARKER}{}-{}",
-        key.encode(),
-        std::process::id(),
-        TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    let write = || -> std::io::Result<()> {
-        let mut file = File::create(&tmp_path)?;
-        file.write_all(&reg)?;
-        file.sync_all()?;
-        std::fs::rename(&tmp_path, &reg_path)
-    };
-    if let Err(e) = write() {
-        // Best effort: do not leave the temporary file behind.
-        drop(std::fs::remove_file(&tmp_path));
+    // The temporary file's name contains `REG_TMP_MARKER` and does not end in
+    // `.reg`, so the start-up scan never reads one left behind by a crash.
+    if let Err(e) = super::write_file_atomically(&reg_path, &reg) {
         if !record_exists {
             return Err(e.into());
         }
@@ -1354,9 +1357,7 @@ mod test {
             .code()
             .to_bytes_versioned(version)
             .map_err(|e| anyhow::anyhow!(e))?;
-        let mut file = File::create(&delegate_path)?;
-        file.write_all(output.as_slice())?;
-        file.sync_all()?;
+        std::fs::write(&delegate_path, &output)?;
 
         // Create a fresh store with empty index (simulating lost index)
         let db = create_test_db(temp_dir.path()).await;
@@ -1753,6 +1754,129 @@ mod test {
             store.code_hash_from_key(delegate.key()).is_none(),
             "a temporary record must never be restored into the index"
         );
+        Ok(())
+    }
+
+    /// A 64-byte delegate, its versioned blob bytes and its blob path in `dir`.
+    fn blob_fixture(dir: &std::path::Path) -> (DelegateContainer, Vec<u8>, PathBuf) {
+        let delegate = honest_delegate((0u8..64).collect(), b"room".to_vec());
+        let blob = delegate
+            .code()
+            .to_bytes_versioned(APIVersion::Version0_0_1)
+            .expect("versioned bytes");
+        let path = dir
+            .join(delegate.code_hash().encode())
+            .with_extension("wasm");
+        (delegate, blob, path)
+    }
+
+    fn temporary_blobs(dir: &std::path::Path) -> Vec<std::ffi::OsString> {
+        std::fs::read_dir(dir)
+            .expect("read delegates dir")
+            .flatten()
+            .map(|e| e.file_name())
+            .filter(|n| n.to_string_lossy().contains(".wasm.tmp-"))
+            .collect()
+    }
+
+    /// A crash or a full disk mid-write used to leave a blob that was cut
+    /// short but still had its 40-byte header. It loads without error, so
+    /// registering the delegate again kept it. Registering must replace it, by
+    /// renaming a complete file into place rather than writing over it.
+    #[tokio::test]
+    async fn store_delegate_replaces_a_truncated_blob() -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let dir = temp_dir.path().join("delegates");
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = DelegateStore::new(dir.clone(), 10_000, db)?;
+        let (delegate, blob, path) = blob_fixture(&dir);
+
+        // Keep the header plus five bytes, or loading fails and the old code
+        // would have rewritten the file anyway.
+        std::fs::write(&path, &blob[..45])?;
+        assert!(DelegateCode::load_versioned_from_path(&path).is_ok());
+        #[cfg(unix)]
+        let mut old_file = File::open(&path)?;
+
+        store.store_delegate(delegate.clone())?;
+
+        assert_eq!(std::fs::read(&path)?, blob, "the blob must be rewritten");
+        assert!(temporary_blobs(&dir).is_empty());
+        #[cfg(unix)]
+        {
+            let mut old = Vec::new();
+            old_file.read_to_end(&mut old)?;
+            assert_eq!(
+                old,
+                &blob[..45],
+                "the old file must not be written in place"
+            );
+        }
+        // From disk, not from the cache the store filled.
+        store.delegate_cache.invalidate(delegate.code_hash());
+        let fetched = store
+            .fetch_delegate(delegate.key(), &b"room".to_vec().into())
+            .expect("the repaired delegate must be served");
+        assert_eq!(fetched.code().data(), delegate.code().data());
+        Ok(())
+    }
+
+    /// A damaged blob is neither served nor cached, and registering the
+    /// delegate again brings it back.
+    #[tokio::test]
+    async fn fetch_delegate_rejects_a_corrupt_blob() -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let dir = temp_dir.path().join("delegates");
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = DelegateStore::new(dir.clone(), 10_000, db)?;
+        let (delegate, mut blob, path) = blob_fixture(&dir);
+        let params: Parameters<'_> = b"room".to_vec().into();
+        store.store_delegate(delegate.clone())?;
+
+        *blob.last_mut().unwrap() ^= 0xFF;
+        std::fs::write(&path, &blob)?;
+        store.delegate_cache.invalidate(delegate.code_hash());
+
+        assert!(
+            store.fetch_delegate(delegate.key(), &params).is_none(),
+            "bytes that do not hash to the indexed code hash must not be served"
+        );
+        assert!(
+            store.delegate_cache.get(delegate.code_hash()).is_none(),
+            "the damaged bytes must not enter the shared cache"
+        );
+
+        store.store_delegate(delegate.clone())?;
+        assert!(store.fetch_delegate(delegate.key(), &params).is_some());
+        Ok(())
+    }
+
+    /// Temporary blobs left by a crash mid-write are deleted at start-up by
+    /// the delegate executor's own store only; real blobs are kept.
+    #[tokio::test]
+    async fn startup_deletes_temporary_blobs_only_when_told_to()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let dir = temp_dir.path().join("delegates");
+        std::fs::create_dir_all(&dir)?;
+        let db = create_test_db(temp_dir.path()).await;
+        let (_, blob, path) = blob_fixture(&dir);
+        std::fs::write(&path, &blob)?;
+        let mut tmp = path.clone().into_os_string();
+        tmp.push(".tmp-1-0");
+        std::fs::write(&tmp, &blob[..45])?;
+
+        for (clean, left) in [(false, 1), (true, 0)] {
+            let _store = DelegateStore::new_with_shared(
+                dir.clone(),
+                db.clone(),
+                Arc::new(crate::util::compact_dashmap()),
+                new_code_cache(10_000),
+                clean,
+            )?;
+            assert_eq!(temporary_blobs(&dir).len(), left, "clean = {clean}");
+        }
+        assert_eq!(std::fs::read(&path)?, blob);
         Ok(())
     }
 

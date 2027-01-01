@@ -3136,7 +3136,8 @@ mod update_by_instance_id_tests {
     use crate::contract::executor::{ContractExecutor, Executor};
     use crate::contract::storages::Storage;
     use crate::wasm_runtime::{
-        ContractStore, ContractStoreBridge, DelegateStore, Runtime, SecretsStore, StateStore,
+        ContractStore, ContractStoreBridge, DelegateStore, Runtime, SecretsStore, SharedStores,
+        StateStore,
     };
 
     /// Build a disk-backed `Executor<Runtime>`, holding the `TempDir` alive for
@@ -3146,10 +3147,23 @@ mod update_by_instance_id_tests {
         let db = Storage::new(temp_dir.path())
             .await
             .expect("create storage db");
-        let contract_store = ContractStore::new(
+        let executor = build_executor_on(&temp_dir, db, name, &SharedStores::new(10_000)).await;
+        (executor, temp_dir)
+    }
+
+    /// [`build_executor`] on an existing directory and database. Fresh `shared`
+    /// stores make it an executor after a restart.
+    async fn build_executor_on(
+        temp_dir: &tempfile::TempDir,
+        db: Storage,
+        name: &str,
+        shared: &SharedStores,
+    ) -> Executor<Runtime> {
+        let contract_store = ContractStore::new_with_shared(
             temp_dir.path().join(format!("contracts-{name}")),
-            10_000,
             db.clone(),
+            shared.contract_index.clone(),
+            shared.contract_code.clone(),
         )
         .expect("create contract store");
         let delegate_store =
@@ -3164,7 +3178,7 @@ mod update_by_instance_id_tests {
         let state_store = StateStore::new(db, 10_000_000).expect("create state store");
         let runtime = Runtime::build(contract_store, delegate_store, secrets_store, false)
             .expect("build runtime");
-        let executor = Executor::new(
+        Executor::new(
             state_store,
             || Ok(()),
             crate::contract::executor::OperationMode::Local,
@@ -3172,8 +3186,7 @@ mod update_by_instance_id_tests {
             None,
         )
         .await
-        .expect("create executor");
-        (executor, temp_dir)
+        .expect("create executor")
     }
 
     /// A synthetic contract container. The WASM bytes are deliberately garbage:
@@ -3322,6 +3335,89 @@ mod update_by_instance_id_tests {
             format!("{full_key_err:?}").contains(&key_witness),
             "the full-key control must witness the same key: {full_key_err:?}"
         );
+    }
+
+    /// A held contract whose code was cut short on disk gets its code back from
+    /// a PUT of the state it already has, even one the merge refuses (here the
+    /// synthetic code cannot run). That must work in the order a GET does it:
+    /// it finds the code missing, fetches it, caches it in memory
+    /// (`cache_recent_code`), asks again whether the code is held, and sends
+    /// the PUT only if it is not. It must also work when the PUT comes first and
+    /// finds the damaged blob itself.
+    #[tokio::test]
+    async fn a_put_of_the_held_state_replaces_a_truncated_code_blob() {
+        // Empty, cut short in its 40-byte header (neither loads), and after it.
+        for kept in [0, 20, 45] {
+            for after_get in [true, false] {
+                replace_truncated_blob(kept, after_get).await;
+            }
+        }
+    }
+
+    async fn replace_truncated_blob(kept: usize, after_get: bool) {
+        let name = "repair-truncated-blob";
+        let temp_dir = crate::util::tests::get_temp_dir();
+        let db = Storage::new(temp_dir.path())
+            .await
+            .expect("create storage db");
+        let (container, key) = make_contract(9, 9);
+        let state = WrappedState::new(vec![1u8; 8]);
+        let shared = SharedStores::new(10_000);
+        let mut executor = build_executor_on(&temp_dir, db.clone(), name, &shared).await;
+        seed_held_contract(&mut executor, container.clone(), key, state.clone()).await;
+        drop(executor);
+
+        let blob = temp_dir
+            .path()
+            .join(format!("contracts-{name}"))
+            .join(key.code_hash().encode())
+            .with_extension("wasm");
+        let whole = std::fs::read(&blob).expect("the seeded blob");
+        std::fs::write(&blob, &whole[..kept]).expect("truncate the blob");
+
+        let shared = SharedStores::new(10_000);
+        let mut executor = build_executor_on(&temp_dir, db, name, &shared).await;
+        if after_get {
+            let (held, code) = executor
+                .fetch_contract(key, true)
+                .await
+                .expect("the state is still readable");
+            assert_eq!(held, Some(state.clone()));
+            assert!(code.is_none(), "damaged code must not be served");
+
+            let fetched = ContractCode::from(container.data().to_vec());
+            shared
+                .contract_code
+                .insert(*key.code_hash(), Arc::new(fetched));
+            let (_, code) = executor
+                .fetch_contract(key, true)
+                .await
+                .expect("the state is still readable");
+            assert!(
+                code.is_none(),
+                "code held only in memory must not count as held, or the GET \
+                 does not store it"
+            );
+        }
+
+        let _refused = executor
+            .upsert_contract_state(
+                key,
+                Either::Left(state),
+                RelatedContracts::default(),
+                Some(container),
+            )
+            .await;
+        assert_eq!(
+            std::fs::read(&blob).expect("the repaired blob"),
+            whole,
+            "kept = {kept}, after_get = {after_get}"
+        );
+        let (_, code) = executor
+            .fetch_contract(key, true)
+            .await
+            .expect("the state is still readable");
+        assert!(code.is_some(), "the repaired code must be served again");
     }
 
     /// The resolution must not paper over a genuinely absent contract: with no

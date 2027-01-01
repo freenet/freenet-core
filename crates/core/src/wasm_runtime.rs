@@ -59,7 +59,8 @@ pub struct SharedStores {
     pub delegate_index: SharedDelegateIndex,
     pub delegate_code: SharedDelegateCodeCache,
     /// Whether the `DelegateStore` built from these deletes temporary `.reg`
-    /// records. `false` here; set only for the delegate executor's store
+    /// records and `.wasm` blobs. `false` here; set only for the delegate
+    /// executor's store
     /// (`ExecutorFactory::create_delegate_executor`). See
     /// `DelegateStore::new_with_shared`.
     pub clean_delegate_tmp_records: bool,
@@ -210,6 +211,89 @@ fn migrate_legacy_lowercased_code_file(dir: &std::path::Path, encoded: &str, ext
             "failed to migrate legacy lowercased code file {}: {e}",
             legacy.display()
         ),
+    }
+}
+
+/// In the name of a temporary code blob (`write_file_atomically` on a
+/// `<code hash>.wasm` path), which never has the extension `wasm` itself.
+const WASM_TMP_MARKER: &str = ".wasm.tmp-";
+
+/// Whether `path` is a temporary code blob, which only a crash mid-write
+/// leaves behind.
+fn is_temporary_code_file(path: &std::path::Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.contains(WASM_TMP_MARKER))
+}
+
+/// Write `bytes` to `path` so that `path` only ever holds its old content or
+/// all of `bytes`, whatever interrupts the write (a crash, a full disk).
+///
+/// The bytes go to `<path>.tmp-<pid>-<seq>` in the same directory, a name no
+/// other writer uses, which is synced and then renamed over `path`. On an error
+/// the temporary file is removed; one left by a crash is deleted at start-up
+/// by the store that owns the directory.
+///
+/// On Unix the directory is synced too, so a caller may commit an index row
+/// that relies on the file: without that, a power cut on ext4 can keep the row
+/// and lose the rename.
+fn write_file_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut tmp_path = path.as_os_str().to_owned();
+    tmp_path.push(format!(
+        ".tmp-{}-{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let write = || -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        // Windows may refuse to rename a file that is still open.
+        drop(file);
+        std::fs::rename(&tmp_path, path)
+    };
+    write().inspect_err(|_| {
+        // Best effort: do not leave the temporary file behind.
+        drop(std::fs::remove_file(&tmp_path));
+    })?;
+    // Best effort: the file is in place, and some filesystems cannot sync a
+    // directory.
+    #[cfg(unix)]
+    if let Some(dir) = path.parent()
+        && let Err(error) = std::fs::File::open(dir).and_then(|dir| dir.sync_all())
+    {
+        tracing::debug!(dir = %dir.display(), %error, "could not sync the directory of a new file");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod atomic_write_tests {
+    use super::write_file_atomically;
+
+    #[test]
+    fn replaces_the_file_and_leaves_no_temporary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("code.wasm");
+        for bytes in [&b"a longer first version"[..], b"second", b""] {
+            write_file_atomically(&path, bytes).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_target_and_removes_the_temporary() {
+        let dir = tempfile::tempdir().unwrap();
+        // A file cannot be renamed over a directory, on any platform.
+        let path = dir.path().join("code.wasm");
+        std::fs::create_dir(&path).unwrap();
+        assert!(write_file_atomically(&path, b"bytes").is_err());
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }
 
