@@ -120,6 +120,10 @@ pub(crate) enum LeafRefusal {
 /// The leaves this node serves, by socket address. An entry lives exactly as
 /// long as its connection: every path that closes one ends in
 /// `ConnectionManager::prune_connection`, which removes it.
+///
+/// The zombie sweep exempts a leaf's connection, as it does a ring peer's. Only
+/// the connection closing ends that, so an idle leaf that stays connected keeps
+/// its slot.
 #[derive(Debug)]
 pub(super) struct LeafTable {
     // One lock, not a `DashMap`: admission checks two bounds over all entries.
