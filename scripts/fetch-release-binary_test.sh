@@ -68,6 +68,8 @@ check "HEAD several releases behind" \
     "$(sel_head "$releases" 1.0.1)" "n1=v1.0.3 n2=v1.0.0 "
 check "HEAD is compared by semver, not lexically" \
     "$(sel_head $'v0.2.101\nv0.2.100\nv0.2.99' 0.2.100)" "n1=v0.2.101 n2=v0.2.99 "
+check "N-1 and HEAD are compared by semver, not lexically" \
+    "$(sel_head $'v0.2.100\nv0.2.99\nv0.2.98' 0.2.99)" "n1=v0.2.100 n2=v0.2.98 "
 check "no release below HEAD gives only n1" \
     "$(sel_head "$releases" 1.0.0)" "n1=v1.0.3 "
 check "excluded tag and HEAD version together" \

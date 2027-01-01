@@ -1512,8 +1512,9 @@ mod tests {
         // 1.0.3 published, HEAD still 1.0.2: floor = HEAD, N-2 below HEAD.
         assert!(check_floor_order(v2, v2, v3, Some(v1)).is_ok());
 
-        // N-2 equal to HEAD, which the script picked before it knew HEAD.
+        // N-2 equal to HEAD in that window, and N-2 above HEAD.
         assert!(err(check_floor_order(v2, v2, v3, Some(v2))).contains("N-2 1.0.2 is not below"));
+        assert!(err(check_floor_order(v1, v1, v3, Some(v2))).contains("N-2 1.0.2 is not below"));
         // Outside the window: N-2 not older than N-1, a floor lowered to N-2,
         // and floors above N-1 or HEAD.
         assert!(err(check_floor_order(v3, v3, v3, Some(v3))).contains("N-2 1.0.3 is not below"));
