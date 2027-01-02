@@ -331,7 +331,6 @@ impl Harness {
                 peer,
                 Box::new(IdleConnection::new(addr)),
                 &mut self.state,
-                None,
                 transient,
                 &self.handshake,
                 IdentitySource::Dialled,
@@ -1911,7 +1910,6 @@ fn zombie_sweep_reap_of_a_native_transport_closes_it_for_the_remote() {
                     None,
                     conn,
                     &mut h.state,
-                    None,
                     true,
                     &h.handshake,
                     IdentitySource::Dialled,
@@ -2653,7 +2651,6 @@ impl Harness {
                 Some(PeerKeyLocation::new(key.clone(), addr)),
                 Box::new(connection),
                 &mut self.state,
-                None,
                 false,
                 &self.handshake,
                 IdentitySource::Dialled,
@@ -2679,7 +2676,6 @@ impl Harness {
                 None,
                 Box::new(connection),
                 &mut self.state,
-                None,
                 true,
                 &self.handshake,
                 IdentitySource::Claimed,
@@ -7464,7 +7460,6 @@ async fn a_leaf_without_a_free_slot_is_refused_at_promotion() {
             Some(PeerKeyLocation::new(key(), leaf(2))),
             Box::new(IdleConnection::new(leaf(2))),
             &mut h.state,
-            None,
             false,
             &h.handshake,
             IdentitySource::Claimed,
@@ -8495,7 +8490,6 @@ async fn handle_successful_connection_promotion_consumes_reservation_without_war
             Some(PeerKeyLocation::new(cap_key, cap_rejected_addr)),
             Box::new(IdleConnection::new(cap_rejected_addr)),
             &mut h_cap.state,
-            None,
             false,
             &h_cap.handshake,
             IdentitySource::Dialled,
@@ -9687,7 +9681,6 @@ async fn coalesced_non_transient_connect_peer_promotes_probe_dial_and_prevents_p
             Some(gw.clone()),
             Box::new(IdleConnection::new(addr)),
             &mut h.state,
-            None,
             true,
             &h.handshake,
             IdentitySource::Proven,
@@ -9780,7 +9773,6 @@ async fn cancelled_in_flight_probe_dial_drops_connection_on_establishment_withou
             Some(gw.clone()),
             Box::new(IdleConnection::new(addr)),
             &mut h.state,
-            None,
             true,
             &h.handshake,
             IdentitySource::Proven,
@@ -9844,7 +9836,6 @@ async fn probe_ownership_lifecycle_insert_claim_close_and_drop() {
                 Some(gw.clone()),
                 Box::new(IdleConnection::new(addr)),
                 &mut h.state,
-                None,
                 true,
                 &h.handshake,
                 IdentitySource::Proven,
@@ -9931,7 +9922,6 @@ async fn probe_ownership_lifecycle_insert_claim_close_and_drop() {
             Some(gw.clone()),
             Box::new(IdleConnection::new(addr)),
             &mut h.state,
-            None,
             true,
             &h.handshake,
             IdentitySource::Dialled,
@@ -10064,7 +10054,6 @@ async fn drop_probe_gateway_link_drops_idle_transient_and_keeps_ring_or_active_t
             Some(gw.clone()),
             Box::new(IdleConnection::new(addr)),
             &mut h.state,
-            None,
             true,
             &h.handshake,
             IdentitySource::Proven,
@@ -12840,7 +12829,6 @@ async fn replacing_a_key_bound_transient_transport_forgets_or_keeps_state_by_arr
             Some(PeerKeyLocation::new(peer3.clone(), bound3)),
             Box::new(IdleConnection::new(bound3)),
             &mut h3.state,
-            None,
             true,
             &h3.handshake,
             IdentitySource::Dialled,
@@ -12879,7 +12867,6 @@ async fn replacing_a_key_bound_transient_transport_forgets_or_keeps_state_by_arr
             Some(PeerKeyLocation::new(peer3.clone(), bound3)),
             Box::new(IdleConnection::new(bound3)),
             &mut h3.state,
-            None,
             true,
             &h3.handshake,
             IdentitySource::Dialled,
@@ -13431,7 +13418,6 @@ async fn replace_quiet_holder_over_ghost_does_not_promote_claimant() {
                 native_joiner: None,
             }),
             &mut h.state,
-            None,
             true,
             &h.handshake,
             IdentitySource::Dialled,
@@ -13524,7 +13510,6 @@ async fn transient_budget_exhaustion_early_return_flushes_readiness_accurately()
             None,
             Box::new(IdleConnection::new(old_a)),
             &mut ha.state,
-            None,
             true,
             &ha.handshake,
             IdentitySource::Dialled,
@@ -13703,7 +13688,6 @@ async fn preseeded_ring_entry_backs_transient_and_inbound_transports_without_hol
             Some(PeerKeyLocation::new(gw_key.clone(), gw_addr)),
             Box::new(IdleConnection::new(gw_addr)),
             &mut h.state,
-            None,
             true,
             &h.handshake,
             IdentitySource::Proven,
@@ -14628,6 +14612,7 @@ mod dial_answers {
             } else {
                 DialTransport::Udp
             };
+            let cm = h.mgr.bridge.op_manager.ring.connection_manager.clone();
             let mut dial = pending_connect_peer_over(&mut h, peer.clone(), transport).await;
             unexpected_inbound(&mut h, addr).await;
             if named {
@@ -14653,6 +14638,11 @@ mod dial_answers {
                 h.ring_key_at(addr),
                 named.then(|| peer.pub_key().clone()),
                 "{case}"
+            );
+            assert_eq!(h.transport_keys(addr).await.is_empty(), !named, "{case}");
+            assert!(
+                named || !cm.has_connection_or_pending(addr),
+                "{case}: the dial's reservation is released"
             );
             assert!(h.mgr.connections.contains_key(&addr), "{case}: kept");
             assert!(!h.state.peer_backoff.is_in_backoff(addr), "{case}");
@@ -14770,5 +14760,126 @@ mod dial_answers {
                 "promoted={promoted}"
             );
         }
+    }
+
+    /// The peer's own link, over which it named itself, answers the
+    /// requester of a failed UDP dial beside a native one, in the ring.
+    #[tokio::test]
+    async fn failed_beside_dial_is_answered_with_the_peers_own_link() {
+        let mut h = Harness::new("failed-beside-own-link").await;
+        let addr = addr(60);
+        let peer = PeerKeyLocation::new(key(), addr);
+        let mut native =
+            connect_peer_for(&mut h, peer.clone(), DialTransport::native_now(), true).await;
+        let mut udp = pending_connect_peer(&mut h, peer.clone()).await;
+        unexpected_inbound(&mut h, addr).await;
+        h.connect_request(
+            addr,
+            PeerKeyLocation::with_unknown_addr(peer.pub_key().clone()),
+        )
+        .await;
+        h.handshake_event(beside::failed(&peer, false)).await;
+        assert_eq!(udp.try_recv(), Ok(Ok((addr, None))));
+        assert_eq!(h.ring_key_at(addr).as_ref(), Some(peer.pub_key()));
+        assert!(
+            native.try_recv().is_err(),
+            "the native dial is still running"
+        );
+    }
+
+    /// An unidentified arrival leaves what the pending dial's requesters need
+    /// on record, so the dial's own connection is still promoted for one that
+    /// joined a transient dial.
+    #[tokio::test]
+    async fn unidentified_inbound_keeps_what_the_pending_dial_needs() {
+        let mut h = Harness::with_non_gateway_ring("unidentified-keeps-flags").await;
+        let addr = addr(61);
+        let peer = PeerKeyLocation::new(key(), addr);
+        let mut first = connect_peer_for(&mut h, peer.clone(), DialTransport::Udp, true).await;
+        let mut joined = pending_connect_peer(&mut h, peer.clone()).await;
+        let probed = self::addr(70);
+        h.state.probe_only_dials.insert(probed);
+        for arrival in [addr, probed] {
+            unexpected_inbound(&mut h, arrival).await;
+        }
+        assert!(h.state.probe_only_dials.contains(&probed));
+        h.handshake_event(transient(beside::established(&peer, false)))
+            .await;
+        assert_eq!(first.try_recv(), Ok(Ok((addr, None))));
+        assert_eq!(joined.try_recv(), Ok(Ok((addr, None))));
+        assert_eq!(h.ring_key_at(addr).as_ref(), Some(peer.pub_key()));
+        assert_no_waiters(&h, addr);
+    }
+
+    /// A transient dial, or a version probe's, connects after the peer's own
+    /// link was put in the ring: it replaces that link and stays in the ring.
+    #[tokio::test]
+    async fn transient_dial_replacing_a_ring_link_stays_in_the_ring() {
+        for (port, expected_inbound, probe) in
+            [(62, false, false), (63, true, false), (64, false, true)]
+        {
+            let case = format!("expected_inbound={expected_inbound} probe={probe}");
+            let mut h =
+                Harness::with_non_gateway_ring(&format!("transient-over-ring-{port}")).await;
+            let addr = addr(port);
+            let peer = PeerKeyLocation::new(key(), addr);
+            let _dial = connect_peer_for(&mut h, peer.clone(), DialTransport::Udp, true).await;
+            if probe {
+                h.state.probe_only_dials.insert(addr);
+            }
+            if expected_inbound {
+                h.handshake_event(Arrival::InboundUdpKeyed.event(&peer, true))
+                    .await;
+            } else {
+                unexpected_inbound(&mut h, addr).await;
+            }
+            let mut ring = pending_connect_peer(&mut h, peer.clone()).await;
+            assert_eq!(ring.try_recv(), Ok(Ok((addr, None))), "{case}");
+            assert_eq!(h.ring_key_at(addr).as_ref(), Some(peer.pub_key()));
+
+            h.handshake_event(transient(beside::established(&peer, false)))
+                .await;
+            assert_eq!(h.ring_key_at(addr).as_ref(), Some(peer.pub_key()), "{case}");
+            assert!(!h.state.probe_only_links.contains_key(&addr), "{case}");
+            assert_no_waiters(&h, addr);
+        }
+    }
+
+    /// The peer linked itself from another port and named itself while the
+    /// dial ran, so that link keeps the key: it is promoted and is the answer.
+    #[tokio::test]
+    async fn dial_to_a_peer_held_at_another_address_is_answered_with_the_holder() {
+        let mut h = Harness::new("dial-held-elsewhere").await;
+        let (dialled, holder) = (addr(65), addr(66));
+        let peer = PeerKeyLocation::new(key(), dialled);
+        let mut dial = pending_connect_peer(&mut h, peer.clone()).await;
+        unexpected_inbound(&mut h, holder).await;
+        h.connect_request(
+            holder,
+            PeerKeyLocation::with_unknown_addr(peer.pub_key().clone()),
+        )
+        .await;
+        h.handshake_event(beside::established(&peer, false)).await;
+        assert_eq!(dial.try_recv(), Ok(Ok((holder, None))));
+        assert_eq!(h.ring_key_at(holder).as_ref(), Some(peer.pub_key()));
+        assert_eq!(h.ring_key_at(dialled), None, "one ring entry for the peer");
+        assert_no_waiters(&h, dialled);
+    }
+
+    /// The ring filled up while the dial ran, so its connection is closed: the
+    /// requester is told so.
+    #[tokio::test]
+    async fn dial_closed_at_the_ring_cap_is_answered_with_the_failure() {
+        let mut h = harness_with_two_ring_slots("dial-closed-at-cap").await;
+        let addr = addr(67);
+        let peer = PeerKeyLocation::new(key(), addr);
+        let mut dial = pending_connect_peer(&mut h, peer.clone()).await;
+        for port in [68, 69] {
+            h.dial(self::addr(port), &key()).await;
+        }
+        h.handshake_event(beside::established(&peer, false)).await;
+        assert!(!h.mgr.connections.contains_key(&addr), "premise: closed");
+        assert_eq!(dial.try_recv(), Ok(Err(None)));
+        assert_no_waiters(&h, addr);
     }
 }

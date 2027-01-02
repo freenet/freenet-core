@@ -2577,10 +2577,14 @@ Fallback: a failed native setup is followed by today's UDP dial to the same
   It is promoted first if ANY of them needs a ring connection (ConnectPeer
   with transient = false: EventListenerState::awaiting_promote,
   BesideUdpDial::promote), and they get Err if the ring refuses it
-  (answer_with_open_connection). An inbound connection with no peer_id
-  (unexpected, or a native join) answers and fails no pending dial; the
-  dial's own outcome does, with that connection if the peer has since been
-  bound to the dialled key.
+  (answer_with_open_connection). If a connection at another address holds
+  the peer's key, that one is promoted and is the answer. An inbound
+  connection with no peer_id (unexpected, or a native join) does not settle
+  a pending dial; the dial's own outcome does, with that connection if the
+  peer has since been bound to the dialled key. (If the transient budget
+  closes that connection, the dials waiting at its address are failed with
+  it.) Dials are merged by address alone: two keys dialled at one address
+  share one outcome.
   SURVIVOR RULE (design note 10.2 item 18): when a node holds, or is handed,
   a native and a UDP connection to one peer key, it keeps the native one,
   whichever came first and whether the UDP one was dialled or arrived
