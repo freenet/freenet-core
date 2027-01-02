@@ -67,6 +67,8 @@ REPO="$(cd "$(dirname "$0")/.." && pwd)"
 RIVER="raAqMhMG7KUpXBU2SxgCQ3Vh4PYjttxdSWd9ftV7RLv"
 LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 LOG_DIR="$HOME/Library/Logs/freenet"
+# shellcheck source=scripts/hdiutil_retry.sh
+source "$REPO/scripts/hdiutil_retry.sh"
 
 fail() {
     echo "FAIL: $*" >&2
@@ -815,20 +817,22 @@ launchctl bootout "$AGENT" >/dev/null 2>&1 || true
 rm -f "$PLIST" "$STATE/.first-run-complete" "$STATE/.cli-symlinks-setup-attempted" "$UPDATER_LOG"
 mkdir -p "$OUT/dmg"
 ditto "$OUT/Freenet.app" "$OUT/dmg/Freenet.app"
-# hdiutil now and then fails with "Resource busy" on hosted runners, so retry it.
-wait_for 10 hdiutil create -ov -volname Freenet -srcfolder "$OUT/dmg" -format UDZO "$OUT/Freenet.dmg" \
+hdiutil_retry "$OUT" create -ov -volname Freenet -srcfolder "$OUT/dmg" -format UDZO "$OUT/Freenet.dmg" \
     || fail "could not create a disk image"
 start_from_disk_image() {
     mkdir -p "$OUT/mnt"
-    wait_for 10 hdiutil attach -nobrowse -readonly -mountpoint "$OUT/mnt" "$OUT/Freenet.dmg" \
+    hdiutil_retry "$OUT" attach -nobrowse -readonly -mountpoint "$OUT/mnt" "$OUT/Freenet.dmg" \
         || fail "could not mount the disk image"
+    # Otherwise hdiutil_retry could not clean up after a failed try.
+    [[ -n "$(disks_attached_from "$OUT")" ]] \
+        || fail "the mounted disk image was not found in: $(hdiutil info)"
     DATA_DIR="$OUT/data" CONFIG_DIR="$OUT/config" FREENET_TELEMETRY_ENABLED=false \
         "$OUT/mnt/Freenet.app/Contents/MacOS/freenet-bin" > "$OUT/from-dmg.log" 2>&1 &
     wait_for 120 node_answers || fail "the app on the disk image did not start its node"
 }
 stop_and_eject() {
     stop_app
-    wait_for 10 hdiutil detach -force "$OUT/mnt" || fail "could not eject the disk image"
+    hdiutil_retry "$OUT" detach -force "$OUT/mnt" || fail "could not eject the disk image"
 }
 start_from_disk_image
 wait_for 60 wrapper_logged 'Launch at Login left unchanged' \
