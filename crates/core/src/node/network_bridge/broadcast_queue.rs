@@ -148,9 +148,12 @@ async fn await_stream_completion<T>(
 /// done. Only the lane's concurrency slot comes back early.
 pub(super) async fn await_stream_completion_releasing_permit<T>(
     mut completion_rx: tokio::sync::oneshot::Receiver<T>,
-    lane_permit: Option<SendLanePermit>,
+    mut lane_permit: Option<SendLanePermit>,
     timeout: Duration,
 ) -> Result<Result<T, tokio::sync::oneshot::error::RecvError>, tokio::time::error::Elapsed> {
+    if let Some(slot) = lane_permit.as_mut().and_then(|p| p.idle_slot.as_mut()) {
+        slot.stream_started();
+    }
     let hold = STREAM_PERMIT_HOLD.min(timeout);
     if let Ok(done) = tokio::time::timeout(hold, &mut completion_rx).await {
         return Ok(done);
@@ -624,8 +627,8 @@ impl BroadcastStreamMetrics {
 /// predicate `Ring::should_summarize_or_broadcast` —
 /// `(is_hosting_contract || contract_in_use) && contract_state_present` — which
 /// is shared with `node.rs::summary_if_hosted_or_in_use` so the two paths cannot
-/// drift. The `contract_state_present` term reads the on-disk STATE store (NOT
-/// the in-memory hosting cache), so a phantom with no stored state is skipped
+/// drift. The `contract_state_present` term asks the STATE store (on redb its
+/// in-memory index, NOT the hosting cache), so a phantom with no stored state is skipped
 /// while an evicted-but-in-use contract whose state is still on disk keeps
 /// broadcasting. See `HostingManager::should_summarize_or_broadcast`.
 ///
@@ -1529,9 +1532,11 @@ mod queue {
         /// Drop the globally oldest entry across both lanes (capacity eviction).
         ///
         /// Eviction priority:
-        /// 1. Oldest entry belonging to a contract currently paced by its #5057
-        ///    byte budget (not in flight), so a runaway contract's deferred
-        ///    backlog is shed before crowding out healthy contracts.
+        /// 1. Oldest entry held back by its contract's #5057 byte budget (not
+        ///    in flight), so a runaway contract's deferred backlog is shed
+        ///    before crowding out healthy contracts. Small entries that may go
+        ///    despite the debt (#6841) are not held back, up to what the
+        ///    contract's small allowance covers in total.
         /// 2. Oldest unheld entry (neither in flight nor held by #5842
         ///    spacing), so 150ms spacing does not turn a receiver-side drop
         ///    into a sender-side one.
@@ -1545,13 +1550,33 @@ mod queue {
         ) -> Option<BroadcastEntry> {
             let (budget_now, budget_rate, budget_burst) = budget.snapshot();
             let mut budget_paced: Option<(u64, QueuedPayloadClass)> = None;
+            // Bytes of each contract's small legs seen so far. Without this, a
+            // contract with allowance for one leg would protect its whole
+            // fan-out. Legs this small always queue in the Small lane, so the
+            // scan meets them oldest first.
+            let mut small_bytes_ahead: HashMap<ContractInstanceId, usize> = HashMap::new();
             for (lane, order) in [
                 (QueuedPayloadClass::Small, &self.small_order),
                 (QueuedPayloadClass::Large, &self.large_order),
             ] {
                 let first_paced = order.iter().find(|(_, key)| {
-                    !self.active.contains_key(key)
-                        && budget.is_deferred_at(key.0.id(), budget_now, budget_rate, budget_burst)
+                    if self.active.contains_key(key) {
+                        return false;
+                    }
+                    let estimated_bytes = self.entries.get(key).map_or(0, |e| e.state_size);
+                    let ahead = small_bytes_ahead.entry(*key.0.id()).or_default();
+                    let deferred = budget.is_deferred_at(
+                        key.0.id(),
+                        estimated_bytes,
+                        *ahead,
+                        budget_now,
+                        budget_rate,
+                        budget_burst,
+                    );
+                    if estimated_bytes <= SMALL_LEG_BYTES {
+                        *ahead += estimated_bytes;
+                    }
+                    deferred
                 });
                 if let Some((seq, _)) = first_paced
                     && budget_paced.is_none_or(|(best, _)| *seq < best)
@@ -4264,7 +4289,8 @@ mod queue {
                                     let mut left = entry.state_size;
                                     while left > 0 {
                                         let step = left.min(RELAY_CAP / 10);
-                                        sent.fetch_add(step as u64, Ordering::Relaxed);
+                                        // With 5% for packet headers.
+                                        sent.fetch_add(step as u64 * 21 / 20, Ordering::Relaxed);
                                         left -= step;
                                         tokio::time::sleep(Duration::from_millis(100)).await;
                                     }
@@ -4435,6 +4461,41 @@ mod queue {
                 }
             }
             assert_eq!(order, [1, 11, 2, 12, 3]);
+            rig.stop().await;
+        }
+
+        /// A round of updates to many peers goes out at the full rate of the
+        /// idle share, without a stop each time the round's own bytes fill a
+        /// measurement. The next round, after a quiet pause, starts at once.
+        /// FALSIFY: in `uplink_busy_for`, do not subtract `own_bytes`, or call every window
+        /// older than `UPLINK_WINDOW_MAX` busy.
+        #[tokio::test(start_paused = true)]
+        #[serial_test::serial(broadcast_queue_depth_gauge)]
+        async fn a_round_of_idle_legs_goes_out_without_a_stop() {
+            const LEGS: u16 = 60;
+            const LEG: usize = 10_000;
+            let mut rig = IdleRig::new();
+            let room = contract(0xCC);
+            rig.sink_into_debt(&room);
+            // 60 legs of 10 KB at 50 KB/s; the very first measurement is extra.
+            for (round, allowed) in [(0, 15), (1, 13)] {
+                let begun = tokio::time::Instant::now();
+                for port in 1..=LEGS {
+                    rig.enqueue_in(QueuedPayloadClass::Small, room, port, LEG)
+                        .await;
+                }
+                for _ in 0..LEGS {
+                    rig.next_start(Duration::from_secs(60))
+                        .await
+                        .expect("an idle uplink must carry the next leg");
+                }
+                let took = begun.elapsed();
+                assert!(
+                    took <= Duration::from_secs(allowed),
+                    "round {round} took {took:?}"
+                );
+                tokio::time::sleep(Duration::from_secs(20)).await;
+            }
             rig.stop().await;
         }
 
@@ -4619,13 +4680,58 @@ mod queue {
             assert_eq!(budget.idle_check(), IdleCheck::NotYet { wake_in: None });
             tokio::time::sleep(Duration::from_secs(2)).await;
             assert!(!send.is_finished(), "the send itself is still waiting");
-            assert!(matches!(
-                budget.idle_check(),
-                IdleCheck::NotYet { wake_in: Some(_) }
-            ));
-            tokio::time::sleep(Duration::from_secs(2)).await;
             assert_eq!(budget.idle_check(), IdleCheck::Open);
             send.abort();
+        }
+
+        /// A stream tells its idle slot when it starts, so one that fails at
+        /// once leaves nothing behind that could hide other traffic.
+        /// FALSIFY: in `await_stream_completion_releasing_permit`, do not call
+        /// `stream_started`.
+        #[tokio::test(start_paused = true)]
+        async fn a_failed_stream_does_not_hide_traffic_from_the_idle_share() {
+            let sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let counter = Arc::clone(&sent);
+            let budget = Arc::new(
+                BroadcastBudget::new(Arc::new(crate::util::time_source::InstantTimeSrc::new()))
+                    .with_idle_share(move || counter.load(Ordering::Relaxed)),
+            );
+            let key = contract(0xC7);
+            let (notify, pool) = (Arc::new(Notify::new()), Arc::new(Semaphore::new(2)));
+            match budget.try_acquire(key.id(), 1, &notify, &notify) {
+                BudgetDecision::Ready(claim) => claim.commit_wire_bytes(100 * 1024 * 1024),
+                BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                    panic!("a full bucket admits a leg")
+                }
+            }
+            assert_ne!(budget.idle_check(), IdleCheck::Open);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let BudgetDecision::Ready(mut claim) =
+                budget.try_acquire_idle(key.id(), RELAY_LEG, &notify, &notify)
+            else {
+                panic!("the uplink is idle")
+            };
+            let mut permit = SendLanePermit::new(
+                QueuedPayloadClass::Large,
+                pool.clone().acquire_owned().await.expect("open"),
+                pool.clone(),
+                pool.clone(),
+                pool.clone(),
+            );
+            permit.idle_slot = claim.take_idle_slot();
+            claim.commit_wire_bytes(2_000_000);
+            let (failed, done) = tokio::sync::oneshot::channel::<()>();
+            drop(failed);
+            let outcome = super::super::await_stream_completion_releasing_permit(
+                done,
+                Some(permit),
+                super::super::stream_completion_timeout(2_000_000),
+            );
+            assert!(matches!(outcome.await, Ok(Err(_))));
+            // Repaid after 4 s. Without a cap, 500 KB/s counts as busy.
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            sent.fetch_add(4_000_000, Ordering::Relaxed);
+            assert_ne!(budget.idle_check(), IdleCheck::Open);
         }
 
         /// `pop_idle` yields to a sendable entry in the other lane, gives the
@@ -5195,29 +5301,31 @@ mod queue {
                     seq: 1,
                 },
             );
-            // seq 2: paced contract, marked ACTIVE (in-flight -> must be skipped by tier 1!)
+            // seq 2: paced contract, marked ACTIVE (in-flight -> must be skipped by tier 1!).
+            // Too big for the small-leg fast path, so only being active protects it.
             q.push_new(
                 (paced, p_paced_active.clone()),
                 BroadcastEntry {
                     key: paced,
                     target: p_paced_active.clone(),
-                    new_state: state(1),
+                    new_state: state(SMALL_LEG_BYTES + 1),
                     fanout: super::super::no_fanout(),
-                    state_size: 1,
+                    state_size: SMALL_LEG_BYTES + 1,
                     lane: QueuedPayloadClass::Small,
                     seq: 2,
                 },
             );
             assert!(q.track_active((paced, p_paced_active.clone())));
-            // seq 3: paced contract in LARGE lane, not active -> tier 1 must pick this!
+            // seq 3: paced contract in LARGE lane, not active, too big for the
+            // small-leg fast path -> tier 1 must pick this!
             q.push_new(
                 (paced, p_paced_large.clone()),
                 BroadcastEntry {
                     key: paced,
                     target: p_paced_large.clone(),
-                    new_state: state(1),
+                    new_state: state(SMALL_LEG_BYTES + 1),
                     fanout: super::super::no_fanout(),
-                    state_size: 1,
+                    state_size: SMALL_LEG_BYTES + 1,
                     lane: QueuedPayloadClass::Large,
                     seq: 3,
                 },
@@ -5243,6 +5351,145 @@ mod queue {
             );
             assert_eq!(q.len(), 2);
             q.untrack_active(&(paced, p_paced_active));
+        }
+
+        /// A contract in debt, and a queue holding one entry per `(contract,
+        /// size)` given, oldest first, in the lane its size calls for.
+        fn queue_with_contract_in_debt(
+            in_debt: ContractKey,
+            entries: &[(ContractKey, usize)],
+        ) -> (QueueState, Arc<BroadcastBudget>) {
+            let budget = Arc::new(BroadcastBudget::with_limits(
+                Arc::new(crate::util::time_source::SharedMockTimeSource::new()),
+                4096.0,
+                4096.0,
+            ));
+            let (ns, nl) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+            let BudgetDecision::Ready(claim) =
+                budget.try_acquire(in_debt.id(), 5_000_000, &ns, &nl)
+            else {
+                panic!("a full bucket must admit the first leg");
+            };
+            claim.commit_wire_bytes(5_000_000);
+            assert!(budget.is_deferred(in_debt.id()));
+
+            let mut q = QueueState::new();
+            for (seq, &(key, state_size)) in entries.iter().enumerate() {
+                let target = PeerKeyLocation::new(
+                    crate::transport::TransportKeypair::new().public().clone(),
+                    std::net::SocketAddr::from(([127, 0, 0, 1], 47520 + seq as u16)),
+                );
+                let lane = classify_payload_lane(state_size, false);
+                q.push_new(
+                    (key, target.clone()),
+                    BroadcastEntry {
+                        key,
+                        target,
+                        new_state: state(state_size),
+                        fanout: super::super::no_fanout(),
+                        state_size,
+                        lane,
+                        seq: seq as u64,
+                    },
+                );
+            }
+            (q, budget)
+        }
+
+        fn evict_all(q: &mut QueueState, budget: &BroadcastBudget) -> Vec<(ContractKey, usize)> {
+            let spacing = test_spacing();
+            std::iter::from_fn(|| q.evict_oldest(Instant::now(), &spacing, budget))
+                .map(|entry| (entry.key, entry.state_size))
+                .collect()
+        }
+
+        /// A small leg of a contract in debt may be sent at once (#6841), so a
+        /// full queue must not treat it as paced: the contract's larger legs go
+        /// first, in either lane, then the rest oldest first. Covers both sides
+        /// of `SMALL_LEG_BYTES`. Before the fix the tombstone was dropped first.
+        #[test]
+        fn capacity_eviction_keeps_small_leg_that_may_bypass_its_contracts_debt() {
+            let (in_debt, healthy) = (contract(0xE1), contract(0xE2));
+            let (mut q, budget) = queue_with_contract_in_debt(
+                in_debt,
+                &[
+                    (healthy, 1),
+                    (in_debt, 8),
+                    (in_debt, SMALL_LEG_BYTES),
+                    (in_debt, SMALL_LEG_BYTES + 1),
+                    (
+                        in_debt,
+                        super::super::BROADCAST_QUEUE_PAYLOAD_SIZE_THRESHOLD,
+                    ),
+                ],
+            );
+            assert_eq!(
+                evict_all(&mut q, &budget),
+                [
+                    (in_debt, SMALL_LEG_BYTES + 1),
+                    (
+                        in_debt,
+                        super::super::BROADCAST_QUEUE_PAYLOAD_SIZE_THRESHOLD
+                    ),
+                    (healthy, 1),
+                    (in_debt, 8),
+                    (in_debt, SMALL_LEG_BYTES),
+                ]
+            );
+        }
+
+        /// A small leg waiting for another small leg of its contract to finish
+        /// is next to go, not paced.
+        #[test]
+        fn capacity_eviction_keeps_small_leg_serialized_behind_another() {
+            let (in_debt, healthy) = (contract(0xE3), contract(0xE4));
+            let (mut q, budget) =
+                queue_with_contract_in_debt(in_debt, &[(healthy, 1), (in_debt, 8)]);
+            let (ns, nl) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+            let in_flight = budget.try_acquire(in_debt.id(), 8, &ns, &nl);
+            assert!(matches!(in_flight, BudgetDecision::Ready(_)));
+            assert!(matches!(
+                budget.try_acquire(in_debt.id(), 8, &ns, &nl),
+                BudgetDecision::InFlightSerialized
+            ));
+            assert_eq!(evict_all(&mut q, &budget), [(healthy, 1), (in_debt, 8)]);
+        }
+
+        /// The small allowance protects only as many queued small legs as it can
+        /// pay for (64 KiB: 16 legs of 4 KiB). The rest of a wide fan-out is
+        /// paced, and is shed before an older healthy entry.
+        #[test]
+        fn capacity_eviction_sheds_small_legs_beyond_the_small_allowance() {
+            let (in_debt, healthy) = (contract(0xE7), contract(0xE8));
+            let mut entries = vec![(healthy, 1)];
+            entries.extend([(in_debt, SMALL_LEG_BYTES); 19]);
+            let (mut q, budget) = queue_with_contract_in_debt(in_debt, &entries);
+            let spacing = test_spacing();
+            let evicted: Vec<u64> = (0..5)
+                .map(|_| {
+                    q.evict_oldest(Instant::now(), &spacing, &budget)
+                        .expect("queue not empty")
+                        .seq
+                })
+                .collect();
+            // seq 0 is the healthy entry, 1 to 16 are the covered legs.
+            assert_eq!(evicted, [17, 18, 19, 0, 1]);
+        }
+
+        /// Once a contract in debt has used up its small-leg allowance too, its
+        /// small legs are paced and are shed before older healthy entries.
+        #[test]
+        fn capacity_eviction_sheds_small_leg_once_small_allowance_is_spent() {
+            let (in_debt, healthy) = (contract(0xE5), contract(0xE6));
+            let (mut q, budget) =
+                queue_with_contract_in_debt(in_debt, &[(healthy, 1), (in_debt, 8)]);
+            let (ns, nl) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+            while let BudgetDecision::Ready(claim) =
+                budget.try_acquire(in_debt.id(), SMALL_LEG_BYTES, &ns, &nl)
+            {
+                claim.commit_wire_bytes(SMALL_LEG_BYTES);
+            }
+            assert_eq!(evict_all(&mut q, &budget), [(in_debt, 8), (healthy, 1)]);
         }
 
         /// #5842: the queue never runs two sends for one `(contract, peer)` at

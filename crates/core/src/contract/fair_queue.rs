@@ -151,11 +151,13 @@ const DELEGATE_KEY_HASH_LEN: usize = 32;
 pub(super) enum RejectReason {
     /// The hard `MAX_TOTAL_FAIR_QUEUE` cap, or the soft
     /// `MAX_TOTAL_FAIR_QUEUE - CLIENT_LOCAL_RESERVE` cap for a sub-`ClientLocal`
-    /// class. Evicting `Background` can free a slot and let a retry succeed.
+    /// class. Evicting `Background` can let a retry succeed if enough of it is
+    /// queued (see [`FairEventQueue::background_to_evict`]).
     GlobalCapacity,
     /// This event's own per-contract-per-tier queue is at
     /// `MAX_QUEUED_PER_CONTRACT`. Evicting `Background` (a different tier and/or
-    /// contract) cannot help; a retry would fail identically.
+    /// contract) cannot help; a retry would fail identically. Reported even
+    /// when the whole queue is full too.
     PerContract,
     /// An event evicted from the queue (not an admission failure). Carried so a
     /// shed `Background` event flows through the same response path.
@@ -871,9 +873,11 @@ impl FairEventQueue {
     ///   cannot, so a client request is never refused because background/relay
     ///   work filled the queue.
     /// - `NetworkRelay` / `Background` are refused once
-    ///   `total_queued >= MAX_TOTAL_FAIR_QUEUE - CLIENT_LOCAL_RESERVE`. Before
-    ///   refusing, the caller-facing [`try_push`] first tries to evict queued
-    ///   `Background` to make room (see [`evict_background`]).
+    ///   `total_queued >= MAX_TOTAL_FAIR_QUEUE - CLIENT_LOCAL_RESERVE`.
+    ///
+    /// This never evicts. After a refusal the caller asks
+    /// [`Self::background_to_evict`] whether shedding `Background` would make
+    /// room, and if so sheds it and retries.
     ///
     /// Returns `Err(Box<RejectedEvent>)` (tagged with `priority`) when the event
     /// cannot be admitted.
@@ -883,33 +887,11 @@ impl FairEventQueue {
         event: ContractHandlerEvent,
         priority: Priority,
     ) -> Result<(), Box<RejectedEvent>> {
-        // Hard global cap — never exceeded by any class.
-        if self.total_queued >= MAX_TOTAL_FAIR_QUEUE {
-            return Err(Box::new(RejectedEvent {
-                id,
-                event,
-                priority,
-                reason: RejectReason::GlobalCapacity,
-            }));
-        }
-
-        // Soft cap: classes below ClientLocal must leave the reserve free. If a
-        // foreground push (ClientLocal/NetworkRelay) would cross the soft cap,
-        // the caller can first try to reclaim space by shedding already-queued
-        // Background (a GlobalCapacity rejection is eviction-recoverable).
-        let soft_cap = MAX_TOTAL_FAIR_QUEUE - CLIENT_LOCAL_RESERVE;
-        if priority < Priority::ClientLocal && self.total_queued >= soft_cap {
-            return Err(Box::new(RejectedEvent {
-                id,
-                event,
-                priority,
-                reason: RejectReason::GlobalCapacity,
-            }));
-        }
-
         // Per-contract-per-tier cap (DoS protection, preserved from the
         // original flat queue but now scoped to the tier). Evicting Background
-        // cannot help here, so this is flagged PerContract.
+        // cannot help here, so this is flagged PerContract, and it is checked
+        // before the global cap: a contract at its own cap must not make the
+        // caller shed Background when the queue is full as well.
         if self.tier(priority).len_for(&event) >= MAX_QUEUED_PER_CONTRACT {
             return Err(Box::new(RejectedEvent {
                 id,
@@ -919,10 +901,53 @@ impl FairEventQueue {
             }));
         }
 
+        // Global cap for this class. A foreground push refused here may be
+        // admitted after the caller sheds Background.
+        if self.total_queued >= Self::admission_cap(priority) {
+            return Err(Box::new(RejectedEvent {
+                id,
+                event,
+                priority,
+                reason: RejectReason::GlobalCapacity,
+            }));
+        }
+
         self.tier(priority).push((id, event, priority));
         self.total_queued += 1;
         self.publish();
         Ok(())
+    }
+
+    /// Total queue length at which a push of this class is refused: the hard
+    /// cap for `ClientLocal`, and for the classes below it the soft cap that
+    /// leaves `CLIENT_LOCAL_RESERVE` free.
+    fn admission_cap(priority: Priority) -> usize {
+        if priority == Priority::ClientLocal {
+            MAX_TOTAL_FAIR_QUEUE
+        } else {
+            MAX_TOTAL_FAIR_QUEUE - CLIENT_LOCAL_RESERVE
+        }
+    }
+
+    /// How many `Background` events to evict so that a retry of this refused
+    /// push is admitted, or `None` if evicting cannot achieve that: the event
+    /// is itself `Background`, its contract is at its own cap, or fewer
+    /// `Background` events are queued than must go.
+    ///
+    /// Asks for at least `CLIENT_LOCAL_RESERVE`, so that a burst of foreground
+    /// pushes does not evict once per event; `evict_background` stops early if
+    /// fewer are queued.
+    pub(super) fn background_to_evict(
+        &self,
+        priority: Priority,
+        reason: RejectReason,
+    ) -> Option<usize> {
+        if priority == Priority::Background || reason != RejectReason::GlobalCapacity {
+            return None;
+        }
+        // The queue can be over a relay's cap, by up to the client reserve.
+        let needed = (self.total_queued + 1).saturating_sub(Self::admission_cap(priority));
+        (self.background_queued() >= needed).then_some(needed.max(CLIENT_LOCAL_RESERVE))
     }
 
     /// Evict up to `max` oldest `Background` events to free admission capacity
@@ -958,7 +983,7 @@ impl FairEventQueue {
     }
 
     /// Number of queued `Background`-tier events (for shed/admission decisions).
-    pub(super) fn background_queued(&self) -> usize {
+    fn background_queued(&self) -> usize {
         self.tiers[Priority::Background as usize].queued
     }
 
@@ -2481,11 +2506,10 @@ mod tests {
 
     #[test]
     fn evict_then_retry_can_still_fail_per_contract() {
-        // Models the `still_rejected` arm of `push_with_background_eviction`:
-        // even after Background is evicted (freeing GLOBAL capacity), a
-        // ClientLocal push to a key whose ClientLocal tier is already at the
-        // per-contract cap still fails — and is flagged PerContract, NOT
-        // GlobalCapacity, so the loop does not loop on a futile re-evict.
+        // Evicting Background frees GLOBAL capacity only: a ClientLocal push
+        // to a key whose ClientLocal tier is already at the per-contract cap
+        // still fails, and is flagged PerContract, NOT GlobalCapacity, which is
+        // why `background_to_evict` never evicts for it.
         let mut queue = FairEventQueue::new();
         let hot = make_contract_id_u32(1);
 

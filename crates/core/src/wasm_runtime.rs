@@ -108,7 +108,8 @@ pub(crate) use module_cache::combine_ram_limits;
 pub use module_cache::default_module_cache_budget_bytes;
 pub(crate) use module_cache::{
     DELEGATE_MODULE_CACHE_BUDGET_DIVISOR, InterestPredicate, ModuleCache, ModuleCacheMetrics,
-    default_module_cache_budget_bytes_for_profile, read_own_rss_bytes, read_total_ram_bytes,
+    default_module_cache_budget_bytes_for_profile, evict_idle, read_own_rss_bytes,
+    read_total_ram_bytes,
 };
 // Only `contract::executor::declared_cache_ceiling` reads this through the
 // module root, and that is test-only since #5647.
@@ -120,7 +121,7 @@ pub(crate) use module_cache::budget_for_ram;
 // the re-export isn't an unused import under `-D warnings` in release.
 #[cfg(test)]
 pub(crate) use module_cache::{
-    MAX_DEFAULT_MODULE_CACHE_BUDGET_BYTES, MIN_DEFAULT_MODULE_CACHE_BUDGET_BYTES,
+    MAX_DEFAULT_MODULE_CACHE_BUDGET_BYTES, MIN_DEFAULT_MODULE_CACHE_BUDGET_BYTES, MODULE_MAX_IDLE,
 };
 #[cfg(test)]
 pub(crate) use native_api::new_delegate_context_cache;

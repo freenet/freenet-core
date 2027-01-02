@@ -36,7 +36,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use freenet_stdlib::client_api::{ContractResponse, ErrorKind, HostResponse};
-use freenet_stdlib::prelude::ContractInstanceId;
+use freenet_stdlib::prelude::{ContractInstanceId, ContractKey};
 
 use crate::client_events::HostResult;
 use crate::config::{GlobalExecutor, GlobalRng, OPERATION_TTL};
@@ -68,11 +68,14 @@ const TERMINAL_CONSULT_HOSTS: usize = 1;
 /// result to `result_router_tx` keyed by `client_tx`.
 ///
 /// Returns `Ok(client_tx)` once the task has been spawned. The spawned task
-/// owns the rest of the subscribe lifetime.
+/// owns the rest of the subscribe lifetime. It settles `subscribe_attempt`, the
+/// client's claim on the listener it registered, with the outcome; if the task
+/// is not spawned, dropping the attempt removes the registration.
 pub(crate) async fn start_client_subscribe(
     op_manager: Arc<OpManager>,
     instance_id: ContractInstanceId,
     client_tx: Transaction,
+    subscribe_attempt: Option<crate::client_events::subscribe_attempt::ClientSubscribeAttempt>,
 ) -> Result<Transaction, OpError> {
     // Phase 7 egress self-block (#4300): refuse to originate a
     // SUBSCRIBE for a contract this node has banned, BEFORE spawning
@@ -141,7 +144,7 @@ pub(crate) async fn start_client_subscribe(
     };
     GlobalExecutor::spawn(async move {
         let _inflight_guard = inflight_guard;
-        run_client_subscribe(op_manager, instance_id, client_tx).await;
+        drive_and_deliver(op_manager, instance_id, client_tx, subscribe_attempt).await;
     });
 
     Ok(client_tx)
@@ -160,6 +163,18 @@ pub(crate) async fn run_client_subscribe(
     instance_id: ContractInstanceId,
     client_tx: Transaction,
 ) {
+    // No attempt to settle: a GET's or PUT's child does not decide whether its
+    // client stays subscribed. The client is told its GET or PUT succeeded, so
+    // it keeps its subscription, and renewal re-establishes the upstream.
+    drive_and_deliver(op_manager, instance_id, client_tx, None).await;
+}
+
+async fn drive_and_deliver(
+    op_manager: Arc<OpManager>,
+    instance_id: ContractInstanceId,
+    client_tx: Transaction,
+    subscribe_attempt: Option<crate::client_events::subscribe_attempt::ClientSubscribeAttempt>,
+) {
     // `is_renewal=false` here is hard-wired: every caller of this entry
     // point is a fresh client-style subscribe (WS, sub-op fallback) that
     // needs the responder to send state. Renewals call
@@ -167,7 +182,7 @@ pub(crate) async fn run_client_subscribe(
     // [`drive_client_subscribe_inner`] with `is_renewal=true` AND a
     // different delivery path (returned outcome instead of
     // `result_router_tx`).
-    let outcome = drive_client_subscribe(
+    let mut outcome = drive_client_subscribe(
         op_manager.clone(),
         instance_id,
         client_tx,
@@ -176,7 +191,51 @@ pub(crate) async fn run_client_subscribe(
         /* first_hop */ None,
     )
     .await;
+    if let Some(attempt) = subscribe_attempt {
+        if matches!(outcome, DriverOutcome::Publish(Err(_))) {
+            if let Some(key) = subscribe_to_hosted_copy(&op_manager, instance_id).await {
+                tracing::debug!(
+                    tx = %client_tx,
+                    contract = %key,
+                    "subscribe: no upstream found; serving the client from the hosted copy"
+                );
+                outcome = DriverOutcome::Publish(Ok(HostResponse::ContractResponse(
+                    ContractResponse::SubscribeResponse {
+                        key,
+                        subscribed: true,
+                    },
+                )));
+            }
+        }
+        attempt
+            .settle(classify_subscribe_outcome_for_op_stats(&outcome))
+            .await;
+    }
     deliver_outcome(&op_manager, client_tx, instance_id, outcome);
+}
+
+/// Subscribe a client to the copy this node hosts, when the search for an
+/// upstream failed. `None` if the node does not host the contract.
+///
+/// The host may be the only one, or the closest to the key, and then no peer can
+/// answer its SUBSCRIBE. The client still gets every update that reaches this
+/// node, and its subscription makes renewal look for an upstream each cycle
+/// (`contracts_needing_renewal`, which needs the contract in the hosting cache).
+/// A GET with `subscribe: true` for a hosted contract, and a Subscribe on a node
+/// without peers, succeed on the same terms.
+///
+/// Installs no subscription lease: that would stop renewal from looking.
+async fn subscribe_to_hosted_copy(
+    op_manager: &OpManager,
+    instance_id: ContractInstanceId,
+) -> Option<ContractKey> {
+    let key = crate::operations::has_contract(op_manager, instance_id)
+        .await
+        .ok()
+        .flatten()
+        .filter(|key| op_manager.ring.is_hosting_contract(key))?;
+    super::take_subscribe_interest(op_manager, key, InterestOwner::Clients, false).await;
+    Some(key)
 }
 
 /// Outcome of a renewal subscribe (`ring::connection_maintenance`).
@@ -317,7 +376,8 @@ pub(crate) async fn run_renewal_subscribe(
         if op_manager.ring.contract_in_use(&key) {
             op_manager.ring.subscribe(key);
             // As any completed renewal does: a client registered without the
-            // clients' refcount (its own subscribe failed) gets it here.
+            // clients' refcount (its GET or PUT succeeded but the subscribe
+            // child failed) gets it here.
             // Idempotent, and a no-op with no client registered.
             super::take_subscribe_interest(&op_manager, key, InterestOwner::Clients, true).await;
         }
@@ -10607,6 +10667,7 @@ mod not_found_backoff_driver_tests {
             10,
             false,
             false,
+            None,
             None,
         )
         .await

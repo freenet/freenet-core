@@ -230,6 +230,9 @@ pub(crate) async fn start_client_get(
     return_contract_code: bool,
     subscribe: bool,
     blocking_subscribe: bool,
+    // The client's claim on the listener it registered for `subscribe`, settled
+    // with the GET's outcome. Dropped, so removed, if the GET is not started.
+    subscribe_attempt: Option<crate::client_events::subscribe_attempt::ClientSubscribeAttempt>,
 ) -> Result<Transaction, OpError> {
     // Phase 7 egress self-block (#4300): refuse to originate a GET for
     // a contract this node has banned, BEFORE spawning the driver.
@@ -283,6 +286,7 @@ pub(crate) async fn start_client_get(
                     return_contract_code,
                     subscribe,
                     blocking_subscribe,
+                    subscribe_attempt,
                 ),
             ),
         )
@@ -299,6 +303,7 @@ async fn run_client_get(
     return_contract_code: bool,
     subscribe: bool,
     blocking_subscribe: bool,
+    subscribe_attempt: Option<crate::client_events::subscribe_attempt::ClientSubscribeAttempt>,
 ) {
     // RAII guard: clears the ops.get entry that the originator
     // loopback pushes via legacy process_message::GetMsg::Request
@@ -317,6 +322,9 @@ async fn run_client_get(
         blocking_subscribe,
     )
     .await;
+    if let Some(attempt) = subscribe_attempt {
+        attempt.settle(outcome.found_the_contract()).await;
+    }
     deliver_outcome(&op_manager, client_tx, outcome);
 }
 
@@ -341,6 +349,19 @@ enum DriverOutcome {
     Publish(HostResult),
     /// A genuine infrastructure failure escaped the driver loop.
     InfrastructureError(OpError),
+}
+
+impl DriverOutcome {
+    /// Whether the client gets the contract. An exhausted search is published
+    /// as `Ok(NotFound)`, so `Publish(Ok(_))` alone does not say so.
+    fn found_the_contract(&self) -> bool {
+        matches!(
+            self,
+            Self::Publish(Ok(HostResponse::ContractResponse(
+                freenet_stdlib::client_api::ContractResponse::GetResponse { .. }
+            )))
+        )
+    }
 }
 
 impl std::fmt::Debug for DriverOutcome {
@@ -3363,7 +3384,8 @@ fn note_reply_not_for_request() {
 ///    `operations::complete_host_formation` when this access newly hosts
 ///    the contract with its state held locally, whether persisted now or
 ///    already on disk with its code, and it is still hosted (`forms_host`,
-///    #5780). NOT gated on
+///    #5780), or when it brings the code a hosted contract was admitted
+///    without. NOT gated on
 ///    `is_client_requester`; legacy announces on any first-time relay
 ///    cache too (`get.rs:2278, 2370`).
 ///
@@ -8475,7 +8497,8 @@ where
                 // belongs to the upstream client-originating node, not a
                 // forwarder. The host-formation sequence (announce included)
                 // DOES run when this cache newly hosts the contract with its
-                // state held locally (`forms_host`), so first-time hosting at
+                // state held locally, or brings the code a hosted one lacked
+                // (`forms_host`), so first-time hosting at
                 // a relay is still broadcast (matches legacy `get.rs:2370`,
                 // which announces on any first-time relay cache).
                 let cached = if !originator_loopback {
@@ -10851,8 +10874,14 @@ mod tests {
             OPS,
             "pub(crate) async fn admit_hosted_contract_deferred(",
         ));
+        assert!(
+            body.contains(
+                "letowes_formation=access_result.is_new||!host_is_formed(op_manager,&key);"
+            ),
+            "a hosted contract that never formed a host must still owe formation"
+        );
         let gate = concat!(
-            "letforms_host=access_result.is_new&&(state_persisted_now||rehost_has_code)",
+            "letforms_host=owes_formation&&(state_persisted_now||rehost_has_code)",
             "&&op_manager.ring.is_hosting_contract(&key);"
         );
         // A state-only re-host must also find the code on disk: the query
@@ -10866,7 +10895,7 @@ mod tests {
             .0;
         assert!(
             check.starts_with(concat!(
-                "ifaccess_result.is_new&&verify_code_on_rehost&&!state_persisted_now&&op_manager.ring.is_hosting_contract(&key)",
+                "ifowes_formation&&verify_code_on_rehost&&!state_persisted_now&&op_manager.ring.is_hosting_contract(&key)",
                 "{letquery=crate::contract::ContractHandlerEvent::GetQuery{",
                 "instance_id:*key.id(),return_contract_code:true,};"
             )) && check.contains("stored_state_and_code_match(&stored,&key)"),
@@ -10874,7 +10903,7 @@ mod tests {
         );
         assert!(
             body.contains(gate),
-            "forms_host must require is_new, held state and still hosted"
+            "forms_host must require owed formation, held state and still hosted"
         );
         // A forming host hands its formation back to the wrapper, which is the
         // only place that runs the shared host-formation helper.
@@ -22696,7 +22725,7 @@ mod outbound_budget_relay_tests {
 mod reply_hosting_gate_tests {
     use super::*;
     use crate::operations::route_attempt::driver_test_support::{
-        lose_stores, op_manager_with_peers_and_store, put_origins, reject_stores,
+        accept_stores, lose_stores, op_manager_with_peers_and_store, put_origins, reject_stores,
         set_put_state_changed, set_stored_contract,
     };
     use crate::operations::test_utils::make_contract_key;
@@ -23039,6 +23068,64 @@ mod reply_hosting_gate_tests {
             // True only if host formation had not registered it already.
             let was_unregistered = op_manager.interest_manager.register_local_hosting(&key);
             assert_eq!(was_unregistered, !code_kept, "{label}");
+        }
+    }
+
+    /// Whether host formation ran for `key`: it is advertised to neighbours and
+    /// registered as hosted for anti-entropy. Asserts that the two agree.
+    fn formed(op_manager: &OpManager, key: &ContractKey) -> bool {
+        let advertised = op_manager.neighbor_hosting.is_hosted_locally(key);
+        assert_eq!(
+            advertised,
+            op_manager.interest_manager.has_local_interest(key)
+        );
+        advertised
+    }
+
+    /// A contract that started being hosted while its code was missing is
+    /// advertised as soon as a later reply brings the code, whether that reply
+    /// carries the held state or a newer one, and not before.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_contract_hosted_without_code_is_advertised_when_the_code_arrives() {
+        let held = || WrappedState::new(vec![5; 8]);
+        let newer = || WrappedState::new(vec![6; 9]);
+        for (label, first_has_code, later_state, code_kept) in [
+            ("gate-late-code-refused", true, held(), true),
+            ("gate-late-code-absent", false, held(), true),
+            ("gate-late-code-newer", true, newer(), true),
+            ("gate-late-code-lost", true, held(), false),
+        ] {
+            let (code, key) = contract(27);
+            let (op_manager, _rx, _peers, _guards, store) =
+                op_manager_with_peers_and_store(label, 1).await;
+            *store.lock() = Some((key, held()));
+            let deliver = async |state: WrappedState, code: Option<ContractContainer>| {
+                cache_contract_locally(
+                    &op_manager,
+                    key.id(),
+                    key,
+                    state,
+                    code,
+                    false,
+                    crate::ring::HostingCause::Other,
+                    false,
+                    crate::ring::DemandOrigin::Other,
+                    crate::contract::PutOrigin::GetCacheWrite,
+                )
+                .await
+            };
+
+            reject_stores(label);
+            deliver(held(), first_has_code.then(|| code.clone())).await;
+            assert!(op_manager.ring.is_hosting_contract(&key), "{label}");
+            assert!(!formed(&op_manager, &key), "{label}: no code yet");
+
+            accept_stores(label);
+            if !code_kept {
+                lose_stores(label);
+            }
+            deliver(later_state, Some(code)).await;
+            assert_eq!(formed(&op_manager, &key), code_kept, "{label}");
         }
     }
 
@@ -27433,10 +27520,32 @@ mod code_hash_first_get_tests {
         reject: bool,
         streamed: bool,
     ) -> (DriverOutcome, ContractContainer) {
+        let (op_manager, contract, _guards) =
+            node_that_loses_a_fetched_contract(label, reject, streamed).await;
+        let outcome = drive_client_get_inner(
+            &op_manager,
+            Transaction::new::<GetMsg>(),
+            *contract.key().id(),
+            return_code,
+            false,
+            false,
+        )
+        .await
+        .expect("driver returns an outcome");
+        (outcome, contract)
+    }
+
+    /// The node [`client_get_of_a_lost_contract`] runs on, the contract its one
+    /// peer serves, and guards to hold while using it.
+    async fn node_that_loses_a_fetched_contract(
+        label: &str,
+        reject: bool,
+        streamed: bool,
+    ) -> (Arc<OpManager>, ContractContainer, impl Sized + use<>) {
         use crate::operations::route_attempt::driver_test_support::{
             Answer, Step, lose_stores, reject_stores, serve_attempts,
         };
-        let (op_manager, rx, peers, _guards, _store) =
+        let (op_manager, rx, peers, guards, store) =
             op_manager_with_peers_and_store(label, 1).await;
         if reject {
             reject_stores(label);
@@ -27504,17 +27613,76 @@ mod code_hash_first_get_tests {
                 }
             },
         );
-        let outcome = drive_client_get_inner(
-            &op_manager,
+        (op_manager, contract, (guards, store))
+    }
+
+    /// A client GET that finds the contract establishes the subscription its
+    /// client registered for it. Otherwise the client would get the state and
+    /// then, silently, no updates.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_successful_client_get_establishes_its_subscription() {
+        let (op_manager, contract, _guards) =
+            node_that_loses_a_fetched_contract("get-establishes", false, false).await;
+        let id = *contract.key().id();
+        let client = crate::client_events::ClientId::next();
+        let registered = op_manager.ring.add_client_subscription(&id, client);
+        let attempt = crate::client_events::subscribe_attempt::ClientSubscribeAttempt::new(
+            op_manager.clone(),
+            id,
+            client,
+            registered.attempt,
+        );
+        assert!(
+            op_manager
+                .ring
+                .is_client_subscription_tentative(&id, client)
+        );
+
+        run_client_get(
+            op_manager.clone(),
             Transaction::new::<GetMsg>(),
-            *key.id(),
-            return_code,
+            id,
+            true,
             false,
             false,
+            Some(attempt),
         )
-        .await
-        .expect("driver returns an outcome");
-        (outcome, contract)
+        .await;
+
+        assert!(op_manager.ring.is_client_subscribed(&id, client));
+        assert!(
+            !op_manager
+                .ring
+                .is_client_subscription_tentative(&id, client),
+            "the GET succeeded, so its subscription must be established"
+        );
+    }
+
+    /// An exhausted search is published as `Ok(NotFound)`, and is a failure for
+    /// the client's subscription.
+    #[test]
+    fn only_a_get_response_counts_as_finding_the_contract() {
+        let (contract, key, _code) = clean_contract(102);
+        let publish =
+            |response| DriverOutcome::Publish(Ok(HostResponse::ContractResponse(response)));
+        assert!(
+            publish(ContractResponse::GetResponse {
+                key,
+                contract: Some(contract),
+                state: WrappedState::new(vec![1]),
+            })
+            .found_the_contract()
+        );
+        assert!(
+            !publish(ContractResponse::NotFound {
+                instance_id: *key.id()
+            })
+            .found_the_contract()
+        );
+        assert!(!DriverOutcome::Publish(Err(ErrorKind::EmptyRing.into())).found_the_contract());
+        assert!(
+            !DriverOutcome::InfrastructureError(OpError::UnexpectedOpState).found_the_contract()
+        );
     }
 
     /// A contract evicted between its fetch and the read-back still reaches the

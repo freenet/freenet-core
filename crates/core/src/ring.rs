@@ -24,6 +24,7 @@ use freenet_stdlib::prelude::{ContractInstanceId, ContractKey};
 use parking_lot::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
+pub(crate) use hosting::SubscribeAttemptId;
 #[cfg(test)]
 pub(crate) use hosting::new_code_charge;
 pub use hosting::{
@@ -1785,9 +1786,11 @@ impl Ring {
 
     /// Periodic maintenance loop sweeping bounded ring maps on a 60s cadence.
     ///
-    /// **Cancellation safety:** the loop's only `.await` points are the
-    /// shutdown-raced `tokio::time::sleep` / `interval.tick()` (via
-    /// [`sleep_or_shutdown`]).
+    /// **Cancellation safety:** the loop awaits the shutdown-raced
+    /// `tokio::time::sleep` / `interval.tick()` (via [`sleep_or_shutdown`]) and,
+    /// last in each pass, the sweep of idle compiled modules. That one is not
+    /// raced against shutdown, but it drops a bounded batch, and cancelling the
+    /// loop there loses nothing: a sweep already started runs to its end.
     async fn periodic_ring_cleanup_loop(ring: Arc<Self>) {
         // Initial delay derived from own ring location (not GlobalRng) so
         // deterministic simulation RNG streams are unaffected.
@@ -1830,6 +1833,15 @@ impl Ring {
             ring.contract_ban_list.cleanup();
             ring.broken_invariants.cleanup();
             ring.prune_stale_contract_connect_backoff();
+            // Unmapping code that was swapped out can block on page-ins.
+            let module_cache = ring.module_cache_metrics.clone();
+            if let Err(err) = crate::util::blocking::offload_blocking(move || {
+                module_cache.evict_idle_modules();
+            })
+            .await
+            {
+                tracing::warn!(%err, "dropping idle compiled modules failed");
+            }
         }
     }
 
@@ -4061,7 +4073,8 @@ impl Ring {
                 if let Some(op_manager) = &op_manager {
                     // A GET/PUT may have re-hosted it since the eviction decision
                     // (#5780); unregistering then would leave a hosted contract
-                    // outside anti-entropy (until a restart; see #5784).
+                    // outside anti-entropy until its next access or a restart
+                    // (see #5784).
                     if !ring.is_hosting_contract(&key)
                         && op_manager.interest_manager.unregister_local_hosting(&key)
                     {
@@ -5969,6 +5982,48 @@ impl Ring {
         // need to gate on `is_new_for_client` for scoring purposes.
         self.hosting_manager
             .add_client_subscription(instance_id, client_id)
+    }
+
+    /// See [`hosting::HostingManager::is_client_subscribed`].
+    pub(crate) fn is_client_subscribed(
+        &self,
+        instance_id: &ContractInstanceId,
+        client_id: crate::client_events::ClientId,
+    ) -> bool {
+        self.hosting_manager
+            .is_client_subscribed(instance_id, client_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_client_subscription_tentative(
+        &self,
+        instance_id: &ContractInstanceId,
+        client_id: crate::client_events::ClientId,
+    ) -> bool {
+        self.hosting_manager
+            .is_client_subscription_tentative(instance_id, client_id)
+    }
+
+    /// See [`hosting::HostingManager::establish_client_subscription`].
+    pub(crate) fn establish_client_subscription(
+        &self,
+        instance_id: &ContractInstanceId,
+        client_id: crate::client_events::ClientId,
+        attempt: SubscribeAttemptId,
+    ) {
+        self.hosting_manager
+            .establish_client_subscription(instance_id, client_id, attempt)
+    }
+
+    /// See [`hosting::HostingManager::abandon_subscribe_attempt`].
+    pub(crate) fn abandon_subscribe_attempt(
+        &self,
+        instance_id: &ContractInstanceId,
+        client_id: crate::client_events::ClientId,
+        attempt: SubscribeAttemptId,
+    ) -> bool {
+        self.hosting_manager
+            .abandon_subscribe_attempt(instance_id, client_id, attempt)
     }
 
     /// Register a delegate's subscription to `contract` as local demand (#4669).
@@ -10103,6 +10158,12 @@ mod k_closest_source_tests {
                 .lines()
                 .any(|l| l.trim() == "ring.prune_stale_contract_connect_backoff();"),
             "periodic_ring_cleanup_loop must call prune_stale_contract_connect_backoff"
+        );
+        assert!(
+            cleanup_body
+                .lines()
+                .any(|l| l.trim() == "module_cache.evict_idle_modules();"),
+            "periodic_ring_cleanup_loop must drop idle compiled modules"
         );
     }
 

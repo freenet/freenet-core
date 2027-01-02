@@ -376,7 +376,9 @@ refusal is answered `Rejected`). It is separate because a CONNECT driver waits
 up to `OPERATION_TTL` on its downstream hop and never uses the relay lane, and
 its per-source cap is higher (`CONNECT_PER_SOURCE_CAP`) because a gateway
 relays all its joiners under one address. The driver ends when its transaction
-times out or when it has run for `OPERATION_TTL`, whichever is first.
+times out or when it has run for `OPERATION_TTL`, whichever is first. Keep both:
+a transaction's age is read from its id, which the peer that made it stamped
+with its own clock, so it does not bound how long this node's driver runs.
 
 Relay drivers bound the relay lane per peer. `start_relay_get`,
 `start_relay_put`, `start_relay_put_streaming`, `start_relay_probe`,
@@ -859,11 +861,14 @@ Pins (source-scrape, fail the build on regression):
 A message for a waiting transaction reaches the waiter only if it comes from
 a peer this node sent a request awaiting a reply for that transaction to
 (`dispatch::waiter_for_message`, `EventListenerState::reply_sources`), and only
-if it is a message of the transaction's own operation. One exception: a relay's
+if it is a message of the transaction's own operation (a GET, PUT or SUBSCRIBE
+driver would end its attempt on any other message). One exception: a relay's
 CONNECT driver also takes a `ConnectFailed` from the peer that sent it the
 request, as `WaiterReply::UpstreamConnectFailed`. Only that one may count
 against an acceptor; the same message from a downstream hop is that hop's own
-failure to re-route. The
+failure to re-route. A failed acceptor counts against the hop that answered with
+it (`RelayedAcceptors`), which need not be the hop the relay is on now; if it
+is, that hop is first asked to re-route, and is not charged if it does. The
 peers are recorded in the `OutboundMessageWithTarget` arm, which every
 outbound message passes, and kept per transaction rather than per waiter, so a
 retry that reuses the transaction for another peer still accepts a late reply
@@ -903,8 +908,8 @@ WHEN adding a way for a broadcast leg, fan-out or heal to end:
     message names, before any hosting check, so they go through
     `record_received_event`, which creates an entry only for a hosted
     contract (`is_hosting_contract`, not the send side's
-    `should_broadcast_contract`, which reads the state store and is too
-    costly per inbound broadcast).
+    `should_broadcast_contract`, which also asks the state store whether we
+    hold the contract).
   → A new event needs a variant, a label (a stable log/telemetry field name)
     and a production recording site. The pin test
     `every_propagation_event_has_a_production_recording_site` fails on a

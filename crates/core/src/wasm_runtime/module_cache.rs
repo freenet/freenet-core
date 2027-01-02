@@ -36,14 +36,29 @@
 //! engine-lifetime code accumulation (the historical Wasmer `code_memory`
 //! growth this cache's docs used to cite does not apply to the wasmtime
 //! backend).
+//!
+//! # When an entry leaves the cache
+//!
+//! Compiled code sits in private anonymous memory, so an entry nobody uses can
+//! only go to swap, never be dropped by the kernel. Three things remove a
+//! contract module (the delegate cache has its byte budget and unregistration):
+//!
+//! - **Byte budget:** an insert that goes over budget evicts (above).
+//! - **Contract eviction:** `Runtime::remove_evicted_contract` removes the module
+//!   when it deletes the last `.wasm` file with that code hash.
+//! - **Idleness:** [`evict_idle`] drops entries unused for
+//!   [`MODULE_MAX_IDLE`]. This also catches modules no eviction will name, such
+//!   as those of contracts rejected after they compiled.
 
 use std::borrow::Borrow;
 use std::hash::Hash;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lru::LruCache;
+
+use crate::util::time_source::{DynTimeSource, InstantTimeSrc, TimeSource};
 
 /// A predicate that reports whether a cached key is currently "of interest" to
 /// this node, i.e. something still depends on it being resident.
@@ -123,6 +138,34 @@ const EVICTION_WARN_THRESHOLD: u64 = 16;
 /// recompute, not node behavior, so it must advance in real time.
 const INTEREST_SHADOW_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 
+/// How long a compiled contract module may go unused before [`evict_idle`]
+/// drops it, whether or not its contract is still hosted or subscribed.
+///
+/// The cost of dropping a module that is needed again is one reload from
+/// wasmtime's on-disk compile cache (a full compile if that entry is gone). With
+/// compile isolation the reload also has to reserve memory, like any cache miss,
+/// so the call fails with a transient error while the node is too short of memory
+/// for that. So this must be long enough that the reload is rare for any module:
+/// at one hour each module is reloaded at most once an hour. On two production
+/// nodes about 90% of compiled code had already been swapped out, so most entries
+/// are idle far longer than this.
+pub(crate) const MODULE_MAX_IDLE: Duration = Duration::from_secs(60 * 60);
+
+/// Most entries one [`evict_idle`] call drops. This bounds how long a sweep holds
+/// the cache lock and, in simulations, where it runs inline, the async thread.
+const MAX_IDLE_EVICTIONS_PER_SWEEP: usize = 64;
+
+/// One cached value with what eviction needs to know about it.
+struct CacheEntry<V> {
+    value: V,
+    /// Captured at insert time so eviction accounting never re-measures
+    /// (re-measuring a `Module` would require an expensive `serialize()`).
+    size_bytes: usize,
+    /// Last insert or hit, by the cache's `clock`. Every update also moves the
+    /// entry to the MRU end, so LRU order is also `last_used` order.
+    last_used: tokio::time::Instant,
+}
+
 /// A least-recently-used cache bounded by the total byte size of its values.
 ///
 /// Unlike a plain count-capped `LruCache`, this evicts based on the sum of
@@ -134,11 +177,12 @@ const INTEREST_SHADOW_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 /// if one value alone exceeds the budget it is still stored (so the contract
 /// can run) and will be the first thing evicted on the next insert.
 pub(crate) struct ModuleCache<K: Hash + Eq, V> {
-    /// Inner LRU. The value is `(value, size_in_bytes)`; size is captured at
-    /// insert time so eviction accounting never re-measures (re-measuring a
-    /// `Module` would require an expensive `serialize()`).
-    inner: LruCache<K, (V, usize)>,
-    /// Running sum of the `size` component of every entry in `inner`.
+    /// Inner LRU.
+    inner: LruCache<K, CacheEntry<V>>,
+    /// Clock for `CacheEntry::last_used`. Idle eviction is node behavior, so
+    /// the node's own `TimeSource` is injected with [`Self::with_clock`].
+    clock: DynTimeSource,
+    /// Running sum of the `size_bytes` of every entry in `inner`.
     /// Invariant: equals the sum of all entries' recorded sizes.
     total_bytes: usize,
     /// Eviction threshold in bytes. After every insert, LRU entries are
@@ -234,6 +278,7 @@ impl<K: Hash + Eq + Clone, V> ModuleCache<K, V> {
             // bound. `usize::MAX` capacity means `LruCache` never evicts on
             // its own — we drive all eviction via the byte budget below.
             inner: LruCache::unbounded(),
+            clock: Arc::new(InstantTimeSrc::new()),
             total_bytes: 0,
             budget_bytes,
             label,
@@ -251,6 +296,13 @@ impl<K: Hash + Eq + Clone, V> ModuleCache<K, V> {
         // (#4440 — flagged by both PR reviewers).
         cache.record_occupancy(0, 0, budget_bytes);
         cache
+    }
+
+    /// Use `clock` instead of the real clock to decide which entries are idle.
+    /// Call it before the first insert: existing entries keep their old stamps.
+    pub(crate) fn with_clock(mut self, clock: DynTimeSource) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Test-only constructor that wires an interest predicate AND forces the
@@ -292,10 +344,16 @@ impl<K: Hash + Eq + Clone, V> ModuleCache<K, V> {
         // signal (Codex review). `get` mutating recency is why the lookup must
         // precede the refresh. We then re-`get` to return the borrow (idempotent:
         // the key is already MRU, so the second lookup is a cheap hash probe).
-        let hit = self.inner.get(key).is_some();
+        let hit = match self.inner.get_mut(key) {
+            Some(entry) => {
+                entry.last_used = self.clock.now();
+                true
+            }
+            None => false,
+        };
         self.maybe_refresh_interest_shadow();
         if hit {
-            self.inner.get(key).map(|(v, _)| v)
+            self.inner.get(key).map(|entry| &entry.value)
         } else {
             None
         }
@@ -339,8 +397,13 @@ impl<K: Hash + Eq + Clone, V> ModuleCache<K, V> {
         // `put` returns the displaced value when the key already existed.
         // Account for the replaced entry's size so the running total stays
         // exact across overwrites.
-        if let Some((_, old_size)) = self.inner.put(key, (value, size_bytes)) {
-            self.total_bytes = self.total_bytes.saturating_sub(old_size);
+        let entry = CacheEntry {
+            value,
+            size_bytes,
+            last_used: self.clock.now(),
+        };
+        if let Some(old) = self.inner.put(key, entry) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.size_bytes);
         }
         self.total_bytes = self.total_bytes.saturating_add(size_bytes);
         self.evict_to_budget();
@@ -422,11 +485,11 @@ impl<K: Hash + Eq + Clone, V> ModuleCache<K, V> {
                 // The two-tier victim is the LRU cold entry if one exists, else
                 // the absolute LRU (the interested set alone exceeds budget).
                 match self.lru_cold_key() {
-                    Some(cold_key) => self.inner.pop(&cold_key).map(|(_, size)| size),
-                    None => self.inner.pop_lru().map(|(_, (_, size))| size),
+                    Some(cold_key) => self.inner.pop(&cold_key).map(|entry| entry.size_bytes),
+                    None => self.inner.pop_lru().map(|(_, entry)| entry.size_bytes),
                 }
             } else {
-                self.inner.pop_lru().map(|(_, (_, size))| size)
+                self.inner.pop_lru().map(|(_, entry)| entry.size_bytes)
             };
             match evicted_size {
                 Some(size) => {
@@ -502,12 +565,13 @@ impl<K: Hash + Eq + Clone, V> ModuleCache<K, V> {
         // the entry plain-LRU would evict next. Track its interest so we can tell
         // whether the next plain-LRU eviction would diverge from two-tier.
         let mut lru_is_interested = false;
-        for (k, (_, size)) in self.inner.iter() {
+        for (k, entry) in self.inner.iter() {
+            let size = entry.size_bytes as u64;
             let interested = self.is_interested(k);
             if interested {
-                interested_bytes = interested_bytes.saturating_add(*size as u64);
+                interested_bytes = interested_bytes.saturating_add(size);
             } else {
-                cold_evictable_bytes = cold_evictable_bytes.saturating_add(*size as u64);
+                cold_evictable_bytes = cold_evictable_bytes.saturating_add(size);
                 any_cold = true;
             }
             lru_is_interested = interested;
@@ -561,13 +625,43 @@ impl<K: Hash + Eq + Clone, V> ModuleCache<K, V> {
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let (value, size) = self.inner.pop(key)?;
-        self.total_bytes = self.total_bytes.saturating_sub(size);
+        let entry = self.inner.pop(key)?;
+        self.total_bytes = self.total_bytes.saturating_sub(entry.size_bytes);
         self.record_occupancy(self.inner.len(), self.total_bytes, self.budget_bytes);
         // Throttled — see `maybe_refresh_interest_shadow` (keeps the O(entries)
         // interest split off the hot path on large caches).
         self.maybe_refresh_interest_shadow();
-        Some(value)
+        Some(entry.value)
+    }
+
+    /// Remove and return up to `limit` entries unused for at least `max_idle`,
+    /// least recently used first. The values are returned so the caller can drop
+    /// them after releasing the cache lock; use [`evict_idle`].
+    ///
+    /// Interest does not exempt an entry: a subscribed contract that has not run
+    /// for `max_idle` costs one reload when it next does. These removals are not
+    /// added to the eviction counter, which means "the working set exceeds the
+    /// budget".
+    fn take_idle(&mut self, max_idle: Duration, limit: usize) -> Vec<V> {
+        let now = self.clock.now();
+        let mut taken = Vec::new();
+        while taken.len() < limit {
+            // LRU order is `last_used` order, so the first fresh entry ends it.
+            match self.inner.peek_lru() {
+                Some((_, lru)) if now.saturating_duration_since(lru.last_used) >= max_idle => {}
+                Some(_) | None => break,
+            }
+            let Some((_, entry)) = self.inner.pop_lru() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(entry.size_bytes);
+            taken.push(entry.value);
+        }
+        if !taken.is_empty() {
+            self.record_occupancy(self.inner.len(), self.total_bytes, self.budget_bytes);
+            self.maybe_refresh_interest_shadow();
+        }
+        taken
     }
 
     /// Total bytes currently tracked across all resident entries.
@@ -685,6 +779,10 @@ pub(crate) struct ModuleCacheMetrics {
     interest_shadow_refresher: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
     /// Counters of the compile path, published by the engine that compiles.
     compile: Arc<super::engine::compile_worker::metrics::CompileMetrics>,
+    /// Drops idle modules from the contract cache. Set once by
+    /// `RuntimePool::new`, called by the ring's periodic cleanup: the cache sits
+    /// behind the contract-handler channel, which the ring cannot reach.
+    idle_evictor: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// A point-in-time read of [`ModuleCacheMetrics`] for telemetry emission.
@@ -716,6 +814,7 @@ impl ModuleCacheMetrics {
             delegate: CacheGauges::default(),
             interest_shadow_refresher: std::sync::OnceLock::new(),
             compile: Arc::new(Default::default()),
+            idle_evictor: std::sync::OnceLock::new(),
         }
     }
 
@@ -747,6 +846,23 @@ impl ModuleCacheMetrics {
     pub(crate) fn refresh_interest_shadow_now(&self) {
         if let Some(refresher) = self.interest_shadow_refresher.get() {
             refresher();
+        }
+    }
+
+    /// Install the closure [`Self::evict_idle_modules`] runs. A second call is
+    /// ignored, as for [`Self::set_interest_shadow_refresher`]. The closure must
+    /// hold the cache weakly, for the reason given where it is installed.
+    pub(crate) fn set_idle_evictor(&self, evictor: Arc<dyn Fn() + Send + Sync>) {
+        if self.idle_evictor.set(evictor).is_err() {
+            tracing::debug!("module-cache idle evictor already set; ignoring re-registration");
+        }
+    }
+
+    /// Drop compiled contract modules unused for [`MODULE_MAX_IDLE`]. No-op
+    /// until a runtime pool has installed the evictor.
+    pub(crate) fn evict_idle_modules(&self) {
+        if let Some(evictor) = self.idle_evictor.get() {
+            evictor();
         }
     }
 
@@ -838,6 +954,26 @@ impl ModuleCacheMetrics {
                 .evictions_would_reclassify_total
                 .load(Ordering::Relaxed),
         }
+    }
+}
+
+/// Drop entries of `cache` unused for [`MODULE_MAX_IDLE`], at most
+/// [`MAX_IDLE_EVICTIONS_PER_SWEEP`] of them. The values are dropped after the
+/// lock is released, so unmapping their code does not hold up contract calls.
+pub(crate) fn evict_idle<K: Hash + Eq + Clone, V>(cache: &Mutex<ModuleCache<K, V>>) {
+    let (label, evicted) = {
+        let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            cache.label,
+            cache.take_idle(MODULE_MAX_IDLE, MAX_IDLE_EVICTIONS_PER_SWEEP),
+        )
+    };
+    if !evicted.is_empty() {
+        tracing::info!(
+            cache = label,
+            modules = evicted.len(),
+            "dropped compiled WASM modules that had gone unused"
+        );
     }
 }
 
@@ -2770,5 +2906,92 @@ mod tests {
             "plain byte-LRU evicts the hot set under cold churn (the #4441 thrash); \
              tiered={tiered_misses} lru={lru_misses}"
         );
+    }
+
+    fn clocked_cache(
+        budget_bytes: usize,
+        metrics: Option<Arc<ModuleCacheMetrics>>,
+    ) -> (
+        ModuleCache<u64, Arc<()>>,
+        crate::util::time_source::SharedMockTimeSource,
+    ) {
+        let clock = crate::util::time_source::SharedMockTimeSource::new();
+        let cache = ModuleCache::with_label(budget_bytes, "contract", metrics)
+            .with_clock(Arc::new(clock.clone()));
+        (cache, clock)
+    }
+
+    /// An entry goes at exactly `MODULE_MAX_IDLE`, not before; a hit restarts
+    /// its clock; and the bytes and gauges follow.
+    #[test]
+    fn idle_entries_are_dropped_and_their_bytes_released() {
+        let metrics = Arc::new(ModuleCacheMetrics::new());
+        let (mut cache, clock) = clocked_cache(1_000, Some(metrics.clone()));
+        let (idle, used) = (Arc::new(()), Arc::new(()));
+        cache.insert(1, idle.clone(), 100);
+        cache.insert(2, used.clone(), 10);
+        let cache = Mutex::new(cache);
+
+        clock.advance_time(MODULE_MAX_IDLE - Duration::from_secs(1));
+        assert!(cache.lock().unwrap().get(&2).is_some());
+        evict_idle(&cache);
+        assert_eq!(cache.lock().unwrap().len(), 2, "nothing is idle yet");
+
+        clock.advance_time(Duration::from_secs(1));
+        evict_idle(&cache);
+        {
+            let mut cache = cache.lock().unwrap();
+            assert!(cache.get(&1).is_none(), "the unused entry is dropped");
+            assert!(cache.get(&2).is_some(), "the entry hit since is kept");
+            assert_eq!(cache.total_bytes(), 10);
+        }
+        assert_eq!(Arc::strong_count(&idle), 1, "the value itself is dropped");
+        assert_eq!(Arc::strong_count(&used), 2);
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.contract_entries, 1);
+        assert_eq!(snapshot.contract_total_bytes, 10);
+        assert_eq!(
+            snapshot.contract_evictions_total, 0,
+            "the eviction counter means the working set exceeds the budget"
+        );
+
+        // The last entry goes too, and an empty cache is fine.
+        clock.advance_time(MODULE_MAX_IDLE);
+        evict_idle(&cache);
+        evict_idle(&cache);
+        let cache = cache.lock().unwrap();
+        assert_eq!((cache.len(), cache.total_bytes()), (0, 0));
+    }
+
+    /// A backlog is spread over sweeps, least recently used first.
+    #[test]
+    fn one_idle_sweep_drops_a_bounded_batch() {
+        let (mut cache, clock) = clocked_cache(1_000_000, None);
+        let total = MAX_IDLE_EVICTIONS_PER_SWEEP as u64 + 1;
+        for key in 0..total {
+            cache.insert(key, Arc::new(()), 1);
+        }
+        clock.advance_time(MODULE_MAX_IDLE);
+        let cache = Mutex::new(cache);
+        evict_idle(&cache);
+        assert_eq!(cache.lock().unwrap().len(), 1);
+        evict_idle(&cache);
+        assert_eq!(cache.lock().unwrap().len(), 0);
+    }
+
+    /// Interest decides who goes first under budget pressure, not whether an
+    /// idle module stays in memory.
+    #[test]
+    fn idle_eviction_does_not_exempt_interested_entries() {
+        let clock = crate::util::time_source::SharedMockTimeSource::new();
+        let interest: InterestPredicate<u64> = Arc::new(|_| true);
+        let mut cache =
+            ModuleCache::with_interest_for_test(1_000, "contract", None, interest, true)
+                .with_clock(Arc::new(clock.clone()));
+        cache.insert(1, (), 100);
+        clock.advance_time(MODULE_MAX_IDLE);
+        let cache = Mutex::new(cache);
+        evict_idle(&cache);
+        assert_eq!(cache.lock().unwrap().len(), 0);
     }
 }

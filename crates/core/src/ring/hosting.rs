@@ -105,7 +105,7 @@ pub(crate) use disk_usage::{
 };
 use freenet_stdlib::prelude::{CodeHash, ContractInstanceId, ContractKey};
 use parking_lot::RwLock;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -250,6 +250,33 @@ fn disk_used_beside_hosting(
         .saturating_sub(known_code)
         .saturating_add(stats.compile_cache_bytes)
         .saturating_add(reserve)
+}
+
+/// Whether evicting contracts can bring disk use under the write gate.
+///
+/// It cannot if what stays by then reaches the gate on its own: the `kept` bytes
+/// of hosted contracts, of the `held` ones now, code that no hosted contract uses,
+/// and the part of the compile cache that is never pruned. `known_code` is the code
+/// of hosted contracts, and that which awaits deletion.
+fn eviction_makes_room(
+    stats: &DiskUsageStats,
+    known_code: u64,
+    kept: u64,
+    held: u64,
+    disk_budget: u64,
+    available: u64,
+) -> bool {
+    let stays = stats
+        .wasm_bytes
+        .saturating_sub(known_code)
+        .saturating_add(
+            stats
+                .compile_cache_bytes
+                .min(MIN_RUNTIME_COMPILE_CACHE_FLOOR_BYTES),
+        )
+        .saturating_add(kept);
+    let available = available.saturating_add(held.saturating_sub(kept));
+    stays < write_gate_bytes(disk_budget, available)
 }
 
 /// Whether a shrink of the state budget may be paced: only when a configured
@@ -707,7 +734,17 @@ impl HostingReasonStats {
 pub struct AddClientSubscriptionResult {
     /// Whether this was the first client for this contract.
     pub is_first_client: bool,
+    /// The registering request's claim on the subscription, or `None` when an
+    /// earlier request already established it, so this one has nothing to undo
+    /// if it fails. See [`LocalSubscribers::tentative`].
+    pub(crate) attempt: Option<SubscribeAttemptId>,
 }
+
+/// One client request trying to establish a subscription. Never reused, so a
+/// request that ends after its client unsubscribed and subscribed again cannot
+/// undo the newer subscription.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SubscribeAttemptId(u64);
 
 /// Outcome of an `add_downstream_subscriber` call. The variant
 /// distinguishes "the peer was newly added" from "the peer was already
@@ -935,6 +972,14 @@ pub(crate) struct LocalSubscribers {
     /// release one it never took (another holder's). Delegate subscriptions
     /// take their own refcounts and are not covered here.
     client_interest: Option<ContractKey>,
+    /// Clients in `clients` whose subscription no request has established yet,
+    /// each with its requests still trying. The listener is registered before
+    /// the request runs, so a client is here from its first registration until
+    /// one request succeeds (the entry goes, and the subscription stays until
+    /// the client ends it) or the last one fails (the subscription is removed,
+    /// which frees its slots). An entry goes with its client, and holds one id
+    /// per request in flight, so it needs no cap of its own.
+    tentative: HashMap<crate::client_events::ClientId, Vec<SubscribeAttemptId>>,
 }
 
 impl LocalSubscribers {
@@ -1073,6 +1118,9 @@ pub(crate) struct HostingManager {
     /// have to be mirrored into each reader, and the next reader added would
     /// silently miss it.
     client_subscriptions: DashMap<ContractInstanceId, LocalSubscribers>,
+
+    /// Source of [`SubscribeAttemptId`]s.
+    next_subscribe_attempt: AtomicU64,
 
     /// Clients whose `Disconnect` has already been swept. A request from such a
     /// client can still be in flight (client requests run as independent
@@ -1368,6 +1416,7 @@ impl HostingManager {
                 crate::util::HOT_DASHMAP_SHARDS,
             ),
             client_subscriptions: crate::util::compact_dashmap(),
+            next_subscribe_attempt: AtomicU64::new(0),
             disconnected_clients: Default::default(),
             hosting_cache: RwLock::new(HostingCache::new(budget_bytes, time_source.clone())),
             local_get_serves: AtomicU64::new(0),
@@ -1896,6 +1945,20 @@ impl HostingManager {
             let mut cache = self.hosting_cache.write();
             let state = cache.current_bytes();
             let held = state.saturating_add(cache.code_bytes());
+            // Contracts are not evicted for room that this cannot make. What is
+            // held does not grow for it: the write gate stays at the budget.
+            let ceiling = if eviction_makes_room(
+                &stats,
+                hosted_code.saturating_add(unhosted_code),
+                floor.max(own_floor),
+                held,
+                disk_budget,
+                available,
+            ) {
+                ceiling
+            } else {
+                ceiling.max(held)
+            };
             cache.set_disk_ceilings(install(ceiling, held), install(configured_state_cap, state));
             (
                 cache.budget_bytes(),
@@ -2976,7 +3039,7 @@ impl HostingManager {
         // `clear_abandonment_by_instance_id` (canonical lock order:
         // `hosting_cache` -> `client_subscriptions`) so concurrent
         // unsubscribes cannot leave `tier0_was_subscribed` stale.
-        let (is_first_client, is_new_for_client) = {
+        let (is_first_client, is_new_for_client, attempt) = {
             let mut cache = self.hosting_cache.write();
             let mut entry = self.client_subscriptions.entry(*instance_id).or_default();
             // "First" WebSocket client: `hosting_started` telemetry keys on this,
@@ -2988,11 +3051,19 @@ impl HostingManager {
             // live snapshot of this client set's size, so a duplicate insert
             // into the set is a no-op and cannot inflate the count.
             let is_new_for_client = entry.clients.insert(client_id);
+            let attempt = if is_new_for_client || entry.tentative.contains_key(&client_id) {
+                let id =
+                    SubscribeAttemptId(self.next_subscribe_attempt.fetch_add(1, Ordering::Relaxed));
+                entry.tentative.entry(client_id).or_default().push(id);
+                Some(id)
+            } else {
+                None
+            };
             drop(entry);
             if is_new_for_client {
                 cache.clear_abandonment_by_instance_id(instance_id);
             }
-            (is_first_client, is_new_for_client)
+            (is_first_client, is_new_for_client, attempt)
         };
         debug!(
             contract = %instance_id,
@@ -3001,7 +3072,52 @@ impl HostingManager {
             is_new_for_client,
             "add_client_subscription: registered"
         );
-        AddClientSubscriptionResult { is_first_client }
+        AddClientSubscriptionResult {
+            is_first_client,
+            attempt,
+        }
+    }
+
+    /// A request succeeded: its client's subscription now stays until the
+    /// client ends it, whatever becomes of the client's other requests. A no-op
+    /// if the client has left since.
+    pub(crate) fn establish_client_subscription(
+        &self,
+        instance_id: &ContractInstanceId,
+        client_id: crate::client_events::ClientId,
+        attempt: SubscribeAttemptId,
+    ) {
+        if let Some(mut entry) = self.client_subscriptions.get_mut(instance_id) {
+            if entry
+                .tentative
+                .get(&client_id)
+                .is_some_and(|attempts| attempts.contains(&attempt))
+            {
+                entry.tentative.remove(&client_id);
+            }
+        }
+    }
+
+    /// A request failed. Returns whether its client's subscription must now be
+    /// removed: no request established it and none is still trying.
+    ///
+    /// The caller removes it under the client's subscription-change lock, which
+    /// it must already hold here, so a new registration cannot land in between.
+    /// Repeating the call repeats the answer.
+    pub(crate) fn abandon_subscribe_attempt(
+        &self,
+        instance_id: &ContractInstanceId,
+        client_id: crate::client_events::ClientId,
+        attempt: SubscribeAttemptId,
+    ) -> bool {
+        let Some(mut entry) = self.client_subscriptions.get_mut(instance_id) else {
+            return false;
+        };
+        let Some(attempts) = entry.tentative.get_mut(&client_id) else {
+            return false;
+        };
+        attempts.retain(|id| *id != attempt);
+        attempts.is_empty()
     }
 
     /// Take the clients' interest refcount for `key` if a WebSocket client is
@@ -3059,6 +3175,7 @@ impl HostingManager {
 
         if let Some(mut clients) = self.client_subscriptions.get_mut(instance_id) {
             clients.clients.remove(&client_id);
+            clients.tentative.remove(&client_id);
             if clients.clients.is_empty() {
                 released_interest = clients.client_interest.take();
             }
@@ -3085,6 +3202,29 @@ impl HostingManager {
         );
 
         (no_more_subscriptions, released_interest)
+    }
+
+    /// Whether `client_id` is registered for the contract.
+    pub(crate) fn is_client_subscribed(
+        &self,
+        instance_id: &ContractInstanceId,
+        client_id: crate::client_events::ClientId,
+    ) -> bool {
+        self.client_subscriptions
+            .get(instance_id)
+            .is_some_and(|entry| entry.clients.contains(&client_id))
+    }
+
+    /// Whether no request has established `client_id`'s subscription yet.
+    #[cfg(test)]
+    pub(crate) fn is_client_subscription_tentative(
+        &self,
+        instance_id: &ContractInstanceId,
+        client_id: crate::client_events::ClientId,
+    ) -> bool {
+        self.client_subscriptions
+            .get(instance_id)
+            .is_some_and(|entry| entry.tentative.contains_key(&client_id))
     }
 
     /// Check if there are any local subscriptions for a contract: a WebSocket
@@ -3779,6 +3919,7 @@ impl HostingManager {
             match self.client_subscriptions.get_mut(key.id()) {
                 Some(mut subscribers) => {
                     let clients = std::mem::take(&mut subscribers.clients).len();
+                    subscribers.tentative.clear();
                     let interest = usize::from(subscribers.client_interest.take().is_some());
                     (clients, interest, subscribers.delegates)
                 }
@@ -4719,8 +4860,9 @@ impl HostingManager {
     ///   is exactly why the gate must NOT key on `is_hosting_contract`, which
     ///   reads only the in-memory hosting cache.
     ///
-    /// Cheap: a single redb point lookup on the STATE table that does not
-    /// deserialize the value (`get_state_size` reads only the value length).
+    /// Cheap: on redb `get_state_size` answers from an in-memory index of the
+    /// STATE table, kept in step with every state write. (Asking the table
+    /// itself reads the whole state, however large.)
     /// It runs per-hosted-contract per-heartbeat, but REPLACES a far more
     /// expensive failing round-trip (a `GetSummaryQuery` on the serial
     /// contract-handling loop → full fetch → `MissingContract`) for every
@@ -4767,7 +4909,7 @@ impl HostingManager {
     /// The sync [`Self::contract_state_present`] only has a redb fast-path, so on
     /// a SQLite build (`--no-default-features --features sqlite`) it returns
     /// `true` for every key — reopening the responder limiter-map key-flood hole
-    /// there. This async variant keeps the redb SYNC fast-path (a cheap point
+    /// there. This async variant keeps the redb SYNC fast-path (an in-memory
     /// lookup, no `.await`) and adds a REAL SQLite existence probe via the async
     /// `get_state_size` (`SELECT LENGTH(state) … WHERE contract = ?`), so a bogus
     /// key is rejected before it can consume a limiter slot on EITHER backend.
@@ -4776,7 +4918,7 @@ impl HostingManager {
     pub(crate) async fn contract_state_present_async(&self, key: &ContractKey) -> bool {
         #[cfg(feature = "redb")]
         {
-            // redb: the synchronous point lookup is already cheap — no await.
+            // redb: the synchronous lookup is answered from memory, no await.
             self.contract_state_present(key)
         }
         #[cfg(all(feature = "sqlite", not(feature = "redb")))]
@@ -4819,10 +4961,10 @@ impl HostingManager {
     /// (`summarize_gate_skips_stateless_phantom_keeps_stateful_4610`) rather than
     /// needing one per call site.
     ///
-    /// `contract_state_present` does a deliberate cheap SYNCHRONOUS redb point
-    /// lookup on the state store. That is intentional and net-cheaper than the
+    /// `contract_state_present` asks the state store (on redb, its in-memory
+    /// index of stored states). That is intentional and net-cheaper than the
     /// pre-#4610 behavior (it replaces a failing full-fetch round-trip on the
-    /// serial contract-handling loop). Do NOT "optimize" it into an in-memory
+    /// serial contract-handling loop). Do NOT replace it with a
     /// hosting-cache check: that would reintroduce the evicted-but-on-disk
     /// regression (a contract whose state is still on disk but no longer in the
     /// cache must keep summarizing/broadcasting).
@@ -14738,6 +14880,21 @@ mod shrink_pacing_tests {
         }
     }
 
+    /// Modules in use are pruned once the contracts that use them are gone, so they
+    /// are no reason to keep contracts.
+    #[tokio::test]
+    async fn compiled_modules_in_use_do_not_keep_contracts() {
+        let mut node = CodeHeavy {
+            contracts: 30,
+            compile_cache: 120 * MIB,
+            modules_in_use: true,
+            ..Default::default()
+        }
+        .node()
+        .await;
+        assert!(node.run(10) > 0);
+    }
+
     /// Compiled modules that nothing uses are pruned before contracts go.
     #[tokio::test]
     async fn unused_compiled_modules_go_before_contracts() {
@@ -14963,6 +15120,74 @@ mod shrink_pacing_tests {
         node.stuck = 5;
         let more = node.run(20);
         assert!((5..=6).contains(&more), "{more} shed");
+        assert!(node.admits());
+    }
+
+    /// Contracts stay if evicting them all would not bring disk use under the
+    /// write gate, and go if it would.
+    #[tokio::test]
+    async fn contracts_are_evicted_only_if_that_can_make_room() {
+        // The last ones have 50 own contracts, or compiled modules of which 32 MiB
+        // are never pruned.
+        for (available, contracts, orphaned, subscribed, compile_cache, makes_room) in [
+            (500 * MIB, 60, 140 * MIB, 0, 0, false),
+            (500 * MIB, 60, 115 * MIB, 0, 0, false),
+            (500 * MIB, 60, 108 * MIB, 0, 0, true),
+            (100 * GIB, 100, 220 * MIB, 0, 0, false),
+            (100 * GIB, 100, 170 * MIB, 0, 0, true),
+            (500 * MIB, 100, 80 * MIB, 50, 0, false),
+            (500 * MIB, 100, 70 * MIB, 50, 0, true),
+            (500 * MIB, 60, 85 * MIB, 0, 32 * MIB, false),
+            (500 * MIB, 60, 75 * MIB, 0, 60 * MIB, true),
+        ] {
+            for peer_subscribed in [0, contracts - subscribed] {
+                let mut node = CodeHeavy {
+                    contracts,
+                    subscribed,
+                    peer_subscribed,
+                    orphaned,
+                    compile_cache,
+                    available,
+                    ..Default::default()
+                }
+                .node()
+                .await;
+                let case = format!(
+                    "{} MiB beside {contracts} contracts, {subscribed} own, {} modules",
+                    orphaned / MIB,
+                    compile_cache / MIB
+                );
+                assert_eq!(node.run_with_writes(60) > 0, makes_room, "{case}");
+                assert_eq!(node.admits(), makes_room, "{case}");
+            }
+        }
+    }
+
+    /// A node that keeps its contracts although it is over its budget does not
+    /// admit writes past the gate for it.
+    #[tokio::test]
+    async fn keeping_contracts_over_the_budget_does_not_raise_the_write_gate() {
+        let mut node = CodeHeavy {
+            contracts: 100,
+            orphaned: 220 * MIB,
+            available: 100 * GIB,
+            ..Default::default()
+        }
+        .node()
+        .await;
+        for _ in 0..10 {
+            node.store_small_contracts(40);
+            node.run(1);
+        }
+        let gate = node
+            .manager
+            .write_admission_budget_bytes
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(gate, 128 * MIB + WRITE_ADMISSION_HEADROOM_BYTES);
+        assert!(!node.admits());
+        // The orphaned code goes, as at a restart: then there is room again.
+        std::fs::remove_file(node.contracts_dir.join("orphan.wasm")).expect("remove");
+        node.run(5);
         assert!(node.admits());
     }
 
@@ -16065,6 +16290,34 @@ mod shrink_pacing_tests {
             "runtime batch drop must never shrink an existing higher startup hold when cache.len() > installed"
         );
     }
+    /// When a client leaves, by unsubscribing or by its contract's eviction,
+    /// its requests in flight lose their say: they neither establish nor remove
+    /// what it subscribes to next, even while another subscriber keeps the
+    /// contract's entry alive.
+    #[test]
+    fn requests_of_a_client_that_left_do_not_affect_its_next_subscription() {
+        for evicted in [false, true] {
+            let manager = HostingManager::new(10_000_000);
+            let key = key(778);
+            let id = key.id();
+            let client = crate::client_events::ClientId::next();
+            manager.add_delegate_subscription(&key);
+            let old = manager.add_client_subscription(id, client).attempt.unwrap();
+            if evicted {
+                manager.teardown_evicted_in_use_contract(&key);
+            } else {
+                manager.remove_client_from_contract(id, client);
+            }
+            assert!(!manager.is_client_subscription_tentative(id, client));
+
+            let new = manager.add_client_subscription(id, client).attempt.unwrap();
+            manager.establish_client_subscription(id, client, old);
+            assert!(manager.is_client_subscription_tentative(id, client));
+            assert!(!manager.abandon_subscribe_attempt(id, client, old));
+            assert!(manager.abandon_subscribe_attempt(id, client, new));
+        }
+    }
+
     #[test]
     fn concurrent_subscription_transitions_keep_tier0_was_subscribed_in_sync() {
         let manager = HostingManager::new(10_000_000);

@@ -101,6 +101,17 @@ pre-filter and not a cost bound. With `compile-isolation` at its default,
 limits) judges each module before the node compiles it, and that is what bounds
 a module the pre-filter lets through (`compile_worker/caps.rs`).
 
+Compiled contract modules live in one in-memory `ModuleCache` keyed by code hash,
+in private anonymous memory that can only be swapped, not dropped. Evict a hosted
+contract through `Runtime::remove_evicted_contract`, which drops the module with
+the last `.wasm` file of that code. The rollback of a rejected new contract keeps
+the module, so that disk admission does not charge its compile-cache entry again on
+each retry (`code_compiled`). Modules unused for `MODULE_MAX_IDLE` are dropped
+by the ring's periodic cleanup, subscribed or not; the next call reloads them from
+the on-disk compile cache, which with compile isolation needs a memory
+reservation and so can fail while memory is short. The delegate cache has no
+idle eviction.
+
 Adding a limit means adding its field to `ModuleShape`, a case to `limit_cases()`
 and a new entry in `engine/reference_shapes.json` for each reference module.
 

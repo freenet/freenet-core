@@ -583,7 +583,8 @@ shared handle_peer_interests_hashes helper):
     SUBSCRIBE / placement path marks a contract is_hosting/in_use WITHOUT
     its state ever being fetched/stored, so phantom (interested-but-stateless)
     contracts still passed and re-drove the storm (~70-80/sec on 0.2.84/0.2.85).
-    contract_state_present (a cheap on-disk STATE-store existence check, NOT the
+    contract_state_present (whether the STATE store holds the contract, answered
+    on redb from ReDb's in-memory index of that table, NOT from the
     in-memory hosting cache) is the term that excludes them. It MUST read the
     state store so an evicted-but-on-disk contract (state present, not in the
     hosting cache, still in_use) keeps summarizing — keying on is_hosting_contract
@@ -800,6 +801,15 @@ Concrete cases in this crate:
   `teardown_evicted_in_use_contract`, which clears the hold with the clients).
   The take records the hold even when `add_local_client` returns false (the
   node was already interested): the refcount was still counted.
+- A client request registers its listener before it runs, and holds a
+  `ClientSubscribeAttempt` (`client_events/subscribe_attempt.rs`) until its
+  outcome is known. Settle it before publishing the result; dropping it counts
+  as a failure. The last failed attempt removes the subscription and frees its
+  slots, unless a request has established it. A new path that registers a
+  client's listener must settle its attempt, or the subscription is removed.
+  A Subscribe whose upstream search fails on a node that hosts the contract is
+  a success (`subscribe_to_hosted_copy`): the node may be the only host or the
+  closest to the key, and renewal picks up the upstream from the client's entry.
 
 Audit grep when adding a new method that touches multiple DashMaps:
 - Identify the primary map whose presence is the source of truth for

@@ -7001,7 +7001,7 @@ async fn summary_if_hosted_or_in_use(
 /// `&&` short-circuits, so a contract that is neither hosted nor in use never
 /// reaches the state-store lookup at all. It costs two map reads.
 ///
-/// The one declining class that DOES pay a state-store point lookup is the
+/// The one declining class that DOES pay a state-store lookup (in memory on redb) is the
 /// hosted-or-in-use contract with no stored state (the #4610 phantom), which is
 /// a small population by construction and still makes no contract-handler round
 /// trip and runs no WASM, which is the cost the budget is sized against.
@@ -7063,7 +7063,7 @@ pub async fn subscribe(
     instance_id: ContractInstanceId,
     client_id: Option<ClientId>,
 ) -> Result<Transaction, OpError> {
-    subscribe_with_id(op_manager, instance_id, client_id, None).await
+    subscribe_with_id(op_manager, instance_id, client_id, None, None).await
 }
 
 /// Subscribe to a contract with a specific transaction ID (for
@@ -7085,11 +7085,15 @@ pub async fn subscribe(
 /// - `transaction_id`: Client-visible tx id. If `None`, a fresh one is
 ///   allocated — currently only the dead-code wrapper `subscribe()`
 ///   does this.
-pub async fn subscribe_with_id(
+/// - `subscribe_attempt`: The client's claim on the listener it registered,
+///   settled with the outcome. If the subscribe cannot be started it is
+///   dropped, which removes the registration.
+pub(crate) async fn subscribe_with_id(
     op_manager: Arc<OpManager>,
     instance_id: ContractInstanceId,
     client_id: Option<ClientId>,
     transaction_id: Option<Transaction>,
+    subscribe_attempt: Option<crate::client_events::subscribe_attempt::ClientSubscribeAttempt>,
 ) -> Result<Transaction, OpError> {
     let client_tx = match transaction_id {
         Some(id) => id,
@@ -7115,7 +7119,7 @@ pub async fn subscribe_with_id(
     // Spawn the driver and return the client-visible tx immediately.
     // The driver owns retries, peer selection, local completion, and
     // result delivery via `result_router_tx`.
-    subscribe::start_client_subscribe(op_manager, instance_id, client_tx).await
+    subscribe::start_client_subscribe(op_manager, instance_id, client_tx, subscribe_attempt).await
 }
 
 /// The identifier of a peer in the network: a known public key and socket address.
@@ -8923,8 +8927,8 @@ mod tests {
     /// DENYING new legit `(peer, contract)` keys (fail-closed → no response for
     /// contracts we actually host).
     ///
-    /// The `ResyncRequest` arm now does a cheap synchronous redb state-presence
-    /// point lookup BEFORE either limiter and bails on absence, so bogus keys
+    /// The `ResyncRequest` arm now does a cheap synchronous state-presence
+    /// lookup BEFORE either limiter and bails on absence, so bogus keys
     /// never touch a limiter slot. This test fires 50 distinct bogus keys and
     /// asserts (a) every response is `None`, and (b) both limiter maps stay
     /// EMPTY — proving the pre-limiter existence gate holds.
@@ -9086,9 +9090,9 @@ mod tests {
         );
 
         // Store its state into the hosting store BEFORE handing the store to
-        // the ring, so `contract_state_present_async(&key)` (the redb sync
-        // point lookup on the STATE table — the same table `store_state_sync`
-        // writes and `get_state_size` reads) returns true.
+        // the ring, so `contract_state_present_async(&key)` (the sync
+        // lookup in redb's index of the STATE table, which `store_state_sync`
+        // updates and `get_state_size` reads) returns true.
         let dir = tempfile::tempdir().expect("tempdir");
         let storage = crate::contract::storages::Storage::new(dir.path())
             .await

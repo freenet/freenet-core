@@ -2611,6 +2611,82 @@ mod remove_contract_tests {
         );
     }
 
+    /// Evicting the last contract that runs some code also drops the compiled
+    /// module and its accounted bytes. While another instance of the code is
+    /// stored, the module stays. The evicted key carries another contract's code
+    /// hash, which must not decide whose module goes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn evicting_the_last_contract_of_a_code_drops_its_compiled_module() {
+        use crate::wasm_runtime::{ContractRuntimeInterface, ContractStoreBridge};
+
+        // The smallest valid module, made distinct by a custom section. It
+        // compiles, so it is cached, and then fails for want of exports.
+        let contract = |code_seed: u8, param_seed: u8| {
+            let mut code = b"\0asm\x01\0\0\0".to_vec();
+            code.extend([0, 2, 1, code_seed]);
+            let wrapped = WrappedContract::new(
+                Arc::new(ContractCode::from(code)),
+                Parameters::from(vec![param_seed; 8]),
+            );
+            let key = *wrapped.key();
+            (
+                ContractContainer::Wasm(ContractWasmAPIVersion::V1(wrapped)),
+                key,
+            )
+        };
+        let (mut executor, _contracts_dir, _temp) = build_disk_executor("module-cache").await;
+        let (first, first_key) = contract(b'a', 1);
+        let (second, second_key) = contract(b'a', 2);
+        let (other, other_key) = contract(b'b', 1);
+        for (container, key) in [(first, first_key), (second, second_key), (other, other_key)] {
+            let params = container.params();
+            executor.runtime.store_contract(container).expect("store");
+            drop(executor.runtime.validate_state(
+                &key,
+                &params,
+                &WrappedState::new(vec![]),
+                &Default::default(),
+            ));
+        }
+        let usage = |executor: &Executor<Runtime>| {
+            let cache = executor
+                .runtime
+                .contract_modules_for_tests()
+                .lock()
+                .unwrap();
+            (cache.len(), cache.total_bytes())
+        };
+        let (entries, both_bytes) = usage(&executor);
+        assert_eq!(entries, 2, "fixture: one module per code");
+
+        executor
+            .reclaim_contract_storage(&first_key)
+            .await
+            .expect("reclaim");
+        assert_eq!(
+            usage(&executor),
+            (2, both_bytes),
+            "the code still has a stored instance"
+        );
+
+        let mixed = ContractKey::from_id_and_code(*second_key.id(), *other_key.code_hash());
+        executor
+            .reclaim_contract_storage(&mixed)
+            .await
+            .expect("reclaim");
+        assert!(!executor.runtime.code_compiled(first_key.code_hash()));
+        assert!(executor.runtime.code_compiled(other_key.code_hash()));
+        let (entries, other_bytes) = usage(&executor);
+        assert_eq!(entries, 1);
+        assert!(0 < other_bytes && other_bytes < both_bytes);
+
+        executor
+            .reclaim_contract_storage(&other_key)
+            .await
+            .expect("reclaim");
+        assert_eq!(usage(&executor), (0, 0));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn reclaim_contract_storage_clears_corrupted_state_recovery_guard() {
         let (mut executor, _contracts_dir, _temp) = build_disk_executor("recovery-guard").await;
@@ -3337,7 +3413,7 @@ mod update_by_instance_id_tests {
         );
     }
 
-    /// A held contract whose code was cut short on disk gets its code back from
+    /// A held contract whose code was damaged on disk gets its code back from
     /// a PUT of the state it already has, even one the merge refuses (here the
     /// synthetic code cannot run). That must work in the order a GET does it:
     /// it finds the code missing, fetches it, caches it in memory
@@ -3345,17 +3421,22 @@ mod update_by_instance_id_tests {
     /// the PUT only if it is not. It must also work when the PUT comes first and
     /// finds the damaged blob itself.
     #[tokio::test]
-    async fn a_put_of_the_held_state_replaces_a_truncated_code_blob() {
-        // Empty, cut short in its 40-byte header (neither loads), and after it.
-        for kept in [0, 20, 45] {
-            for after_get in [true, false] {
-                replace_truncated_blob(kept, after_get).await;
+    async fn a_put_of_the_held_state_replaces_a_damaged_code_blob() {
+        for after_get in [true, false] {
+            // Empty, cut short in its 40-byte header (neither loads), and after it.
+            for kept in [0, 20, 45] {
+                replace_damaged_blob(&format!("kept = {kept}"), after_get, |blob| {
+                    blob.truncate(kept)
+                })
+                .await;
             }
+            // The right length, but wrong bytes.
+            replace_damaged_blob("zeroed", after_get, |blob| blob.fill(0)).await;
         }
     }
 
-    async fn replace_truncated_blob(kept: usize, after_get: bool) {
-        let name = "repair-truncated-blob";
+    async fn replace_damaged_blob(damage: &str, after_get: bool, apply: impl Fn(&mut Vec<u8>)) {
+        let name = "repair-damaged-blob";
         let temp_dir = crate::util::tests::get_temp_dir();
         let db = Storage::new(temp_dir.path())
             .await
@@ -3373,7 +3454,10 @@ mod update_by_instance_id_tests {
             .join(key.code_hash().encode())
             .with_extension("wasm");
         let whole = std::fs::read(&blob).expect("the seeded blob");
-        std::fs::write(&blob, &whole[..kept]).expect("truncate the blob");
+        let mut damaged = whole.clone();
+        apply(&mut damaged);
+        assert_ne!(damaged, whole);
+        std::fs::write(&blob, &damaged).expect("damage the blob");
 
         let shared = SharedStores::new(10_000);
         let mut executor = build_executor_on(&temp_dir, db, name, &shared).await;
@@ -3411,7 +3495,7 @@ mod update_by_instance_id_tests {
         assert_eq!(
             std::fs::read(&blob).expect("the repaired blob"),
             whole,
-            "kept = {kept}, after_get = {after_get}"
+            "{damage}, after_get = {after_get}"
         );
         let (_, code) = executor
             .fetch_contract(key, true)
