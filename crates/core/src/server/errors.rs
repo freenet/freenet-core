@@ -41,6 +41,21 @@ pub(super) enum WebSocketApiError {
     ContractNotFound {
         instance_id: ContractInstanceId,
     },
+    /// A peer offered the contract, but its download broke off and no retry
+    /// delivered it. `cause` is the node's own error text, for the log only.
+    ///
+    /// The node reports this as `ErrorKind::OperationError`, the same kind as a
+    /// terminal failure, so the gateway recognises it by the fetch's progress
+    /// cell (`util::get_progress`), not by the kind or the text.
+    ///
+    /// It gets the auto-refreshing retry page, like a fetch that stalled, and
+    /// at the same cost: a tab open on a contract that never finishes
+    /// downloading tries again every `RETRY_REFRESH_SECS`. The objection to
+    /// that page on `ContractNotFound` does not apply: a mistyped key has no
+    /// peer that offers it.
+    DownloadInterrupted {
+        cause: String,
+    },
 }
 
 impl WebSocketApiError {
@@ -65,6 +80,9 @@ impl WebSocketApiError {
                     "Contract not found on the network yet: {}",
                     instance_id.encode()
                 )
+            }
+            WebSocketApiError::DownloadInterrupted { cause } => {
+                format!("Contract download interrupted: {cause}")
             }
         }
     }
@@ -117,8 +135,9 @@ impl IntoResponse for WebSocketApiError {
         // timeouts AND the node emits it for terminal failures (e.g. a locally
         // banned contract, exhausted GET). Treating it as transient would
         // serve an infinite auto-refresh page for those terminal errors. The
-        // transient GET cases now use RequestError(Timeout) / ChannelClosed
-        // (see handle_get_response in path_handlers.rs), which are caught below.
+        // transient GET cases now use RequestError(Timeout) / ChannelClosed /
+        // DownloadInterrupted (see handle_get_response and run_contract_fetch
+        // in path_handlers.rs), which are caught below.
         let is_transient = matches!(
             &self,
             WebSocketApiError::AxumError {
@@ -134,7 +153,7 @@ impl IntoResponse for WebSocketApiError {
                     // The GET fetch stalled or hit its ceiling — the canonical #3472
                     // transient case. Synthesized by handle_get_response.
                     | ErrorKind::RequestError(RequestError::Timeout)
-            }
+            } | WebSocketApiError::DownloadInterrupted { .. }
         );
 
         // `true` when the body below is node-authored MARKUP (the retry page)
@@ -153,9 +172,7 @@ impl IntoResponse for WebSocketApiError {
             // Log the cause so operators can distinguish a fast op error
             // from a slow-loading contract without changing the user-facing
             // retry page.
-            if let WebSocketApiError::AxumError { error } = &self {
-                tracing::info!(%error, "serving retry page for transient contract-fetch error");
-            }
+            tracing::info!(error = %self, "serving retry page for transient contract-fetch error");
             body_is_trusted_markup = true;
             (StatusCode::SERVICE_UNAVAILABLE, retry_loading_page())
         } else {
@@ -174,10 +191,11 @@ impl IntoResponse for WebSocketApiError {
                 err @ WebSocketApiError::MissingContract { .. } => {
                     (StatusCode::NOT_FOUND, err.error_message())
                 }
-                // Handled by the `is_not_found_yet` branch above; this arm only
-                // keeps the match exhaustive. If it ever renders, that branch was
-                // edited out and the explanatory page went with it.
-                err @ WebSocketApiError::ContractNotFound { .. } => {
+                // Handled by the `is_not_found_yet` and `is_transient` branches
+                // above; this arm only keeps the match exhaustive. If it ever
+                // renders, that branch was edited out and its page went with it.
+                err @ (WebSocketApiError::ContractNotFound { .. }
+                | WebSocketApiError::DownloadInterrupted { .. }) => {
                     (StatusCode::SERVICE_UNAVAILABLE, err.error_message())
                 }
                 WebSocketApiError::AxumError { error } => {

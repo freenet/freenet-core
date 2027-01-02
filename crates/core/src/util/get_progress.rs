@@ -9,6 +9,11 @@
 //! another fragment. The waiter treats "no reply and no bump for the stall
 //! timeout" as a stall.
 //!
+//! The cell also carries why a failed GET failed, when that was an interrupted
+//! download ([`note_download_interrupted`]): the client API reports it as the
+//! same `OperationError` as a terminal failure, and changing that would take
+//! the contract id and cause away from every WebSocket client.
+//!
 //! The cell belongs to the one fetch that registered it and lives exactly as
 //! long as that fetch ([`ProgressRegistration`]), so it spans the retry
 //! attempts and the store after the last assembly without any retention or
@@ -29,7 +34,7 @@
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use dashmap::DashMap;
 use parking_lot::Mutex;
@@ -55,22 +60,36 @@ impl NodeKey {
     }
 }
 
-/// When one fetch last received a fragment, or started if none has yet.
+/// What one fetch's GET has reported so far.
 #[derive(Debug)]
-pub(crate) struct ProgressCell(Mutex<Instant>);
+pub(crate) struct ProgressCell {
+    /// When the fetch last received a fragment, or started if none has yet.
+    last_progress: Mutex<Instant>,
+    /// The GET failed because its download was interrupted.
+    download_interrupted: AtomicBool,
+}
 
 impl ProgressCell {
     fn new() -> Self {
-        Self(Mutex::new(Instant::now()))
+        Self {
+            last_progress: Mutex::new(Instant::now()),
+            download_interrupted: AtomicBool::new(false),
+        }
     }
 
     /// The last sign of life from the fetch's GET.
     pub(crate) fn last_progress(&self) -> Instant {
-        *self.0.lock()
+        *self.last_progress.lock()
+    }
+
+    /// Whether the GET's failure was an interrupted download, which a later
+    /// attempt may well complete. Meaningful once the GET has answered.
+    pub(crate) fn download_interrupted(&self) -> bool {
+        self.download_interrupted.load(Ordering::Acquire)
     }
 
     fn bump(&self) {
-        *self.0.lock() = Instant::now();
+        *self.last_progress.lock() = Instant::now();
     }
 }
 
@@ -151,6 +170,15 @@ pub(crate) async fn with_progress_scope<F: Future>(
         Some(cell) => PROGRESS_SCOPE.scope(cell, driver).await,
         None => driver.await,
     }
+}
+
+/// Record that the current scope's GET is failing because its download was
+/// interrupted. Call before the failure is published, so the waiter sees it
+/// with the reply. Does nothing on a task that serves no gateway fetch.
+pub(crate) fn note_download_interrupted() {
+    PROGRESS_SCOPE
+        .try_with(|cell| cell.download_interrupted.store(true, Ordering::Release))
+        .ok();
 }
 
 /// One streamed assembly's reports into the current scope's cell.
