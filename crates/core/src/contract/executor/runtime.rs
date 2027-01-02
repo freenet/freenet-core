@@ -3337,7 +3337,7 @@ mod update_by_instance_id_tests {
         );
     }
 
-    /// A held contract whose code was cut short on disk gets its code back from
+    /// A held contract whose code was damaged on disk gets its code back from
     /// a PUT of the state it already has, even one the merge refuses (here the
     /// synthetic code cannot run). That must work in the order a GET does it:
     /// it finds the code missing, fetches it, caches it in memory
@@ -3345,17 +3345,22 @@ mod update_by_instance_id_tests {
     /// the PUT only if it is not. It must also work when the PUT comes first and
     /// finds the damaged blob itself.
     #[tokio::test]
-    async fn a_put_of_the_held_state_replaces_a_truncated_code_blob() {
-        // Empty, cut short in its 40-byte header (neither loads), and after it.
-        for kept in [0, 20, 45] {
-            for after_get in [true, false] {
-                replace_truncated_blob(kept, after_get).await;
+    async fn a_put_of_the_held_state_replaces_a_damaged_code_blob() {
+        for after_get in [true, false] {
+            // Empty, cut short in its 40-byte header (neither loads), and after it.
+            for kept in [0, 20, 45] {
+                replace_damaged_blob(&format!("kept = {kept}"), after_get, |blob| {
+                    blob.truncate(kept)
+                })
+                .await;
             }
+            // The right length, but wrong bytes.
+            replace_damaged_blob("zeroed", after_get, |blob| blob.fill(0)).await;
         }
     }
 
-    async fn replace_truncated_blob(kept: usize, after_get: bool) {
-        let name = "repair-truncated-blob";
+    async fn replace_damaged_blob(damage: &str, after_get: bool, apply: impl Fn(&mut Vec<u8>)) {
+        let name = "repair-damaged-blob";
         let temp_dir = crate::util::tests::get_temp_dir();
         let db = Storage::new(temp_dir.path())
             .await
@@ -3373,7 +3378,10 @@ mod update_by_instance_id_tests {
             .join(key.code_hash().encode())
             .with_extension("wasm");
         let whole = std::fs::read(&blob).expect("the seeded blob");
-        std::fs::write(&blob, &whole[..kept]).expect("truncate the blob");
+        let mut damaged = whole.clone();
+        apply(&mut damaged);
+        assert_ne!(damaged, whole);
+        std::fs::write(&blob, &damaged).expect("damage the blob");
 
         let shared = SharedStores::new(10_000);
         let mut executor = build_executor_on(&temp_dir, db, name, &shared).await;
@@ -3411,7 +3419,7 @@ mod update_by_instance_id_tests {
         assert_eq!(
             std::fs::read(&blob).expect("the repaired blob"),
             whole,
-            "kept = {kept}, after_get = {after_get}"
+            "{damage}, after_get = {after_get}"
         );
         let (_, code) = executor
             .fetch_contract(key, true)
