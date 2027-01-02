@@ -215,15 +215,17 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
   → NOT YET MIGRATED: PUT relay's downstream forwarding still labels its own
     send/timeout failures with `record_relay_route_event` (router-only too),
     outside the recorder. Those failures are not in the per-cause counters.
-  → PUT relay whose next hop does not answer (#5446): a streamed payload's
-    wait (`await_streamed_put_reply`) starts again with each fragment that
-    leaves, ends while the upstream still listens, and is
-    `RELAY_PUT_HOP_STAGGER` shorter at each hop, so a hop gives up on a
-    silent one before its own upstream gives up on it. Any new wait for a
-    relayed PUT's answer needs the same order. The hop is labelled only if it
-    had the payload for its whole wait. The relay then answers success if it
-    holds the contract: a PUT `Response` says that a node holds it, not that
-    the whole path confirmed it.
+  → PUT relay whose next hop does not answer (#5446): for a payload that
+    streams, each hop's wait (`relay_put_reply_wait`) is
+    `RELAY_PUT_HOP_STAGGER` shorter than the one before, so a hop gives up on
+    a silent one before its own upstream gives up on it. Never extend such a
+    wait for a slow transfer: the hops before cannot see it. Instead
+    `await_streamed_put_reply` leaves the hop unlabelled if the payload was
+    still leaving more than `RELAY_PUT_LAG_ALLOWANCE` into the wait; this also
+    spares a hop that is really silent behind a slow link. Payloads that do
+    not stream wait `OPERATION_TTL` at every hop, without this order. The
+    relay then answers success if it holds the contract: a PUT `Response` says
+    that a node holds it, not that the whole path confirmed it.
   → Kill switch: `FREENET_ROUTING_LEGACY_LABELS=1` restores the pre-#5657
     labels exactly (`route_attempt::label_mode()`). Any label site outside
     the recorder must branch on `recorder.mode()`.

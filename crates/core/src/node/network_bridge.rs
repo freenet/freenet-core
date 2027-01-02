@@ -73,8 +73,8 @@ pub(crate) trait NetworkBridge: Send + Sync {
     /// how the transfer ended. Used by PUT relays. At the originator the progress
     /// handle lets the retry-loop task apply a true stream-inactivity timeout,
     /// and the completion tells it promptly when the transport gave the transfer
-    /// up (#6592); at a later hop the handle times the wait for the next hop's
-    /// answer (#5446). The default delegates to
+    /// up (#6592); at a later hop the handle shows whether a silent next hop
+    /// got the payload in time (#5446). The default delegates to
     /// [`Self::send_stream`] (handle and `completion_tx` dropped, so a waiter
     /// sees the channel close and learns nothing), keeping mock and
     /// non-streaming bridges unchanged.
@@ -109,9 +109,9 @@ pub(crate) trait NetworkBridge: Send + Sync {
     ) -> impl Future<Output = ConnResult<()>> + Send;
 
     /// Like [`Self::pipe_stream`], but the transport records a tick on
-    /// `progress` for each fragment it sends. A PUT relay uses it to tell a next
-    /// hop that is still being sent the payload from one that has it and stays
-    /// silent (#5446). The default drops the handle.
+    /// `progress` for each fragment it sends. A PUT relay uses it to decide
+    /// whether a silent next hop got the payload early enough to be blamed
+    /// (#5446). The default drops the handle.
     fn pipe_stream_with_progress(
         &self,
         target_addr: SocketAddr,

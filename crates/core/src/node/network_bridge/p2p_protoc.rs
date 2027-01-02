@@ -175,8 +175,8 @@ pub(crate) enum P2pBridgeEvent {
         completion_tx: Option<tokio::sync::oneshot::Sender<StreamSendOutcome>>,
         /// Optional per-fragment progress handle for the streaming-PUT retry
         /// loop (#4001). Threaded through to `send_stream` so the originator's
-        /// retry loop sees liveness ticks; a later PUT relay times its wait for
-        /// the next hop's answer with it (#5446). `None` on every other path.
+        /// retry loop sees liveness ticks; a later PUT relay decides with it
+        /// whether to blame a silent next hop (#5446). `None` on every other path.
         progress: Option<crate::operations::stream_progress::StreamProgressHandle>,
         /// Which operation subsystem initiated this stream, for
         /// `outbound_message_mix` byte attribution (#6171).
@@ -4215,7 +4215,7 @@ pub(super) enum ConnEvent {
         /// carrying a [`StreamSendOutcome`] (#4235).
         completion_tx: Option<tokio::sync::oneshot::Sender<StreamSendOutcome>>,
         /// Optional per-fragment progress handle for the streaming-PUT retry
-        /// loop (#4001) and for a PUT relay's wait for its next hop (#5446).
+        /// loop (#4001) and for a PUT relay's verdict on its next hop (#5446).
         progress: Option<crate::operations::stream_progress::StreamProgressHandle>,
         /// Operation subsystem tag for `outbound_message_mix` (#6171).
         stream_kind: super::outbound_message_mix::OutboundStreamKind,

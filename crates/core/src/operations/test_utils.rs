@@ -122,6 +122,7 @@ impl MockNetworkBridge {
         self.dropped_connections.lock().unwrap().clear();
         self.sent_streams.lock().unwrap().clear();
         self.piped_streams.lock().unwrap().clear();
+        self.progress.lock().unwrap().clear();
     }
 }
 

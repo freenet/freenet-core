@@ -52,7 +52,7 @@ Known limits (a maintainer extending this should NOT assume full coverage):
     These are rare on a `.send(...).await` line; if one bites, annotate with the
     escape hatch.
   * Wrapper coverage is by *receiver identifier* (`bridge`) + a fixed method set
-    (send / send_stream / pipe_stream / send_stream_with_completion). A wrapper
+    (send / send_stream / pipe_stream and their `_with_*` forms). A wrapper
     reached under a different binding name, or a new blocking enqueue method on
     P2pBridge, must be added to WRAPPER_RECEIVERS / WRAPPER_METHODS.
 
@@ -96,6 +96,8 @@ WRAPPER_RECEIVERS = [
 # `send_stream_with_completion` before `send_stream` before `send`).
 WRAPPER_METHODS = [
     "send_stream_with_completion",
+    "send_stream_with_progress",
+    "pipe_stream_with_progress",
     "send_stream",
     "pipe_stream",
     "send",

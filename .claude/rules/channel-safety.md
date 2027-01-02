@@ -198,8 +198,8 @@ What the matcher handles (beyond a naive line grep):
   before matching, so prose or an assertion message that merely
   mentions `foo.send(...).await` does not trip the lint.
 - **Wrapper stream methods** — besides `bridge.send(`, it also matches
-  `bridge.send_stream(`, `bridge.pipe_stream(`, and
-  `bridge.send_stream_with_completion(` (each blocks on `ev_listener_tx`
+  `bridge.send_stream(`, `bridge.pipe_stream(` and their
+  `_with_completion(` and `_with_progress(` forms (each blocks on `ev_listener_tx`
   internally; forward-looking — no on-loop caller today).
 - **Non-blocking / bounded variants** — a statement that uses
   `try_send`, `send_timeout`, or `reserve` on the send itself is not a
