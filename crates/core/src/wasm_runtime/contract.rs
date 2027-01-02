@@ -750,6 +750,39 @@ mod decode_bounds_tests {
     }
 
     #[test]
+    fn contract_buf_capacity_at_its_boundaries() {
+        let cap = |len, streaming| contract_buf_capacity(len, streaming).unwrap() as usize;
+        // An older contract gets the whole argument at once, so no header or clamp.
+        for len in [0, 1, STREAMING_BUF_CAP + 1, u32::MAX as usize] {
+            assert_eq!(cap(len, false), len);
+        }
+        // A streamed input has a header, even when empty.
+        assert_eq!(cap(0, true), STREAMING_HEADER);
+        // The longest input that fits in one chunk, and its neighbours.
+        let fits = STREAMING_BUF_CAP - STREAMING_HEADER;
+        assert_eq!(cap(fits - 1, true), STREAMING_BUF_CAP - 1);
+        assert_eq!(cap(fits, true), STREAMING_BUF_CAP);
+        assert_eq!(cap(fits + 1, true), STREAMING_BUF_CAP);
+        // Adding the header must not wrap to a tiny buffer.
+        assert_eq!(cap(u32::MAX as usize, true), STREAMING_BUF_CAP);
+
+        // The length is the `u32` header, so a longer input is refused.
+        let too_long = u32::MAX as usize + 1;
+        for streaming in [false, true] {
+            let err = contract_buf_capacity(too_long, streaming).unwrap_err();
+            assert!(
+                matches!(
+                    err.deref(),
+                    crate::wasm_runtime::RuntimeInnerError::ContractExecError(
+                        ContractExecError::InvalidArrayLength(len)
+                    ) if *len == too_long
+                ),
+                "got {err:?}"
+            );
+        }
+    }
+
+    #[test]
     fn summarize_and_delta_reject_forged_length_prefixes_and_oversized_buffers() {
         // Forged StateSummary/StateDelta declaring a massive byte length in 12
         // bytes must fail with SizeLimit before allocating.

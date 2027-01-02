@@ -8880,6 +8880,32 @@ mod tests {
         }
     }
 
+    /// Contract exports take two or three inputs. Any other number is an error
+    /// before the export is entered, and the store is kept for the next call.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_contract_call_with_an_unsupported_number_of_inputs_is_an_error() {
+        let mut engine = engine_with_test_host(5.0, epoch_deadline_ticks(5.0));
+        let honest = contract_wat("", "");
+        let module = engine.compile(&wat::parse_str(&honest).unwrap()).unwrap();
+        let contract = ContractInstanceId::new([9; 32]);
+        for count in [0usize, 1, 4] {
+            let before = engine.lifetime_instances;
+            let inputs = (0..count).map(|_| vec![1u8; 8].into()).collect();
+            let call = engine
+                .call_contract(&module, contract, "summarize_state", 64, inputs)
+                .unwrap();
+            engine.drop_instance(&call.handle);
+            let err = call.result.unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("no contract export takes {count} inputs")),
+                "got {err}"
+            );
+            assert_eq!(engine.lifetime_instances, before + 1, "the store is kept");
+            assert!(engine.instances.is_empty());
+            assert_eq!(summarize(&mut engine, &honest).unwrap(), 1024);
+        }
+    }
+
     /// With no epoch trap (a dead ticker), the backstop ends a runaway export
     /// after ONE budget, not one for each entry the call makes.
     #[test]
