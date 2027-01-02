@@ -559,7 +559,7 @@ impl IdleShare {
         self.tokens = (self.tokens + elapsed * rate_bps).min(0.0);
         self.last_refill = self.last_refill.max(now);
         if self.in_flight {
-            // `end_leg` measures when the leg has been sent.
+            // The end of the leg wakes the lanes, which then ask again.
             return IdleCheck::NotYet { wake_in: None };
         }
         // Also while a leg is being repaid, which can take minutes, so that
@@ -578,12 +578,28 @@ impl IdleShare {
         }
     }
 
-    /// The leg holding the slot has been sent, or never will be. Measure now:
-    /// if nothing else is queued, nobody asks again until the next update, and
-    /// by then this leg could not be told from other traffic.
-    fn end_leg(&mut self, now: Instant, rate_bps: f64) {
-        self.uplink_busy_for(now, rate_bps);
+    /// The leg holding the slot gives it up. `streaming_since` is set if it was
+    /// a stream, whose bytes have then left the node or never will. Settle them
+    /// now: if nothing else is queued, nobody asks again until the next update,
+    /// and what the stream did not send must not pass for later traffic.
+    fn end_leg(&mut self, now: Instant, rate_bps: f64, streaming_since: Option<Instant>) {
         self.in_flight = false;
+        let Some(since) = streaming_since else {
+            return;
+        };
+        let took = now.saturating_duration_since(since);
+        if took >= UPLINK_WINDOW && took.as_secs_f64() * rate_bps > self.own_bytes as f64 {
+            // It took longer to send than to repay. If it stalled, the bytes
+            // sent are other traffic, which may be filling the cap by now, so
+            // give no credit for it. A shorter one can hide less than a busy
+            // window, and slow peers would close the share for everyone.
+            self.own_bytes = 0;
+        }
+        if let Some((_, sent_before)) = &mut self.window {
+            // Leave the other traffic in the window and take out the stream.
+            *sent_before = (self.uplink_bytes_sent)().min(*sent_before + self.own_bytes);
+            self.own_bytes = 0;
+        }
     }
 
     /// `None` if the node's other traffic stayed below `limit_bps` over the
@@ -596,26 +612,22 @@ impl IdleShare {
     /// other window. That is an estimate, with these limits:
     /// - A leg that takes fewer bytes on the wire than it was charged (it may be
     ///   compressed there, and a send can fail) hides as many bytes of
-    ///   other traffic in its window. It is charged to the allowance in full
-    ///   too, so the share and all other traffic still fit in the cap.
-    /// - An inline leg gives up the slot before its bytes leave the node. If a
+    ///   other traffic in its window. A stream does so only until it ends
+    ///   ([`Self::end_leg`]). It is charged to the allowance in full too, so
+    ///   on average the share and all other traffic still fit in the cap.
+    /// - Any other leg gives up the slot before its bytes leave the node. If a
     ///   window ends in between, they count as other traffic in the next.
-    /// - Nothing is measured while a leg is being sent. After one that took
-    ///   longer than [`UPLINK_WINDOW_MAX`], light other traffic can cost one
-    ///   more [`UPLINK_WINDOW`] of waiting, unless the leg is still owed.
+    /// - Nothing is measured while a stream is being sent. After one that took
+    ///   longer to send than to repay, its own bytes can cost one more
+    ///   [`UPLINK_WINDOW`] of waiting.
     fn uplink_busy_for(&mut self, now: Instant, limit_bps: f64) -> Option<Duration> {
         let sent = (self.uplink_bytes_sent)();
         let busy_window = limit_bps * UPLINK_WINDOW.as_secs_f64();
         if let Some((start, sent_before)) = self.window {
             let age = now.saturating_duration_since(start);
-            let mut own = self.own_bytes;
-            if age > UPLINK_WINDOW_MAX && !self.in_flight {
-                // The last leg ended long ago, so if it was never sent, traffic
-                // since then must not pass for it. The last window of a round
-                // of small legs holds about this much at most.
-                own = own.min(busy_window as u64);
-            }
-            let others = sent.saturating_sub(sent_before).saturating_sub(own) as f64;
+            let others = sent
+                .saturating_sub(sent_before)
+                .saturating_sub(self.own_bytes) as f64;
             if age < UPLINK_WINDOW {
                 // Traffic that began since the last measurement counts at once.
                 self.quiet &= others < busy_window;
@@ -645,6 +657,17 @@ pub(crate) struct IdleSlot {
     /// The leg's [`ContractBucket::idle_start`].
     start: u64,
     admitted: Instant,
+    /// When the leg's stream was handed to the transport; `None` for a leg
+    /// that is not a stream.
+    streaming_since: Option<Instant>,
+}
+
+impl IdleSlot {
+    /// The leg is being sent as a stream, and the slot is now held until that
+    /// ends. Any other leg gives the slot up before its bytes leave the node.
+    pub(crate) fn stream_started(&mut self) {
+        self.streaming_since = Some(self.budget.time_source.now());
+    }
 }
 
 impl Drop for IdleSlot {
@@ -659,7 +682,7 @@ impl Drop for IdleSlot {
             bucket.idle_used = bucket.idle_used.max(at_least);
         });
         if let Some(idle) = &budget.idle {
-            idle.lock().end_leg(now, rate);
+            idle.lock().end_leg(now, rate, self.streaming_since);
         }
     }
 }
@@ -891,6 +914,7 @@ impl BroadcastBudget {
                 contract: *contract,
                 start,
                 admitted: now,
+                streaming_since: None,
             }),
             notify_small: Arc::clone(notify_small),
             notify_large: Arc::clone(notify_large),
@@ -1817,13 +1841,14 @@ mod tests {
 
     /// A busy chat room's leg on a default peer.
     const ROOM_LEG: usize = 48_000;
+    const PEER_CAP: usize = crate::config::DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT;
 
-    /// When idle legs of `ROOM_LEG` bytes start in a minute on a default peer,
-    /// one always waiting, while other traffic sends `other_bps` from
+    /// When idle legs of `ROOM_LEG` bytes start in a minute on a node with this
+    /// upload cap, one always waiting, while other traffic sends `other_bps` from
     /// `others_from` on. Each leg takes 5% more on the wire than it was
     /// charged, as packet headers do.
-    fn room_leg_starts(other_bps: u64, others_from: Duration) -> Vec<Duration> {
-        let (budget, clock, sent) = idle_budget(crate::config::DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT);
+    fn room_leg_starts(cap: usize, other_bps: u64, others_from: Duration) -> Vec<Duration> {
+        let (budget, clock, sent) = idle_budget(cap);
         let room = cid(1);
         sink_into_debt(&budget, &room);
         let step = Duration::from_millis(10);
@@ -1849,7 +1874,7 @@ mod tests {
     /// FALSIFY: in `uplink_busy_for`, set `own` to 0.
     #[test]
     fn idle_legs_alone_never_make_the_uplink_busy() {
-        let starts = room_leg_starts(0, Duration::ZERO);
+        let starts = room_leg_starts(PEER_CAP, 0, Duration::ZERO);
         let share = 500_000 * 60;
         let bytes = starts.len() * ROOM_LEG;
         assert!(bytes >= share * 9 / 10, "only {bytes} of {share} bytes");
@@ -1857,6 +1882,32 @@ mod tests {
         // 48 KB at 500 KB/s, rounded up to the 10 ms step.
         let longest = longest_gap(&starts);
         assert!(longest <= Duration::from_millis(110), "{longest:?}");
+    }
+
+    /// The same where one leg is more than a busy window's worth, so that it
+    /// matters that a leg sent inline leaves the node after giving up its slot.
+    /// FALSIFY: in `end_leg`, treat every leg as a stream.
+    #[test]
+    fn an_inline_leg_is_not_other_traffic_on_a_slow_node() {
+        // 48 KB at 20 KB/s.
+        let longest = longest_gap(&room_leg_starts(40_000, 0, Duration::ZERO));
+        assert!(longest <= Duration::from_millis(2410), "{longest:?}");
+    }
+
+    /// Streams to slow peers, each shorter than a measurement window, leave the
+    /// share open beside light other traffic.
+    /// FALSIFY: in `end_leg`, drop the `UPLINK_WINDOW` condition.
+    #[test]
+    fn short_streams_to_slow_peers_do_not_close_the_share() {
+        let (budget, clock, sent) = idle_budget(PEER_CAP);
+        for leg in 0..50 {
+            // 100 KB at 250 KB/s, beside 300 KB/s.
+            let slot = start_stream(&budget, &clock, 100_000);
+            clock.advance_time(Duration::from_millis(400));
+            sent.fetch_add(105_000 + 120_000, Ordering::Relaxed);
+            drop(slot);
+            assert_eq!(budget.idle_check(), IdleCheck::Open, "after {leg}");
+        }
     }
 
     /// Longest time from one of these starts to the next.
@@ -1871,9 +1922,9 @@ mod tests {
     #[test]
     fn other_traffic_still_closes_the_share_while_it_is_in_use() {
         let begins = Duration::from_secs(30);
-        let light = longest_gap(&room_leg_starts(450_000, begins));
+        let light = longest_gap(&room_leg_starts(PEER_CAP, 450_000, begins));
         assert!(light <= Duration::from_millis(110), "{light:?}");
-        let yields = room_leg_starts(500_000, begins);
+        let yields = room_leg_starts(PEER_CAP, 500_000, begins);
         let last = yields.last().expect("open before the other traffic");
         assert!(*last >= Duration::from_secs(29), "{last:?}");
         assert!(*last <= begins + 2 * UPLINK_WINDOW, "{last:?}");
@@ -1891,8 +1942,9 @@ mod tests {
         let mut sending: Option<(IdleSlot, u64)> = None;
         for second in 0..450 {
             if let Some(mut claim) = idle_claim(&budget, &c, RELAY_LEG) {
-                let slot = claim.take_idle_slot().expect("on the idle share");
+                let mut slot = claim.take_idle_slot().expect("on the idle share");
                 claim.commit_wire_bytes(RELAY_LEG);
+                slot.stream_started();
                 sending = Some((slot, RELAY_LEG as u64 * 105 / 100));
                 starts.push(second);
             }
@@ -1922,17 +1974,30 @@ mod tests {
         assert_eq!(long_leg_starts(50_000, 0), [2, 107, 212, 317, 422]);
     }
 
+    /// A streamed leg of `bytes`, charged and holding the slot.
+    fn start_stream(
+        budget: &Arc<BroadcastBudget>,
+        clock: &SharedMockTimeSource,
+        bytes: usize,
+    ) -> IdleSlot {
+        let c = cid(1);
+        if !budget.is_deferred(&c) {
+            sink_into_debt(budget, &c);
+        }
+        let mut claim = next_idle_claim(budget, clock, &c);
+        let mut slot = claim.take_idle_slot().expect("on the idle share");
+        claim.commit_wire_bytes(bytes);
+        slot.stream_started();
+        slot
+    }
+
     /// What the share says to an update that arrives after a leg of
-    /// `RELAY_LEG`, which put `wire_bytes` on the wire at once and was the last
-    /// one queued, and a pause that nobody measured. Other traffic filled the
-    /// whole cap for the last `busy_secs` of the pause.
+    /// `RELAY_LEG`, which put `wire_bytes` on the wire at the full cap and was
+    /// the last one queued, and a pause that nobody measured. Other traffic
+    /// filled the whole cap for the last `busy_secs` of the pause.
     fn check_after_unwatched_leg(wire_bytes: usize, busy_secs: u64) -> IdleCheck {
         let (budget, clock, sent) = idle_budget(RELAY_CAP);
-        let c = cid(1);
-        sink_into_debt(&budget, &c);
-        let mut claim = next_idle_claim(&budget, &clock, &c);
-        let slot = claim.take_idle_slot();
-        claim.commit_wire_bytes(RELAY_LEG);
+        let slot = start_stream(&budget, &clock, RELAY_LEG);
         clock.advance_time(Duration::from_secs((wire_bytes / RELAY_CAP) as u64));
         sent.fetch_add(wire_bytes as u64, Ordering::Relaxed);
         drop(slot);
@@ -1943,22 +2008,31 @@ mod tests {
 
     /// Nobody asks the share anything while nothing is queued, so a round's
     /// last leg must be accounted for when it ends.
-    /// FALSIFY: in `end_leg`, do not measure.
+    /// FALSIFY: in `end_leg`, leave `sent_before` as it is.
     #[test]
     fn the_last_leg_of_a_round_does_not_delay_the_next_round() {
         let delivered = RELAY_LEG * 105 / 100;
         assert_eq!(check_after_unwatched_leg(delivered, 0), IdleCheck::Open);
         assert_ne!(check_after_unwatched_leg(delivered, 5), IdleCheck::Open);
+
+        // A node without a cap can send more than that within one window.
+        let (budget, clock, sent) = idle_budget(0);
+        let slot = start_stream(&budget, &clock, RELAY_LEG);
+        clock.advance_time(Duration::from_secs(1));
+        sent.fetch_add(delivered as u64, Ordering::Relaxed);
+        drop(slot);
+        clock.advance_time(Duration::from_secs(60));
+        assert_eq!(budget.idle_check(), IdleCheck::Open);
     }
 
     /// A leg that put less on the wire than it was charged, because it was
     /// compressed there or never sent, does not hide the traffic after it.
-    /// FALSIFY: in `uplink_busy_for`, do not limit `own`.
+    /// FALSIFY: at the end of `end_leg`, do not touch the window.
     #[test]
     fn bytes_a_leg_never_sent_do_not_hide_later_traffic() {
         for wire_bytes in [RELAY_LEG * 3 / 10, 0] {
             assert_eq!(check_after_unwatched_leg(wire_bytes, 0), IdleCheck::Open);
-            for busy_secs in [5, 49] {
+            for busy_secs in [1, 5, 49] {
                 let check = check_after_unwatched_leg(wire_bytes, busy_secs);
                 assert_ne!(check, IdleCheck::Open, "{wire_bytes}, {busy_secs} s");
             }
@@ -1968,14 +2042,12 @@ mod tests {
     /// The same while another leg waits, so that the share is asked at least
     /// every `MAX_WAKE_POLL_INTERVAL`, and the other traffic begins just
     /// before the leg is repaid.
-    /// FALSIFY: in `uplink_busy_for`, do not reset `own_bytes`.
+    /// FALSIFY: in `uplink_busy_for` and `end_leg`, do not reset `own_bytes`.
     #[test]
     fn an_aborted_leg_does_not_hide_traffic_while_another_waits() {
         for (polls, busy_polls) in [(20, 1), (20, 10), (100, 2), (100, 50)] {
             let (budget, clock, sent) = idle_budget(RELAY_CAP);
-            let c = cid(1);
-            sink_into_debt(&budget, &c);
-            next_idle_claim(&budget, &clock, &c).commit_wire_bytes(RELAY_LEG);
+            drop(start_stream(&budget, &clock, RELAY_LEG));
             // The debt is repaid at the last poll.
             let step = Duration::from_secs(100) / polls;
             for poll in 1..=polls {
@@ -1988,6 +2060,53 @@ mod tests {
                 assert_ne!(check, IdleCheck::Open, "poll {poll} of {polls}");
             }
         }
+    }
+
+    /// The same for a leg repaid before it is next asked: 2.5 MB at 500 KB/s,
+    /// failed 100 ms after it started, with the cap full for the last 2.5 s.
+    /// FALSIFY: at the end of `end_leg`, do not touch the window.
+    #[test]
+    fn a_leg_that_fails_at_once_does_not_hide_traffic() {
+        let (budget, clock, sent) = idle_budget(1_000_000);
+        let slot = start_stream(&budget, &clock, 2_500_000);
+        clock.advance_time(Duration::from_millis(100));
+        drop(slot);
+        assert_ne!(budget.idle_check(), IdleCheck::Open, "still owed");
+        clock.advance_time(Duration::from_millis(4900));
+        sent.fetch_add(2_500_000, Ordering::Relaxed);
+        assert_ne!(budget.idle_check(), IdleCheck::Open);
+    }
+
+    /// A stream that stalls, or is much smaller on the wire, and keeps the slot
+    /// long after it is repaid does not hide other traffic that filled the cap
+    /// for the last `busy_secs` before it ended. A slow stream alone costs the
+    /// next leg nothing if it was short enough to be measured.
+    /// FALSIFY: in `end_leg`, do not drop `own_bytes` of a leg sent for longer
+    /// than it took to repay.
+    #[test]
+    fn a_stream_that_outlasts_its_repayment_does_not_hide_traffic() {
+        // Cap, leg, its wire bytes, how long it holds the slot, busy for.
+        for (cap, leg, wire, held, busy_secs) in [
+            (1_000_000, RELAY_LEG, 0, 30, 5),
+            (1_000_000, RELAY_LEG, RELAY_LEG / 10, 30, 5),
+            (1_000_000, 2_000_000, 0, 7, 5),
+            (RELAY_CAP, RELAY_LEG, 0, 120, 20),
+            (RELAY_CAP, RELAY_LEG, 0, 120, 50),
+        ] {
+            let (budget, clock, sent) = idle_budget(cap);
+            let slot = start_stream(&budget, &clock, leg);
+            clock.advance_time(Duration::from_secs(held));
+            sent.fetch_add((wire + busy_secs * cap) as u64, Ordering::Relaxed);
+            drop(slot);
+            let check = budget.idle_check();
+            assert_ne!(check, IdleCheck::Open, "{cap} {leg} {wire} {held}");
+        }
+        let (budget, clock, sent) = idle_budget(1_000_000);
+        let slot = start_stream(&budget, &clock, 2_000_000);
+        clock.advance_time(Duration::from_secs(8));
+        sent.fetch_add(2_100_000, Ordering::Relaxed);
+        drop(slot);
+        assert_eq!(budget.idle_check(), IdleCheck::Open);
     }
 
     /// Legs sent within their contract's budget are other traffic to the share.

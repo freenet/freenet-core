@@ -148,9 +148,12 @@ async fn await_stream_completion<T>(
 /// done. Only the lane's concurrency slot comes back early.
 pub(super) async fn await_stream_completion_releasing_permit<T>(
     mut completion_rx: tokio::sync::oneshot::Receiver<T>,
-    lane_permit: Option<SendLanePermit>,
+    mut lane_permit: Option<SendLanePermit>,
     timeout: Duration,
 ) -> Result<Result<T, tokio::sync::oneshot::error::RecvError>, tokio::time::error::Elapsed> {
+    if let Some(slot) = lane_permit.as_mut().and_then(|p| p.idle_slot.as_mut()) {
+        slot.stream_started();
+    }
     let hold = STREAM_PERMIT_HOLD.min(timeout);
     if let Ok(done) = tokio::time::timeout(hold, &mut completion_rx).await {
         return Ok(done);
@@ -4657,6 +4660,56 @@ mod queue {
             assert!(!send.is_finished(), "the send itself is still waiting");
             assert_eq!(budget.idle_check(), IdleCheck::Open);
             send.abort();
+        }
+
+        /// A stream tells its idle slot when it starts, so one that fails at
+        /// once leaves nothing behind that could hide other traffic.
+        /// FALSIFY: in `await_stream_completion_releasing_permit`, do not call
+        /// `stream_started`.
+        #[tokio::test(start_paused = true)]
+        async fn a_failed_stream_does_not_hide_traffic_from_the_idle_share() {
+            let sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let counter = Arc::clone(&sent);
+            let budget = Arc::new(
+                BroadcastBudget::new(Arc::new(crate::util::time_source::InstantTimeSrc::new()))
+                    .with_idle_share(move || counter.load(Ordering::Relaxed)),
+            );
+            let key = contract(0xC7);
+            let (notify, pool) = (Arc::new(Notify::new()), Arc::new(Semaphore::new(2)));
+            match budget.try_acquire(key.id(), 1, &notify, &notify) {
+                BudgetDecision::Ready(claim) => claim.commit_wire_bytes(100 * 1024 * 1024),
+                BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                    panic!("a full bucket admits a leg")
+                }
+            }
+            assert_ne!(budget.idle_check(), IdleCheck::Open);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let BudgetDecision::Ready(mut claim) =
+                budget.try_acquire_idle(key.id(), RELAY_LEG, &notify, &notify)
+            else {
+                panic!("the uplink is idle")
+            };
+            let mut permit = SendLanePermit::new(
+                QueuedPayloadClass::Large,
+                pool.clone().acquire_owned().await.expect("open"),
+                pool.clone(),
+                pool.clone(),
+                pool.clone(),
+            );
+            permit.idle_slot = claim.take_idle_slot();
+            claim.commit_wire_bytes(2_000_000);
+            let (failed, done) = tokio::sync::oneshot::channel::<()>();
+            drop(failed);
+            let outcome = super::super::await_stream_completion_releasing_permit(
+                done,
+                Some(permit),
+                super::super::stream_completion_timeout(2_000_000),
+            );
+            assert!(matches!(outcome.await, Ok(Err(_))));
+            // Repaid after 4 s. Without a cap, 500 KB/s counts as busy.
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            sent.fetch_add(4_000_000, Ordering::Relaxed);
+            assert_ne!(budget.idle_check(), IdleCheck::Open);
         }
 
         /// `pop_idle` yields to a sendable entry in the other lane, gives the
