@@ -3101,7 +3101,7 @@ async fn test_handshake_p2_before_op_execution_p3() {
     );
     tokio::pin!(stream);
 
-    let events = drain_stream(&mut stream, 5).await;
+    let events = drain_stream(&mut stream, 10).await;
 
     assert_eq!(events.len(), 2, "Should receive both events");
     assert_eq!(
@@ -4208,10 +4208,6 @@ fn poll_until_pending(
     panic!("stream still ready after {max_polls} polls: {seen:?}");
 }
 
-fn closures_of(seen: &[(&'static str, bool)], source: &str) -> usize {
-    seen.iter().filter(|s| **s == (source, true)).count()
-}
-
 /// A source that closes while another has items queued must still report its
 /// closure. The closure used to live in a local variable of one `poll_next`
 /// call, so any item that call returned discarded it for good, and the event
@@ -4227,16 +4223,18 @@ fn closure_is_reported_when_another_source_has_items() {
             }
             senders.close(closed);
 
-            let seen = poll_until_pending(&mut stream, ITEMS + 5);
+            let position = |s| SOURCES.iter().position(|x| *x == s);
+            let mut expected = vec![(busy, false); ITEMS];
+            if position(closed) < position(busy) {
+                // A closure does not wait for lower-priority items.
+                expected.insert(0, (closed, true));
+            } else {
+                expected.push((closed, true));
+            }
             assert_eq!(
-                closures_of(&seen, closed),
-                1,
-                "{closed} closed while {busy} was busy: {seen:?}"
-            );
-            assert_eq!(
-                seen.iter().filter(|s| **s == (busy, false)).count(),
-                ITEMS,
-                "no {busy} item may be lost when {closed} closes: {seen:?}"
+                poll_until_pending(&mut stream, ITEMS + 5),
+                expected,
+                "{closed} closed while {busy} was busy"
             );
         }
     }
@@ -4277,37 +4275,56 @@ fn simultaneous_closures_are_each_reported_once() {
     }
 }
 
+/// The force-poll in Phase 1 finds a source closed and empty while every other
+/// source is open and idle. Nothing else will wake the stream, so that same
+/// poll must report the closure.
+#[test]
+fn closure_found_by_the_force_poll_is_reported_on_an_idle_stream() {
+    for closed in ["handshake", "client_transaction", "executor_transaction"] {
+        let (mut senders, mut stream) = all_receiver_stream();
+        stream.high_priority_streak = AllReceiverStream::MAX_HIGH_PRIORITY_BURST;
+        senders.close(closed);
+        assert_eq!(poll_until_pending(&mut stream, 5), [(closed, true)]);
+    }
+}
+
 /// The force-poll in Phase 1 finds Handshake, P7 and P8 closed while P1 is
-/// flooded. All three closures must come out, and every P1 item with them.
+/// flooded. All three closures must come out, each after every item its source
+/// had left, and no P1 item may be lost.
 #[test]
 fn closures_found_by_the_force_poll_survive_a_notification_flood() {
     const FLOOD: usize = 100;
-    let (mut senders, mut stream) = all_receiver_stream();
-    for _ in 0..FLOOD {
-        senders.send("notification");
-    }
-    // P7 has items left when it closes, so its closure waits for its buffer.
-    senders.send("client_transaction");
-    senders.send("client_transaction");
-    for source in ["handshake", "client_transaction", "executor_transaction"] {
-        senders.close(source);
-    }
+    for (p7_items, p8_items) in [(0, 0), (2, 0), (0, 2), (2, 2)] {
+        let (mut senders, mut stream) = all_receiver_stream();
+        for _ in 0..FLOOD {
+            senders.send("notification");
+        }
+        let protected = [
+            ("handshake", 0),
+            ("client_transaction", p7_items),
+            ("executor_transaction", p8_items),
+        ];
+        for (source, items) in protected {
+            for _ in 0..items {
+                senders.send(source);
+            }
+            senders.close(source);
+        }
 
-    let seen = poll_until_pending(&mut stream, FLOOD + 10);
-    for source in ["handshake", "client_transaction", "executor_transaction"] {
-        assert_eq!(closures_of(&seen, source), 1, "{source}: {seen:?}");
+        let seen = poll_until_pending(&mut stream, FLOOD + 10);
+        for (source, items) in protected {
+            let of_source: Vec<_> = seen.iter().copied().filter(|s| s.0 == source).collect();
+            let mut expected = vec![(source, false); items];
+            expected.push((source, true));
+            assert_eq!(of_source, expected, "P7 {p7_items}, P8 {p8_items}");
+        }
+        assert_eq!(
+            seen.iter()
+                .filter(|s| **s == ("notification", false))
+                .count(),
+            FLOOD
+        );
     }
-    assert_eq!(
-        seen.iter()
-            .filter(|s| **s == ("notification", false))
-            .count(),
-        FLOOD
-    );
-    let last_item = seen
-        .iter()
-        .rposition(|s| *s == ("client_transaction", false));
-    let closure = seen.iter().position(|s| *s == ("client_transaction", true));
-    assert!(last_item < closure, "P7 closed before its items: {seen:?}");
 }
 
 /// The handshake stream can close while Phase 0 is handing out the P7/P8
@@ -4336,12 +4353,9 @@ fn handshake_closure_during_buffer_drain_is_reported() {
         );
 
         senders.close("handshake");
-        let seen = poll_until_pending(&mut stream, 10);
-        assert_eq!(closures_of(&seen, "handshake"), 1, "{seen:?}");
         assert_eq!(
-            seen.iter().filter(|s| **s == (buffered, false)).count(),
-            2,
-            "{seen:?}"
+            poll_until_pending(&mut stream, 10),
+            [("handshake", true), (buffered, false), (buffered, false)]
         );
     }
 }
@@ -4449,7 +4463,8 @@ async fn run_prefilled_stream(
     let mut tiers = Vec::with_capacity(total);
     use futures::StreamExt;
 
-    for _ in 0..(total * 3) {
+    // Each source also reports its closure, which takes a poll of its own.
+    for _ in 0..(total + SOURCES.len()) {
         match timeout(Duration::from_millis(50), stream.as_mut().next()).await {
             Ok(Some(ref r)) => {
                 let tier = match r {
@@ -4478,6 +4493,16 @@ async fn run_prefilled_stream(
         }
     }
     tiers
+}
+
+/// The closures of the empty sources must not use up the polls meant for the
+/// items, which shows with few items: the property tests draw those rarely.
+#[tokio::test]
+async fn run_prefilled_stream_returns_every_item_of_a_tiny_load() {
+    assert_eq!(run_prefilled_stream(0, 0, 0, 1, 0, 0).await, [false]);
+    assert_eq!(run_prefilled_stream(0, 0, 0, 0, 0, 1).await, [true]);
+    assert_eq!(run_prefilled_stream(1, 0, 0, 0, 0, 1).await, [false, true]);
+    assert_eq!(run_prefilled_stream(0, 0, 0, 1, 1, 0).await, [false, true]);
 }
 
 mod prop_tests {

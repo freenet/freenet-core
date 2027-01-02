@@ -186,6 +186,7 @@ where
     /// Takes a P7/P8 closure found by a Phase 1 drain, P7 first. Call only
     /// with both buffers empty.
     fn take_deferred_closure(&mut self) -> Option<SelectResult> {
+        debug_assert!(self.p7_buffer.is_empty() && self.p8_buffer.is_empty());
         let closed = || anyhow::anyhow!("channel closed");
         if std::mem::take(&mut self.p7_close_pending) {
             return Some(SelectResult::ClientTransaction(Err(closed())));
@@ -245,8 +246,9 @@ where
 
         // Every closure found below is returned by the poll that finds it. A
         // channel marked closed is never polled again, so a closure held back
-        // while this poll returned something else would be lost: the event
-        // loop would not shut down, or dials would wait forever.
+        // while this poll returned something else would be lost, and the event
+        // loop would neither shut down for a fatal one nor fail the dials that
+        // wait on the handshake stream.
 
         // Track whether protected channels were already polled in Phase 1
         // to avoid double-polling in Phase 2.
