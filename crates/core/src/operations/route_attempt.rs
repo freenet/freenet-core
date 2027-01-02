@@ -960,6 +960,17 @@ pub(crate) mod driver_test_support {
             .unwrap_or_default()
     }
 
+    fn get_query_counts() -> &'static dashmap::DashMap<String, usize> {
+        static COUNTS: std::sync::OnceLock<dashmap::DashMap<String, usize>> =
+            std::sync::OnceLock::new();
+        COUNTS.get_or_init(dashmap::DashMap::new)
+    }
+
+    /// How many `GetQuery`s the stub of node `id` has answered.
+    pub(crate) fn get_queries(id: &str) -> usize {
+        get_query_counts().get(id).map_or(0, |n| *n)
+    }
+
     fn related_available_set() -> &'static dashmap::DashSet<String> {
         static AVAILABLE: std::sync::OnceLock<dashmap::DashSet<String>> =
             std::sync::OnceLock::new();
@@ -1325,6 +1336,7 @@ pub(crate) mod driver_test_support {
                         return_contract_code,
                         ..
                     } => {
+                        *get_query_counts().entry(node_id.clone()).or_default() += 1;
                         let delay = get_delays().get(&node_id).map(|d| *d);
                         if let Some(delay) = delay {
                             tokio::time::sleep(delay).await;

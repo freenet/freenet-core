@@ -814,7 +814,7 @@ pub(super) fn next_instance_id() -> InstanceId {
 /// The host writes an initial chunk into the WASM buffer; the remainder
 /// is stored here and fed to the contract on demand via `fill_buffer_impl`.
 pub(super) struct PendingContractData {
-    pub data: Vec<u8>,
+    pub data: super::engine::ContractInput,
     pub cursor: usize,
 }
 
@@ -843,7 +843,7 @@ pub(super) fn fill_buffer_impl(
     let Some(mut pending) = CONTRACT_IO.get_mut(&(instance_id, buf_ptr_offset)) else {
         return Ok(0); // No pending data — all data fit in the initial buffer
     };
-    if pending.cursor >= pending.data.len() {
+    if pending.cursor >= pending.data.as_ref().len() {
         return Ok(0); // EOF
     }
     let Some(info) = MEM_ADDR.get(&instance_id) else {
@@ -863,7 +863,7 @@ pub(super) fn fill_buffer_impl(
     let builder = super::guest_mem::check_buffer_builder(&linear_mem, buf_ptr_offset)?;
     let base = linear_mem.start_ptr as *mut u8;
 
-    let remaining = &pending.data[pending.cursor..];
+    let remaining = &pending.data.as_ref()[pending.cursor..];
     let chunk_size = remaining.len().min(builder.capacity as usize);
     // SAFETY: `check_buffer_builder` verified that both position counters
     // (4 bytes each, 4-aligned) and the data region `[start, start + capacity)`

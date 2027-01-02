@@ -860,6 +860,8 @@ impl ReDb {
     /// `Io(InvalidData)` of a malformed row, so it is safe to match `Io` here via
     /// [`storage_error_is_poison`].
     fn commit_guarded(txn: WriteTransaction) -> Result<(), redb::Error> {
+        #[cfg(test)]
+        COMMITS.with(|commits| commits.set(commits.get() + 1));
         match txn.commit() {
             Ok(()) => Ok(()),
             Err(e) => {
@@ -3793,14 +3795,22 @@ impl ReDb {
     }
 }
 
-impl StateStorage for ReDb {
-    type Error = redb::Error;
+#[cfg(test)]
+thread_local! {
+    /// Write transactions the current thread has committed. Each one is an
+    /// fsync.
+    static COMMITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
-    async fn store(&self, key: ContractKey, state: WrappedState) -> Result<(), Self::Error> {
+impl ReDb {
+    /// Write `state` and the contract's hosting metadata in `txn`, which must be
+    /// committed with [`ReDb::commit_state_write`].
+    fn write_state(
+        txn: &WriteTransaction,
+        key: &ContractKey,
+        state: &WrappedState,
+    ) -> Result<(), redb::Error> {
         let state_size = state.size() as u64;
-        let order = self.lock_state_writes();
-        let txn = self.begin_write()?;
-
         {
             let mut tbl = txn.open_table(STATE_TABLE)?;
             tbl.insert(key.as_bytes(), state.as_ref())?;
@@ -3839,8 +3849,42 @@ impl StateStorage for ReDb {
             );
             tbl.insert(key.as_bytes(), metadata.to_bytes().as_slice())?;
         }
+        Ok(())
+    }
 
-        self.commit_state_write(txn, order, &key, Some(state_size))
+    fn write_params(
+        txn: &WriteTransaction,
+        key: &ContractKey,
+        params: &Parameters<'_>,
+    ) -> Result<(), redb::Error> {
+        let mut tbl = txn.open_table(CONTRACT_PARAMS_TABLE)?;
+        tbl.insert(key.as_bytes(), params.as_ref())?;
+        Ok(())
+    }
+}
+
+impl StateStorage for ReDb {
+    type Error = redb::Error;
+
+    async fn store(&self, key: ContractKey, state: WrappedState) -> Result<(), Self::Error> {
+        let order = self.lock_state_writes();
+        let txn = self.begin_write()?;
+        Self::write_state(&txn, &key, &state)?;
+        self.commit_state_write(txn, order, &key, Some(state.size() as u64))
+    }
+
+    /// One transaction, so one fsync, and never a state without its parameters.
+    async fn store_with_params(
+        &self,
+        key: ContractKey,
+        state: WrappedState,
+        params: Parameters<'static>,
+    ) -> Result<(), Self::Error> {
+        let order = self.lock_state_writes();
+        let txn = self.begin_write()?;
+        Self::write_state(&txn, &key, &state)?;
+        Self::write_params(&txn, &key, &params)?;
+        self.commit_state_write(txn, order, &key, Some(state.size() as u64))
     }
 
     async fn get(&self, key: &ContractKey) -> Result<Option<WrappedState>, Self::Error> {
@@ -3858,11 +3902,7 @@ impl StateStorage for ReDb {
         params: Parameters<'static>,
     ) -> Result<(), Self::Error> {
         let txn = self.begin_write()?;
-
-        {
-            let mut tbl = txn.open_table(CONTRACT_PARAMS_TABLE)?;
-            tbl.insert(key.as_bytes(), params.as_ref())?;
-        }
+        Self::write_params(&txn, &key, &params)?;
         Self::commit_guarded(txn)
     }
 
@@ -3907,6 +3947,34 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::TempDir;
+
+    /// Storing a contract writes its state, hosting metadata and parameters in
+    /// ONE transaction: one fsync, and no state left without its parameters.
+    #[tokio::test]
+    async fn storing_a_contract_commits_once() {
+        use crate::wasm_runtime::StateStore;
+        let dir = TempDir::new().unwrap();
+        let db = ReDb::new(dir.path()).await.unwrap();
+        let params = Parameters::from(vec![5u8, 6]);
+        let key = ContractKey::from_params_and_code(&params, ContractCode::from(vec![1u8, 2]));
+        let state = WrappedState::new(vec![9u8; 32]);
+        let mut store = StateStore::new(db.clone(), 10_000).unwrap();
+
+        let before = COMMITS.with(std::cell::Cell::get);
+        store
+            .store(key, state.clone(), params.clone())
+            .await
+            .unwrap();
+        assert_eq!(COMMITS.with(std::cell::Cell::get) - before, 1);
+
+        assert_eq!(db.get(&key).await.unwrap(), Some(state));
+        assert_eq!(db.get_params(&key).await.unwrap(), Some(params));
+        let hosted = db
+            .get_hosting_metadata(&key)
+            .unwrap()
+            .expect("metadata row");
+        assert_eq!(hosted.size_bytes, 32);
+    }
 
     // Note: Direct unit testing of is_version_mismatch is difficult because
     // DatabaseError::UpgradeRequired is created internally by redb and cannot
@@ -6315,6 +6383,23 @@ mod tests {
         check(&db, [Some(300), Some(7), Some(0), None]);
     }
 
+    /// Storing a state with its parameters records its size, for a new contract
+    /// and for one already stored.
+    #[tokio::test]
+    async fn state_size_index_follows_a_store_with_params() {
+        let dir = TempDir::new().unwrap();
+        let db = ReDb::new(dir.path()).await.unwrap();
+        let key = size_test_key(1);
+        for len in [40, 90, 10] {
+            db.store_with_params(key, WrappedState::new(vec![1; len]), vec![5u8].into())
+                .await
+                .unwrap();
+            assert_eq!(db.get_state_size(&key).unwrap(), Some(len as u64));
+            assert_eq!(size_in_redb(&db, &key), Some(len as u64));
+        }
+        assert_eq!(db.iter_all_state_keys().unwrap(), [key.as_bytes().to_vec()]);
+    }
+
     /// A writer must hold `write_order` until the index has its commit.
     /// Otherwise a second writer of the key could commit and update the index in
     /// between, and the first would then overwrite the newer size.
@@ -6324,7 +6409,15 @@ mod tests {
     #[tokio::test]
     async fn state_writer_excludes_others_until_the_index_has_its_commit() {
         type Write = fn(&ReDb, ContractKey) -> Result<(), redb::Error>;
-        let writes: [(&str, Write, Option<u64>); 3] = [
+        let writes: [(&str, Write, Option<u64>); 4] = [
+            (
+                "store_with_params",
+                |db, key| {
+                    let state = WrappedState::new(vec![1; 40]);
+                    futures::executor::block_on(db.store_with_params(key, state, vec![5u8].into()))
+                },
+                Some(40),
+            ),
             (
                 "store",
                 |db, key| {
@@ -6384,7 +6477,7 @@ mod tests {
         let (held, absent) = (size_test_key(1), size_test_key(2));
         // A new store for each write: the first failure poisons redb, and later
         // writes then fail before they reach the commit.
-        for failing_write in 0..3 {
+        for failing_write in 0..4 {
             let backend = FailingBackend::new();
             let db = open_redb_with_backend(backend.clone());
             db.store(held, WrappedState::new(vec![1; 10]))
@@ -6396,6 +6489,7 @@ mod tests {
             match failing_write {
                 0 => db.store(held, bigger).await,
                 1 => db.store(absent, bigger).await,
+                2 => db.store_with_params(held, bigger, vec![5u8].into()).await,
                 _ => db.remove(&held).await,
             }
             .unwrap_err();

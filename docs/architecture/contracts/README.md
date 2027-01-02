@@ -410,13 +410,14 @@ were missed in production (#4683, #5479).
 
 ### Wasmtime Synchronous Configuration
 
-Wasmtime's `async` feature (`wasmtime-fiber`) is compiled out so Stores do not allocate 16 MiB fiber stacks or perform per-call fiber switches. All host functions use synchronous `Linker::func_wrap`, and guest entries use synchronous `Linker::instantiate` and `TypedFunc::call` directly inside `execute_wasm_blocking` / `execute_wasm_blocking_within`.
+Wasmtime's `async` feature (`wasmtime-fiber`) is compiled out so Stores do not allocate 16 MiB fiber stacks or perform per-call fiber switches. All host functions use synchronous `Linker::func_wrap`, and guest entries use synchronous `InstancePre::instantiate` and `TypedFunc::call` directly inside `execute_wasm_blocking` / `execute_wasm_blocking_within`.
 
 `WASM_STACK_SIZE` is set to `512 KiB` (Wasmtime's default), preserving at least `1.5 MiB` of native OS stack headroom on `2 MiB` `spawn_blocking` / `wasm-exec` threads so recursive untrusted WASM hits Wasmtime's software stack check (`Trap::StackOverflow`) instead of the OS guard page.
 
 ### Blocking Execution
 
-Contract operations use `spawn_blocking` with timeout:
+Contract operations use `spawn_blocking` with timeout. One contract call is one
+job: instance setup, writing the input buffers and the export:
 
 ```rust
 fn execute_wasm_blocking<F>(f: F, max_execution_seconds: f64) -> BlockingResult
@@ -486,8 +487,7 @@ pub(crate) trait WasmEngine: Send {
     // Execution
     fn call_void(&mut self, handle: &InstanceHandle, name: &str) -> Result<(), WasmError>;
     fn call_3i64(&mut self, ...) -> Result<i64, WasmError>;
-    fn call_2i64_blocking(&mut self, ...) -> Result<i64, WasmError>;
-    fn call_3i64_blocking(&mut self, ...) -> Result<i64, WasmError>;
+    fn call_contract(&mut self, ...) -> RuntimeResult<ContractCall>;
 }
 ```
 

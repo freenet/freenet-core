@@ -310,23 +310,22 @@ is bound.
 All guest entry points, including the allocator export and instance setup
 (module start function and `__frnt_set_id`), run under the wall-clock backstop
 and panic capture: on a blocking-pool thread (a plain thread on a
-`current_thread` runtime), with a host-side panic returned as an `Err`. The
-typed calls share ONE body, `call_typed_blocking` in
-`engine/wasmtime_engine.rs`; instance setup runs as one job of its own, whose
-wall-clock bound allows each of its two entries its own budget. Nothing should
-reintroduce a per-entry-point copy or an inline guest call.
+`current_thread` runtime), with a host-side panic returned as an `Err`. Each
+job is a thread handoff the caller waits for, so a contract call is ONE job:
+instance setup, every input buffer and the export. Every guest entry in a job
+has its own full budget, for the epoch trap and for the wall-clock backstop.
+Export calls share ONE body, `enter_guest` in `engine/wasmtime_engine.rs`.
+Nothing should reintroduce a per-entry-point copy, an inline guest call, or a
+separate job per step of a contract call.
 
 ```
-call_3i64()               — delegates
-call_2i64_blocking()      — contracts
-call_3i64_blocking()      — contracts
-initiate_buffer()         — allocator export, contracts and delegates
-        ↓ all four
-call_typed_blocking()     — execute_wasm_blocking
-
-create_instance()         — module start function + __frnt_set_id
-        ↓ one job
-execute_wasm_blocking_within() — wall-clock backstop + panic capture
+call_contract()           # contracts: setup + input buffers + export
+create_instance()         # delegates: module start function + __frnt_set_id
+        ↓ both: run_instance_job(), one job
+call_3i64()               # delegate process()
+initiate_buffer()         # delegate allocator export
+        ↓ both: call_typed_blocking(), one job each
+execute_wasm_blocking()   # wall-clock backstop + panic capture
 ```
 
 `call_void` is the one inline entry left, and only a test calls it.

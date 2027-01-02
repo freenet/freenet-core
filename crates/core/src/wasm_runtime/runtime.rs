@@ -346,9 +346,6 @@ fn decide_host_clock_warning(
 pub(super) struct RunningInstance {
     pub id: i64,
     pub handle: InstanceHandle,
-    /// Whether the contract imports `freenet_contract_io` (streaming buffer support).
-    /// Contracts compiled against stdlib >= 0.3.4 have this; older ones don't.
-    pub supports_streaming: bool,
     /// Set to true when the engine instance has been explicitly cleaned up.
     dropped_from_engine: bool,
 }
@@ -375,15 +372,9 @@ impl RunningInstance {
         let (ptr, size) = engine.memory_info(&handle)?;
         native_api::MEM_ADDR.insert(id, InstanceInfo::new(ptr as i64, size, key));
 
-        // Detect if the contract supports streaming buffers by checking
-        // whether it imports the freenet_contract_io namespace. Contracts
-        // compiled against stdlib >= 0.3.4 have this import.
-        let supports_streaming = engine.module_has_streaming_io(module);
-
         Ok(Self {
             id,
             handle,
-            supports_streaming,
             dropped_from_engine: false,
         })
     }
@@ -1544,89 +1535,6 @@ impl Runtime {
         }
     }
 
-    /// Write data into a streaming buffer with a `[total_len: u32]` header.
-    ///
-    /// Allocates a buffer of at most `max_cap` bytes, writes the header and
-    /// as much data as fits. If the data exceeds the buffer capacity, the
-    /// remainder is stored in `CONTRACT_IO` for on-demand refill.
-    pub(super) fn write_streaming_buf(
-        &mut self,
-        handle: &InstanceHandle,
-        instance_id: i64,
-        data: &[u8],
-        max_cap: usize,
-    ) -> RuntimeResult<*mut BufferBuilder> {
-        use super::native_api::{CONTRACT_IO, PendingContractData};
-
-        // Header: 4 bytes for total payload length (LE u32)
-        let header_size = 4usize;
-        debug_assert!(max_cap >= header_size, "max_cap must be >= {header_size}");
-        if data.len() > u32::MAX as usize {
-            return Err(super::ContractExecError::InvalidArrayLength(data.len()).into());
-        }
-        let buf_cap = max_cap.min(data.len().saturating_add(header_size));
-        let mut buf = self.init_buf_with_capacity(handle, buf_cap)?;
-
-        let total_len = data.len() as u32;
-        buf.write(total_len.to_le_bytes())?;
-
-        // Write as much data as fits in the remaining capacity
-        let first_chunk_size = data.len().min(buf_cap - header_size);
-        buf.write(&data[..first_chunk_size])?;
-
-        let ptr = buf.ptr();
-
-        // Store remainder for the fill callback if data didn't fit
-        if first_chunk_size < data.len() {
-            CONTRACT_IO.insert(
-                (instance_id, ptr as i64),
-                PendingContractData {
-                    data: data[first_chunk_size..].to_vec(),
-                    cursor: 0,
-                },
-            );
-        }
-
-        Ok(ptr)
-    }
-
-    /// Write data into a WASM buffer, choosing between the streaming protocol
-    /// (for contracts compiled against stdlib >= 0.3.4) and the legacy one-shot
-    /// protocol (for older contracts).
-    pub(super) fn write_contract_buf(
-        &mut self,
-        running: &RunningInstance,
-        data: &[u8],
-        max_cap: usize,
-    ) -> RuntimeResult<*mut BufferBuilder> {
-        if running.supports_streaming {
-            self.write_streaming_buf(&running.handle, running.id, data, max_cap)
-        } else {
-            let mut buf = self.init_buf(&running.handle, data)?;
-            buf.write(data)?;
-            Ok(buf.ptr())
-        }
-    }
-
-    /// Write bincode-serialized data into a WASM buffer, choosing between
-    /// streaming and legacy protocols.
-    pub(super) fn write_contract_buf_serialized<T: serde::Serialize + ?Sized>(
-        &mut self,
-        running: &RunningInstance,
-        value: &T,
-        max_cap: usize,
-    ) -> RuntimeResult<*mut BufferBuilder> {
-        if running.supports_streaming {
-            let serialized = bincode::serialize(value)?;
-            self.write_streaming_buf(&running.handle, running.id, &serialized, max_cap)
-        } else {
-            let size = bincode::serialized_size(value)? as usize;
-            let mut buf = self.init_buf_with_capacity(&running.handle, size)?;
-            bincode::serialize_into(&mut buf, value)?;
-            Ok(buf.ptr())
-        }
-    }
-
     pub(super) fn linear_mem(&mut self, handle: &InstanceHandle) -> RuntimeResult<WasmLinearMem> {
         let (ptr, size) = self.engine.memory_info(handle)?;
         // SAFETY: `ptr` and `size` come from the engine's live memory export for this
@@ -1674,32 +1582,13 @@ impl Runtime {
         parameters: &Parameters,
         req_bytes: usize,
     ) -> RuntimeResult<RunningInstance> {
-        self.prepare_contract_call_inner(key, parameters, req_bytes, None)
-    }
-
-    /// Like [`Self::prepare_contract_call`], but lets the caller supply the
-    /// contract it already has in hand (`already_fetched`) to use on a
-    /// module-cache miss, instead of re-fetching it from `contract_store`.
-    ///
-    /// This closes the store→fetch round-trip described in issue #2216:
-    /// `verify_and_store_contract` hands a freshly-received `ContractContainer`
-    /// to `contract_store.store_contract`, then immediately needed the same
-    /// bytes again to compile the module on the (guaranteed, for a brand-new
-    /// contract) cache miss. Passing the contract through means that path
-    /// never re-reads what it just wrote.
-    ///
-    /// When `already_fetched` is `None` this is behaviorally identical to
-    /// `prepare_contract_call` (used by every call site that doesn't already
-    /// hold the contract, e.g. `update_state`/`summarize_state` on a contract
-    /// that's merely being re-validated).
-    pub(super) fn prepare_contract_call_with_contract(
-        &mut self,
-        key: &ContractKey,
-        parameters: &Parameters,
-        req_bytes: usize,
-        already_fetched: &ContractContainer,
-    ) -> RuntimeResult<RunningInstance> {
-        self.prepare_contract_call_inner(key, parameters, req_bytes, Some(already_fetched))
+        let module = self.contract_module(key, parameters)?;
+        RunningInstance::new(
+            &mut self.engine,
+            &module,
+            Key::Contract(*key.id()),
+            req_bytes,
+        )
     }
 
     /// The compiled module for `key`'s code, from the shared cache or compiled
@@ -1712,23 +1601,15 @@ impl Runtime {
         self.contract_module_inner(key, parameters, None)
     }
 
-    fn prepare_contract_call_inner(
-        &mut self,
-        key: &ContractKey,
-        parameters: &Parameters,
-        req_bytes: usize,
-        already_fetched: Option<&ContractContainer>,
-    ) -> RuntimeResult<RunningInstance> {
-        let module = self.contract_module_inner(key, parameters, already_fetched)?;
-        RunningInstance::new(
-            &mut self.engine,
-            &module,
-            Key::Contract(*key.id()),
-            req_bytes,
-        )
-    }
-
-    fn contract_module_inner(
+    /// [`Self::contract_module`], but a module-cache miss compiles
+    /// `already_fetched`, if given, instead of fetching the contract again.
+    ///
+    /// This closes the store→fetch round-trip described in issue #2216:
+    /// `verify_and_store_contract` hands a freshly-received `ContractContainer`
+    /// to `contract_store.store_contract`, then immediately needed the same
+    /// bytes again to compile the module on the (guaranteed, for a brand-new
+    /// contract) cache miss.
+    pub(super) fn contract_module_inner(
         &mut self,
         key: &ContractKey,
         parameters: &Parameters,
@@ -3314,7 +3195,7 @@ mod host_clock_warning_call_site_pin {
                 // the `_` arm, its quote was pushed, and the NEXT iteration read
                 // that quote as a string opener and blanked everything to the
                 // following `"` in the file. Measured on `'"'` inserted into
-                // `prepare_contract_call_inner`: the scraped region grew from
+                // `contract_module_inner`: the scraped region grew from
                 // 5,389 to 21,441 bytes, swallowing three later functions, with
                 // every assertion still green.
                 //
@@ -3467,7 +3348,7 @@ mod host_clock_warning_call_site_pin {
     /// The arm used to match only `'{'` and `'}'`; `'"'` fell through to `_`,
     /// its quote was pushed, and the next iteration read that quote as a string
     /// opener and blanked everything to the following `"` in the file. Measured
-    /// before the fix: inserting `let _q = '"';` into `prepare_contract_call_inner`
+    /// before the fix: inserting `let _q = '"';` into `contract_module_inner`
     /// grew its scraped region from 5,389 to 21,441 bytes — three whole functions
     /// — with all 26 tests still green. Precisely the silent widening this
     /// function exists to prevent.

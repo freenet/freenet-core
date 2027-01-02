@@ -715,6 +715,7 @@ async fn drive_client_get_inner(
                         false,
                         crate::ring::DemandOrigin::ClientGet,
                         crate::contract::PutOrigin::GetCacheWrite,
+                        None,
                     )
                     .await;
                     driver.note_stored_state(key, state_stored.accepted_remote);
@@ -2628,6 +2629,7 @@ async fn resolve_originator_code_hash(
                     false,
                     demand_origin,
                     put_origin,
+                    None,
                 )
                 .await;
                 progress.state_stored = cached.accepted_remote;
@@ -3393,6 +3395,10 @@ fn note_reply_not_for_request() {
 /// or a sub-op fetch). Here it is telemetry only, threaded from the call site
 /// because only the call site knows which driver it is (the streamed path
 /// derives `is_client_requester` from it; see `assemble_and_cache_stream`).
+///
+/// `local_read`: set when the caller read `state` and `contract` from this
+/// node's own store, to the contract's state token from before that read. While
+/// the token stands, the store still holds them and is not read again.
 // NAMING LANDMINE: "cache"/"store" here means HOSTING, not a lesser cache tier. A
 // peer stores a contract because a GET routed through it, and a routed GET is a
 // demand signal, so the peer HOSTS the contract (WASM+state, kept fresh in the
@@ -3410,6 +3416,7 @@ async fn cache_contract_locally(
     for_subscription: bool,
     demand_origin: crate::ring::DemandOrigin,
     put_origin: crate::contract::PutOrigin,
+    local_read: Option<crate::ring::StateHashToken>,
 ) -> CacheOutcome {
     // EXPERIMENT-ONLY (findability_probe): suppress RELAY-path GET-return caching
     // so the seeded copy cannot self-scatter along successful GET return paths
@@ -3448,12 +3455,23 @@ async fn cache_contract_locally(
     let token_before_read = op_manager.ring.state_hash_token(&key);
     // The code is asked for only to learn whether it is there, and only when
     // the reply could replace it. The store keeps recently used code in memory.
-    let local_state = op_manager
-        .notify_contract_handler(ContractHandlerEvent::GetQuery {
-            instance_id: *key.id(),
-            return_contract_code: contract.is_some(),
+    let read_is_current = local_read == Some(token_before_read);
+    let local_state = if read_is_current {
+        Ok(ContractHandlerEvent::GetResponse {
+            key: Some(key),
+            response: Ok(StoreResponse {
+                state: Some(state.clone()),
+                contract: contract.clone(),
+            }),
         })
-        .await;
+    } else {
+        op_manager
+            .notify_contract_handler(ContractHandlerEvent::GetQuery {
+                instance_id: *key.id(),
+                return_contract_code: contract.is_some(),
+            })
+            .await
+    };
     let (state_matches, code_held) = match &local_state {
         Ok(ContractHandlerEvent::GetResponse {
             response:
@@ -3462,7 +3480,10 @@ async fn cache_contract_locally(
                     contract: local_code,
                 }),
             ..
-        }) => (local.as_ref() == state.as_ref(), local_code.is_some()),
+        }) => (
+            read_is_current || local.as_ref() == state.as_ref(),
+            local_code.is_some(),
+        ),
         _ => (false, false),
     };
 
@@ -4002,6 +4023,7 @@ async fn assemble_and_cache_stream(
         false,
         demand_origin,
         put_origin,
+        None,
     )
     .await;
     Ok(StreamProgress {
@@ -4837,6 +4859,7 @@ async fn drive_sub_op_get(
                         false,
                         demand_origin,
                         put_origin,
+                        None,
                     )
                     .await;
                 }
@@ -6856,9 +6879,8 @@ where
         .supports_code_hash_first(upstream_addr)
         && let Some(ref c) = contract
         && let Some((code, params)) = extract_code_and_params(c)
-        && CodeHash::from_code(code.data()) == *key.code_hash()
         && *code.hash() == *key.code_hash()
-        && crate::contract::wasm_is_valid_without_debug_sections(code.data()).is_ok()
+        && op_manager.verified_code.check(&code)
     {
         return relay_send_found_code_hash(
             op_manager,
@@ -7371,6 +7393,7 @@ async fn cache_piped_code_hash_stream(
         subscribe,
         demand_origin,
         crate::contract::PutOrigin::GetCacheWrite,
+        None,
     )
     .await;
     copy
@@ -7488,6 +7511,15 @@ where
     new_visited.mark_visited(upstream_addr);
 
     // ── Short-circuit 1: Local cache hit with interest ───────────────────
+    // Taken before the read, so if it still stands later the copy read here is
+    // still the stored one (see `cache_contract_locally`). The full key is not
+    // known yet; tokens are kept by instance id alone, as key equality is.
+    let local_read = op_manager
+        .ring
+        .state_hash_token(&ContractKey::from_id_and_code(
+            instance_id,
+            CodeHash::new([0; 32]),
+        ));
     let (local_value, local_fallback) = match check_local_with_interest_gate(
         op_manager,
         &instance_id,
@@ -7663,6 +7695,7 @@ where
                 subscribe,
                 demand_origin,
                 crate::contract::PutOrigin::GetCacheWrite,
+                Some(local_read),
             )
             .await;
         }
@@ -7747,6 +7780,7 @@ where
                     subscribe,
                     demand_origin,
                     crate::contract::PutOrigin::GetCacheWrite,
+                    Some(local_read),
                 )
                 .await;
             }
@@ -7954,6 +7988,7 @@ where
                             subscribe,
                             demand_origin,
                             crate::contract::PutOrigin::GetCacheWrite,
+                            Some(local_read),
                         )
                         .await;
                     }
@@ -8513,6 +8548,7 @@ where
                         subscribe,
                         demand_origin,
                         crate::contract::PutOrigin::GetCacheWrite,
+                        None,
                     )
                     .await
                 } else {
@@ -8698,6 +8734,7 @@ where
                                         subscribe,
                                         demand_origin,
                                         crate::contract::PutOrigin::GetCacheWrite,
+                                        None,
                                     )
                                     .await
                                     .accepted_remote;
@@ -8875,6 +8912,7 @@ where
                                     subscribe,
                                     demand_origin,
                                     crate::contract::PutOrigin::GetCacheWrite,
+                                    None,
                                 )
                                 .await;
                                 // Existence proof (#5657) requires state from
@@ -13171,10 +13209,11 @@ mod tests {
             }
             assert_eq!(
                 args.len(),
-                10,
-                "relay callsite #{idx} should pass ten arguments (op_manager, \
+                11,
+                "relay callsite #{idx} should pass eleven arguments (op_manager, \
                  requested, key, state, contract, is_client_requester, cause, \
-                 for_subscription, demand_origin, put_origin). Call text: {call}"
+                 for_subscription, demand_origin, put_origin, local_read). \
+                 Call text: {call}"
             );
             assert_eq!(
                 args[9], "crate::contract::PutOrigin::GetCacheWrite",
@@ -22725,8 +22764,8 @@ mod outbound_budget_relay_tests {
 mod reply_hosting_gate_tests {
     use super::*;
     use crate::operations::route_attempt::driver_test_support::{
-        accept_stores, lose_stores, op_manager_with_peers_and_store, put_origins, reject_stores,
-        set_put_state_changed, set_stored_contract,
+        accept_stores, get_queries, lose_stores, op_manager_with_peers_and_store, put_origins,
+        reject_stores, set_put_state_changed, set_stored_contract,
     };
     use crate::operations::test_utils::make_contract_key;
     use freenet_stdlib::prelude::CodeHash;
@@ -22793,6 +22832,7 @@ mod reply_hosting_gate_tests {
             false,
             crate::ring::DemandOrigin::Other,
             crate::contract::PutOrigin::GetCacheWrite,
+            None,
         )
         .await;
         let hosted_count = op_manager.ring.hosting_contracts_count();
@@ -22804,6 +22844,92 @@ mod reply_hosting_gate_tests {
             hosted_count,
             client_access: op_manager.ring.has_recent_local_client_access(&reply_key),
         }
+    }
+
+    /// A relay that answers a GET from its own store does not read it again to
+    /// cache the answer, on every arm that serves a local copy; the hosting
+    /// bookkeeping still runs. A copy this node has not yet advertised costs one
+    /// more read: admission checks the code is stored before advertising it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_relay_serving_its_own_copy_does_not_read_it_again() {
+        for (label, htl, formed, reads) in [
+            ("one-read-interest", 3, true, 1),
+            ("one-read-htl-0", 0, false, 2),
+            ("one-read-no-peers", 3, false, 2),
+        ] {
+            let (op_manager, _rx, _peers, _guards, store) =
+                op_manager_with_peers_and_store(label, 0).await;
+            let (code, key) = contract(41);
+            *store.lock() = Some((key, WrappedState::new(vec![5; 8])));
+            set_stored_contract(label, Some(code));
+            op_manager.ring.host_contract(
+                key,
+                8,
+                crate::ring::AccessType::Put,
+                crate::ring::HostingCause::Other,
+            );
+            if formed {
+                op_manager.interest_manager.register_local_hosting(&key);
+                op_manager.neighbor_hosting.on_contract_hosted(&key);
+            }
+            let tx = Transaction::new::<GetMsg>();
+            drive_relay_get_inner(
+                &op_manager,
+                &crate::operations::test_utils::MockNetworkBridge::new(),
+                tx,
+                *key.id(),
+                htl,
+                "127.0.0.1:42101".parse().unwrap(),
+                false,
+                VisitedPeers::new(&tx),
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(get_queries(label), reads, "{label}");
+            assert!(put_origins(label).is_empty(), "{label}");
+            let entry = op_manager.ring.hosted_entry_for_test(&key).unwrap();
+            assert_eq!(entry.transit_read_count, 1, "{label}: the read is counted");
+        }
+    }
+
+    /// A write after the caller's read makes that read worthless: the store is
+    /// read again, and the newer state there is not mistaken for the old one.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_local_read_is_not_trusted_after_a_write() {
+        let label = "local-read-then-write";
+        let (op_manager, _rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store(label, 1).await;
+        let (_, key) = contract(42);
+        let cache = async |local_read| {
+            cache_contract_locally(
+                &op_manager,
+                key.id(),
+                key,
+                WrappedState::new(vec![1; 4]),
+                None,
+                false,
+                crate::ring::HostingCause::Other,
+                false,
+                crate::ring::DemandOrigin::Other,
+                crate::contract::PutOrigin::GetCacheWrite,
+                Some(local_read),
+            )
+            .await
+        };
+        let token = op_manager.ring.state_hash_token(&key);
+        *store.lock() = Some((key, WrappedState::new(vec![2; 4])));
+        op_manager.ring.commit_state_write(&key, 4);
+        let outcome = cache(token).await;
+        assert_eq!(get_queries(label), 1);
+        assert!(!outcome.local_copy && !op_manager.ring.is_hosting_contract(&key));
+
+        // Control: with no write since the read, it is trusted. The one read
+        // added is admission's, which looks for the code of a new host.
+        let outcome = cache(op_manager.ring.state_hash_token(&key)).await;
+        assert_eq!(get_queries(label), 2);
+        assert!(outcome.local_copy);
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -22952,6 +23078,7 @@ mod reply_hosting_gate_tests {
             false,
             crate::ring::DemandOrigin::Other,
             crate::contract::PutOrigin::GetCacheWrite,
+            None,
         )
         .await;
         assert!(outcome.accepted_remote && outcome.local_copy);
@@ -22985,6 +23112,7 @@ mod reply_hosting_gate_tests {
             false,
             crate::ring::DemandOrigin::Other,
             crate::contract::PutOrigin::GetCacheWrite,
+            None,
         )
         .await
     }
@@ -23111,6 +23239,7 @@ mod reply_hosting_gate_tests {
                     false,
                     crate::ring::DemandOrigin::Other,
                     crate::contract::PutOrigin::GetCacheWrite,
+                    None,
                 )
                 .await
             };
@@ -23208,6 +23337,7 @@ mod reply_hosting_gate_tests {
             false,
             crate::ring::DemandOrigin::Other,
             crate::contract::PutOrigin::GetCacheWrite,
+            None,
         )
         .await;
         assert!(held.local_copy && !held.accepted_remote);
@@ -27105,6 +27235,7 @@ mod code_hash_first_get_tests {
                 subscribe,
                 origin,
                 crate::contract::PutOrigin::GetCacheWrite,
+                None,
             )
             .await;
             let case = format!("{cause:?} subscribe={subscribe} {origin:?}");
@@ -27139,6 +27270,7 @@ mod code_hash_first_get_tests {
             false,
             DemandOrigin::RemoteSubOp,
             crate::contract::PutOrigin::GetCacheWrite,
+            None,
         )
         .await;
         assert!(outcome.local_copy);
@@ -27183,6 +27315,7 @@ mod code_hash_first_get_tests {
                 false,
                 crate::ring::DemandOrigin::RepairSubOp,
                 crate::contract::PutOrigin::GetCacheWrite,
+                None,
             )
             .await;
             assert!(outcome.local_copy);
@@ -27225,6 +27358,7 @@ mod code_hash_first_get_tests {
                 false,
                 DemandOrigin::RemoteSubOp,
                 crate::contract::PutOrigin::GetCacheWrite,
+                None,
             )
             .await;
             assert!(!outcome.local_copy);
@@ -27364,6 +27498,7 @@ mod code_hash_first_get_tests {
             false,
             crate::ring::DemandOrigin::TransitGet,
             crate::contract::PutOrigin::GetCacheWrite,
+            None,
         )
         .await;
         assert!(
@@ -27395,6 +27530,7 @@ mod code_hash_first_get_tests {
             false,
             crate::ring::DemandOrigin::RepairSubOp,
             crate::contract::PutOrigin::GetCacheWrite,
+            None,
         )
         .await;
         assert!(sub_op_outcome.local_copy);
@@ -27428,6 +27564,7 @@ mod code_hash_first_get_tests {
             true,
             crate::ring::DemandOrigin::TransitGet,
             crate::contract::PutOrigin::GetCacheWrite,
+            None,
         )
         .await;
         assert!(sub_transit_outcome.local_copy);
@@ -27464,6 +27601,7 @@ mod code_hash_first_get_tests {
             false,
             crate::ring::DemandOrigin::TransitGet,
             crate::contract::PutOrigin::GetCacheWrite,
+            None,
         )
         .await;
         assert!(in_use_outcome.local_copy);
@@ -27498,6 +27636,7 @@ mod code_hash_first_get_tests {
             false,
             crate::ring::DemandOrigin::ClientGet,
             crate::contract::PutOrigin::GetCacheWrite,
+            None,
         )
         .await;
         assert!(client_outcome.local_copy);
@@ -27770,6 +27909,7 @@ mod code_hash_first_get_tests {
                 false,
                 crate::ring::DemandOrigin::ClientGet,
                 crate::contract::PutOrigin::GetCacheWrite,
+                None,
             ),
             async {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -28362,6 +28502,7 @@ mod code_hash_first_get_tests {
             false,
             crate::ring::DemandOrigin::TransitGet,
             crate::contract::PutOrigin::GetCacheWrite,
+            None,
         )
         .await;
         assert_eq!(
@@ -28424,6 +28565,7 @@ mod code_hash_first_get_tests {
             false,
             crate::ring::DemandOrigin::TransitGet,
             crate::contract::PutOrigin::GetCacheWrite,
+            None,
         )
         .await;
         assert_eq!(outcome, CacheOutcome::default());
@@ -28729,6 +28871,7 @@ mod code_hash_first_get_tests {
                 false,
                 crate::ring::DemandOrigin::TransitGet,
                 crate::contract::PutOrigin::GetCacheWrite,
+                None,
             )
             .await;
             assert_eq!(
@@ -28784,6 +28927,7 @@ mod code_hash_first_get_tests {
                 false,
                 crate::ring::DemandOrigin::TransitGet,
                 crate::contract::PutOrigin::GetCacheWrite,
+                None,
             )
             .await
         });
@@ -28839,6 +28983,7 @@ mod code_hash_first_get_tests {
                 false,
                 crate::ring::DemandOrigin::TransitGet,
                 crate::contract::PutOrigin::GetCacheWrite,
+                None,
             )
             .await
         });
