@@ -2443,7 +2443,21 @@ mod pr6636_subscribe_admission_tests {
         use crate::operations::route_attempt::driver_test_support::{Answer, Step, serve_attempts};
         let (op_manager, rx, peers, guards, _store) =
             op_manager_with_peers_and_store(node_id, 2).await;
-        let contract = crate::operations::test_utils::make_test_contract(node_id.as_bytes());
+        // A contract nearer to this node than to the requester, whose
+        // subscription then entitles this node to a link toward the key.
+        let own = op_manager.ring.connection_manager.own_location();
+        let (own, requester) = (own.location(), peers[0].location());
+        let (own, requester) = (own.expect("own location"), requester.expect("location"));
+        let contract = (0u32..1000)
+            .map(|i| {
+                let seed = format!("{node_id}-{i}");
+                crate::operations::test_utils::make_test_contract(seed.as_bytes())
+            })
+            .find(|contract| {
+                let at = crate::ring::Location::from(&contract.key());
+                own.distance(at) < requester.distance(at)
+            })
+            .expect("a contract nearer to this node");
         let key = contract.key();
         let hop = peers[1].clone();
         serve_attempts(
@@ -2552,6 +2566,10 @@ mod pr6636_subscribe_admission_tests {
                 .is_some_and(|interest| interest.is_upstream),
             "the peer that answered is our upstream"
         );
+        assert!(
+            op_manager.ring.can_request_subscription(&key),
+            "linked already, so no subscribe toward the key of our own"
+        );
         assert_eq!(op_manager.ring.subscriber_hold_count(), 0);
         assert_eq!(op_manager.relay_driver_admission.in_flight(), 0);
     }
@@ -2618,8 +2636,8 @@ mod pr6636_subscribe_admission_tests {
     }
 
     /// When the peer that answered `Subscribed` has gone by the time the body
-    /// arrives, the requester is registered but that peer is not recorded as
-    /// our upstream.
+    /// arrives, the requester is registered, that peer is not recorded as our
+    /// upstream, and this node subscribes toward the key at once.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn late_body_records_no_upstream_that_has_gone() {
         let (op_manager, key, [requester, holder], _guards) =
@@ -2630,6 +2648,21 @@ mod pr6636_subscribe_admission_tests {
             .ring
             .connection_manager
             .prune_alive_connection(holder.socket_addr().expect("holder address"));
+        // Some other peer nearer to the key, or this node would be the root,
+        // which needs no link.
+        let at = crate::ring::Location::from(&key);
+        let connections = &op_manager.ring.connection_manager;
+        let own = connections.own_location().location().expect("own location");
+        let nearer = (36000u16..37000)
+            .map(|port| std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+            .find(|a| crate::ring::Location::from_address(a).distance(at) < own.distance(at))
+            .expect("an address nearer to the key");
+        assert!(connections.add_connection(
+            crate::ring::Location::from_address(&nearer),
+            nearer,
+            crate::transport::TransportKeypair::new().public().clone(),
+            false,
+        ));
 
         tokio::time::sleep(LATE_BODY_DELAY).await;
         assert!(op_manager.ring.has_downstream_subscribers(&key));
@@ -2639,6 +2672,10 @@ mod pr6636_subscribe_admission_tests {
                 .interest_manager
                 .get_peer_interest(&key, &holder)
                 .is_none()
+        );
+        assert!(
+            !op_manager.ring.can_request_subscription(&key),
+            "our own subscribe is in flight"
         );
     }
 
