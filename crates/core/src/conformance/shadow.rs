@@ -111,6 +111,17 @@ const MAX_CASES_PER_PROBE: usize = 64;
 /// where `fdev` reports a verdict, and the two would stop meaning the same thing.
 const PROBE_TIME_BUDGET: Duration = Duration::from_secs(10);
 
+/// The budget for tests that run a real probe and assert on what it found: none.
+///
+/// [`PROBE_TIME_BUDGET`] is real elapsed time, so on a loaded machine it can run out
+/// before any case has run, and a test about verdicts then fails for a reason that has
+/// nothing to do with verdicts. Such a probe still ends: it runs at most
+/// `MAX_CASES_PER_PROBE` cases, each with a bounded number of contract calls, and every
+/// call traps at the runtime's own deadline. The budget itself is tested by
+/// `the_time_budget_stops_a_probe`, which passes its own.
+#[cfg(test)]
+const TEST_PROBE_TIME_BUDGET: Duration = Duration::MAX;
+
 /// Filename of the per-peer focus salt inside the capture directory.
 const SALT_FILE: &str = "focus-salt";
 
@@ -1125,6 +1136,9 @@ pub(crate) async fn probe(
 /// slow enough to trip a ten-second ceiling without making the suite take ten
 /// seconds. Injecting it lets a test prove the check fires and stops the probe,
 /// which is the part that can regress; the constant itself is a tuning choice.
+///
+/// It also lets tests about a probe's RESULT run without a deadline, so they do not
+/// depend on how busy the machine is: see `TEST_PROBE_TIME_BUDGET`.
 pub(crate) async fn probe_with_budget(
     work: Vec<ProbeWork>,
     store: Option<PathBuf>,
@@ -1663,10 +1677,11 @@ pub(crate) async fn probe_fixture_contract(
          assertion downstream of this proves nothing"
     );
 
-    let (mut report, findings) = probe(
+    let (mut report, findings) = probe_with_budget(
         work,
         Some(store_dir.path().to_path_buf()),
         EnforcementMode::Shadow,
+        TEST_PROBE_TIME_BUDGET,
     )
     .await;
     // The same fold `capture::run_writer` applies before publishing. Discarding it
@@ -1908,8 +1923,13 @@ mod tests {
         // as `candidate_source=sampler`.
         let focus = runner.focus(None, &samplers.keys().copied().collect::<Vec<_>>());
         let (work, awaiting) = runner.select(&focus, samplers);
-        let (mut report, findings) =
-            probe(work, store.map(|p| p.to_path_buf()), runner.mode()).await;
+        let (mut report, findings) = probe_with_budget(
+            work,
+            store.map(|p| p.to_path_buf()),
+            runner.mode(),
+            TEST_PROBE_TIME_BUDGET,
+        )
+        .await;
         // The writer's own fold, for the same reason `probe_fixture_contract` applies
         // it: a report that skipped it is one no live peer publishes.
         count_awaiting_samples(&mut report, awaiting);
@@ -3671,10 +3691,11 @@ mod tests {
         assert_eq!(work.len(), 1, "the fixture contract was not selected");
         adjust(&mut work[0].1);
         let bundle = work[0].1.clone();
-        let (report, _) = probe(
+        let (report, _) = probe_with_budget(
             work,
             Some(store_dir.path().to_path_buf()),
             EnforcementMode::Shadow,
+            TEST_PROBE_TIME_BUDGET,
         )
         .await;
         Ok((id, report, bundle))
@@ -4010,13 +4031,13 @@ mod tests {
             );
             assert_eq!(
                 report.probed, 1,
-                "mode {mode} was not probed at all (skipped_no_code={}, \
-                 skipped_no_samples={}), so its verdict means nothing",
-                report.skipped_no_code, report.skipped_no_samples
+                "mode {mode} was not probed at all, so its verdict means nothing: \
+                 {report:?}"
             );
             assert!(
                 report.cases > 0,
-                "mode {mode} was probed but no case ran, so nothing was checked"
+                "mode {mode} was probed but no case ran, so nothing was checked: \
+                 {report:?}"
             );
             outcomes.push((mode, report));
         }
