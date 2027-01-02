@@ -4881,6 +4881,81 @@ mod disconnect_and_refusal_tests {
         assert!(!holds_slot(&h, client, *contract_key().id()).await);
     }
 
+    /// A node with a peer that cannot be reached, so that a search for the
+    /// contract fails while the node still has it.
+    async fn harness_with_unreachable_peer(id: &str) -> Harness {
+        let mut h = harness(id, false, false, true).await;
+        stop_event_loop(&mut h);
+        let addr: std::net::SocketAddr = "127.0.0.1:31338".parse().unwrap();
+        assert!(h.op_manager.ring.connection_manager.add_connection(
+            crate::ring::Location::from_address(&addr),
+            addr,
+            crate::transport::TransportKeypair::new().public().clone(),
+            false,
+        ));
+        h
+    }
+
+    /// A Subscribe on a node that hosts the contract succeeds when no peer can
+    /// serve as its upstream, and stays due for renewal, which looks for one.
+    /// Removing it would leave the only host of a contract, or the closest to
+    /// its key, unable to subscribe its own clients.
+    #[tokio::test(flavor = "current_thread")]
+    async fn subscribe_to_a_hosted_contract_outlives_a_failed_search() {
+        let mut h = harness_with_unreachable_peer("hosted-subscribe").await;
+        let _ = h.op_manager.ring.host_contract(
+            contract_key(),
+            1,
+            crate::ring::AccessType::Put,
+            crate::ring::HostingCause::TransitPut,
+        );
+        assert!(h.op_manager.ring.contracts_needing_renewal().is_empty());
+        let client = ClientId::next();
+        send(&h, client, subscribe_request())
+            .await
+            .expect("started");
+        let result = next_result(&mut h).await;
+        assert!(
+            matches!(
+                result,
+                Ok(freenet_stdlib::client_api::HostResponse::ContractResponse(
+                    freenet_stdlib::client_api::ContractResponse::SubscribeResponse {
+                        subscribed: true,
+                        ..
+                    }
+                ))
+            ),
+            "the client is subscribed to the hosted copy: {result:?}"
+        );
+        assert_eq!(
+            h.op_manager.ring.contracts_needing_renewal(),
+            vec![contract_key()],
+            "renewal looks for an upstream"
+        );
+        assert!(
+            h.op_manager
+                .interest_manager
+                .has_local_interest(&contract_key())
+        );
+        assert!(holds_slot(&h, client, *contract_key().id()).await);
+    }
+
+    /// A stored copy the node no longer hosts is not renewed, so a Subscribe to
+    /// it still fails with the search and frees its slot.
+    #[tokio::test(flavor = "current_thread")]
+    async fn subscribe_to_an_unhosted_copy_fails_with_the_search() {
+        let mut h = harness_with_unreachable_peer("unhosted-subscribe").await;
+        let client = ClientId::next();
+        hold_removals(&h);
+        send(&h, client, subscribe_request())
+            .await
+            .expect("started");
+        result_after_removal(&mut h, client, *contract_key().id())
+            .await
+            .expect_err("the subscribe fails");
+        assert!(!holds_slot(&h, client, *contract_key().id()).await);
+    }
+
     /// Same for a GET with `subscribe: true`.
     #[tokio::test(flavor = "current_thread")]
     async fn failed_subscribing_get_frees_its_slot() {

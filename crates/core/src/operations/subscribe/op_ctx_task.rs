@@ -36,7 +36,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use freenet_stdlib::client_api::{ContractResponse, ErrorKind, HostResponse};
-use freenet_stdlib::prelude::ContractInstanceId;
+use freenet_stdlib::prelude::{ContractInstanceId, ContractKey};
 
 use crate::client_events::HostResult;
 use crate::config::{GlobalExecutor, GlobalRng, OPERATION_TTL};
@@ -182,7 +182,7 @@ async fn drive_and_deliver(
     // [`drive_client_subscribe_inner`] with `is_renewal=true` AND a
     // different delivery path (returned outcome instead of
     // `result_router_tx`).
-    let outcome = drive_client_subscribe(
+    let mut outcome = drive_client_subscribe(
         op_manager.clone(),
         instance_id,
         client_tx,
@@ -192,11 +192,50 @@ async fn drive_and_deliver(
     )
     .await;
     if let Some(attempt) = subscribe_attempt {
+        if matches!(outcome, DriverOutcome::Publish(Err(_))) {
+            if let Some(key) = subscribe_to_hosted_copy(&op_manager, instance_id).await {
+                tracing::debug!(
+                    tx = %client_tx,
+                    contract = %key,
+                    "subscribe: no upstream found; serving the client from the hosted copy"
+                );
+                outcome = DriverOutcome::Publish(Ok(HostResponse::ContractResponse(
+                    ContractResponse::SubscribeResponse {
+                        key,
+                        subscribed: true,
+                    },
+                )));
+            }
+        }
         attempt
             .settle(classify_subscribe_outcome_for_op_stats(&outcome))
             .await;
     }
     deliver_outcome(&op_manager, client_tx, instance_id, outcome);
+}
+
+/// Subscribe a client to the copy this node hosts, when the search for an
+/// upstream failed. `None` if the node does not host the contract.
+///
+/// The host may be the only one, or the closest to the key, and then no peer can
+/// answer its SUBSCRIBE. The client still gets every update that reaches this
+/// node, and its subscription makes renewal look for an upstream each cycle
+/// (`contracts_needing_renewal`, which needs the contract in the hosting cache).
+/// A GET with `subscribe: true` for a hosted contract, and a Subscribe on a node
+/// without peers, succeed on the same terms.
+///
+/// Installs no subscription lease: that would stop renewal from looking.
+async fn subscribe_to_hosted_copy(
+    op_manager: &OpManager,
+    instance_id: ContractInstanceId,
+) -> Option<ContractKey> {
+    let key = crate::operations::has_contract(op_manager, instance_id)
+        .await
+        .ok()
+        .flatten()
+        .filter(|key| op_manager.ring.is_hosting_contract(key))?;
+    super::take_subscribe_interest(op_manager, key, InterestOwner::Clients, false).await;
+    Some(key)
 }
 
 /// Outcome of a renewal subscribe (`ring::connection_maintenance`).

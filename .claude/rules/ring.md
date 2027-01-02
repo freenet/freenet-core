@@ -806,6 +806,9 @@ Concrete cases in this crate:
   as a failure. The last failed attempt removes the subscription and frees its
   slots, unless a request has established it. A new path that registers a
   client's listener must settle its attempt, or the subscription is removed.
+  A Subscribe whose upstream search fails on a node that hosts the contract is
+  a success (`subscribe_to_hosted_copy`): the node may be the only host or the
+  closest to the key, and renewal picks up the upstream from the client's entry.
 
 Audit grep when adding a new method that touches multiple DashMaps:
 - Identify the primary map whose presence is the source of truth for
