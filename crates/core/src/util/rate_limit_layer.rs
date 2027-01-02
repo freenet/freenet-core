@@ -192,8 +192,8 @@ impl RateLimiter {
                 let total = self.inner.total_dropped.load(Ordering::Relaxed);
 
                 if dropped > 0 {
-                    // Use eprintln to bypass the rate limiter itself
-                    eprintln!(
+                    // Straight to stderr, to bypass the rate limiter itself
+                    crate::stderr_line!(
                         "[RATE LIMIT] Dropped {} log events in last {}s (total dropped: {}). \
                          Max rate: {}/sec. Consider investigating log spam.",
                         dropped,
@@ -332,7 +332,7 @@ impl PerCallsiteRateLimiter {
                         .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
                         .is_ok()
                     {
-                        eprintln!(
+                        crate::stderr_line!(
                             "[RATE LIMIT per-callsite] tracked-callsite cap reached \
                              ({MAX_TRACKED_CALLSITES} entries). New callsites are \
                              passing through unrate-limited until existing entries \
@@ -419,7 +419,7 @@ impl PerCallsiteRateLimiter {
         }
         offenders.sort_by_key(|a| std::cmp::Reverse(a.1));
         for (site, dropped, total) in offenders {
-            eprintln!(
+            crate::stderr_line!(
                 "[RATE LIMIT per-callsite] {site}: dropped {dropped} in last {}s (cumulative: {total}). \
                  Per-callsite cap: {}/sec.",
                 self.inner.summary_interval.as_secs(),

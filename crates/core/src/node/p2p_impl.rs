@@ -155,7 +155,7 @@ fn exit_for_gateway_quic_restart(e: &anyhow::Error, exit_code: i32, uptime: Dura
         "Gateway exiting for its service supervisor to restart it with QUIC on: {}",
         restart.reason
     );
-    eprintln!(
+    crate::stderr_line!(
         "Gateway exiting with code {exit_code} for its service supervisor to restart it with \
          QUIC on: {}",
         restart.reason
@@ -189,16 +189,10 @@ pub(crate) async fn exit_for_quic_bind_failure() -> ! {
          other supervisor does, run `freenet update` and start it again, and check that the \
          network port is free and the node may bind it"
     };
-    // Not `eprintln!`, which panics when stderr cannot be written.
-    {
-        use std::io::Write as _;
-        #[allow(clippy::let_underscore_must_use)]
-        let _ = writeln!(
-            std::io::stderr(),
-            "CRITICAL: the QUIC endpoint could not be built and there is no UDP transport to \
-             fall back to. Exiting with code {exit_code}; {advice}."
-        );
-    }
+    crate::stderr_line!(
+        "CRITICAL: the QUIC endpoint could not be built and there is no UDP transport to \
+         fall back to. Exiting with code {exit_code}; {advice}."
+    );
     tracing::error!(
         exit_code,
         supervised,
@@ -292,7 +286,7 @@ pub(crate) fn abort_process_on_redb_poison(reason: &str) {
         uptime,
         EMIT_FAST_CRASH_EXIT_CODE.load(std::sync::atomic::Ordering::Relaxed),
     );
-    eprintln!(
+    crate::stderr_line!(
         "CRITICAL: contract storage (redb) is poisoned by an I/O error and cannot \
          recover in-process: {reason}. Exiting with code {exit_code} so the service \
          manager restarts the node with a fresh database handle (#4604)."
@@ -840,7 +834,7 @@ impl NodeP2P {
                        crate::transport::quic::fatal_exit::check_before_exit(restart.reason).await;
                    }
                    exit_for_gateway_quic_restart(&e, exit_code, uptime);
-                   eprintln!("CRITICAL: Network event listener exited (fatal): {e}");
+                   crate::stderr_line!("CRITICAL: Network event listener exited (fatal): {e}");
                    tracing::error!(
                        error = %e,
                        exit_code,
@@ -853,27 +847,27 @@ impl NodeP2P {
                    );
                    std::process::exit(exit_code);
                }
-               eprintln!("CRITICAL: Network event listener exited: {e}");
+               crate::stderr_line!("CRITICAL: Network event listener exited: {e}");
                tracing::error!("Network event listener exited: {}", e);
                Err(e)
             },
             e = self.client_events_task => {
-                eprintln!("CRITICAL: Client events task exited: {e}");
+                crate::stderr_line!("CRITICAL: Client events task exited: {e}");
                 tracing::error!("Client events task exited: {:?}", e);
                 Err(e)
             },
             e = self.contract_executor_task => {
-                eprintln!("CRITICAL: Contract executor task exited: {e}");
+                crate::stderr_line!("CRITICAL: Contract executor task exited: {e}");
                 tracing::error!("Contract executor task exited: {:?}", e);
                 Err(e)
             },
             e = infra_monitor => {
-                eprintln!("CRITICAL: Infrastructure task exited: {e}");
+                crate::stderr_line!("CRITICAL: Infrastructure task exited: {e}");
                 tracing::error!("Infrastructure task exited: {:?}", e);
                 Err(e)
             },
             e = background_monitor => {
-                eprintln!("CRITICAL: Background task exited: {e}");
+                crate::stderr_line!("CRITICAL: Background task exited: {e}");
                 tracing::error!("Background task exited: {:?}", e);
                 // #6184 backstop: a task killed by a quinn driver panic (the
                 // accept loop polled on another worker in the moment before

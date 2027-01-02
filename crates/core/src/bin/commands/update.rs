@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result};
 use clap::Args;
+use freenet::stderr_line;
 use semver::Version;
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -9,18 +10,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::rollback;
-
-/// `eprintln!` without the panic. The updater's stderr goes to a log file
-/// under every supervisor (the journal, the Windows wrapper's log, the macOS
-/// wrapper's `logger`, #5799), and `eprintln!` panics when the write fails, as
-/// it does on a full disk: a line about a failed update must never be what
-/// aborts the update.
-macro_rules! stderr_line {
-    ($($arg:tt)*) => {{
-        #[allow(clippy::let_underscore_must_use)]
-        let _ = writeln!(io::stderr(), $($arg)*);
-    }};
-}
 
 mod install_lock;
 mod release_keys;
@@ -6125,7 +6114,7 @@ done
             .join("\n");
         assert_eq!(code.matches(concat!("eprintln", "!(")).count(), 0);
         assert!(code.matches("stderr_line!(").count() >= 40);
-        assert!(code.contains("let _ = writeln!(io::stderr(), $($arg)*);"));
+        assert!(code.contains("use freenet::stderr_line;"));
     }
 
     /// The wall clock at a whole second, read once: tests that compare a

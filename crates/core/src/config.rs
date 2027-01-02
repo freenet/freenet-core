@@ -617,10 +617,10 @@ fn redundant_key_spellings(
             // tracing event alone would be swallowed — leaving the operator with
             // a silently-ignored setting, which is the failure this whole change
             // is about. The tracing event is kept for library consumers that do
-            // have a subscriber by then. Same reasoning as the `eprintln!`s in
+            // have a subscriber by then. Same reasoning as the `stderr_line!`s in
             // `node/p2p_impl.rs`.
             tracing::warn!("{message}");
-            eprintln!("warning: {message}");
+            crate::stderr_line!("warning: {message}");
             // Returned as well as emitted, so a test can pin the wording — the
             // message is the whole compensation for the precedence rule
             // ignoring the operator's newer line.
@@ -9409,7 +9409,7 @@ pub fn set_cli_logger(level: tracing::level_filters::LevelFilter) {
     // still do its job. Failing the update because logging could not start
     // would turn a diagnostics problem into an outage.
     if let Err(e) = crate::tracing::tracer::init_cli_stderr_tracer(level) {
-        eprintln!("Warning: could not initialize logging for this command: {e}");
+        crate::stderr_line!("Warning: could not initialize logging for this command: {e}");
     }
 }
 
@@ -11495,7 +11495,7 @@ shutdown-drain-secs = 42
 
     /// Both emissions must survive.
     ///
-    /// The `eprintln!` is the load-bearing one: `read_config` runs inside
+    /// The `stderr_line!` is the load-bearing one: `read_config` runs inside
     /// `ConfigArgs::build`, one line before `set_logger`, so no subscriber
     /// exists yet and the tracing event alone goes nowhere. Deleting it returns
     /// the operator to silence about a setting the node just ignored — which is
@@ -11520,7 +11520,7 @@ shutdown-drain-secs = 42
         // emissions. Both traps were hit writing this.
         for emission in [
             format!("tracing::warn!(\"{{{}}}\")", "message"),
-            format!("eprintln!(\"warning: {{{}}}\")", "message"),
+            format!("stderr_line!(\"warning: {{{}}}\")", "message"),
         ] {
             assert!(
                 body.contains(&emission),

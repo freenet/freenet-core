@@ -9,6 +9,7 @@
 //! socket must be found in `/proc/net/tcp`; and that
 //! `FREENET_POST_STOP_EXIT_CODE=47 freenet update --quiet` bails out immediately
 //! with `EXIT_CODE_ALREADY_UP_TO_DATE` (2) without touching the network.
+//! Also that a node whose stderr cannot be written keeps its exit code.
 
 #![cfg(unix)]
 
@@ -322,6 +323,101 @@ fn local_mode_primary_conflict(response: &'static [u8], label: &str) -> (Option<
         out.status.code(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
     )
+}
+
+/// Exit code of `freenet <mode>` when a foreign HTTP service holds its client
+/// API port and its stderr is `stderr`.
+fn port_conflict_exit_code(mode: &str, stderr: Stdio) -> Option<i32> {
+    let holder = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = holder.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let srv = spawn_http_404_listener(holder, Arc::clone(&stop));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_str().unwrap();
+    let mut child = Command::new(freenet_bin())
+        .args([mode, "--ws-api-address", "127.0.0.1"])
+        .args(["--ws-api-port", &port.to_string()])
+        .args(["--config-dir", dir, "--data-dir", dir, "--log-dir", dir])
+        .args(
+            (mode == "network")
+                .then_some([
+                    // A gateway needs no other gateway, so it starts offline.
+                    "--is-gateway",
+                    "--public-network-address",
+                    "127.0.0.1",
+                    "--public-network-port",
+                    "31337",
+                    "--skip-load-from-network",
+                    "--disable-auto-update",
+                ])
+                .into_iter()
+                .flatten(),
+        )
+        .env("HOME", tmp.path())
+        .env("XDG_CONFIG_HOME", tmp.path())
+        .env("XDG_DATA_HOME", tmp.path())
+        .env("FREENET_TELEMETRY_ENABLED", "false")
+        .env_remove("STATE_DIRECTORY")
+        .stdout(Stdio::null())
+        .stderr(stderr)
+        .spawn()
+        .expect("failed to spawn freenet");
+
+    let deadline = Instant::now() + CHILD_EXIT_TIMEOUT;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            drop(child.kill());
+            drop(child.wait());
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    stop.store(true, Ordering::Relaxed);
+    srv.join().unwrap();
+    status
+        .unwrap_or_else(|| panic!("freenet {mode} did not exit within {CHILD_EXIT_TIMEOUT:?}"))
+        .code()
+}
+
+/// A node that cannot write its error message must still exit with the code its
+/// supervisor acts on. `eprintln!` panicked instead, so the node exited 101,
+/// which the post-update rollback counts as a crash.
+fn assert_exit_codes_survive(unwritable_stderr: impl Fn() -> Stdio) {
+    assert_eq!(
+        port_conflict_exit_code("network", unwritable_stderr()),
+        Some(EXIT_CODE_PORT_IN_USE)
+    );
+    assert_eq!(
+        port_conflict_exit_code("local", unwritable_stderr()),
+        Some(1)
+    );
+}
+
+/// Every write to `/dev/full` fails with ENOSPC, as on a full disk.
+#[test]
+#[cfg(target_os = "linux")]
+fn exit_codes_survive_stderr_on_a_full_disk() {
+    assert_exit_codes_survive(|| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap()
+            .into()
+    });
+}
+
+/// A write to a pipe whose reader is gone fails with EPIPE.
+#[test]
+fn exit_codes_survive_stderr_on_a_closed_pipe() {
+    assert_exit_codes_survive(|| {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        writer.into()
+    });
 }
 
 /// Assert the v0.2.178 contract for a bind-time conflict: exit 1 (which
