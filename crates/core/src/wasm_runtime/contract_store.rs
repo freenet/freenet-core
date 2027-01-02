@@ -3219,6 +3219,53 @@ mod test {
         Ok(())
     }
 
+    /// A blob of the right length with wrong bytes is replaced too, whichever
+    /// lookup reads it first after a restart, and although the code is cached by
+    /// the time the store is asked whether it holds it.
+    #[tokio::test]
+    async fn cached_code_does_not_hide_a_blob_with_wrong_bytes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // The first and last byte of the version, and of the code.
+        for damaged_byte in [0, 7, 40, 103] {
+            for by_hash in [true, false] {
+                let case = format!("damaged_byte = {damaged_byte}, by_hash = {by_hash}");
+                let contract_dir = crate::util::tests::get_temp_dir();
+                let db = create_test_db(contract_dir.path()).await;
+                let (contract, container, blob, path) = blob_fixture(contract_dir.path());
+                let code_hash = *contract.key().code_hash();
+                ContractStore::new(contract_dir.path().into(), 10_000, db.clone())?
+                    .store_contract(container.clone())?;
+                let mut damaged = blob.clone();
+                damaged[damaged_byte] ^= 0xFF;
+                std::fs::write(&path, &damaged)?;
+
+                // After a restart.
+                let mut store = ContractStore::new(contract_dir.path().into(), 10_000, db)?;
+                let held = |store: &ContractStore| {
+                    store
+                        .fetch_contract(contract.key(), contract.params())
+                        .is_some()
+                };
+                if by_hash {
+                    assert!(store.fetch_code_by_hash(&code_hash).is_none(), "{case}");
+                } else {
+                    assert!(!held(&store), "{case}");
+                }
+                store
+                    .contract_cache
+                    .insert(code_hash, contract.code().clone());
+                assert!(!held(&store), "{case}");
+
+                store.store_contract(container)?;
+                assert_eq!(std::fs::read(&path)?, blob, "{case}");
+                // From disk, as after the next restart.
+                store.contract_cache.invalidate(&code_hash);
+                assert!(held(&store), "{case}");
+            }
+        }
+        Ok(())
+    }
+
     fn temporary_blobs(dir: &std::path::Path) -> Vec<std::ffi::OsString> {
         std::fs::read_dir(dir)
             .expect("read contracts dir")
