@@ -432,14 +432,15 @@ as an ambiguous timeout (#3465). A relay path that stops listening for an
 attempt's reply should likewise end the attempt, not leave it to the stall
 watchdog. Not yet done for a code-hash waiter that closes without a reply (a
 local callback drop): that arm still defers to the originator's own timeout.
-Each undelivered attempt raises the advancement cap by one, up to
+Each undelivered or refused attempt (a cause `is_retryable_put_cause` matches)
+raises the advancement cap by one, up to
 `MAX_PEER_ADVANCEMENTS_NON_STREAMING`, and a streaming PUT's retries share one
 `STREAMING_ATTEMPT_TIMEOUT_CAP` wall-clock budget. A timeout alone stays
 ambiguous and never raises the cap (#5458). A `Stored { hop_count: 0 }` or
-`LocalCompletion` after an undelivered attempt means no peer was left, and
+`LocalCompletion` after an undelivered or refused attempt means no peer was left, and
 fails the PUT. When the attempts run out, a non-streaming PUT gets an error; a
 client's streaming PUT ends as `exhausted_attempt_is_local_success` decides,
-which is never a success when the last attempt was undelivered. A delegate's
+which is never a success when the last attempt was undelivered or refused. A delegate's
 (`PutCaller::Delegate`, #6409) ends as a failure, which `delegate_put` retries. A relay further along
 that stored and then hears the cause from its next hop reports success
 upstream (it holds a copy), and an overload reply labels no route failure.
@@ -459,8 +460,9 @@ with `OpError::HostingFull`, answered as `PUT_RELAY_OVERLOADED_CAUSE`.
 A relay that refuses a streaming PUT's announcement, or evicts the driver
 waiting for its stream (`put::stream_admission`), answers
 `STREAM_ADMISSION_REFUSED_CAUSE`, which `is_retryable_put_cause` also matches.
-That does not raise the advancement cap, so a PUT the originator itself counts
-as streaming still gets one attempt.
+Both also abandon the claim (a refusal through `cancel_refused_stream`), so the
+payload, which the originator sends again to its next peer, is cancelled rather
+than received.
 A new "this peer cannot take it now" cause belongs in that predicate too.
 The node's own PUT whose client-lane store is refused fails at once with
 `ContractQueueFull`. No path reports success without a stored copy.

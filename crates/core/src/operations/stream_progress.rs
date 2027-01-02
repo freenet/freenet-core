@@ -363,7 +363,7 @@ impl Drop for StreamProgressGuard {
 /// `fdev website publish`/`update` is such a payload (the embedded website
 /// contract WASM alone exceeds the 64 KiB streaming threshold), so healthy
 /// publishes were being abandoned as `stream_stall` at exactly 30 s — and since
-/// streaming PUTs get a single attempt (`MAX_PEER_ADVANCEMENTS_STREAMING = 0`),
+/// a stalled streaming PUT is not retried (`MAX_PEER_ADVANCEMENTS_STREAMING = 0`),
 /// that was an immediate, deterministic client-visible failure.
 ///
 /// So the window must be sized for the longest silence the pre-fragment phase
