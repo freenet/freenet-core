@@ -7533,7 +7533,7 @@ where
         // delivered by `handle_orphaned_transactions` surfaces as the
         // matching `OpError` (mapped to the downstream-failure arm below)
         // rather than a bare channel close (#4313).
-        let ctx_for_recv = op_manager.op_ctx(incoming_tx);
+        let mut ctx_for_recv = op_manager.op_ctx(incoming_tx);
         // The assembled length, not the `total_size` the sender announced.
         let reply_wait = relay_put_reply_wait(op_manager, stream_data.len(), htl);
         // Decoded above; do not hold this copy for the wait. (`stream_handle`

@@ -945,7 +945,7 @@ async fn drive_client_connect(
         let msg = match reply {
             // For relays only: this node is where the request started.
             Ok(Some(WaiterReply::UpstreamConnectFailed { .. })) => continue,
-            Ok(Some(WaiterReply::Reply(msg))) => {
+            Ok(Some(WaiterReply::Reply(msg) | WaiterReply::ReplyFrom { reply: msg, .. })) => {
                 let first_answer = !heard_gateway
                     && (!started_without_address
                         || matches!(
@@ -2229,17 +2229,19 @@ async fn drive_relay_connect_with_env<'a, C: super::RelayContext + 'a>(
                         false,
                     )
                 }
-                Ok(Some(WaiterReply::Reply(msg))) => match msg {
-                    NetMessage::V1(NetMessageV1::Connect(c)) => (c, false),
-                    other => {
-                        tracing::warn!(
-                            tx = %incoming_tx,
-                            "CONNECT relay: unexpected message kind: {}",
-                            other
-                        );
-                        continue;
+                Ok(Some(WaiterReply::Reply(msg) | WaiterReply::ReplyFrom { reply: msg, .. })) => {
+                    match msg {
+                        NetMessage::V1(NetMessageV1::Connect(c)) => (c, false),
+                        other => {
+                            tracing::warn!(
+                                tx = %incoming_tx,
+                                "CONNECT relay: unexpected message kind: {}",
+                                other
+                            );
+                            continue;
+                        }
                     }
-                },
+                }
                 Ok(Some(WaiterReply::PeerDisconnected { peer })) => {
                     let matches_current = state
                         .forwarded_to

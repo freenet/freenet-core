@@ -2640,6 +2640,7 @@ mod routing_dataset_call_site_pins {
                     0,
                     &["PinnedFirstHop", "BootstrapGateway"],
                 ),
+                site("hedge_peer", 1, 0, 1, &["Hedge"]),
                 site("drive_relay_get_inner", 0, 0, 0, &["TerminalConsult"]),
             ],
         );

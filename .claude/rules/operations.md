@@ -95,6 +95,30 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
     the streamed body it piped or assembled is unusable (undecodable, for
     another contract, or failing verification); its other failures after the
     claim label nothing, as before #5657.
+  → A GET relay whose peer is silent for `hedge_delay` (3 s, plus 0.5 s per
+    remaining hop, at most half its budget) also asks a second peer, on the
+    SAME transaction and waiter (`await_either_peer`). The first reply that is
+    not a NotFound wins; a NotFound or disconnect of one peer only shortens
+    the wait for the other (the event loop reports only the second peer's
+    disconnect, so a first one that drops later just looks silent). Attribute by the reply's sender
+    (`WaiterReply::ReplyFrom`, `OpCtx::reply_source`), never by "the peer last
+    sent to". At most one second peer per forward, and only within the node's
+    `HedgeAllowance` (a tenth of its forwards): without that bound, slow
+    relays would multiply a request by 2^HTL. Terminal consults are not
+    hedged. The second peer is not blamed for silence when the first answered:
+    it may have dropped the request as a duplicate.
+  → A GET originator's loopback relay hedges a client attempt the same way
+    (`hedge_originator_attempt`), but the client's waiter takes ONE reply, so
+    a NotFound from either peer, or the second's disconnect, ends the attempt. A first hop that had not
+    answered by then is "passed over": it is blamed for a `Timeout` without the
+    `hop_had_budget_share` check, excluded from later picks, and (one peer per
+    GET) given an
+    attempt of its own before the GET ends (`reask_passed_over_hop`), then,
+    if silent again, a last one until `passed_over_patience` (the full
+    attempts it could get without the hedge, at most two) after it was first
+    asked, so that a
+    GET never gives up on a slow or recovering only host sooner than it did
+    without the hedge (#6637). Pinned first hops are not hedged.
   → A relay that fully assembled a piped GET stream records a TIMED
     `Success` for the downstream peer (`relay_stream_route_outcome`, #6643)
     when the stream has at least `RELAY_SAMPLE_MIN_PAYLOAD` bytes and a
@@ -172,7 +196,8 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
     `prune_connection_inner`, and `Ring::prune_unpromoted_transport`), from
     `DisconnectReason::is_peer_silence` (the
     native dark-path and stall closes, the UDP idle timeout) and read back
-    with `ConnectionManager::closed_for_silence`; a peer that closed the
+    with `ConnectionManager::closed_for_silence` (or, for a passed-over first
+    hop, `closed_for_silence_since` the GET began); a peer that closed the
     connection itself or that this node dropped is not waited for.
     `GetRetryDriver::await_lost_route` waits once, sending nothing, until
     that peer (matched by public key, so a NAT rebinding still matches) is a
@@ -833,7 +858,7 @@ channel reads `None`, so the driver deterministically observes
 registry and no record-before-release ordering to get wrong.
 
 ```
-The waiter channel item is `WaiterReply` (Reply | PeerDisconnected),
+The waiter channel item is `WaiterReply` (Reply | ReplyFrom | PeerDisconnected),
   NOT a bare NetMessage. Every recv site MUST handle PeerDisconnected
   — the type system enforces this. Funnel through
   OpCtx::recv_waiter_reply (used by send_and_await, send_to_and_await,
@@ -841,7 +866,9 @@ The waiter channel item is `WaiterReply` (Reply | PeerDisconnected),
 
 The TransactionOrphaned handler MUST send PeerDisconnected on the
   sender it removes from pending_op_results BEFORE that sender drops
-  (send-before-drop). Dropping without sending re-opens the #4313
+  (send-before-drop). Exception: the waiter of a relayed GET (more than one
+  reply slot) stays registered, because a second peer may still answer;
+  its driver releases it. Dropping without sending re-opens the #4313
   race (driver wakes on close with no cause → FORBIDDEN_MARKER).
 
 PeerDisconnected routes to the generic advance arm in

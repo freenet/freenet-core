@@ -136,6 +136,83 @@ fn relay_get_round_trip_timeout(
         .min(max_relay_budget)
 }
 
+/// How long a GET forwarded with `htl == 0` may go unanswered before the same
+/// request also goes to a second peer. See [`hedge_delay`].
+const GET_HEDGE_BASE_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Added to [`GET_HEDGE_BASE_DELAY`] per remaining hop, so the hop next to a
+/// silent peer asks elsewhere first and its answer usually gets back before
+/// the hops above it do the same.
+const GET_HEDGE_PER_HOP_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// How long a GET forwarded with `forwarded_htl` waits for its first reply
+/// before it is also sent to a second peer.
+///
+/// Without this a silent peer held the request for the relay's whole budget
+/// (12 s..=57 s), or for `OPERATION_TTL` at the originator. A relay goes on
+/// listening to the first peer, and uses whichever finds the contract first. At
+/// the originator a NotFound from either ends the attempt, and a first peer
+/// that had not answered gets another attempt before the GET ends
+/// ([`GetRetryDriver::reask_passed_over_hop`]).
+///
+/// Measured on the live network over 7 h (278,000 relayed GETs, 2027-01-01):
+/// 99.5% of the downstream replies that found the contract, and 99% of the
+/// NotFounds, came within this delay. Of the peers that outlasted a relay's
+/// whole budget and report telemetry, 28 of 32 had never logged the request.
+fn hedge_delay(forwarded_htl: usize, max_hops_to_live: usize) -> std::time::Duration {
+    let hops = forwarded_htl.min(max_hops_to_live.saturating_sub(1));
+    let hops = u32::try_from(hops).unwrap_or(u32::MAX);
+    GET_HEDGE_BASE_DELAY
+        .saturating_add(GET_HEDGE_PER_HOP_DELAY.saturating_mul(hops))
+        // At most half of the relay's budget, however long the path.
+        .min(relay_get_round_trip_timeout(forwarded_htl, max_hops_to_live) / 2)
+}
+
+/// Bounds how many GET forwards a node may send to a second peer: one for
+/// every [`Self::FORWARDS_PER_HEDGE`] ordinary forwards, after a burst.
+///
+/// Silent peers are rare (under 1% of forwards), so this is not reached in
+/// normal running. It matters when everything is slow: if each relay on a path
+/// could then double the request, load would grow as 2^HTL just when the
+/// network can least take it (compare the 3^HTL fan-out that
+/// `relay_advance_to_next_peer` guards against).
+#[derive(Debug)]
+pub(crate) struct HedgeAllowance {
+    /// Forwards credited and not yet spent.
+    credit: std::sync::atomic::AtomicU32,
+}
+
+impl Default for HedgeAllowance {
+    fn default() -> Self {
+        Self {
+            credit: std::sync::atomic::AtomicU32::new(Self::MAX_CREDIT),
+        }
+    }
+}
+
+impl HedgeAllowance {
+    const FORWARDS_PER_HEDGE: u32 = 10;
+    const BURST: u32 = 10;
+    const MAX_CREDIT: u32 = Self::FORWARDS_PER_HEDGE * Self::BURST;
+
+    fn on_forward(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        // `Err` means the credit is full.
+        let _full = self.credit.try_update(Relaxed, Relaxed, |credit| {
+            (credit < Self::MAX_CREDIT).then_some(credit + 1)
+        });
+    }
+
+    fn try_take(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.credit
+            .try_update(Relaxed, Relaxed, |credit| {
+                credit.checked_sub(Self::FORWARDS_PER_HEDGE)
+            })
+            .is_ok()
+    }
+}
+
 /// Largest `new_htl` a relay with `remaining` budget can safely forward so
 /// the downstream hop's `relay_get_round_trip_timeout(new_htl - 1, _)` stays
 /// at least [`GET_RELAY_HOP_MARGIN`] (2 s) below `remaining` (#5829).
@@ -872,6 +949,11 @@ async fn drive_client_get_inner(
                 LabelMode::Current if host_result.is_ok() => {
                     driver.terminal_hop.clone().map(|hop| RouteEvent {
                         peer: hop,
+                        outcome: if driver.lost_route.second_hop_answered {
+                            RouteOutcome::SuccessUntimed
+                        } else {
+                            route_event.outcome.clone()
+                        },
                         ..route_event.clone()
                     })
                 }
@@ -1172,6 +1254,16 @@ const LOST_ROUTE_WAIT_BUDGET: std::time::Duration =
 /// latest, so that attempt has at least this long.
 const LOST_ROUTE_ATTEMPT_RESERVE: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// How long a GET keeps trying a first hop it passed over for its silence,
+/// counted from when it first asked it: as long as the full attempts that peer
+/// could get before GETs were hedged, which is [`FALLBACK_MAX_ASKS_PER_PEER`]
+/// or the attempts the GET had left (the one in flight included). Hedging
+/// spends the other attempts early, so one attempt at the end could be over
+/// while a contract's only host was still coming back.
+fn passed_over_patience(attempts_left: usize) -> std::time::Duration {
+    OPERATION_TTL.saturating_mul(attempts_left.min(FALLBACK_MAX_ASKS_PER_PEER) as u32)
+}
+
 /// The least time an attempt after the wait may have: once less than this is
 /// left before the deadline, `advance` ends the GET rather than send an
 /// attempt that would be cut off before a reply could come back (#6637).
@@ -1282,9 +1374,37 @@ struct LostRouteWait {
     /// after that) times out by `deadline`, through
     /// [`RetryDriver::attempt_timeout`].
     attempts_end_by: Option<tokio::time::Instant>,
+    /// First hops that were passed over for their silence and have not had an
+    /// attempt pinned to them since, and until when each may be asked:
+    /// [`passed_over_patience`] after it first was. Kept for sub-op GETs too.
+    passed_over: Vec<(PeerKeyLocation, tokio::time::Instant)>,
+    /// The one of them that was given such an attempt
+    /// ([`GetRetryDriver::reask_passed_over_hop`]; one peer per GET), and until
+    /// when it may be asked again.
+    reasked: Option<(SocketAddr, tokio::time::Instant)>,
+    /// Set once that peer has been given its last attempt, whether or not the
+    /// relay could send it, so that a GET cannot repeat it.
+    last_ask_given: bool,
+    /// When the attempt in flight must be over, if it is the second one given
+    /// to that peer. Cleared by every `advance`, like `first_hop_pin`.
+    reask_ends_by: Option<tokio::time::Instant>,
+    /// Whether the attempt in flight, or the last one, ended with an answer of
+    /// the second peer it was sent to. The time since the attempt began then
+    /// includes the first one's silence.
+    second_hop_answered: bool,
 }
 
 impl LostRouteWait {
+    fn add(&mut self, hop: &PeerKeyLocation) {
+        if !self
+            .peers
+            .iter()
+            .any(|lost| lost.pub_key() == hop.pub_key())
+        {
+            self.peers.push(hop.clone());
+        }
+    }
+
     fn for_client_get() -> Self {
         Self {
             deadline: Some(tokio::time::Instant::now() + LOST_ROUTE_WAIT_BUDGET),
@@ -1733,6 +1853,7 @@ impl RetryDriver for GetRetryDriver<'_> {
         // is read after the retry loop returns to compute
         // `time_to_response_start` for routing-prediction telemetry.
         self.request_sent_at = Some(tokio::time::Instant::now());
+        self.lost_route.second_hop_answered = false;
         // Count actual requests sent (once per attempt) for the terminal
         // event's `attempts` field — the accurate "requests sent" measure.
         self.requests_sent += 1;
@@ -1776,6 +1897,7 @@ impl RetryDriver for GetRetryDriver<'_> {
     fn advance(&mut self) -> AdvanceOutcome {
         // A pin is chosen for one attempt: the one this call sets up.
         self.first_hop_pin = None;
+        self.lost_route.reask_ends_by = None;
         // After a lost-route wait (#6637) the GET ends by its deadline: no
         // attempt that could not get a reply back before it.
         if let Some(end) = self.lost_route.attempts_end_by
@@ -1874,13 +1996,8 @@ impl RetryDriver for GetRetryDriver<'_> {
             .ring
             .connection_manager
             .closed_for_silence(addr)
-            && !self
-                .lost_route
-                .peers
-                .iter()
-                .any(|lost| lost.pub_key() == hop.pub_key())
         {
-            self.lost_route.peers.push(hop.clone());
+            self.lost_route.add(hop);
         }
     }
 
@@ -1902,7 +2019,11 @@ impl RetryDriver for GetRetryDriver<'_> {
     }
 
     fn attempt_timeout(&self) -> std::time::Duration {
-        match self.lost_route.attempts_end_by {
+        let ends = [
+            self.lost_route.attempts_end_by,
+            self.lost_route.reask_ends_by,
+        ];
+        match ends.into_iter().flatten().min() {
             Some(end) => {
                 OPERATION_TTL.min(end.saturating_duration_since(tokio::time::Instant::now()))
             }
@@ -1934,6 +2055,27 @@ impl RetryDriver for GetRetryDriver<'_> {
         }
     }
 
+    fn on_hop_passed_over(&mut self, hop: &PeerKeyLocation) {
+        self.lost_route.second_hop_answered = true;
+        self.first_hops.record_attempt(Some(hop));
+        // It gave no answer, so the search stays inconclusive.
+        self.absence.attempt_sent();
+        // Not counted in `asked_hops`: it did not have a full attempt.
+        if !self
+            .lost_route
+            .passed_over
+            .iter()
+            .any(|(known, _)| known.pub_key() == hop.pub_key())
+        {
+            let asked_at = self
+                .request_sent_at
+                .unwrap_or_else(tokio::time::Instant::now);
+            let attempts_left = self.retry_limit.saturating_sub(self.retries) + 1;
+            let until = asked_at + passed_over_patience(attempts_left);
+            self.lost_route.passed_over.push((hop.clone(), until));
+        }
+    }
+
     // Retry diversity (#5660). The loopback relay picks each attempt's first
     // hop itself, so without this every retry re-picked the same best
     // candidate after it answered NotFound. Every NotFound hop is excluded,
@@ -1956,6 +2098,18 @@ impl RetryDriver for GetRetryDriver<'_> {
                 exclusions.push(*addr);
             }
         }
+        // A peer that was just silent would cost the next attempt the same
+        // wait. It gets its turn in `reask_passed_over_hop`.
+        for addr in self
+            .lost_route
+            .passed_over
+            .iter()
+            .filter_map(|(hop, _)| hop.socket_addr())
+        {
+            if self.first_hop_pin != Some(addr) && !exclusions.contains(&addr) {
+                exclusions.push(addr);
+            }
+        }
         if self.guesses_exhausted {
             for (addr, asks) in &self.asked_hops {
                 if *asks >= FALLBACK_MAX_ASKS_PER_PEER && !exclusions.contains(addr) {
@@ -1972,6 +2126,107 @@ impl RetryDriver for GetRetryDriver<'_> {
 }
 
 impl GetRetryDriver<'_> {
+    /// Called once the retry loop has exhausted: give a peer that was passed
+    /// over for its silence a full attempt of its own before the GET ends. It
+    /// may be the only route to the contract, and hedging must not make a GET
+    /// give up on it sooner than waiting for it did, so if it is silent again
+    /// it is asked a last time for what is left of [`passed_over_patience`].
+    /// One peer per GET. Both attempts are pinned, so they are not hedged.
+    ///
+    /// If its connection was closed for silence meanwhile, it is a lost route
+    /// instead, for [`Self::await_lost_route`] to wait for (#6637).
+    fn reask_passed_over_hop(&mut self) -> bool {
+        if self.not_connected || self.pinned_only {
+            return false;
+        }
+        if let Some((addr, until)) = self.lost_route.reasked {
+            return self.reask_silent_hop_again(addr, until);
+        }
+        for (hop, until) in std::mem::take(&mut self.lost_route.passed_over) {
+            let Some(addr) = hop.socket_addr() else {
+                continue;
+            };
+            // It has answered since.
+            if self.not_found_hops.contains(&addr) {
+                continue;
+            }
+            // It has had a full attempt since: the relay ignores exclusions
+            // that cover every candidate, as they do in the last attempt on a
+            // ring of `MAX_RETRIES + 1`.
+            if self.asked_hops.iter().any(|(asked, _)| *asked == addr) {
+                if self.reask_silent_hop_again(addr, until) {
+                    self.lost_route.reasked = Some((addr, until));
+                    return true;
+                }
+                continue;
+            }
+            if let Some(peer) = first_hop_candidate(self.op_manager, &self.instance_id, addr) {
+                tracing::debug!(
+                    %addr,
+                    instance_id = %self.instance_id,
+                    "GET: asking a first hop that was passed over for its silence once more"
+                );
+                self.lost_route.reasked = Some((addr, until));
+                self.pin_reask(peer, addr);
+                return true;
+            }
+            // `deadline` is `None` for a sub-op GET, which never waits.
+            let asked_since = self
+                .lost_route
+                .deadline
+                .and_then(|deadline| deadline.checked_sub(LOST_ROUTE_WAIT_BUDGET));
+            if asked_since.is_some_and(|since| {
+                self.op_manager
+                    .ring
+                    .connection_manager
+                    .closed_for_silence_since(addr, since)
+            }) {
+                self.lost_route.add(&hop);
+            }
+        }
+        false
+    }
+
+    /// The last attempt [`Self::reask_passed_over_hop`] gives a peer: only if
+    /// its one full attempt ended without an answer, and only until `until`.
+    fn reask_silent_hop_again(&mut self, addr: SocketAddr, until: tokio::time::Instant) -> bool {
+        let asks = self
+            .asked_hops
+            .iter()
+            .find(|(asked, _)| *asked == addr)
+            .map_or(0, |(_, asks)| *asks);
+        let left = until.saturating_duration_since(tokio::time::Instant::now());
+        // No ask counted means the relay could not send the last one.
+        if self.lost_route.last_ask_given
+            || asks == 0
+            || asks >= FALLBACK_MAX_ASKS_PER_PEER
+            || left < LOST_ROUTE_MIN_ATTEMPT
+            || self.first_hop_exclusions().contains(&addr)
+        {
+            return false;
+        }
+        let Some(peer) = first_hop_candidate(self.op_manager, &self.instance_id, addr) else {
+            return false;
+        };
+        tracing::debug!(
+            %addr,
+            instance_id = %self.instance_id,
+            left_ms = left.as_millis() as u64,
+            "GET: a first hop that was passed over is still silent; asking it a last time"
+        );
+        self.lost_route.last_ask_given = true;
+        self.lost_route.reask_ends_by = Some(until);
+        self.pin_reask(peer, addr);
+        true
+    }
+
+    fn pin_reask(&mut self, peer: PeerKeyLocation, addr: SocketAddr) {
+        self.current_target = peer;
+        self.first_hop_pin = Some(addr);
+        self.guesses_exhausted = true;
+        self.exhaustion_reason = None;
+    }
+
     /// Called once the retry loop has exhausted (#6637). Returns `true` to run
     /// one more attempt, `false` to let the GET end as it would have.
     ///
@@ -2902,7 +3157,7 @@ async fn drive_get_with_assembly_retry(
                 // A first hop that dropped its connection before replying gave
                 // no verdict: give it one more attempt if it comes back within
                 // the GET's budget (#6637).
-                if driver.await_lost_route().await {
+                if driver.reask_passed_over_hop() || driver.await_lost_route().await {
                     attempt_tx = driver.new_attempt_tx();
                     continue;
                 }
@@ -5668,6 +5923,148 @@ fn relay_advance_to_next_peer(
     Some((peer, addr))
 }
 
+/// The second peer to ask for a GET whose first one is silent, or `None` if
+/// there is no other candidate or the node's [`HedgeAllowance`] is spent.
+///
+/// Unlike [`relay_advance_to_next_peer`] it honours `first_hop_exclusions`
+/// even when they leave no candidate: the first peer may still answer, so
+/// there is no need to re-ask one that already failed.
+fn hedge_peer(
+    op_manager: &OpManager,
+    instance_id: &ContractInstanceId,
+    tried: &[SocketAddr],
+    visited: &VisitedPeers,
+    first_hop_exclusions: &[SocketAddr],
+) -> Option<(PeerKeyLocation, SocketAddr)> {
+    let mut skip = visited.clone();
+    for addr in first_hop_exclusions {
+        skip.mark_visited(*addr);
+    }
+    let peer = op_manager
+        .ring
+        .k_closest_potentially_hosting(
+            crate::router::dataset::DecisionLog::Unlogged,
+            instance_id,
+            skip,
+            1,
+        )
+        .into_iter()
+        .next()?;
+    let addr = peer.socket_addr()?;
+    if tried.contains(&addr) {
+        return None;
+    }
+    if !op_manager.ring.get_hedge_allowance().try_take() {
+        tracing::info!(
+            %instance_id,
+            "GET: first peer is silent, but this node's allowance for asking a second is spent"
+        );
+        return None;
+    }
+    crate::router::dataset::record_bypass(
+        crate::node::network_status::OpType::Get,
+        crate::ring::Location::from(instance_id),
+        &peer,
+        crate::router::dataset::UncapturedReason::Hedge,
+    );
+    Some((peer, addr))
+}
+
+/// Emit `get_request` telemetry for a forward to `peer`.
+async fn register_forward(
+    op_manager: &OpManager,
+    tx: &Transaction,
+    instance_id: ContractInstanceId,
+    peer: &PeerKeyLocation,
+    htl: usize,
+    upstream_addr: SocketAddr,
+) {
+    if let Some(event) = crate::tracing::NetEventLog::get_request(
+        tx,
+        &op_manager.ring,
+        instance_id,
+        peer.clone(),
+        htl,
+        op_manager
+            .ring
+            .connection_manager
+            .get_peer_by_addr(upstream_addr),
+    ) {
+        op_manager
+            .ring
+            .register_events(either::Either::Left(event))
+            .await;
+    }
+}
+
+/// Send an originator's GET attempt to a second peer if the first has not
+/// answered it after [`hedge_delay`].
+///
+/// The reply goes to the client driver's waiter, not here, so this only checks
+/// whether that driver still has the attempt registered. `request` must carry
+/// a visited set that includes `first_addr`.
+#[allow(clippy::too_many_arguments)]
+async fn hedge_originator_attempt(
+    op_manager: &OpManager,
+    tx: Transaction,
+    instance_id: ContractInstanceId,
+    request: GetMsg,
+    visited: &VisitedPeers,
+    tried: &[SocketAddr],
+    first_hop_exclusions: &[SocketAddr],
+    upstream_addr: SocketAddr,
+    forwarded_htl: usize,
+) {
+    tokio::time::sleep(hedge_delay(
+        forwarded_htl,
+        op_manager.ring.max_hops_to_live.max(1),
+    ))
+    .await;
+    let registry = op_manager.attempt_hop_registry();
+    if !registry.is_registered(&tx) {
+        return;
+    }
+    let Some((peer, addr)) = hedge_peer(
+        op_manager,
+        &instance_id,
+        tried,
+        visited,
+        first_hop_exclusions,
+    ) else {
+        return;
+    };
+    // Recorded before the dispatch, as for the first hop.
+    if !registry.record_second_hop(&tx, &peer) {
+        return;
+    }
+    tracing::info!(
+        %tx,
+        %instance_id,
+        target = %peer,
+        "GET: first hop is silent; also asking a second peer"
+    );
+    register_forward(
+        op_manager,
+        &tx,
+        instance_id,
+        &peer,
+        forwarded_htl,
+        upstream_addr,
+    )
+    .await;
+    let mut ctx = op_manager.op_ctx(tx);
+    match ctx
+        .send_fire_and_forget(addr, NetMessage::from(request))
+        .await
+    {
+        Ok(()) => registry.touch_hop(&tx),
+        Err(err) => {
+            registry.clear_second_hop(&tx);
+            tracing::warn!(%tx, target = %peer, error = %err, "GET: hedged send failed");
+        }
+    }
+}
+
 /// Build and send a `GetMsg::Response{NotFound}` to `upstream_addr`.
 ///
 /// `hop_count` is the forward-path hop count to embed in the Response. For
@@ -7434,6 +7831,116 @@ fn relay_stream_route_outcome(
     }
 }
 
+/// Replies a relay GET's waiter can hold: one from each peer it may ask, and
+/// the notice that one of them disconnected.
+const GET_RELAY_REPLY_SLOTS: usize = 3;
+
+fn is_not_found(reply: &NetMessage) -> bool {
+    matches!(
+        reply,
+        NetMessage::V1(NetMessageV1::Get(GetMsg::Response {
+            result: GetMsgResult::NotFound,
+            ..
+        }))
+    )
+}
+
+/// How a GET that a relay sent to two peers ended.
+struct HedgedOutcome {
+    /// The reply used, or why there is none.
+    outcome: Result<Result<NetMessage, OpError>, tokio::time::error::Elapsed>,
+    /// Whether `outcome` is the first peer's, rather than the second's.
+    from_first: bool,
+    /// What became of the other peer: `NotFound`, `SendFailure` if it
+    /// disconnected, or `Timeout` if it had not answered when the wait ended.
+    other: AttemptFailure,
+}
+
+/// Wait until `deadline` for the reply of either of two peers asked with the
+/// same transaction.
+///
+/// A NotFound from one of them, or its disconnect, does not end the wait,
+/// because the other may have the contract. But it shortens it to
+/// `hedge_after`: the other is probably silent for good.
+async fn await_either_peer(
+    op_manager: &OpManager,
+    ctx: &mut crate::operations::OpCtx,
+    replies: &mut tokio::sync::mpsc::Receiver<crate::node::WaiterReply>,
+    (first_addr, second_addr): (SocketAddr, SocketAddr),
+    hedge_after: std::time::Duration,
+    mut deadline: tokio::time::Instant,
+) -> HedgedOutcome {
+    let now = || op_manager.ring.time_source.now();
+    // The peer that is done without the contract (whether it is the first),
+    // and its NotFound or disconnect.
+    let mut done: Option<(bool, Result<NetMessage, OpError>)> = None;
+    loop {
+        let item = tokio::time::timeout(
+            deadline.saturating_duration_since(now()),
+            ctx.recv_waiter_reply(replies),
+        )
+        .await;
+        let source = match &item {
+            Ok(Ok(_)) => ctx.reply_source(),
+            Ok(Err(OpError::PeerDisconnected { peer })) => Some(*peer),
+            // The time is up, or this node dropped the waiter.
+            Ok(Err(_)) | Err(_) => {
+                let (from_first, outcome) = match done {
+                    Some((from_first, outcome)) => (from_first, Ok(outcome)),
+                    None => (false, item),
+                };
+                return HedgedOutcome {
+                    outcome,
+                    from_first,
+                    other: AttemptFailure::Timeout,
+                };
+            }
+        };
+        let Ok(result) = item else { continue };
+        let from_first = source == Some(first_addr);
+        if !from_first && source != Some(second_addr) {
+            // A late reply to an earlier run of this transaction.
+            continue;
+        }
+        let found_nothing = match &result {
+            Ok(reply) => is_not_found(reply),
+            Err(_) => true,
+        };
+        match done.take() {
+            // The same peer again (a NotFound, then its disconnect).
+            Some((was_first, earlier)) if found_nothing && was_first == from_first => {
+                done = Some((was_first, earlier));
+            }
+            None if found_nothing => {
+                done = Some((from_first, result));
+                deadline = deadline.min(now() + hedge_after);
+            }
+            earlier => {
+                let other = match &earlier {
+                    Some((was_first, end)) if *was_first != from_first => match end {
+                        Ok(_) => AttemptFailure::NotFound,
+                        Err(_) => AttemptFailure::SendFailure,
+                    },
+                    _ => AttemptFailure::Timeout,
+                };
+                // Both are done without it: a NotFound says more.
+                if let (Err(_), Some((was_first, Ok(not_found)))) = (&result, earlier) {
+                    return HedgedOutcome {
+                        outcome: Ok(Ok(not_found)),
+                        from_first: was_first,
+                        other: AttemptFailure::SendFailure,
+                    };
+                }
+                return HedgedOutcome {
+                    outcome: Ok(result),
+                    from_first,
+                    other,
+                };
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn drive_relay_get_inner<CB>(
     op_manager: &Arc<OpManager>,
@@ -7891,7 +8398,7 @@ where
 
     loop {
         // Pick next downstream peer.
-        let (peer, peer_addr) = match relay_advance_to_next_peer(
+        let (mut peer, mut peer_addr) = match relay_advance_to_next_peer(
             op_manager,
             &instance_id,
             &mut tried,
@@ -8189,22 +8696,16 @@ where
             Some(remaining) => new_htl.min(max_affordable_forward_htl(remaining)),
             None => new_htl,
         };
-        if let Some(event) = crate::tracing::NetEventLog::get_request(
+        register_forward(
+            op_manager,
             &incoming_tx,
-            &op_manager.ring,
             instance_id,
-            peer.clone(),
+            &peer,
             new_htl,
-            op_manager
-                .ring
-                .connection_manager
-                .get_peer_by_addr(upstream_addr),
-        ) {
-            op_manager
-                .ring
-                .register_events(either::Either::Left(event))
-                .await;
-        }
+            upstream_addr,
+        )
+        .await;
+        op_manager.ring.get_hedge_allowance().on_forward();
 
         // Forward downstream using the INCOMING tx (end-to-end preservation,
         // matching legacy relay semantics). Minting a fresh `attempt_tx`
@@ -8268,6 +8769,31 @@ where
             // The local dispatch has returned: stamp it; the hop's share of
             // the attempt is counted from here (#5657).
             op_manager.attempt_hop_registry().touch_hop(&incoming_tx);
+            // A pinned first hop was chosen for an attempt of its own, so it
+            // gets all of it.
+            if first_hop_pin.is_none() {
+                new_visited.mark_visited(peer_addr);
+                let request = GetMsg::Request {
+                    id: incoming_tx,
+                    instance_id,
+                    fetch_contract,
+                    htl: new_htl,
+                    visited: new_visited.clone(),
+                    subscribe,
+                };
+                hedge_originator_attempt(
+                    op_manager,
+                    incoming_tx,
+                    instance_id,
+                    request,
+                    &new_visited,
+                    &tried,
+                    &first_hop_exclusions,
+                    upstream_addr,
+                    new_htl,
+                )
+                .await;
+            }
             // Exit driver: client driver owns the response handling.
             return Ok(());
         }
@@ -8286,9 +8812,127 @@ where
         let wait_started = tokio::time::Instant::now();
         // The node's time source (virtual in simulation), for the route
         // sample: tokio's clock does not advance with simulated wire time.
-        let attempt_sent_at = op_manager.ring.time_source.now();
-        let round_trip =
-            tokio::time::timeout(attempt_timeout, ctx.send_to_and_await(peer_addr, request)).await;
+        let mut attempt_sent_at = op_manager.ring.time_source.now();
+        // Whether a second peer was asked and the other of the two (the one
+        // that is not `peer` below) never answered.
+        let mut other_peer_pending = false;
+        let hedge_after = hedge_delay(new_htl, ring_max_htl);
+        let remaining =
+            || relay_deadline.saturating_duration_since(op_manager.ring.time_source.now());
+        let sent = tokio::time::timeout(
+            attempt_timeout,
+            ctx.send_to_and_collect_replies(peer_addr, request, GET_RELAY_REPLY_SLOTS),
+        )
+        .await;
+        let round_trip = match sent {
+            Err(elapsed) => Err(elapsed),
+            Ok(Err(not_sent)) => Ok(Err(not_sent)),
+            Ok(Ok(mut reply_rx)) => {
+                let first_wait = tokio::time::timeout(
+                    hedge_after.min(remaining()),
+                    ctx.recv_waiter_reply(&mut reply_rx),
+                )
+                .await;
+                new_visited.mark_visited(peer_addr);
+                // A consulted host is already the second peer asked here.
+                let second = if first_wait.is_ok()
+                    || consult_active
+                    || remaining() < GET_RELAY_MIN_FORWARD_BUDGET
+                {
+                    None
+                } else {
+                    hedge_peer(op_manager, &instance_id, &tried, &new_visited, &[])
+                };
+                match (first_wait, second) {
+                    (Ok(reply), _) => Ok(reply),
+                    (Err(_), None) => {
+                        tokio::time::timeout(remaining(), ctx.recv_waiter_reply(&mut reply_rx))
+                            .await
+                    }
+                    (Err(_), Some((second, second_addr))) => {
+                        let hedge_htl = new_htl.min(max_affordable_forward_htl(remaining()));
+                        tracing::info!(
+                            tx = %incoming_tx,
+                            %instance_id,
+                            silent = %peer,
+                            target = %second,
+                            "GET relay: downstream peer is silent; also asking a second peer"
+                        );
+                        tried.push(second_addr);
+                        register_forward(
+                            op_manager,
+                            &incoming_tx,
+                            instance_id,
+                            &second,
+                            hedge_htl,
+                            upstream_addr,
+                        )
+                        .await;
+                        let second_sent_at = op_manager.ring.time_source.now();
+                        // Same transaction, and no waiter of its own: the one
+                        // installed above receives the reply of either peer.
+                        let sent = ctx
+                            .send_fire_and_forget(
+                                second_addr,
+                                NetMessage::from(GetMsg::Request {
+                                    id: incoming_tx,
+                                    instance_id,
+                                    fetch_contract,
+                                    htl: hedge_htl,
+                                    visited: new_visited.clone(),
+                                    subscribe,
+                                }),
+                            )
+                            .await;
+                        new_visited.mark_visited(second_addr);
+                        if let Err(err) = sent {
+                            // It was never asked: only the first can answer.
+                            tracing::warn!(
+                                tx = %incoming_tx,
+                                target = %second,
+                                error = %err,
+                                "GET relay: hedged send failed"
+                            );
+                            tokio::time::timeout(remaining(), ctx.recv_waiter_reply(&mut reply_rx))
+                                .await
+                        } else {
+                            let hedged = await_either_peer(
+                                op_manager,
+                                &mut ctx,
+                                &mut reply_rx,
+                                (peer_addr, second_addr),
+                                hedge_after,
+                                relay_deadline,
+                            )
+                            .await;
+                            other_peer_pending = matches!(hedged.other, AttemptFailure::Timeout);
+                            // Everything below is about the peer whose outcome
+                            // this is; the other one's is recorded here.
+                            let other = if hedged.from_first {
+                                second
+                            } else {
+                                peer_addr = second_addr;
+                                attempt_sent_at = second_sent_at;
+                                std::mem::replace(&mut peer, second)
+                            };
+                            // The second is not blamed for silence when the
+                            // first has answered. If our request had already
+                            // reached it through the first peer, it dropped
+                            // ours as a duplicate.
+                            recorder.record_attempt(
+                                Some(&other),
+                                hedged.other,
+                                !(hedged.from_first && other_peer_pending),
+                            );
+                            hedged.outcome
+                        }
+                    }
+                }
+            }
+        };
+        if other_peer_pending {
+            downstream_timeout_attempts = downstream_timeout_attempts.saturating_add(1);
+        }
         // Request sent to reply received, for the timed route sample a
         // streamed reply may yield below, read as the reply arrives.
         let reply_latency = op_manager
@@ -8356,9 +9000,10 @@ where
 
         // A reply was received on `incoming_tx` (the only path past the
         // `round_trip` match), so the awaited peer will not reply late — it is
-        // safe to consult after this attempt (Codex P2). Reset regardless of
+        // safe to consult after this attempt (Codex P2), unless a second peer
+        // was asked and one of the two may still reply. Reset regardless of
         // how the reply classifies below.
-        last_forward_failed = false;
+        last_forward_failed = other_peer_pending;
 
         // The reply envelope's instance id, for the existence-proof check
         // below (#5657).
@@ -9932,6 +10577,15 @@ mod tests {
              and transfer-rate estimators with zero observations forever \
              (Failure-Probability-only peer-dashboard regression)."
         );
+        // But not for a hedged attempt that the second peer answered: the time
+        // since the request includes the first peer's silence.
+        let normalized: String = inner_body.split_whitespace().collect();
+        assert!(
+            normalized.contains(
+                "outcome:ifdriver.lost_route.second_hop_answered{RouteOutcome::SuccessUntimed}else"
+            ),
+            "the second peer's router credit must be untimed"
+        );
         // SuccessUntimed remains as a fallback when timing was not captured
         // (e.g., Request-echo / LocalCompletion paths).
         assert!(
@@ -10565,13 +11219,18 @@ mod tests {
             rest[..rest.find(to_marker).expect("window end")].to_string()
         };
 
-        let req = window(
-            code.find("NetEventLog::get_request(")
-                .expect("get_request call"),
-            "register_events",
-        );
+        // Both forwards, to the first peer and to a hedged second one.
+        assert_eq!(code.matches("register_forward(").count(), 2);
+        for (at, _) in code.match_indices("register_forward(") {
+            assert!(
+                window(at, ".await").contains("upstream_addr,"),
+                "forward get_request must carry the upstream peer"
+            );
+        }
+        let register = extract_fn_body(production_source(), "async fn register_forward(");
         assert!(
-            req.contains("get_peer_by_addr(upstream_addr)"),
+            register.contains("NetEventLog::get_request(")
+                && register.contains(".get_peer_by_addr(upstream_addr)"),
             "forward get_request must carry the upstream peer"
         );
 
@@ -22096,6 +22755,985 @@ mod route_attempt_driver_tests {
             );
         }
     }
+
+    /// A GET whose first peer is silent is also sent to a second one
+    /// (`hedge_delay`).
+    mod hedging {
+        use super::*;
+        use crate::node::WaiterReply;
+        use std::collections::HashMap;
+        use std::time::Duration;
+
+        const SECOND: Duration = Duration::from_secs(1);
+
+        /// What a GET test network saw, with times since it started.
+        #[derive(Default)]
+        struct Seen {
+            /// Requests that reached a remote peer: when, which, with what HTL.
+            requests: Vec<(Duration, SocketAddr, usize)>,
+            /// The relay's answer to its upstream: when, and whether it found
+            /// the contract.
+            answers: Vec<(Duration, bool)>,
+        }
+
+        impl Seen {
+            fn asked(&self) -> Vec<SocketAddr> {
+                self.requests.iter().map(|(_, peer, _)| *peer).collect()
+            }
+        }
+
+        /// Stands in for the event loop and the remote peers. `script` gives a
+        /// peer's replies to a request and how long each takes; an empty list
+        /// is a silent peer. As in the event loop, there is one waiter per
+        /// transaction, a live one is never displaced, and a reply names the
+        /// peer it came from. An originator's own attempt (no target) runs the
+        /// real loopback relay.
+        fn network<F>(
+            op_manager: &Arc<OpManager>,
+            mut rx: tokio::sync::mpsc::Receiver<crate::node::OpExecutionPayload>,
+            mut script: F,
+        ) -> Arc<parking_lot::Mutex<Seen>>
+        where
+            F: FnMut(SocketAddr, &NetMessage) -> Vec<(Duration, NetMessage)> + Send + 'static,
+        {
+            let seen = Arc::new(parking_lot::Mutex::new(Seen::default()));
+            let log = seen.clone();
+            let op_manager = op_manager.clone();
+            tokio::spawn(async move {
+                let started = tokio::time::Instant::now();
+                let waiters: Arc<
+                    parking_lot::Mutex<
+                        HashMap<Transaction, tokio::sync::mpsc::Sender<WaiterReply>>,
+                    >,
+                > = Default::default();
+                let mut held_open = Vec::new();
+                let own = op_manager.ring.connection_manager.get_own_addr().unwrap();
+                while let Some((callback, msg, target)) = rx.recv().await {
+                    let tx = *msg.id();
+                    let NetMessage::V1(NetMessageV1::Get(get)) = &msg else {
+                        // Background ring traffic: park it.
+                        held_open.push(callback);
+                        continue;
+                    };
+                    if !callback.is_closed() {
+                        let mut waiters = waiters.lock();
+                        if waiters.get(&tx).is_none_or(|live| live.is_closed()) {
+                            waiters.insert(tx, callback);
+                        }
+                    }
+                    let deliver = |after: Duration, reply: WaiterReply| {
+                        let waiters = waiters.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(after).await;
+                            let waiter = waiters.lock().get(&tx).cloned();
+                            // A reply nobody waits for any more is dropped.
+                            if let Some(waiter) = waiter {
+                                let _late = waiter.try_send(reply);
+                            }
+                        });
+                    };
+                    match (get, target) {
+                        (
+                            GetMsg::Request {
+                                instance_id,
+                                htl,
+                                visited,
+                                ..
+                            },
+                            None,
+                        ) => {
+                            let op_manager = op_manager.clone();
+                            let (instance_id, htl, visited) = (*instance_id, *htl, visited.clone());
+                            tokio::spawn(async move {
+                                let bridge =
+                                    crate::operations::test_utils::MockNetworkBridge::new();
+                                let result = drive_relay_get_inner(
+                                    &op_manager,
+                                    &bridge,
+                                    tx,
+                                    instance_id,
+                                    htl,
+                                    own,
+                                    true,
+                                    visited,
+                                    true,
+                                    false,
+                                )
+                                .await;
+                                assert!(result.is_ok(), "{result:?}");
+                            });
+                        }
+                        (GetMsg::Request { htl, .. }, Some(peer)) => {
+                            log.lock().requests.push((started.elapsed(), peer, *htl));
+                            for (after, reply) in script(peer, &msg) {
+                                deliver(
+                                    after,
+                                    WaiterReply::ReplyFrom {
+                                        reply,
+                                        source: peer,
+                                    },
+                                );
+                            }
+                        }
+                        (GetMsg::Response { .. }, None) => {
+                            deliver(Duration::ZERO, WaiterReply::Reply(msg));
+                        }
+                        (GetMsg::Response { result, .. }, Some(_upstream)) => {
+                            log.lock().answers.push((
+                                started.elapsed(),
+                                matches!(result, GetMsgResult::Found { .. }),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            seen
+        }
+
+        /// The relay forwards with this HTL in `run_relay`.
+        const RELAY_FORWARDED_HTL: usize = 2;
+
+        fn relay_hedge_after() -> Duration {
+            hedge_delay(RELAY_FORWARDED_HTL, 10)
+        }
+
+        fn about(actual: Duration, expected: Duration) -> bool {
+            actual >= expected && actual < expected + SECOND
+        }
+
+        /// The reported bug at a relay: its greedy peer never answers. Before
+        /// hedging, the relay waited its whole budget (22 s here) and then
+        /// answered NotFound, though another peer had the contract.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn relay_asks_a_second_peer_when_the_first_is_silent() {
+            let (op_manager, rx, _store, upstream, greedy, _host, _guards) =
+                relay_fixture("get-hedge-relay-silent", false).await;
+            let id = coded_id();
+            let silent = addr(&greedy);
+            let seen = network(&op_manager, rx, move |peer, msg| {
+                if peer == silent {
+                    vec![]
+                } else {
+                    vec![(Duration::from_millis(100), found_with_code(msg, id))]
+                }
+            });
+            run_relay(&op_manager, &upstream).await;
+            tokio::time::sleep(SECOND).await;
+            let seen = seen.lock();
+            assert_eq!(seen.requests.len(), 2, "{:?}", seen.requests);
+            assert_eq!(seen.requests[0].1, silent);
+            assert_ne!(seen.requests[1].1, silent);
+            assert_ne!(seen.requests[1].1, addr(&upstream));
+            assert!(about(seen.requests[1].0, relay_hedge_after()));
+            assert_eq!(seen.answers.len(), 1, "{:?}", seen.answers);
+            assert!(seen.answers[0].1, "the second peer's answer goes upstream");
+            assert!(
+                seen.answers[0].0 < relay_get_round_trip_timeout(RELAY_FORWARDED_HTL, 10) / 2,
+                "well before the relay's budget: {:?}",
+                seen.answers
+            );
+            assert_eq!(
+                failed_addrs(&op_manager),
+                vec![silent],
+                "the silent peer is blamed and the one that answered is not"
+            );
+        }
+
+        /// A first peer that is slow, not silent, still serves the GET: a
+        /// second peer's NotFound must not end the wait for it.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn relay_uses_a_slow_first_peer_after_the_second_answers_not_found() {
+            let (op_manager, rx, _store, upstream, greedy, _host, _guards) =
+                relay_fixture("get-hedge-relay-slow", false).await;
+            let id = coded_id();
+            let slow = addr(&greedy);
+            let slow_by = relay_hedge_after() + SECOND * 2;
+            let seen = network(&op_manager, rx, move |peer, msg| {
+                if peer == slow {
+                    vec![(slow_by, found_with_code(msg, id))]
+                } else {
+                    vec![(Duration::from_millis(100), not_found(msg, id))]
+                }
+            });
+            run_relay(&op_manager, &upstream).await;
+            tokio::time::sleep(SECOND).await;
+            let seen = seen.lock();
+            assert_eq!(seen.requests.len(), 2, "{:?}", seen.requests);
+            assert_eq!(seen.answers.len(), 1, "{:?}", seen.answers);
+            assert!(seen.answers[0].1 && about(seen.answers[0].0, slow_by));
+            assert_eq!(
+                failed_addrs(&op_manager),
+                vec![seen.requests[1].1],
+                "only the peer that wrongly answered NotFound is blamed"
+            );
+        }
+
+        /// The other order: the first peer's late NotFound does not end the
+        /// wait for the second, whose answer is attributed to the second.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn relay_waits_for_the_second_peer_after_the_first_answers_not_found() {
+            let (op_manager, rx, _store, upstream, greedy, _host, _guards) =
+                relay_fixture("get-hedge-relay-first-not-found", false).await;
+            let id = coded_id();
+            let first = addr(&greedy);
+            let seen = network(&op_manager, rx, move |peer, msg| {
+                if peer == first {
+                    vec![(relay_hedge_after() + SECOND, not_found(msg, id))]
+                } else {
+                    vec![(SECOND * 2, found_with_code(msg, id))]
+                }
+            });
+            run_relay(&op_manager, &upstream).await;
+            tokio::time::sleep(SECOND).await;
+            let seen = seen.lock();
+            assert_eq!(seen.requests.len(), 2, "{:?}", seen.requests);
+            assert_eq!(seen.answers.len(), 1, "{:?}", seen.answers);
+            assert!(seen.answers[0].1);
+            assert!(about(seen.answers[0].0, relay_hedge_after() + SECOND * 2));
+            assert_eq!(failed_addrs(&op_manager), vec![first]);
+        }
+
+        /// However late the first peer answers, a second one that stayed silent
+        /// is not blamed: it may have dropped the request as a duplicate.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn relay_does_not_blame_a_silent_second_peer_when_the_first_answers() {
+            let (op_manager, rx, _store, upstream, greedy, _host, _guards) =
+                relay_fixture("get-hedge-relay-duplicate", false).await;
+            let id = coded_id();
+            let slow = addr(&greedy);
+            let seen = network(&op_manager, rx, move |peer, msg| {
+                if peer == slow {
+                    let after = relay_hedge_after() * 2 + SECOND;
+                    vec![(after, found_with_code(msg, id))]
+                } else {
+                    vec![]
+                }
+            });
+            run_relay(&op_manager, &upstream).await;
+            assert_eq!(seen.lock().requests.len(), 2, "premise: it was hedged");
+            assert!(failed_addrs(&op_manager).is_empty());
+        }
+
+        /// A streamed reply from the first peer, arriving after the second was
+        /// asked, is claimed from the first: the stream is registered under
+        /// the peer that sends it.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn relay_claims_a_late_stream_from_the_peer_that_sent_it() {
+            let (op_manager, rx, _store, upstream, greedy, _host, _guards) =
+                relay_fixture("get-hedge-relay-stream", false).await;
+            let id = coded_id();
+            let slow = addr(&greedy);
+            let stream_id = StreamId::next();
+            let seen = network(&op_manager, rx, move |peer, msg| {
+                if peer == slow {
+                    let header = streaming_header(msg, id, stream_id, 64);
+                    vec![(relay_hedge_after() + SECOND, header)]
+                } else {
+                    vec![]
+                }
+            });
+            // The stream never arrives, so the claim times out and is blamed
+            // on the peer it was made from.
+            run_relay(&op_manager, &upstream).await;
+            assert_eq!(seen.lock().requests.len(), 2, "premise: it was hedged");
+            assert_eq!(
+                failed_addrs(&op_manager),
+                vec![slow],
+                "the peer that sent no header must not be blamed for the stream"
+            );
+        }
+
+        /// With a silent first peer and NotFound from the second, the relay
+        /// answers NotFound after a second, equal wait, not at the end of its
+        /// budget.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn relay_gives_up_early_when_only_the_second_peer_answers_not_found() {
+            let (op_manager, rx, _store, upstream, greedy, _host, _guards) =
+                relay_fixture("get-hedge-relay-not-found", true).await;
+            let id = coded_id();
+            let silent = addr(&greedy);
+            let seen = network(&op_manager, rx, move |peer, msg| {
+                if peer == silent {
+                    vec![]
+                } else {
+                    vec![(Duration::ZERO, not_found(msg, id))]
+                }
+            });
+            run_relay(&op_manager, &upstream).await;
+            tokio::time::sleep(SECOND).await;
+            let seen = seen.lock();
+            assert_eq!(
+                seen.requests.len(),
+                2,
+                "no consult while the silent peer may still answer: {:?}",
+                seen.requests
+            );
+            assert_eq!(seen.answers.len(), 1, "{:?}", seen.answers);
+            assert!(!seen.answers[0].1);
+            assert!(
+                about(seen.answers[0].0, relay_hedge_after() * 2),
+                "{:?}",
+                seen.answers
+            );
+        }
+
+        /// Two silent peers: the relay's budget still bounds the whole wait,
+        /// no third peer is asked, and the HTL of the second request leaves
+        /// the next relay time to answer within that budget.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn relay_with_two_silent_peers_ends_at_its_budget() {
+            let (op_manager, rx, _store, upstream, _greedy, _host, _guards) =
+                relay_fixture("get-hedge-relay-both-silent", true).await;
+            let seen = network(&op_manager, rx, |_, _| vec![]);
+            run_relay(&op_manager, &upstream).await;
+            tokio::time::sleep(SECOND).await;
+            let seen = seen.lock();
+            let budget = relay_get_round_trip_timeout(RELAY_FORWARDED_HTL, 10);
+            assert_eq!(seen.requests.len(), 2, "{:?}", seen.requests);
+            assert_eq!(
+                seen.requests[1].2,
+                RELAY_FORWARDED_HTL.min(max_affordable_forward_htl(budget - relay_hedge_after()))
+            );
+            assert!(about(seen.answers[0].0, budget), "{:?}", seen.answers);
+            assert_eq!(failed_addrs(&op_manager), seen.asked());
+        }
+
+        /// A prompt first peer costs no second request.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn relay_does_not_hedge_a_reply_within_the_delay() {
+            let (op_manager, rx, _store, upstream, _greedy, _host, _guards) =
+                relay_fixture("get-hedge-relay-prompt", false).await;
+            let id = coded_id();
+            let seen = network(&op_manager, rx, move |_, msg| {
+                vec![(
+                    relay_hedge_after() - Duration::from_millis(100),
+                    found_with_code(msg, id),
+                )]
+            });
+            run_relay(&op_manager, &upstream).await;
+            tokio::time::sleep(SECOND * 10).await;
+            assert_eq!(seen.lock().requests.len(), 1);
+        }
+
+        /// A consulted host is already the second peer a relay asks: its
+        /// silence does not bring in a third.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn relay_does_not_hedge_a_consult() {
+            let (op_manager, rx, _store, upstream, greedy, host, _guards) =
+                relay_fixture("get-hedge-relay-consult", true).await;
+            let id = coded_id();
+            let first = addr(&greedy);
+            let seen = network(&op_manager, rx, move |peer, msg| {
+                if peer == first {
+                    vec![(Duration::ZERO, not_found(msg, id))]
+                } else {
+                    vec![]
+                }
+            });
+            run_relay(&op_manager, &upstream).await;
+            assert_eq!(seen.lock().asked(), vec![first, addr(&host)]);
+        }
+
+        /// Once the node's allowance is spent, a silent peer costs the relay
+        /// its budget as before, rather than more load.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn relay_does_not_hedge_without_allowance() {
+            let (op_manager, rx, _store, upstream, _greedy, _host, _guards) =
+                relay_fixture("get-hedge-relay-allowance", false).await;
+            while op_manager.ring.get_hedge_allowance().try_take() {}
+            let seen = network(&op_manager, rx, |_, _| vec![]);
+            run_relay(&op_manager, &upstream).await;
+            assert_eq!(seen.lock().requests.len(), 1);
+        }
+
+        /// The allowance lets through a burst, then one in ten, and does not
+        /// accumulate past the burst.
+        #[test]
+        fn hedge_allowance_is_a_tenth_of_forwards() {
+            let allowance = HedgeAllowance::default();
+            let take_all = || (0..1000).take_while(|_| allowance.try_take()).count();
+            assert_eq!(take_all(), HedgeAllowance::BURST as usize);
+            (0..9).for_each(|_| allowance.on_forward());
+            assert!(!allowance.try_take(), "nine forwards do not earn a hedge");
+            allowance.on_forward();
+            assert_eq!(take_all(), 1);
+            (0..10_000).for_each(|_| allowance.on_forward());
+            assert_eq!(take_all(), HedgeAllowance::BURST as usize);
+        }
+
+        /// The hop nearest a silent peer asks elsewhere first, and every hop
+        /// does so with at least half its budget left.
+        #[test]
+        fn hedge_delay_grows_with_htl_and_leaves_time_for_the_second_peer() {
+            for htl in 0..10 {
+                let delay = hedge_delay(htl, 10);
+                let budget = relay_get_round_trip_timeout(htl, 10);
+                assert!(budget - delay >= GET_RELAY_MIN_FORWARD_BUDGET, "htl {htl}");
+                assert!(delay * 2 <= budget, "htl {htl}");
+                if htl > 0 {
+                    assert_eq!(delay - hedge_delay(htl - 1, 10), GET_HEDGE_PER_HOP_DELAY);
+                }
+            }
+            // A wire-supplied HTL cannot stretch it.
+            assert_eq!(hedge_delay(usize::MAX, 10), hedge_delay(9, 10));
+            assert_eq!(hedge_delay(0, 0), GET_HEDGE_BASE_DELAY);
+        }
+
+        /// The first hop `loopback_relay_pick` gives a client attempt.
+        fn first_pick(op_manager: &OpManager, tx: Transaction) -> SocketAddr {
+            let request = NetMessage::from(GetMsg::Request {
+                id: tx,
+                instance_id: coded_id(),
+                fetch_contract: true,
+                htl: 3,
+                visited: VisitedPeers::new(&tx),
+                subscribe: false,
+            });
+            loopback_relay_pick(op_manager, &request).unwrap().1
+        }
+
+        fn clean_client_tx(op_manager: &OpManager) -> Transaction {
+            let own = op_manager.ring.connection_manager.get_own_addr().unwrap();
+            tx_without_bloom_false_positive(op_manager, own)
+        }
+
+        /// The reported bug at the originator: the first hop never answers.
+        /// The client waited `OPERATION_TTL` (60 s) before asking anyone else.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn client_get_survives_a_silent_first_hop_within_seconds() {
+            let (op_manager, rx, peers, _guards) =
+                op_manager_with_peers("get-hedge-client-silent", 3).await;
+            let id = coded_id();
+            let client_tx = clean_client_tx(&op_manager);
+            let silent = first_pick(&op_manager, client_tx);
+            let seen = network(&op_manager, rx, move |peer, msg| {
+                if peer == silent {
+                    vec![]
+                } else {
+                    vec![(Duration::from_millis(100), found_with_code(msg, id))]
+                }
+            });
+            let started = tokio::time::Instant::now();
+            let mut driver = client_driver(&op_manager, client_tx, id, peers[0].clone());
+            let (outcome, _) = run(&op_manager, client_tx, &mut driver).await;
+            assert!(matches!(
+                outcome,
+                RetryLoopOutcome::Done(Terminal::InlineFound { .. })
+            ));
+            assert!(
+                about(started.elapsed(), hedge_delay(2, 10)),
+                "{:?}",
+                started.elapsed()
+            );
+            assert_eq!(driver.requests_sent, 1, "the same attempt");
+            let asked = seen.lock().asked();
+            assert_eq!(asked.len(), 2);
+            assert_eq!(asked[0], silent);
+            assert_eq!(
+                driver.terminal_hop.as_ref().map(addr),
+                Some(asked[1]),
+                "credit goes to the peer that answered"
+            );
+            assert_eq!(failed_addrs(&op_manager), vec![silent]);
+            assert!(
+                driver.lost_route.second_hop_answered,
+                "the first hop's silence is not counted as the second's latency"
+            );
+        }
+
+        /// The first hop answers after the second was asked: the reply is
+        /// used, attributed to the first hop, and neither is blamed.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn client_get_credits_a_slow_first_hop_that_answers_first() {
+            let (op_manager, rx, peers, _guards) =
+                op_manager_with_peers("get-hedge-client-slow", 3).await;
+            let id = coded_id();
+            let client_tx = clean_client_tx(&op_manager);
+            let slow = first_pick(&op_manager, client_tx);
+            let seen = network(&op_manager, rx, move |peer, msg| {
+                if peer == slow {
+                    vec![(hedge_delay(2, 10) + SECOND, found_with_code(msg, id))]
+                } else {
+                    vec![]
+                }
+            });
+            let mut driver = client_driver(&op_manager, client_tx, id, peers[0].clone());
+            let (outcome, _) = run(&op_manager, client_tx, &mut driver).await;
+            assert!(matches!(
+                outcome,
+                RetryLoopOutcome::Done(Terminal::InlineFound { .. })
+            ));
+            assert_eq!(seen.lock().requests.len(), 2, "premise: it was hedged");
+            assert_eq!(driver.terminal_hop.as_ref().map(addr), Some(slow));
+            assert!(failed_addrs(&op_manager).is_empty());
+            assert!(!driver.lost_route.second_hop_answered);
+        }
+
+        /// An attempt that has ended is not sent to anyone else.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn client_get_that_ended_is_not_hedged() {
+            let (op_manager, rx, peers, _guards) =
+                op_manager_with_peers("get-hedge-client-ended", 3).await;
+            let id = coded_id();
+            let client_tx = clean_client_tx(&op_manager);
+            let seen = network(&op_manager, rx, move |_, msg| {
+                vec![(SECOND, found_with_code(msg, id))]
+            });
+            let mut driver = client_driver(&op_manager, client_tx, id, peers[0].clone());
+            let _outcome = run(&op_manager, client_tx, &mut driver).await;
+            tokio::time::sleep(SECOND * 30).await;
+            assert_eq!(seen.lock().requests.len(), 1);
+        }
+
+        /// Hedging must not make a GET give up on the only peer that can serve
+        /// it: a first hop passed over for its silence is asked again, for a
+        /// whole attempt, before the GET ends NotFound.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn client_get_returns_to_the_passed_over_hop_before_giving_up() {
+            let (op_manager, rx, peers, _guards) =
+                op_manager_with_peers("get-hedge-client-reask", 8).await;
+            let id = coded_id();
+            let client_tx = clean_client_tx(&op_manager);
+            let holder = first_pick(&op_manager, client_tx);
+            let mut asked_holder = 0;
+            let seen = network(&op_manager, rx, move |peer, msg| {
+                if peer != holder {
+                    return vec![(Duration::from_millis(100), not_found(msg, id))];
+                }
+                asked_holder += 1;
+                if asked_holder == 1 {
+                    vec![]
+                } else {
+                    // Slower than the hedge delay: it must get the attempt to
+                    // itself.
+                    vec![(SECOND * 30, found_with_code(msg, id))]
+                }
+            });
+            let mut driver = client_driver(&op_manager, client_tx, id, peers[0].clone());
+            let (outcome, _) = run(&op_manager, client_tx, &mut driver).await;
+            assert!(matches!(
+                outcome,
+                RetryLoopOutcome::Done(Terminal::InlineFound { .. })
+            ));
+            let asked = seen.lock().asked();
+            assert_eq!(asked.iter().filter(|peer| **peer == holder).count(), 2);
+            assert_eq!(asked.last(), Some(&holder), "{asked:?}");
+            assert!(
+                asked.len() >= MAX_RETRIES + 2,
+                "every other attempt went elsewhere: {asked:?}"
+            );
+        }
+
+        /// A contract's only host is silent for a while, then answers what it
+        /// was sent meanwhile (the transport retransmits). Before hedging its
+        /// second attempt ran from 60 s to 120 s. Hedging spends the other
+        /// attempts within seconds, so one more 60 s attempt ends before the
+        /// host is back: it must be asked again
+        /// (`test_get_retry_reaches_single_host_after_one_timeout` is the
+        /// whole-network case).
+        ///
+        /// The ring size decides how the host gets its first full attempt: from
+        /// `fallback_target` on the smallest rings, from the relay on a ring of
+        /// `MAX_RETRIES + 1`, where the last attempt finds every peer excluded
+        /// and so excludes none, and from `reask_passed_over_hop` above that.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn client_get_keeps_asking_the_passed_over_hop_as_long_as_unhedged() {
+            for ring in 1..=MAX_RETRIES + 5 {
+                for back in [Some(SECOND * 80), Some(SECOND * 100), None] {
+                    let label = format!("get-hedge-patience-{ring}-{back:?}");
+                    let (op_manager, rx, peers, _guards) =
+                        op_manager_with_peers(&label, ring).await;
+                    let id = coded_id();
+                    let client_tx = clean_client_tx(&op_manager);
+                    let holder = first_pick(&op_manager, client_tx);
+                    let started = tokio::time::Instant::now();
+                    let seen = network(&op_manager, rx, move |peer, msg| {
+                        if peer != holder {
+                            vec![(Duration::from_millis(100), not_found(msg, id))]
+                        } else if let Some(back) = back {
+                            let wait = back.saturating_sub(started.elapsed());
+                            vec![(wait + SECOND, found_with_code(msg, id))]
+                        } else {
+                            vec![]
+                        }
+                    });
+                    let mut driver = client_driver(&op_manager, client_tx, id, peers[0].clone());
+                    let (outcome, _) = run(&op_manager, client_tx, &mut driver).await;
+                    let took = started.elapsed();
+                    let asked = seen.lock().asked();
+                    if let Some(back) = back {
+                        assert!(
+                            matches!(
+                                outcome,
+                                RetryLoopOutcome::Done(Terminal::InlineFound { .. })
+                            ),
+                            "{label}: gave up after {took:?}: {asked:?}"
+                        );
+                        assert!(about(took, back + SECOND), "{label}: {took:?}");
+                    } else {
+                        assert!(matches!(outcome, RetryLoopOutcome::Exhausted(_)), "{label}");
+                        // The smallest rings give it two full attempts after
+                        // the hedged one.
+                        assert!(
+                            took >= OPERATION_TTL * 2
+                                && took <= OPERATION_TTL * 2 + hedge_delay(9, 10) + SECOND,
+                            "{label}: {took:?}: {asked:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        /// A first hop that goes silent in the GET's last attempt had only that
+        /// attempt before hedging, so it gets one full attempt and no more.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn hop_passed_over_in_the_last_attempt_does_not_prolong_the_get() {
+            let (op_manager, rx, peers, _guards) =
+                op_manager_with_peers("get-hedge-patience-late", 10).await;
+            let id = coded_id();
+            let client_tx = clean_client_tx(&op_manager);
+            let slow = SECOND * 59;
+            let mut attempts: Vec<Transaction> = Vec::new();
+            let mut silent = None;
+            let silent_asks = Arc::new(parking_lot::Mutex::new(0));
+            let count = silent_asks.clone();
+            let _seen = network(&op_manager, rx, move |peer, msg| {
+                if !attempts.contains(msg.id()) {
+                    attempts.push(*msg.id());
+                }
+                if attempts.len() <= MAX_RETRIES {
+                    return vec![(slow, not_found(msg, id))];
+                }
+                if *silent.get_or_insert(peer) == peer {
+                    *count.lock() += 1;
+                    vec![]
+                } else {
+                    vec![(Duration::from_millis(100), not_found(msg, id))]
+                }
+            });
+            let started = tokio::time::Instant::now();
+            let mut driver = client_driver(&op_manager, client_tx, id, peers[0].clone());
+            let (outcome, _) = run(&op_manager, client_tx, &mut driver).await;
+            assert!(matches!(outcome, RetryLoopOutcome::Exhausted(_)));
+            assert_eq!(*silent_asks.lock(), 2, "passed over, then one attempt");
+            let (took, unhedged) = (started.elapsed(), slow * MAX_RETRIES as u32 + OPERATION_TTL);
+            assert!(
+                took >= unhedged && took <= unhedged + hedge_delay(9, 10) + SECOND,
+                "{took:?}, and {unhedged:?} without the hedge"
+            );
+        }
+
+        /// Only one passed-over hop is asked again per GET, and not if it has
+        /// answered NotFound since.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn passed_over_hop_is_reasked_once_and_only_without_a_verdict() {
+            let (op_manager, _rx, peers, _guards) =
+                op_manager_with_peers("get-hedge-reask-once", 3).await;
+            let client_tx = Transaction::new::<GetMsg>();
+            let driver = || client_driver(&op_manager, client_tx, coded_id(), peers[0].clone());
+            let hop = addr(&peers[1]);
+
+            let mut silent = driver();
+            assert!(!silent.reask_passed_over_hop(), "nobody was passed over");
+            silent.on_hop_passed_over(&peers[1]);
+            assert!(silent.first_hop_exclusions().contains(&hop));
+            assert!(silent.reask_passed_over_hop());
+            assert_eq!(silent.first_hop_pin(), Some(hop));
+            assert!(!silent.first_hop_exclusions().contains(&hop));
+            silent.on_hop_passed_over(&peers[2]);
+            assert!(!silent.reask_passed_over_hop(), "one peer per GET");
+
+            // Silent again: one last attempt, for the time it has left.
+            let mut still_silent = driver();
+            still_silent.on_hop_passed_over(&peers[1]);
+            assert!(still_silent.reask_passed_over_hop());
+            assert_eq!(still_silent.attempt_timeout(), OPERATION_TTL);
+            still_silent.on_attempt_hop(Some(&peers[1]));
+            tokio::time::sleep(OPERATION_TTL + SECOND * 20).await;
+            assert!(still_silent.reask_passed_over_hop());
+            assert_eq!(still_silent.first_hop_pin(), Some(hop));
+            assert_eq!(still_silent.attempt_timeout(), SECOND * 40);
+            still_silent.on_attempt_hop(Some(&peers[1]));
+            assert!(
+                !still_silent.reask_passed_over_hop(),
+                "two attempts at most"
+            );
+
+            // Nor another if the relay never sent the last one, which leaves
+            // it uncounted: on a node shutting down each would fail at once.
+            let mut unsent = driver();
+            unsent.on_hop_passed_over(&peers[1]);
+            assert!(unsent.reask_passed_over_hop());
+            unsent.on_attempt_hop(Some(&peers[1]));
+            assert!(unsent.reask_passed_over_hop());
+            unsent.on_attempt_hop(None);
+            assert!(!unsent.reask_passed_over_hop());
+
+            // Not if it answered the first of them, nor with no time left.
+            let mut verdict = driver();
+            verdict.on_hop_passed_over(&peers[1]);
+            assert!(verdict.reask_passed_over_hop());
+            verdict.on_attempt_hop(Some(&peers[1]));
+            verdict.on_not_found_hop(Some(&peers[1]));
+            assert!(!verdict.reask_passed_over_hop());
+            let mut late = driver();
+            late.on_hop_passed_over(&peers[1]);
+            assert!(late.reask_passed_over_hop());
+            late.on_attempt_hop(Some(&peers[1]));
+            tokio::time::sleep(passed_over_patience(2) - SECOND).await;
+            assert!(!late.reask_passed_over_hop());
+
+            let mut answered = driver();
+            answered.on_hop_passed_over(&peers[1]);
+            answered.on_not_found_hop(Some(&peers[1]));
+            assert!(!answered.reask_passed_over_hop());
+
+            // One whose connection was closed for silence since the GET began
+            // is a lost route (#6637), however long ago that was.
+            let connections = &op_manager.ring.connection_manager;
+            let (before, since) = (test_gateway(39_998), test_gateway(39_999));
+            connections.record_close(addr(&before), true);
+            tokio::time::sleep(SECOND).await;
+            let mut closed = driver();
+            closed.lost_route = LostRouteWait::for_client_get();
+            tokio::time::sleep(SECOND).await;
+            connections.record_close(addr(&since), true);
+            tokio::time::sleep(SECOND * 30).await;
+            closed.on_hop_passed_over(&before);
+            closed.on_hop_passed_over(&since);
+            assert!(!closed.reask_passed_over_hop());
+            let lost: Vec<_> = closed.lost_route.peers.iter().map(addr).collect();
+            assert_eq!(lost, vec![addr(&since)]);
+        }
+
+        /// An attempt that neither of its two peers answered had its whole time
+        /// for both: both are blamed, and the first is not owed another.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn client_attempt_with_two_silent_hops_counts_for_both() {
+            let (op_manager, rx, peers, _guards) =
+                op_manager_with_peers("get-hedge-client-both", 8).await;
+            let id = coded_id();
+            let client_tx = clean_client_tx(&op_manager);
+            let silent = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let in_first_attempt = silent.clone();
+            let _seen = network(&op_manager, rx, move |peer, msg| {
+                if *msg.id() == client_tx {
+                    in_first_attempt.lock().push(peer);
+                    vec![]
+                } else {
+                    vec![(SECOND, found_with_code(msg, id))]
+                }
+            });
+            let started = tokio::time::Instant::now();
+            let mut driver = client_driver(&op_manager, client_tx, id, peers[0].clone());
+            let (outcome, _) = run(&op_manager, client_tx, &mut driver).await;
+            assert!(matches!(
+                outcome,
+                RetryLoopOutcome::Done(Terminal::InlineFound { .. })
+            ));
+            assert!(about(started.elapsed(), OPERATION_TTL + SECOND));
+            let silent = silent.lock().clone();
+            assert_eq!(silent.len(), 2);
+            assert_eq!(failed_addrs(&op_manager), silent);
+            assert!(driver.lost_route.passed_over.is_empty());
+            for hop in silent {
+                assert!(driver.asked_hops.iter().any(|(asked, _)| *asked == hop));
+            }
+        }
+
+        /// Every way the wait for two peers can end, and who it is put down to.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn either_peer_outcomes() {
+            let (op_manager, _rx, peers, _guards) =
+                op_manager_with_peers("get-hedge-either", 3).await;
+            let id = coded_id();
+            let tx = Transaction::new::<GetMsg>();
+            let request = NetMessage::from(GetMsg::Request {
+                id: tx,
+                instance_id: id,
+                fetch_contract: true,
+                htl: 2,
+                visited: VisitedPeers::new(&tx),
+                subscribe: false,
+            });
+            let (first, second, third) = (addr(&peers[0]), addr(&peers[1]), addr(&peers[2]));
+            let has = |source| WaiterReply::ReplyFrom {
+                reply: found_with_code(&request, id),
+                source,
+            };
+            let has_not = |source| WaiterReply::ReplyFrom {
+                reply: not_found(&request, id),
+                source,
+            };
+            let gone = |peer| WaiterReply::PeerDisconnected { peer };
+            let hedge_after = SECOND * 4;
+            let budget = SECOND * 20;
+            let silent = AttemptFailure::Timeout;
+            let missing = AttemptFailure::NotFound;
+            let dropped = AttemptFailure::SendFailure;
+
+            // Messages a second apart; then what is returned, from which peer,
+            // what the other is put down as, and when.
+            let cases = vec![
+                ("first", vec![has(first)], "found", true, silent, 1),
+                ("second", vec![has(second)], "found", false, silent, 1),
+                ("no one", vec![], "timeout", false, silent, 20),
+                (
+                    "second has not, first has",
+                    vec![has_not(second), has(first)],
+                    "found",
+                    true,
+                    missing,
+                    2,
+                ),
+                (
+                    "first has not, second silent",
+                    vec![has_not(first)],
+                    "not found",
+                    true,
+                    silent,
+                    5,
+                ),
+                (
+                    "neither has",
+                    vec![has_not(first), has_not(second)],
+                    "not found",
+                    false,
+                    missing,
+                    2,
+                ),
+                (
+                    "one says so twice",
+                    vec![has_not(second), has_not(second), has(first)],
+                    "found",
+                    true,
+                    missing,
+                    3,
+                ),
+                (
+                    "second drops, first has",
+                    vec![gone(second), has(first)],
+                    "found",
+                    true,
+                    dropped,
+                    2,
+                ),
+                (
+                    "first drops, second has",
+                    vec![gone(first), has(second)],
+                    "found",
+                    false,
+                    dropped,
+                    2,
+                ),
+                (
+                    "first has not, second drops",
+                    vec![has_not(first), gone(second)],
+                    "not found",
+                    true,
+                    dropped,
+                    2,
+                ),
+                (
+                    "second drops, first has not",
+                    vec![gone(second), has_not(first)],
+                    "not found",
+                    true,
+                    dropped,
+                    2,
+                ),
+                (
+                    "second drops, first silent",
+                    vec![gone(second)],
+                    "dropped",
+                    false,
+                    silent,
+                    5,
+                ),
+                (
+                    "someone else answers",
+                    vec![has(third), has(second)],
+                    "found",
+                    false,
+                    silent,
+                    2,
+                ),
+            ];
+            for (name, items, result, from_first, other, seconds) in cases {
+                let (sender, mut replies) = tokio::sync::mpsc::channel(GET_RELAY_REPLY_SLOTS);
+                let held_open = sender.clone();
+                tokio::spawn(async move {
+                    for item in items {
+                        tokio::time::sleep(SECOND).await;
+                        sender.send(item).await.unwrap();
+                    }
+                });
+                let started = tokio::time::Instant::now();
+                let mut ctx = op_manager.op_ctx(tx);
+                let got = await_either_peer(
+                    &op_manager,
+                    &mut ctx,
+                    &mut replies,
+                    (first, second),
+                    hedge_after,
+                    op_manager.ring.time_source.now() + budget,
+                )
+                .await;
+                drop(held_open);
+                let outcome = match &got.outcome {
+                    Ok(Ok(reply)) if super::super::is_not_found(reply) => "not found",
+                    Ok(Ok(_)) => "found",
+                    Ok(Err(_)) => "dropped",
+                    Err(_) => "timeout",
+                };
+                assert_eq!(
+                    (outcome, got.from_first, got.other),
+                    (result, from_first, other),
+                    "{name}"
+                );
+                assert!(about(started.elapsed(), SECOND * seconds), "{name}");
+            }
+        }
+
+        /// If the second request never leaves this node, its peer is not blamed
+        /// and the relay goes on waiting for the first.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn relay_does_not_blame_a_second_peer_it_could_not_ask() {
+            let (op_manager, mut rx, _store, upstream, greedy, _host, _guards) =
+                relay_fixture("get-hedge-relay-unsent", false).await;
+            let started = tokio::time::Instant::now();
+            let first_forward = tokio::spawn(async move {
+                loop {
+                    let (callback, msg, target) = rx.recv().await.unwrap();
+                    if is_request(&msg) {
+                        // Dropping `rx` makes every later send fail.
+                        return (callback, target);
+                    }
+                }
+            });
+            let bridge = crate::operations::test_utils::MockNetworkBridge::new();
+            let tx = tx_without_bloom_false_positive(&op_manager, addr(&upstream));
+            // The answer to the upstream cannot be sent either.
+            let _not_sent = drive_relay_get_inner(
+                &op_manager,
+                &bridge,
+                tx,
+                coded_id(),
+                3,
+                addr(&upstream),
+                false,
+                VisitedPeers::new(&tx),
+                false,
+                false,
+            )
+            .await;
+            let (_callback, target) = first_forward.await.unwrap();
+            assert_eq!(target, Some(addr(&greedy)));
+            assert!(started.elapsed() >= relay_get_round_trip_timeout(RELAY_FORWARDED_HTL, 10));
+            assert_eq!(failed_addrs(&op_manager), vec![addr(&greedy)]);
+        }
+    }
 }
 
 /// Which GET selections write routing-dataset decision lines: only the relay's
@@ -24615,6 +26253,9 @@ mod code_hash_first_get_tests {
 
         let (op_manager, mut rx, peers, _guards, _store) =
             op_manager_with_peers_and_store("relay-get-consult-budget", 2).await;
+        // The consulted host is also the peer a hedge would ask. Spend the
+        // allowance, so that a slow NotFound is followed by the consult.
+        while op_manager.ring.get_hedge_allowance().try_take() {}
         let upstream_addr: SocketAddr = "127.0.0.1:25311".parse().unwrap();
         let instance_id = ContractInstanceId::new([0x7c; 32]);
         let own = op_manager.ring.connection_manager.get_own_addr().unwrap();

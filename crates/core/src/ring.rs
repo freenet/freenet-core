@@ -517,6 +517,9 @@ pub(crate) struct Ring {
     /// started, peer-back, not-back, and client-visible successes after a wait.
     /// Kept per-node on `Ring` so simulations and parallel tests stay isolated.
     get_lost_route_wait_metrics: crate::operations::get::op_ctx_task::GetLostRouteWaitMetrics,
+    /// This node's allowance for asking a second peer when a GET's first one
+    /// is silent. Per node, like the counters above.
+    get_hedge_allowance: crate::operations::get::op_ctx_task::HedgeAllowance,
     /// Per-node memory of keys the network just reported NotFound, so this
     /// node's own clients cannot re-walk the network for them in a loop
     /// (#6782). Per-node on `Ring` for the same reason as the metrics above.
@@ -1032,6 +1035,7 @@ impl Ring {
             ),
             get_lost_route_wait_metrics:
                 crate::operations::get::op_ctx_task::GetLostRouteWaitMetrics::default(),
+            get_hedge_allowance: crate::operations::get::op_ctx_task::HedgeAllowance::default(),
             not_found_backoff: crate::operations::not_found_backoff::NotFoundBackoff::default(),
             shutdown,
         };
@@ -1228,6 +1232,14 @@ impl Ring {
         &self,
     ) -> &crate::operations::get::op_ctx_task::GetLostRouteWaitMetrics {
         &self.get_lost_route_wait_metrics
+    }
+
+    /// This node's allowance for hedged GET forwards.
+    #[inline]
+    pub(crate) fn get_hedge_allowance(
+        &self,
+    ) -> &crate::operations::get::op_ctx_task::HedgeAllowance {
+        &self.get_hedge_allowance
     }
 
     /// Per-node NotFound backoff for originator GET/SUBSCRIBE (#6782).

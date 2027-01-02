@@ -528,6 +528,9 @@ struct AttemptSlot {
     /// The peer the loopback relay forwarded the attempt to, and when its
     /// local dispatch returned (`None` until it has).
     hop: Option<(PeerKeyLocation, Option<tokio::time::Instant>)>,
+    /// The hop recorded before `hop`, once the loopback relay has sent the
+    /// attempt to a second peer because this one stayed silent.
+    passed_over: Option<(PeerKeyLocation, Option<tokio::time::Instant>)>,
     /// Peers the loopback relay must not pick as the attempt's first hop.
     /// Local to this node: never put in the forwarded request's visited bloom.
     first_hop_exclusions: Vec<std::net::SocketAddr>,
@@ -560,6 +563,7 @@ impl AttemptHopRegistry {
             tx,
             AttemptSlot {
                 hop: None,
+                passed_over: None,
                 first_hop_exclusions,
                 first_hop_pin,
             },
@@ -601,6 +605,30 @@ impl AttemptHopRegistry {
     pub(crate) fn record_hop(&self, tx: &Transaction, peer: &PeerKeyLocation) {
         if let Some(mut slot) = self.slots.get_mut(tx) {
             slot.hop = Some((peer.clone(), None));
+        }
+    }
+
+    /// Called by the originator-loopback relay immediately before it sends the
+    /// attempt to a second peer. Returns `false`, and records nothing, when the
+    /// attempt is over or has no first hop: then nothing may be sent.
+    pub(crate) fn record_second_hop(&self, tx: &Transaction, peer: &PeerKeyLocation) -> bool {
+        let Some(mut slot) = self.slots.get_mut(tx) else {
+            return false;
+        };
+        if slot.hop.is_none() || slot.passed_over.is_some() {
+            return false;
+        }
+        slot.passed_over = slot.hop.replace((peer.clone(), None));
+        true
+    }
+
+    /// Undo [`record_second_hop`](Self::record_second_hop) when that dispatch
+    /// failed locally.
+    pub(crate) fn clear_second_hop(&self, tx: &Transaction) {
+        if let Some(mut slot) = self.slots.get_mut(tx)
+            && let Some(first) = slot.passed_over.take()
+        {
+            slot.hop = Some(first);
         }
     }
 
@@ -648,13 +676,40 @@ impl AttemptHopGuard {
         self.hop_record().map(|(hop, _)| hop)
     }
 
-    /// The peer the attempt was forwarded to, if the loopback relay recorded
-    /// one, and when its local dispatch returned (`None` while it has not).
+    /// The latest recorded hop, and when its local dispatch returned.
+    #[cfg(test)]
     pub(crate) fn hop_record(&self) -> Option<(PeerKeyLocation, Option<tokio::time::Instant>)> {
-        self.registry
-            .slots
-            .get(&self.tx)
-            .and_then(|slot| slot.hop.clone())
+        self.settle(None).0
+    }
+
+    /// The peer the attempt's outcome belongs to, if the loopback relay
+    /// recorded one, and when its local dispatch returned (`None` while it has
+    /// not). `answered_by` is the peer that ended the attempt, by a reply or a
+    /// dropped connection, if known.
+    ///
+    /// For an attempt sent to two peers that is the first one only if it ended
+    /// the attempt; otherwise it is the second, and the first is returned too,
+    /// as the peer that was passed over for its silence.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn settle(
+        &self,
+        answered_by: Option<std::net::SocketAddr>,
+    ) -> (
+        Option<(PeerKeyLocation, Option<tokio::time::Instant>)>,
+        Option<PeerKeyLocation>,
+    ) {
+        let Some(slot) = self.registry.slots.get(&self.tx) else {
+            return (None, None);
+        };
+        match &slot.passed_over {
+            Some(first) if answered_by.is_some() && first.0.socket_addr() == answered_by => {
+                (Some(first.clone()), None)
+            }
+            first => (
+                slot.hop.clone(),
+                first.as_ref().map(|(peer, _)| peer.clone()),
+            ),
+        }
     }
 }
 
@@ -2078,6 +2133,47 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].0.contract_location, Location::from(&id()));
         assert_eq!(events[0].0.op_type, Some(OpType::Subscribe));
+    }
+
+    /// An attempt sent to a second peer belongs to the first only if the first
+    /// ended it; otherwise the first was passed over.
+    #[tokio::test(start_paused = true)]
+    async fn second_hop_takes_the_attempt_unless_the_first_ended_it() {
+        let registry = Arc::new(AttemptHopRegistry::new());
+        let tx = Transaction::new::<crate::operations::get::GetMsg>();
+        let (first, second, third) = (peer(4101), peer(4102), peer(4103));
+        assert!(!registry.record_second_hop(&tx, &second), "not registered");
+
+        let slot = registry.register_excluding(tx, Vec::new(), None);
+        assert!(!registry.record_second_hop(&tx, &second), "no first hop");
+        registry.record_hop(&tx, &first);
+        registry.touch_hop(&tx);
+        let sent_to_first = slot.hop_record().unwrap().1;
+        assert!(sent_to_first.is_some());
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+
+        // A second send that failed leaves the first as it was.
+        assert!(registry.record_second_hop(&tx, &second));
+        registry.clear_second_hop(&tx);
+        let (hop, passed_over) = slot.settle(None);
+        assert_eq!(hop, Some((first.clone(), sent_to_first)));
+        assert!(passed_over.is_none());
+
+        assert!(registry.record_second_hop(&tx, &second));
+        assert!(!registry.record_second_hop(&tx, &third), "only one more");
+        registry.touch_hop(&tx);
+        let (hop, passed_over) = slot.settle(first.socket_addr());
+        assert_eq!(hop, Some((first.clone(), sent_to_first)));
+        assert!(passed_over.is_none());
+        for ended_by in [second.socket_addr(), None, third.socket_addr()] {
+            let (hop, passed_over) = slot.settle(ended_by);
+            let (hop, sent_at) = hop.unwrap();
+            assert_eq!(hop, second);
+            assert!(sent_at > sent_to_first);
+            assert_eq!(passed_over, Some(first.clone()));
+        }
+        drop(slot);
+        assert!(!registry.is_registered(&tx));
     }
 
     #[test]

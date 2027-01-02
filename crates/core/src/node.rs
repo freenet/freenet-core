@@ -1661,29 +1661,30 @@ where
 /// Either way the handler still makes progress and returns `true`.
 fn try_forward_driver_reply(
     pending_op_result: Option<&tokio::sync::mpsc::Sender<crate::node::WaiterReply>>,
-    reply: NetMessage,
+    reply: impl Into<crate::node::WaiterReply>,
     op_label: &'static str,
 ) -> bool {
+    let reply = reply.into();
+    let tx_id = reply.reply_tx();
     let Some(callback) = pending_op_result else {
         // Was silent at every level. Finding the clobber bug required patching
         // a node to see this branch at all, because "no waiter is registered"
         // is exactly the symptom a displaced waiter produces.
         tracing::debug!(
-            tx_id = %reply.id(),
+            ?tx_id,
             %op_label,
             "try_forward_driver_reply: no waiter registered for this tx; dropping the reply"
         );
         return false;
     };
-    let tx_id = *reply.id();
-    if let Err(err) = callback.try_send(crate::node::WaiterReply::Reply(reply)) {
+    if let Err(err) = callback.try_send(reply) {
         // Benign, expected, and intentionally lossy (see `# Channel safety`):
         // the reply could not be delivered (receiver closed, or the channel
         // full for a CONNECT-style capacity-N fan-in) and the operation
         // proceeds without it. `err` distinguishes Closed vs Full.
         tracing::debug!(
             %err,
-            %tx_id,
+            ?tx_id,
             op = op_label,
             "Driver reply dropped (OpCtx receiver closed or reply channel full); operation proceeds without it"
         );
@@ -2181,7 +2182,11 @@ where
                     | get::GetMsg::CodeResponseStreaming { .. }
             ) && try_forward_driver_reply(
                 pending_op_result.as_ref(),
-                NetMessage::V1(NetMessageV1::Get((*op).clone())),
+                // Names the peer: a GET may be waiting on two (hedging).
+                WaiterReply::from_peer(
+                    NetMessage::V1(NetMessageV1::Get((*op).clone())),
+                    source_addr,
+                ),
                 "get",
             ) {
                 return Ok(());
@@ -11395,7 +11400,10 @@ mod tests {
                 .try_recv()
                 .expect("helper should forward the reply to the callback");
             match received {
-                crate::node::WaiterReply::Reply(msg) => assert_eq!(*msg.id(), expected_id),
+                crate::node::WaiterReply::Reply(msg)
+                | crate::node::WaiterReply::ReplyFrom { reply: msg, .. } => {
+                    assert_eq!(*msg.id(), expected_id)
+                }
                 other @ (crate::node::WaiterReply::PeerDisconnected { .. }
                 | crate::node::WaiterReply::UpstreamConnectFailed { .. }) => {
                     panic!("expected WaiterReply::Reply, got: {other:?}")
@@ -11751,7 +11759,10 @@ mod tests {
             assert!(taken, "Response with callback → must be forwarded");
 
             match rx.try_recv().expect("Response should be in channel") {
-                crate::node::WaiterReply::Reply(msg) => assert_eq!(*msg.id(), sub_tx),
+                crate::node::WaiterReply::Reply(msg)
+                | crate::node::WaiterReply::ReplyFrom { reply: msg, .. } => {
+                    assert_eq!(*msg.id(), sub_tx)
+                }
                 other @ (crate::node::WaiterReply::PeerDisconnected { .. }
                 | crate::node::WaiterReply::UpstreamConnectFailed { .. }) => {
                     panic!("expected WaiterReply::Reply, got: {other:?}")
@@ -11936,7 +11947,10 @@ mod tests {
             assert!(taken, "Response with callback → must be forwarded");
 
             match rx.try_recv().expect("Response should be in channel") {
-                crate::node::WaiterReply::Reply(msg) => assert_eq!(*msg.id(), put_tx),
+                crate::node::WaiterReply::Reply(msg)
+                | crate::node::WaiterReply::ReplyFrom { reply: msg, .. } => {
+                    assert_eq!(*msg.id(), put_tx)
+                }
                 other @ (crate::node::WaiterReply::PeerDisconnected { .. }
                 | crate::node::WaiterReply::UpstreamConnectFailed { .. }) => {
                     panic!("expected WaiterReply::Reply, got: {other:?}")
@@ -11963,7 +11977,10 @@ mod tests {
                 .try_recv()
                 .expect("ResponseStreaming should be in channel")
             {
-                crate::node::WaiterReply::Reply(msg) => assert_eq!(*msg.id(), put_tx),
+                crate::node::WaiterReply::Reply(msg)
+                | crate::node::WaiterReply::ReplyFrom { reply: msg, .. } => {
+                    assert_eq!(*msg.id(), put_tx)
+                }
                 other @ (crate::node::WaiterReply::PeerDisconnected { .. }
                 | crate::node::WaiterReply::UpstreamConnectFailed { .. }) => {
                     panic!("expected WaiterReply::Reply, got: {other:?}")
@@ -12596,9 +12613,55 @@ mod tests {
                         assert!(from_upstream, "{source}");
                         assert_eq!(failed_acceptor, failed);
                     }
-                    WaiterReply::Reply(_) => assert!(!from_upstream, "{source}"),
+                    WaiterReply::Reply(_) | WaiterReply::ReplyFrom { .. } => {
+                        assert!(!from_upstream, "{source}")
+                    }
                     WaiterReply::PeerDisconnected { .. } => panic!("no peer disconnected"),
                 }
+            }
+        }
+
+        /// A GET driver is told which peer a reply came from: a relay may be
+        /// waiting for two. A reply this node made itself names nobody.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn a_get_reply_reaches_its_driver_with_its_sender() {
+            use crate::message::NetMessageV1;
+            use crate::node::WaiterReply;
+            use crate::operations::get::{GetMsg, GetMsgResult};
+            use crate::operations::route_attempt::driver_test_support::op_manager_with_peers;
+            use crate::operations::test_utils::MockNetworkBridge;
+            use crate::tracing::NetEventRegister;
+
+            let (op_manager, _rx, peers, _guards) =
+                op_manager_with_peers("get-reply-sender", 1).await;
+            let peer = peers[0].socket_addr().expect("peer addr");
+            let tx = Transaction::new::<GetMsg>();
+            for source in [Some(peer), None] {
+                let (sender, mut driver) = tokio::sync::mpsc::channel(1);
+                let mut listener: Box<dyn NetEventRegister> =
+                    Box::new(crate::tracing::DynamicRegister::new(vec![]));
+                super::super::handle_pure_network_message_v1(
+                    NetMessageV1::Get(GetMsg::Response {
+                        id: tx,
+                        instance_id: freenet_stdlib::prelude::ContractInstanceId::new([7; 32]),
+                        result: GetMsgResult::NotFound,
+                        hop_count: 1,
+                    }),
+                    source,
+                    op_manager.clone(),
+                    MockNetworkBridge::new(),
+                    listener.as_mut(),
+                    Some(sender),
+                )
+                .await
+                .expect("dispatch succeeds");
+                let named = match driver.try_recv().expect("the driver gets the reply") {
+                    WaiterReply::ReplyFrom { source, .. } => Some(source),
+                    WaiterReply::Reply(_) => None,
+                    other @ (WaiterReply::PeerDisconnected { .. }
+                    | WaiterReply::UpstreamConnectFailed { .. }) => panic!("{other:?}"),
+                };
+                assert_eq!(named, source);
             }
         }
 

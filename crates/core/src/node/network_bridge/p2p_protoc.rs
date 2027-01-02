@@ -3820,6 +3820,10 @@ impl ConnectResultSender for mpsc::Sender<crate::message::ConnectResult> {
 /// PeerDisconnected before None (race-free, no side registry), then clean up
 /// like TransactionCompleted. Shared by every orphaning site so they cannot
 /// drift apart.
+///
+/// The waiter of a relayed GET stays registered: it has room for the replies of
+/// two peers (`get::op_ctx_task::GET_RELAY_REPLY_SLOTS`), and the other one may
+/// still answer. That driver removes it itself when its wait ends.
 fn orphan_transaction(
     state: &mut EventListenerState,
     live_tx_tracker: &crate::ring::LiveTransactionTracker,
@@ -3827,12 +3831,25 @@ fn orphan_transaction(
     peer: SocketAddr,
 ) {
     state.tx_to_client.pop(&tx);
-    if let Some(sender) = state.pending_op_results.remove(&tx) {
+    let two_peers_may_answer = tx.transaction_type() == TransactionType::Get
+        && state
+            .pending_op_results
+            .get(&tx)
+            .is_some_and(|waiter| waiter.max_capacity() > 1);
+    let waiter = if two_peers_may_answer {
+        state.pending_op_results.get(&tx).cloned()
+    } else {
+        let removed = state.pending_op_results.remove(&tx);
+        if removed.is_some() {
+            crate::config::GlobalTestMetrics::record_pending_op_remove();
+        }
+        removed
+    };
+    if let Some(sender) = waiter {
         // Best-effort: a full channel means a real reply is already queued, a
         // closed one means the driver already exited — both benign.
         #[allow(clippy::let_underscore_must_use)]
         let _ = sender.try_send(WaiterReply::PeerDisconnected { peer });
-        crate::config::GlobalTestMetrics::record_pending_op_remove();
     }
     live_tx_tracker.remove_finished_transaction(tx);
 }
@@ -10036,6 +10053,32 @@ pub(crate) mod tests {
                  the reply was forwarded into the clobbering dummy callback \
                  whose receiver is gone (try_send err=channel closed)"
             ),
+        }
+    }
+
+    /// A relayed GET may have asked two peers, so losing one of them leaves its
+    /// waiter in place for the other's reply. Any other waiter is removed.
+    #[tokio::test]
+    async fn orphaning_keeps_only_the_waiter_of_a_get_that_asked_two_peers() {
+        use crate::node::WaiterReply;
+        use crate::operations::{connect::ConnectMsg, get::GetMsg};
+
+        let peer: std::net::SocketAddr = "203.0.113.51:5001".parse().unwrap();
+        for (tx, slots, kept) in [
+            (crate::dev_tool::Transaction::new::<GetMsg>(), 3, true),
+            (crate::dev_tool::Transaction::new::<GetMsg>(), 1, false),
+            (crate::dev_tool::Transaction::new::<ConnectMsg>(), 3, false),
+        ] {
+            let mut state = super::EventListenerState::new();
+            let tracker = crate::ring::LiveTransactionTracker::new();
+            let (sender, mut driver) = mpsc::channel(slots);
+            super::dispatch::install_pending_op_callback(&mut state, tx, sender);
+            super::orphan_transaction(&mut state, &tracker, tx, peer);
+            assert!(matches!(
+                driver.try_recv(),
+                Ok(WaiterReply::PeerDisconnected { peer: gone }) if gone == peer
+            ));
+            assert_eq!(state.pending_op_results.contains_key(&tx), kept, "{tx}");
         }
     }
 
