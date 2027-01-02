@@ -641,10 +641,40 @@ fn is_gossip_or_control_message(msg: &NetMessage) -> bool {
     )
 }
 
+/// Names an item bound for a peer's outbound queue, for logs.
+fn describe_queued(item: &Either<NetMessage, ConnEvent>) -> String {
+    if let Left(msg) = item {
+        format!("{msg} (tx {})", msg.id())
+    } else if let Right(ConnEvent::StreamSend { stream_id, .. }) = item {
+        format!("stream {stream_id}")
+    } else if let Right(ConnEvent::PipeStream {
+        outbound_stream_id, ..
+    }) = item
+    {
+        format!("piped stream {outbound_stream_id}")
+    } else {
+        "connection event".to_string()
+    }
+}
+
+/// If `item` is a stream whose sender waits for its outcome, report it dropped.
+fn report_stream_dropped(item: Either<NetMessage, ConnEvent>) {
+    if let Right(ConnEvent::StreamSend {
+        completion_tx: Some(tx),
+        ..
+    }) = item
+    {
+        let _ignored = tx.send(StreamSendOutcome::Dropped);
+    }
+}
+
 /// Entry in the connections HashMap, keyed by SocketAddr.
 #[derive(Debug)]
 struct ConnectionEntry {
     sender: PeerConnChannelSender,
+    /// Sends `queue_for_peer` dropped because `sender` was full, for its log
+    /// throttle.
+    outbound_drops: u64,
     /// The peer's identity: the key dialled for an outbound connection, or
     /// the claimed key of an inbound one. Unbound for an inbound connection
     /// until it is first named. Only the `identity` module can change it
@@ -1628,6 +1658,95 @@ impl P2pConnManager {
         Ok(msg)
     }
 
+    /// Queue `msg` for the connected peer at `target_addr`, without waiting
+    /// (see [`Self::queue_for_peer`]). A message that is dropped is left to its
+    /// op's own timeout and retry, except this node's own CONNECT request: its
+    /// driver has no retry and would hold the bootstrap round, and blame the
+    /// gateway for not answering, for a request that never left. It is ended at
+    /// once, as when its connection fails (#5858).
+    fn queue_message_for_peer(
+        &mut self,
+        state: &mut EventListenerState,
+        target_addr: SocketAddr,
+        msg: NetMessage,
+    ) -> DirectSendOutcome {
+        let tx = *msg.id();
+        let own_key = &self.bridge.op_manager.ring.connection_manager.pub_key;
+        let is_own_connect_request =
+            unsent_message_notice(&msg, tx, target_addr, own_key).is_some();
+        let outcome = self.queue_for_peer(state, target_addr, Left(msg));
+        if is_own_connect_request && outcome != DirectSendOutcome::Sent {
+            orphan_transaction(
+                state,
+                &self.bridge.op_manager.ring.live_tx_tracker,
+                tx,
+                target_addr,
+            );
+        }
+        outcome
+    }
+
+    /// Queue `item` for the connection task of the peer at `target_addr`,
+    /// without waiting. This is how the event loop hands over a message, stream
+    /// or pipe that reached it through its own queue.
+    ///
+    /// The one event loop serves every peer, so it must not wait for room in
+    /// one peer's queue: each wait would hold back the traffic of all the
+    /// others. When the queue is full the peer is
+    /// `PEER_OUTBOUND_CHANNEL_CAPACITY` items behind, and `item` is dropped. A
+    /// dropped stream reports [`StreamSendOutcome::Dropped`] at once, so the
+    /// broadcast queue releases its permit and does not count a delivery
+    /// (#4145, #4235).
+    fn queue_for_peer(
+        &mut self,
+        state: &mut EventListenerState,
+        target_addr: SocketAddr,
+        item: Either<NetMessage, ConnEvent>,
+    ) -> DirectSendOutcome {
+        let Some(entry) = self.connections.get_mut(&target_addr) else {
+            tracing::warn!(
+                item = %describe_queued(&item),
+                peer_addr = %target_addr,
+                phase = "error",
+                "No connection found for outbound send target"
+            );
+            report_stream_dropped(item);
+            return DirectSendOutcome::NotConnected;
+        };
+        // Any outbound traffic sent over a connection claims it away from
+        // version-probe-only ownership (#6703).
+        state.claim_probe_only_link(target_addr);
+        match entry.sender.try_send(item) {
+            Ok(()) => DirectSendOutcome::Sent,
+            Err(mpsc::error::TrySendError::Full(item)) => {
+                entry.outbound_drops = entry.outbound_drops.saturating_add(1);
+                // A stuck peer can drop every send, so this is throttled like
+                // `warn_transient_send_failure`.
+                if transient_failure_warns(entry.outbound_drops) {
+                    tracing::warn!(
+                        item = %describe_queued(&item),
+                        peer_addr = %target_addr,
+                        drops_so_far = entry.outbound_drops,
+                        phase = "backpressure",
+                        "Peer's outbound queue is full; dropped the send"
+                    );
+                }
+                report_stream_dropped(item);
+                DirectSendOutcome::ChannelFull
+            }
+            Err(mpsc::error::TrySendError::Closed(item)) => {
+                tracing::error!(
+                    item = %describe_queued(&item),
+                    peer_addr = %target_addr,
+                    phase = "error",
+                    "Peer connection channel closed; dropping the send"
+                );
+                report_stream_dropped(item);
+                DirectSendOutcome::ChannelClosed
+            }
+        }
+    }
+
     pub(in crate::node) fn listening_ip(&self) -> IpAddr {
         self.listening_ip
     }
@@ -2460,72 +2579,9 @@ impl P2pConnManager {
                                 .await;
 
                             // Look up the connection using the explicit target address
-                            let peer_connection = ctx.connections.get(&target_addr);
-
-                            match peer_connection {
-                                Some(peer_connection) => {
-                                    // Any outbound message sent over a connection claims it
-                                    // away from version-probe-only ownership (#6703).
-                                    state.claim_probe_only_link(target_addr);
-                                    // Short timeout avoids head-of-line blocking: if
-                                    // the channel doesn't drain within 500ms the peer
-                                    // is congested/dead, so we drop the message and
-                                    // let the op timeout + retry. 500ms gives transient
-                                    // bursts and slow CI runners time to clear while
-                                    // preventing the event loop from stalling on dead
-                                    // peers (which would block indefinitely).
-                                    const SEND_TIMEOUT: std::time::Duration =
-                                        std::time::Duration::from_millis(500);
-                                    let msg_type = match &msg {
-                                        NetMessage::V1(v1) => match v1 {
-                                            NetMessageV1::Connect(_) => "Connect",
-                                            NetMessageV1::Put(_) => "Put",
-                                            NetMessageV1::Get(_) => "Get",
-                                            NetMessageV1::Subscribe(_) => "Subscribe",
-                                            NetMessageV1::Update(_) => "Update",
-                                            NetMessageV1::Aborted(_) => "Aborted",
-                                            NetMessageV1::NeighborHosting { .. } => {
-                                                "NeighborHosting"
-                                            }
-                                            NetMessageV1::InterestSync { .. } => "InterestSync",
-                                            NetMessageV1::ReadyState { .. } => "ReadyState",
-                                            NetMessageV1::SubscribeHint(_) => "SubscribeHint",
-                                        },
-                                    };
-                                    match tokio::time::timeout(
-                                        SEND_TIMEOUT,
-                                        peer_connection.sender.send(Left(msg.clone())),
-                                    )
-                                    .await
-                                    {
-                                        Ok(Ok(())) => {
-                                            tracing::trace!(
-                                                tx = %msg.id(),
-                                                peer_addr = %target_addr,
-                                                phase = "send",
-                                                "Message sent to peer connection"
-                                            );
-                                        }
-                                        Ok(Err(_closed)) => {
-                                            tracing::error!(
-                                                tx = %msg.id(),
-                                                peer_addr = %target_addr,
-                                                msg_type,
-                                                phase = "error",
-                                                "Peer connection channel closed"
-                                            );
-                                        }
-                                        Err(_timeout) => {
-                                            tracing::warn!(
-                                                tx = %msg.id(),
-                                                peer_addr = %target_addr,
-                                                msg_type,
-                                                phase = "backpressure",
-                                                "Outbound channel full after {SEND_TIMEOUT:?}, \
-                                                 dropping message to avoid event loop stall"
-                                            );
-                                        }
-                                    }
+                            match ctx.connections.get(&target_addr) {
+                                Some(_) => {
+                                    ctx.queue_message_for_peer(&mut state, target_addr, msg);
                                 }
                                 None => {
                                     // No existing connection - need to establish one first.
@@ -2587,8 +2643,8 @@ impl P2pConnManager {
                                     //
                                     // On Full/Closed we drop THIS outbound attempt: the
                                     // message is not sent, the op driver's retry loop / op
-                                    // TTL re-routes it (same recovery as the congested-peer
-                                    // 500ms-timeout drop above). We must NOT spawn the
+                                    // TTL re-routes it (same recovery as the full-queue
+                                    // drop above). We must NOT spawn the
                                     // resend-waiter in that case — its `callback` would never
                                     // be registered with any connect op, so dropping the
                                     // callback here closes `result` and the waiter would
@@ -2815,79 +2871,19 @@ impl P2pConnManager {
                                     target_addr,
                                     metadata,
                                 );
-                            // The event loop must never block indefinitely on a single
-                            // congested peer. Reserve a slot with the same 500 ms
-                            // ceiling as OutboundMessageWithTarget; if the peer's
-                            // channel cannot drain within that window we drop the
-                            // stream fragment and fire `completion_tx` so the
-                            // broadcast queue releases its semaphore permit
-                            // immediately instead of holding it for up to
-                            // `STREAM_PERMIT_HOLD` (120 s) of the stream
-                            // completion wait. Issue #4145. Using `reserve()` (rather than
-                            // `timeout(send())`) lets us keep ownership of
-                            // `completion_tx` when the timeout fires, so we can
-                            // signal it manually on the drop path.
-                            const SEND_TIMEOUT: std::time::Duration =
-                                std::time::Duration::from_millis(500);
-                            if let Some(peer_connection) = ctx.connections.get(&target_addr) {
-                                state.claim_probe_only_link(target_addr);
-                                match tokio::time::timeout(
-                                    SEND_TIMEOUT,
-                                    peer_connection.sender.reserve(),
-                                )
-                                .await
-                                {
-                                    Ok(Ok(permit)) => {
-                                        permit.send(Right(ConnEvent::StreamSend {
-                                            target_addr,
-                                            stream_id,
-                                            data,
-                                            metadata,
-                                            completion_tx,
-                                            progress,
-                                            stream_kind,
-                                        }));
-                                    }
-                                    Ok(Err(_closed)) => {
-                                        tracing::error!(
-                                            stream_id = %stream_id,
-                                            peer_addr = %target_addr,
-                                            phase = "error",
-                                            "Peer connection channel closed; \
-                                             cannot route stream fragment"
-                                        );
-                                        if let Some(tx) = completion_tx {
-                                            let _ignored = tx.send(StreamSendOutcome::Dropped);
-                                        }
-                                    }
-                                    Err(_timeout) => {
-                                        tracing::warn!(
-                                            stream_id = %stream_id,
-                                            peer_addr = %target_addr,
-                                            timeout_ms = SEND_TIMEOUT.as_millis() as u64,
-                                            phase = "backpressure",
-                                            "Peer congested; dropping stream fragment \
-                                             to keep event loop responsive"
-                                        );
-                                        if let Some(tx) = completion_tx {
-                                            let _ignored = tx.send(StreamSendOutcome::Dropped);
-                                        }
-                                    }
-                                }
-                            } else {
-                                tracing::warn!(
-                                    stream_id = %stream_id,
-                                    peer_addr = %target_addr,
-                                    phase = "error",
-                                    "No connection found for stream send target"
-                                );
-                                // Signal completion so the broadcast queue permit
-                                // is released immediately. No connection means the
-                                // fragment was dropped, not delivered (#4235).
-                                if let Some(tx) = completion_tx {
-                                    let _ignored = tx.send(StreamSendOutcome::Dropped);
-                                }
-                            }
+                            ctx.queue_for_peer(
+                                &mut state,
+                                target_addr,
+                                Right(ConnEvent::StreamSend {
+                                    target_addr,
+                                    stream_id,
+                                    data,
+                                    metadata,
+                                    completion_tx,
+                                    progress,
+                                    stream_kind,
+                                }),
+                            );
                         }
                         ConnEvent::PipeStream {
                             target_addr,
@@ -2904,58 +2900,20 @@ impl P2pConnManager {
                                     target_addr,
                                     metadata,
                                 );
-                            // Same 500 ms reserve ceiling as StreamSend /
-                            // OutboundMessageWithTarget. If the peer is congested
-                            // we drop the pipe rather than stall the loop; the
-                            // associated stream-level error path will eventually
-                            // surface a timeout to the originating op. Issue #4145.
-                            const SEND_TIMEOUT: std::time::Duration =
-                                std::time::Duration::from_millis(500);
-                            if let Some(peer_connection) = ctx.connections.get(&target_addr) {
-                                state.claim_probe_only_link(target_addr);
-                                match tokio::time::timeout(
-                                    SEND_TIMEOUT,
-                                    peer_connection.sender.reserve(),
-                                )
-                                .await
-                                {
-                                    Ok(Ok(permit)) => {
-                                        permit.send(Right(ConnEvent::PipeStream {
-                                            target_addr,
-                                            outbound_stream_id,
-                                            inbound_handle,
-                                            metadata,
-                                            progress,
-                                            stream_kind,
-                                        }));
-                                    }
-                                    Ok(Err(_closed)) => {
-                                        tracing::error!(
-                                            stream_id = %outbound_stream_id,
-                                            peer_addr = %target_addr,
-                                            phase = "error",
-                                            "Peer connection channel closed; cannot pipe stream"
-                                        );
-                                    }
-                                    Err(_timeout) => {
-                                        tracing::warn!(
-                                            stream_id = %outbound_stream_id,
-                                            peer_addr = %target_addr,
-                                            timeout_ms = SEND_TIMEOUT.as_millis() as u64,
-                                            phase = "backpressure",
-                                            "Peer congested; dropping stream pipe \
-                                             to keep event loop responsive"
-                                        );
-                                    }
-                                }
-                            } else {
-                                tracing::warn!(
-                                    stream_id = %outbound_stream_id,
-                                    peer_addr = %target_addr,
-                                    phase = "error",
-                                    "No connection found for pipe stream target"
-                                );
-                            }
+                            // A dropped pipe surfaces as a timeout in the
+                            // originating op.
+                            ctx.queue_for_peer(
+                                &mut state,
+                                target_addr,
+                                Right(ConnEvent::PipeStream {
+                                    target_addr,
+                                    outbound_stream_id,
+                                    inbound_handle,
+                                    metadata,
+                                    progress,
+                                    stream_kind,
+                                }),
+                            );
                         }
                         ConnEvent::ClosedChannel(reason) => {
                             match reason {
@@ -3207,9 +3165,9 @@ impl P2pConnManager {
                                     count = all_addrs.len(),
                                     "DropAllConnections: closing all connections (suspend/resume recovery)"
                                 );
-                                // Use drop_connection_by_addr (blocking, 1s timeout) here
-                                // rather than drop_zombie_connection because these may be
-                                // healthy connections that need proper close notification.
+                                // Use drop_connection_by_addr here rather than
+                                // drop_zombie_connection because these may be healthy
+                                // connections, closed for a reason of their own.
                                 // The deadlock risk is low: DropAllConnections fires only
                                 // during suspend/resume recovery (rare), and during resume
                                 // there are few inbound connections to fill the events channel.
@@ -4851,10 +4809,9 @@ impl OutboundSend<'_> {
 /// close failed), after which it drops them; without `outbound` (the
 /// connection is closing) it drops them. Each drop is added to `dropped`,
 /// which the caller reports once when the connection's listener ends
-/// (`report_dropped_commands`). The event loop waits up to 500 ms for
-/// room in `rx` when it sends to this peer, so a listener that waited on
-/// `conn_events` alone would leave the two tasks each waiting on the other's
-/// queue.
+/// (`report_dropped_commands`). The event loop drops what it sends to this
+/// peer while `rx` is full, so a listener that waited on `conn_events` alone
+/// would lose outbound traffic whenever the event loop is behind.
 ///
 /// Inbound order is kept because the listener reads nothing more from the
 /// connection until `event` is handed over. Outbound order is kept because
@@ -4867,10 +4824,9 @@ impl OutboundSend<'_> {
 ///
 /// Residual: a send of a taken command runs inside the wait, and until it
 /// returns neither `reserve` nor `rx` is polled. A transport send that stalls
-/// (congestion) therefore stalls the listener and, through the 500 ms
-/// timeout, the event loop's sends to this peer for that long, as the
-/// listener's main loop already does. That wait no longer depends on
-/// `conn_events`.
+/// (congestion) therefore stalls the listener for that long, as it does in the
+/// listener's main loop, and the event loop's sends to this peer are dropped
+/// once `rx` fills. Other peers are not affected.
 async fn hand_over_conn_event(
     event: ConnEvent,
     conn_events: &Sender<ConnEvent>,
@@ -5006,7 +4962,7 @@ async fn drain_pending_before_shutdown(
 /// Every event for the event loop (an inbound message, the native first-frame
 /// report, the closure report) goes through `hand_over_conn_event`. When
 /// `conn_events` is full, the listener keeps taking commands off `rx` while it
-/// waits there, because the event loop in turn waits for room in `rx`.
+/// waits there, because the event loop drops its sends while `rx` is full.
 // One more than clippy's default since #6143 added the propagation sink; the
 // arguments are this task's whole state, each passed once by its one spawn site.
 #[allow(clippy::too_many_arguments)]
@@ -6755,8 +6711,8 @@ pub(crate) mod tests {
         assert!(inline < cont, "before the branch moves on");
     }
 
-    /// The event-loop function `run_event_listener_with_transport`, with all
-    /// whitespace removed. Scoped to that function: a whole-file scrape could
+    /// The event-loop function `run_event_listener_with_transport`, with `//`
+    /// comments and all whitespace removed. Scoped to that function: a whole-file scrape could
     /// match a literal anywhere, including in these tests.
     fn event_loop_code() -> String {
         const SOURCE: &str = include_str!("p2p_protoc.rs");
@@ -6783,7 +6739,12 @@ pub(crate) mod tests {
             }
         }
         assert!(end > open && end < tests_at, "unbalanced body slice");
-        SOURCE[open..end].split_whitespace().collect()
+        // A commented-out call must not satisfy a pin.
+        SOURCE[open..end]
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .flat_map(str::split_whitespace)
+            .collect()
     }
 
     /// The event loop's dial for a message with no transport is `Gateway`
@@ -7484,6 +7445,7 @@ pub(crate) mod tests {
             addr,
             super::ConnectionEntry {
                 sender: tx1,
+                outbound_drops: 0,
                 identity: Default::default(),
                 receipt: None,
                 connection_id: 10,
@@ -7501,6 +7463,7 @@ pub(crate) mod tests {
             addr,
             super::ConnectionEntry {
                 sender: tx2,
+                outbound_drops: 0,
                 identity: Default::default(),
                 receipt: None,
                 connection_id: 20,
@@ -7681,255 +7644,52 @@ pub(crate) mod tests {
     }
 
     // ──────────────────────────────────────────────────────────
-    // Regression tests for #4145: the event loop must not stall
-    // indefinitely on a single congested peer when dispatching
-    // StreamSend / PipeStream. Pre-fix these branches called
-    // `peer_connection.sender.send(...).await` with no timeout, so
-    // a wedged peer's full per-connection mpsc could freeze the
-    // whole p2p_protoc event loop — exactly the symptom seen on
-    // the nova / vega gateways on 2026-05-24.
+    // Regression tests for #4145: the event loop must not wait on a
+    // single congested peer. The sends first had no timeout, so a
+    // wedged peer froze the loop (the nova / vega gateways on
+    // 2026-05-24); then a 500 ms one, so each send to such a peer
+    // still held every other peer's traffic back for that long.
     // ──────────────────────────────────────────────────────────
 
-    /// Behavioral pin: the `reserve()` + `timeout(500 ms)` pattern
-    /// used in the StreamSend / PipeStream dispatch branches must
-    /// return `Err(_timeout)` when the per-peer channel is saturated,
-    /// and must do so within a bounded window (timeout + slack).
-    ///
-    /// If this fails, either:
-    ///   - someone reverted the timeout in p2p_protoc.rs::StreamSend / PipeStream
-    ///   - or tokio's mpsc reserve semantics changed
-    /// Either way, the event loop is once again exposed to the wedge.
-    #[tokio::test]
-    async fn peer_send_timeout_drops_when_channel_saturated() {
-        // Use the same 500 ms ceiling encoded in the SEND_TIMEOUT
-        // constant of StreamSend / PipeStream (kept in sync by
-        // `stream_send_branch_uses_timed_reserve_pattern` below).
-        const SEND_TIMEOUT: Duration = Duration::from_millis(500);
-        // 1-deep channel so we can saturate it with a single message.
-        let (tx, _rx) = mpsc::channel::<u32>(1);
-        tx.try_send(0).expect("first send must succeed");
-
-        let start = Instant::now();
-        let result = timeout(SEND_TIMEOUT, tx.reserve()).await;
-        let elapsed = start.elapsed();
-
+    /// Pin: the event loop hands everything bound for a peer over through
+    /// `queue_for_peer`, which cannot wait, and never touches a peer's queue
+    /// itself. What a full queue does is tested through the running loop by
+    /// `a_full_peer_queue_does_not_delay_sends_to_other_peers`.
+    #[test]
+    fn event_loop_reaches_peer_queues_only_through_queue_for_peer() {
+        let code = event_loop_code();
         assert!(
-            result.is_err(),
-            "reserve must time out when channel is saturated"
+            !code.contains(".sender") && !code.contains("ConnectionEntry{"),
+            "the event loop must not use a peer's queue directly (#4145)"
         );
-        assert!(
-            elapsed >= SEND_TIMEOUT,
-            "must wait the full {SEND_TIMEOUT:?} before giving up, waited {elapsed:?}"
-        );
-        // Generous slack for slow CI runners (release_pending_op_slot test
-        // allows a similar margin). The key invariant is "bounded", not
-        // "exactly N ms".
-        assert!(
-            elapsed < SEND_TIMEOUT + Duration::from_millis(500),
-            "must not block significantly past {SEND_TIMEOUT:?}, took {elapsed:?}"
-        );
-    }
-
-    /// Behavioral pin: when `reserve()` succeeds before the timeout
-    /// fires (transient congestion that clears in <500 ms), the
-    /// dispatch proceeds normally — we don't accidentally drop the
-    /// stream fragment in the fast path.
-    #[tokio::test]
-    async fn peer_send_succeeds_when_consumer_drains_in_time() {
-        const SEND_TIMEOUT: Duration = Duration::from_millis(500);
-        let (tx, mut rx) = mpsc::channel::<u32>(1);
-        tx.try_send(0).expect("first send must succeed");
-
-        // Drain the slot after a short delay so reserve completes
-        // before the timeout fires.
-        let consumer = GlobalExecutor::spawn(async move {
-            sleep(Duration::from_millis(50)).await;
-            rx.recv().await.expect("must drain pre-filled entry");
-            rx.recv().await.expect("must receive reserved value")
-        });
-
-        let result = timeout(SEND_TIMEOUT, tx.reserve()).await;
-        let permit = result
-            .expect("reserve must complete within timeout")
-            .expect("channel must be open");
-        permit.send(42u32);
-
-        let received = consumer.await.expect("consumer task must succeed");
-        assert_eq!(received, 42, "reserved permit must deliver our value");
-    }
-
-    /// Load-bearing invariant for #4145: when the per-peer channel is
-    /// saturated and the dispatch times out, the StreamSend branch MUST
-    /// signal `completion_tx` so the broadcast queue's semaphore permit
-    /// releases immediately instead of being held for up to
-    /// `STREAM_PERMIT_HOLD` (120 s) of the stream completion wait. This is the
-    /// entire reason the dispatch uses `reserve()`
-    /// (so we retain ownership of `completion_tx`) instead of
-    /// `timeout(send())` (which moves it into the dropped future).
-    ///
-    /// This test pins the *pattern* — production code is exercised by
-    /// the source-scrape pin `stream_send_branch_uses_timed_reserve_pattern`.
-    /// A behavioural mismatch between the two is a CI failure here, not
-    /// a production stall of up to 120 s per send.
-    #[tokio::test]
-    async fn stream_send_pattern_fires_completion_tx_on_timeout() {
-        use crate::transport::StreamSendOutcome;
-        const SEND_TIMEOUT: Duration = Duration::from_millis(100);
-        let (tx, _rx) = mpsc::channel::<u32>(1);
-        tx.try_send(0).expect("first send must succeed");
-
-        let (completion_tx, completion_rx) = tokio::sync::oneshot::channel::<StreamSendOutcome>();
-
-        // Mirror the StreamSend dispatch pattern:
-        //   reserve() → permit OR closed OR timeout
-        // The timeout branch MUST signal completion_tx (we retain
-        // ownership because reserve() never consumed it). Post-#4235 the
-        // signal carries `Dropped` because the fragment was NOT delivered.
-        match tokio::time::timeout(SEND_TIMEOUT, tx.reserve()).await {
-            Ok(Ok(_permit)) => {
-                // Wouldn't happen in this test (channel saturated), but
-                // the production happy path passes completion_tx into
-                // the message and the receiver task fires it.
-                panic!("reserve unexpectedly succeeded on saturated channel");
-            }
-            Ok(Err(_closed)) => {
-                let _ignored = completion_tx.send(StreamSendOutcome::Dropped);
-            }
-            Err(_timeout) => {
-                let _ignored = completion_tx.send(StreamSendOutcome::Dropped);
-            }
+        for arm in [
+            "ctx.queue_message_for_peer(&mutstate,target_addr,msg)",
+            "ctx.queue_for_peer(&mutstate,target_addr,Right(ConnEvent::StreamSend{",
+            "ctx.queue_for_peer(&mutstate,target_addr,Right(ConnEvent::PipeStream{",
+        ] {
+            assert_eq!(code.matches(arm).count(), 1, "missing dispatch: {arm}");
         }
-
-        let signal = timeout(Duration::from_millis(50), completion_rx).await;
-        assert!(
-            matches!(signal, Ok(Ok(StreamSendOutcome::Dropped))),
-            "completion_tx must be fired on the dispatch timeout path so the \
-             broadcast queue releases its permit immediately (not after \
-             stream completion timeout). Got {signal:?}"
-        );
     }
 
-    /// Source-scrape regression guard for #4145. If a future refactor
-    /// removes the `tokio::time::timeout(SEND_TIMEOUT, … .reserve())`
-    /// pattern from the StreamSend dispatch branch, fail loudly.
-    /// Pin the *dispatch pattern*, not the surrounding logic, so that
-    /// reasonable refactors (renaming locals, moving the match arm)
-    /// still pass.
-    ///
-    /// Also pins that the branch contains a `completion_tx` fire path
-    /// outside the success arm — the load-bearing invariant tested
-    /// behaviourally by `stream_send_pattern_fires_completion_tx_on_timeout`.
+    /// The stream and pipe dispatches pass the header copy in the first
+    /// fragment through the reply-key test seam.
     #[test]
-    fn stream_send_branch_uses_timed_reserve_pattern() {
-        let src = include_str!("p2p_protoc.rs");
-        // Locate the StreamSend dispatch branch in the event loop.
-        let needle = "ConnEvent::StreamSend {";
-        let mut occurrences = src.match_indices(needle);
-        // The first occurrence is the event-loop dispatch branch we
-        // care about (the second is inside the re-wrap when we
-        // forward the message to the peer connection). Take the first.
-        let (idx, _) = occurrences
-            .next()
-            .expect("StreamSend branch must exist in p2p_protoc.rs");
-        // Tight window: bound at the next `ConnEvent::PipeStream {`
-        // declaration (the immediately-following match arm). Falling
-        // back to a generous fixed window prevents the test from
-        // breaking on unrelated refactors that move PipeStream around,
-        // but the tight bound is the primary scoping mechanism.
-        let pipe_stream_needle = "ConnEvent::PipeStream {";
-        let pipe_stream_rel = src[idx..]
-            .find(pipe_stream_needle)
-            .expect("PipeStream branch must follow StreamSend in p2p_protoc.rs");
-        let window_end = idx + pipe_stream_rel;
-        let body = &src[idx..window_end];
-        assert!(
-            body.contains("tokio::time::timeout("),
-            "StreamSend dispatch must wrap the peer send in a timeout — \
-             see #4145 (gateway wedge). Body:\n{body}"
-        );
-        assert!(
-            body.contains(".reserve()"),
-            "StreamSend dispatch must use `reserve()` (not `send().await`) \
-             so we keep ownership of completion_tx on the timeout path. \
-             See #4145. Body:\n{body}"
-        );
-        assert!(
-            body.contains("SEND_TIMEOUT"),
-            "StreamSend dispatch must define a named SEND_TIMEOUT constant \
-             so the bound is greppable. See #4145. Body:\n{body}"
-        );
+    fn stream_dispatches_pass_metadata_through_the_reply_key_seam() {
+        let code = event_loop_code();
+        let arm = |from: &str, to: &str| {
+            let start = code.find(from).expect("dispatch arm");
+            let end = start + code[start..].find(to).expect("the next arm");
+            code[start..end].to_string()
+        };
         // Split so this file's text holds no extra mention of the seam module,
         // which `seam_module_and_every_outside_reference_are_cfg_gated` counts.
-        assert!(
-            body.contains(concat!("reply_key_fault_", "injection::outbound_embedded(")),
-            "StreamSend dispatch must pass the header copy in the first fragment \
-             through the reply-key test seam. Body:\n{body}"
-        );
-        // Load-bearing invariant: ALL THREE non-success arms (closed /
-        // timeout / no-connection) MUST signal `completion_tx` so the
-        // broadcast queue's semaphore permit releases immediately.
-        // Per-arm count instead of a single match: a refactor that
-        // drops just the timeout arm's fire (the one #4145 added)
-        // would otherwise silently reintroduce a stall of up to
-        // `STREAM_PERMIT_HOLD` (120 s) per send.
-        //
-        // Post-#4235 the signal carries a `StreamSendOutcome` instead
-        // of `()`, and every drop arm reports `Dropped` so the broadcast queue
-        // releases the permit WITHOUT treating the drop as a delivery. Counting
-        // `Dropped` fires here pins both invariants at once: a regression that
-        // dropped an arm OR that mislabeled a drop arm as `Delivered` (the
-        // exact conflation #4235 fixed) trips this assertion. Tested
-        // behaviourally by `stream_send_pattern_fires_completion_tx_on_timeout`.
-        let fire_count = body.matches("tx.send(StreamSendOutcome::Dropped)").count();
-        assert_eq!(
-            fire_count, 3,
-            "StreamSend dispatch must signal completion_tx with \
-             StreamSendOutcome::Dropped in all three non-success arms \
-             (closed / timeout / no-connection) — found {fire_count} such \
-             occurrences, expected exactly 3. If you REMOVED one, a refactor \
-             reintroduced the stream completion timeout stall (#4145). \
-             If you relabeled a drop arm as Delivered, you reintroduced the \
-             delivery/permit conflation (#4235). If you ADDED a new arm with \
-             its own fire, bump this count to match. Body:\n{body}"
-        );
-    }
-
-    /// Source-scrape regression guard for #4145 — PipeStream variant.
-    /// Same rationale as `stream_send_branch_uses_timed_reserve_pattern`.
-    /// Tight scoping bounded at the next match arm (`ConnEvent::ClosedChannel`)
-    /// so the assertion can't bleed into unrelated code if PipeStream is
-    /// later reordered or expanded.
-    #[test]
-    fn pipe_stream_branch_uses_timed_reserve_pattern() {
-        let src = include_str!("p2p_protoc.rs");
-        let needle = "ConnEvent::PipeStream {";
-        let mut occurrences = src.match_indices(needle);
-        let (idx, _) = occurrences
-            .next()
-            .expect("PipeStream branch must exist in p2p_protoc.rs");
-        // Bound at the next match arm — `ConnEvent::ClosedChannel(...)`
-        // immediately follows PipeStream in the event-loop dispatch.
-        let closed_channel_rel = src[idx..]
-            .find("ConnEvent::ClosedChannel(")
-            .expect("ClosedChannel branch must follow PipeStream in p2p_protoc.rs");
-        let window_end = idx + closed_channel_rel;
-        let body = &src[idx..window_end];
-        assert!(
-            body.contains("tokio::time::timeout("),
-            "PipeStream dispatch must wrap the peer send in a timeout — see #4145. Body:\n{body}"
-        );
-        assert!(
-            body.contains(".reserve()"),
-            "PipeStream dispatch must use `reserve()` instead of `send().await` — \
-             see #4145. Body:\n{body}"
-        );
-        // Split so this file's text holds no extra mention of the seam module,
-        // which `seam_module_and_every_outside_reference_are_cfg_gated` counts.
-        assert!(
-            body.contains(concat!("reply_key_fault_", "injection::outbound_embedded(")),
-            "PipeStream dispatch must pass the header copy in the first fragment \
-             through the reply-key test seam. Body:\n{body}"
-        );
+        let seam = concat!("reply_key_fault_", "injection::outbound_embedded(");
+        for body in [
+            arm("ConnEvent::StreamSend{", "ConnEvent::PipeStream{"),
+            arm("ConnEvent::PipeStream{", "ConnEvent::ClosedChannel("),
+        ] {
+            assert!(body.contains(seam), "missing the seam in:\n{body}");
+        }
     }
 
     /// Source-scrape regression guard for #4549. The inline diagnostics
@@ -9938,11 +9698,20 @@ pub(crate) mod tests {
                 .find("\n                        }\n")
                 .expect("end");
         let body = &event_loop[start..end];
-        let record = body
-            .find("dispatch::record_request_target(")
-            .expect("the outbound arm records request targets");
-        let send = body.find(".send(").expect("the outbound arm sends");
-        assert!(record < send, "recorded before the message is sent");
+        assert!(
+            body.contains("dispatch::record_request_target("),
+            "the outbound arm records request targets"
+        );
+        for send in [
+            "ctx.queue_message_for_peer(",
+            "ctx.resolve_unconnected_outbound_target(",
+            ".send(",
+        ] {
+            let compact: String = body.split_whitespace().collect();
+            let record = compact.find("dispatch::record_request_target(");
+            let send_at = compact.find(send).unwrap_or_else(|| panic!("{send} moved"));
+            assert!(record < Some(send_at), "recorded before {send}");
+        }
 
         let start = event_loop
             .find("if state.last_pending_op_cleanup.elapsed() > PENDING_OP_CLEANUP_INTERVAL {")

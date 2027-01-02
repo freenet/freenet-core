@@ -276,7 +276,7 @@ impl<'a> arbitrary::Arbitrary<'a> for StreamId {
 /// 2. **Delivery success** — only an actual transfer completion should refresh
 ///    the peer's interest TTL and cache its summary.
 ///
-/// Several drop paths (peer channel closed, congestion timeout per #4145,
+/// Several drop paths (peer channel closed, peer queue full per #4145,
 /// no connection, transport send error) fire the signal purely to release the
 /// permit. Carrying an explicit outcome lets the queue release the permit in
 /// all cases while only treating `Delivered` as a real send.
@@ -292,7 +292,7 @@ pub(crate) enum StreamSendOutcome {
     /// `Dropped`, though it is not sent again.
     Delivered,
     /// The stream fragment was dropped before/while transferring (channel
-    /// closed, congestion timeout, no connection, transport send error). The
+    /// closed, peer queue full, no connection, transport send error). The
     /// permit is released but the message was NOT delivered.
     Dropped,
     /// Not delivered: the stream was failed because its next fragment could

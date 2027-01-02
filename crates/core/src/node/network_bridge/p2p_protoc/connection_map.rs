@@ -126,6 +126,7 @@ mod tests {
         let now = Instant::now();
         ConnectionEntry {
             sender,
+            outbound_drops: 0,
             identity: Default::default(),
             receipt: None,
             connection_id,

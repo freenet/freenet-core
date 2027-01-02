@@ -7345,6 +7345,7 @@ fn insert_synthetic_connection(
         addr,
         ConnectionEntry {
             sender: tx,
+            outbound_drops: 0,
             identity: Default::default(),
             receipt: None,
             connection_id: super::next_connection_id(),
@@ -12115,6 +12116,7 @@ async fn bind_pending_claim_at_cap_replaces_different_key_ghost() {
         holder,
         ConnectionEntry {
             sender: tx,
+            outbound_drops: 0,
             identity: Default::default(),
             receipt: None,
             connection_id: next_connection_id(),
@@ -14882,4 +14884,338 @@ mod dial_answers {
         assert_eq!(dial.try_recv(), Ok(Err(None)));
         assert_no_waiters(&h, addr);
     }
+}
+
+/// A transport that never connects to anyone and accepts no one.
+struct SilentTransport;
+
+impl crate::transport::OutboundConnector for SilentTransport {
+    // Two stages by design: see `OutboundConnector::connect`.
+    #[allow(clippy::async_yields_async)]
+    fn connect(
+        &self,
+        _remote_public_key: TransportPublicKey,
+        _remote_addr: SocketAddr,
+        _origin: crate::transport::NatAttemptOrigin,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = crate::transport::PendingConnection> + Send + '_>,
+    > {
+        Box::pin(async {
+            let pending: crate::transport::PendingConnection = Box::pin(std::future::pending());
+            pending
+        })
+    }
+
+    fn connect_native(
+        &self,
+        _dial: crate::transport::NativeDial,
+    ) -> crate::transport::NativeConnectFuture<'_> {
+        Box::pin(std::future::pending())
+    }
+}
+
+impl crate::transport::InboundAcceptor for SilentTransport {
+    fn next_connection(&mut self) -> crate::transport::NextConnection<'_> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// The node's one event loop must not wait for room in a peer's full outbound
+/// queue: every other peer's traffic waits with it. Runs the real event loop
+/// with one peer whose queue is full and never drains, sends that peer
+/// messages, streams and pipes, and then sends a healthy peer one of each.
+#[tokio::test]
+async fn a_full_peer_queue_does_not_delay_sends_to_other_peers() {
+    let mut h = Harness::new("full-peer-queue-event-loop").await;
+    let stuck_addr: SocketAddr = "192.0.2.171:9471".parse().unwrap();
+    let healthy_addr: SocketAddr = "192.0.2.172:9472".parse().unwrap();
+    let mut stuck_rx = insert_synthetic_connection(&mut h, stuck_addr, 1);
+    let mut healthy_rx = insert_synthetic_connection(&mut h, healthy_addr, 16);
+    let message = || {
+        NetMessage::V1(NetMessageV1::Aborted(Transaction::new::<
+            crate::operations::get::GetMsg,
+        >()))
+    };
+    let filler = message();
+    let filler_tx = *filler.id();
+    h.mgr.connections[&stuck_addr]
+        .sender
+        .try_send(Left(filler))
+        .expect("fill the stuck peer's queue");
+
+    // Queued for the event loop in this order, before it starts.
+    let bridge = h.mgr.bridge.clone();
+    let stream_kind = crate::node::network_bridge::outbound_message_mix::OutboundStreamKind::Update;
+    let mut completions = Vec::new();
+    for _ in 0..3 {
+        bridge.try_send(stuck_addr, message()).unwrap();
+        let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
+        completions.push(completion_rx);
+        // channel-safety: ok, a test task queueing before the event loop starts.
+        bridge
+            .send_stream_with_completion(
+                stuck_addr,
+                StreamId::next(),
+                bytes::Bytes::from_static(b"stream"),
+                None,
+                Some(completion_tx),
+                None,
+                stream_kind,
+            )
+            .await
+            .unwrap();
+        bridge
+            .ev_listener_tx
+            .try_send(P2pBridgeEvent::PipeStream {
+                target_addr: stuck_addr,
+                outbound_stream_id: StreamId::next(),
+                inbound_handle: crate::transport::StreamHandle::new(StreamId::next(), 2048).into(),
+                metadata: None,
+                progress: None,
+                stream_kind,
+            })
+            .unwrap();
+    }
+    let wanted = message();
+    let wanted_tx = *wanted.id();
+    bridge.try_send(healthy_addr, wanted).unwrap();
+    let (wanted_stream, wanted_pipe) = (StreamId::next(), StreamId::next());
+    // channel-safety: ok, a test task queueing before the event loop starts.
+    bridge
+        .send_stream_with_completion(
+            healthy_addr,
+            wanted_stream,
+            bytes::Bytes::from_static(b"stream"),
+            None,
+            None,
+            None,
+            stream_kind,
+        )
+        .await
+        .unwrap();
+    bridge
+        .ev_listener_tx
+        .try_send(P2pBridgeEvent::PipeStream {
+            target_addr: healthy_addr,
+            outbound_stream_id: wanted_pipe,
+            inbound_handle: crate::transport::StreamHandle::new(StreamId::next(), 2048).into(),
+            metadata: None,
+            progress: None,
+            stream_kind,
+        })
+        .unwrap();
+
+    let Harness {
+        mgr,
+        notification_rx,
+        ..
+    } = h;
+    let op_manager = mgr.bridge.op_manager.clone();
+    let (_ops_channel, _handler_channel, client_wait) = crate::contract::contract_handler_channel();
+    let (_controller_tx, controller_rx) = mpsc::channel(1);
+    let transport = crate::transport::TransportHandle {
+        connector: Arc::new(SilentTransport),
+        acceptor: Box::new(SilentTransport),
+        listener: Box::pin(std::future::pending()),
+        quic_endpoint: false,
+        quic_availability: crate::transport::quic::QuicAvailabilityWatch::disabled(),
+        egress_cap: None,
+    };
+
+    // Virtual time: it moves only while every task is idle, so what passes
+    // before the healthy peer's message is time the event loop spent waiting.
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    let received = tokio::select! {
+        exit = mgr.run_event_listener_with_transport(
+            transport,
+            op_manager,
+            client_wait,
+            notification_rx,
+            controller_rx,
+        ) => panic!("the event loop ended: {exit:?}"),
+        received = timeout(Duration::from_secs(60), async {
+            [
+                healthy_rx.recv().await,
+                healthy_rx.recv().await,
+                healthy_rx.recv().await,
+            ]
+        }) => received,
+    };
+    let waited = start.elapsed();
+
+    let Ok(
+        [
+            Some(Left(received)),
+            Some(Right(ConnEvent::StreamSend { stream_id, .. })),
+            Some(Right(ConnEvent::PipeStream {
+                outbound_stream_id, ..
+            })),
+        ],
+    ) = received
+    else {
+        panic!("the healthy peer's sends did not all reach its queue: {received:?}");
+    };
+    assert_eq!(*received.id(), wanted_tx);
+    assert_eq!(
+        (stream_id, outbound_stream_id),
+        (wanted_stream, wanted_pipe)
+    );
+    assert!(
+        waited < Duration::from_millis(100),
+        "a full peer queue held the healthy peer's sends back for {waited:?}"
+    );
+    for mut completion in completions {
+        assert_eq!(
+            completion.try_recv(),
+            Ok(crate::transport::StreamSendOutcome::Dropped),
+            "a dropped stream must report at once, or its sender keeps its permit"
+        );
+    }
+    let Ok(Left(kept)) = stuck_rx.try_recv() else {
+        panic!("the stuck peer's queue keeps what it held");
+    };
+    assert_eq!(*kept.id(), filler_tx);
+    assert!(stuck_rx.try_recv().is_err(), "everything else was dropped");
+}
+
+/// A burst the size of a regular node's whole bridge queue fits in one peer's
+/// outbound queue, so a peer whose task has not run yet loses nothing. One more
+/// is dropped and counted, and the queue takes sends again once it has room.
+#[tokio::test]
+async fn a_burst_to_one_peer_fits_its_queue_and_the_overflow_is_dropped() {
+    let mut h = Harness::new("peer-queue-burst").await;
+    let addr: SocketAddr = "192.0.2.173:9473".parse().unwrap();
+    let mut rx = insert_synthetic_connection(&mut h, addr, PEER_OUTBOUND_CHANNEL_CAPACITY);
+    let message = || {
+        Left(NetMessage::V1(NetMessageV1::Aborted(Transaction::new::<
+            crate::operations::get::GetMsg,
+        >())))
+    };
+    // Sending over a link that only a version probe used claims it (#6703).
+    let connection_id = h.mgr.connections[&addr].connection_id;
+    h.state.probe_only_links.insert(addr, connection_id);
+    for _ in 0..super::super::DEFAULT_BRIDGE_CHANNEL_CAPACITY {
+        let outcome = h.mgr.queue_for_peer(&mut h.state, addr, message());
+        assert_eq!(outcome, DirectSendOutcome::Sent);
+    }
+    assert!(h.state.probe_only_links.is_empty());
+    let outcome = h.mgr.queue_for_peer(&mut h.state, addr, message());
+    assert_eq!(outcome, DirectSendOutcome::ChannelFull);
+    assert_eq!(h.mgr.connections[&addr].outbound_drops, 1);
+
+    rx.try_recv().expect("a queued message");
+    let outcome = h.mgr.queue_for_peer(&mut h.state, addr, message());
+    assert_eq!(outcome, DirectSendOutcome::Sent);
+}
+
+/// A stream that cannot be queued because the peer is gone, or its task has
+/// ended, reports `Dropped` at once, as one refused by a full queue does.
+#[tokio::test]
+async fn a_stream_to_a_closed_or_missing_peer_reports_dropped() {
+    let mut h = Harness::new("peer-queue-closed").await;
+    let closed: SocketAddr = "192.0.2.174:9474".parse().unwrap();
+    let missing: SocketAddr = "192.0.2.175:9475".parse().unwrap();
+    drop(insert_synthetic_connection(&mut h, closed, 1));
+    for (target_addr, expected) in [
+        (closed, DirectSendOutcome::ChannelClosed),
+        (missing, DirectSendOutcome::NotConnected),
+    ] {
+        let (completion_tx, mut completion) = tokio::sync::oneshot::channel();
+        let stream = Right(ConnEvent::StreamSend {
+            target_addr,
+            stream_id: StreamId::next(),
+            data: bytes::Bytes::from_static(b"stream"),
+            metadata: None,
+            completion_tx: Some(completion_tx),
+            progress: None,
+            stream_kind:
+                crate::node::network_bridge::outbound_message_mix::OutboundStreamKind::Update,
+        });
+        let outcome = h.mgr.queue_for_peer(&mut h.state, target_addr, stream);
+        assert_eq!(outcome, expected);
+        assert_eq!(
+            completion.try_recv(),
+            Ok(crate::transport::StreamSendOutcome::Dropped)
+        );
+    }
+}
+
+/// Dropping a zombie connection runs on the event loop, so it must not wait
+/// for room in the zombie's full queue either.
+#[tokio::test]
+async fn dropping_a_zombie_with_a_full_queue_does_not_wait() {
+    let mut h = Harness::new("zombie-full-queue").await;
+    let addr: SocketAddr = "192.0.2.176:9476".parse().unwrap();
+    let mut rx = insert_synthetic_connection(&mut h, addr, 1);
+    h.mgr.connections[&addr]
+        .sender
+        .try_send(Left(NetMessage::V1(NetMessageV1::Aborted(
+            Transaction::new::<crate::operations::get::GetMsg>(),
+        ))))
+        .expect("fill the queue");
+    let handshake = h.handshake.clone();
+
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    h.mgr
+        .drop_zombie_connection(addr, &handshake, &mut h.state)
+        .await;
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    assert!(!h.mgr.connections.contains_key(&addr));
+    // The close notice follows once the queue has room.
+    assert!(matches!(rx.recv().await, Some(Left(_))));
+    assert!(matches!(
+        rx.recv().await,
+        Some(Right(ConnEvent::NodeAction(NodeEvent::DropConnection(..))))
+    ));
+}
+
+/// This node's own CONNECT request has no retry (#5858), so when a full queue
+/// drops it, its driver is told at once. A relayed request dropped the same way
+/// is left to its relay's own handling.
+#[tokio::test]
+async fn an_own_connect_request_dropped_by_a_full_queue_ends_its_driver() {
+    let mut h = Harness::new("own-connect-full-queue").await;
+    let addr: SocketAddr = "192.0.2.177:9477".parse().unwrap();
+    let mut rx = insert_synthetic_connection(&mut h, addr, 1);
+    let joiner_addr: SocketAddr = "192.0.2.178:9478".parse().unwrap();
+    let own = PeerKeyLocation::new(h.own_key(), joiner_addr);
+    let other = PeerKeyLocation::new(key(), joiner_addr);
+    let request = |joiner: PeerKeyLocation| {
+        let tx = Transaction::new::<ConnectMsg>();
+        let msg = NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request {
+            id: tx,
+            payload: ConnectRequest {
+                desired_location: Location::new(0.5),
+                joiner,
+                ttl: 4,
+                visited: VisitedPeers::new(&tx),
+                uphill_budget: 8,
+                native_offer: None,
+            },
+        }));
+        (tx, msg)
+    };
+    // The first is queued; the next two find the queue full.
+    for (joiner, outcome, ended) in [
+        (own.clone(), DirectSendOutcome::Sent, false),
+        (own, DirectSendOutcome::ChannelFull, true),
+        (other, DirectSendOutcome::ChannelFull, false),
+    ] {
+        let (tx, msg) = request(joiner);
+        let (waiter_tx, mut waiter) = mpsc::channel(1);
+        h.state.pending_op_results.insert(tx, waiter_tx);
+        let sent = h.mgr.queue_message_for_peer(&mut h.state, addr, msg);
+        assert_eq!(sent, outcome);
+        assert_eq!(h.state.pending_op_results.contains_key(&tx), !ended);
+        assert_eq!(
+            matches!(
+                waiter.try_recv(),
+                Ok(crate::node::WaiterReply::PeerDisconnected { peer }) if peer == addr
+            ),
+            ended
+        );
+    }
+    assert!(rx.try_recv().is_ok());
 }

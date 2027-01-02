@@ -533,6 +533,7 @@ mod tests {
                 at,
                 ConnectionEntry {
                     sender,
+                    outbound_drops: 0,
                     identity: IdentitySlot::default(),
                     receipt,
                     connection_id: self.next_id,

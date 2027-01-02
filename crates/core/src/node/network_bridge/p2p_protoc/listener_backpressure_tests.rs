@@ -1,12 +1,11 @@
 //! A connection's listener task must keep sending the connection's outbound
 //! queue while it waits for room in the event loop's queue (`conn_events`).
 //!
-//! The event loop waits for room in a connection's outbound queue (up to
-//! 500 ms per send). If the listener, at the same moment, waits for room in
-//! `conn_events` to hand over an inbound message and does nothing else, each
-//! side waits for the other: the event loop stalls for the full timeout on
-//! every such send, and the listener stops sending until the event loop gets
-//! back to its queue. These tests run the real `peer_connection_listener`
+//! The event loop drops what it sends to a connection whose outbound queue is
+//! full. If the listener waited for room in `conn_events` to hand over an
+//! inbound message and did nothing else, it would stop sending until the event
+//! loop got back to its queue, and outbound traffic would be lost meanwhile.
+//! These tests run the real `peer_connection_listener`
 //! against a stand-in connection with `conn_events` held full and check that
 //! outbound keeps flowing, while every inbound message still reaches the
 //! event loop exactly once, in order.
@@ -272,8 +271,8 @@ fn dropped_after_close() -> usize {
     DROPPED_AFTER_CLOSE.with(|count| count.get())
 }
 
-/// The event loop queues `msg`, waiting for room as the stream-send dispatch
-/// does.
+/// Queues `msg`, allowing the listener 500 ms to make room. (The event loop
+/// itself does not wait: it would drop `msg`.)
 async fn queue_outbound(commands_tx: &PeerConnChannelSender, msg: Either<NetMessage, ConnEvent>) {
     let permit = timeout(Duration::from_millis(500), commands_tx.reserve())
         .await

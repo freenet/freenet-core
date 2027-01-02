@@ -7087,7 +7087,7 @@ pub(super) const LARGE_LANE_PERMITS: usize = queue::DEFAULT_LARGE_PAYLOAD_CONCUR
 /// Issue #4235: the broadcast queue holds a semaphore permit for the duration
 /// of a streaming broadcast and releases it when the completion signal fires.
 /// The signal fires in *every* terminal case so the permit is never leaked —
-/// including drops (peer channel closed, congestion timeout per #4145, no
+/// including drops (peer channel closed, peer queue full per #4145, no
 /// connection, transport send error, cwnd-wait early return). Only a real
 /// [`StreamSendOutcome::Delivered`] must be treated as a send; treating
 /// a drop as a delivery refreshes the peer's interest TTL on a transfer that
@@ -8199,7 +8199,7 @@ pub(super) async fn broadcast_to_single_peer(
     // the delivery gate itself. For the non-streaming path the two coincide (a
     // successful `bridge.send` is the terminal state we can observe). For the
     // streaming path they DON'T: the stream dispatch can be enqueued
-    // successfully and then dropped (peer channel closed, congestion timeout per
+    // successfully and then dropped (peer channel closed, peer queue full per
     // #4145, no connection, transport error), and the completion oneshot fires
     // in all those cases purely to release the semaphore permit. Issue #4235:
     // only a real delivery should refresh the peer's interest TTL or cache its
@@ -9113,7 +9113,7 @@ mod tests {
             "an explicit Delivered outcome must be treated as a delivery"
         );
 
-        // Explicit drop (peer channel closed / congestion timeout #4145 /
+        // Explicit drop (peer channel closed / peer queue full #4145 /
         // no connection / transport send error) → NOT a delivery.
         assert!(
             !streaming_completion_delivered(Ok(Ok(StreamSendOutcome::Dropped))),

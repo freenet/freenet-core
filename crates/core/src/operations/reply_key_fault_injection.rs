@@ -443,8 +443,8 @@ mod tests {
         );
         // Both stream sends rewrite the header copy in the first fragment.
         // Which arm each call sits in is pinned by
-        // `stream_send_branch_uses_timed_reserve_pattern` and
-        // `pipe_stream_branch_uses_timed_reserve_pattern` in p2p_protoc.rs.
+        // `stream_dispatches_pass_metadata_through_the_reply_key_seam` in
+        // p2p_protoc.rs.
         assert_eq!(
             p2p.matches("reply_key_fault_injection::outbound_embedded(")
                 .count(),

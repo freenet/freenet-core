@@ -91,12 +91,10 @@ const LINK_USE_EXEMPT_MAX_CONNECTIONS_DIVISOR: usize = 2;
 pub(super) const CONNECT_REQUEST_PROTECTION: Duration = Duration::from_secs(120);
 
 /// Most zombie transports dropped in one sweep slice. Each drop involves
-/// topology pruning and orphaned-transaction handling, and its final send to
-/// the per-connection channel waits up to 100ms. Assuming drops stay within
-/// that send timeout, a slice takes at most about 6.4s (64 × 100ms). The prune,
-/// orphaned-transaction and ready-state work before that send is not under a
-/// timeout, so this is not a hard bound; the 30s stats-tick sweep before #5654
-/// had the same property.
+/// topology pruning, orphaned-transaction handling and ready-state work. None of
+/// that is under a timeout, so this caps the number of drops in a slice, not its
+/// duration. The final notice to the per-connection channel does not wait, even
+/// when that channel is full.
 pub(super) const MAX_ZOMBIE_CLEANUP_PER_CYCLE: usize = 64;
 
 /// Minimum spacing between the end of one sweep slice and the start of the
@@ -128,12 +126,10 @@ const EVICTION_LOG_WINDOW: Duration = Duration::from_secs(60);
 ///   that already has more zombies due than one slice holds.
 /// - Stats-tick slices keep the 30s cadence they had before #5654 when the
 ///   previous slice was also a tick slice, however long it took.
-/// - Combined worst case, assuming drops stay within their 100ms send timeout
-///   (see [`MAX_ZOMBIE_CLEANUP_PER_CYCLE`]): no two slices run back to back, no
-///   single slice is longer than before (about 6.4s), and loop share stays
-///   within the pre-#5654 worst case of 6.4s every 30s (about 21%). A drop that
-///   stalls outside that timeout lengthens its slice here exactly as it did on
-///   the stats tick before #5654.
+/// - No two slices run back to back. Before #5654 each drop could also wait up
+///   to 100ms to send its final notice, which is where the 6.4s (64 × 100ms)
+///   comes from. Drops no longer wait for that send, so a slice lasts only as
+///   long as its cleanup work (see [`MAX_ZOMBIE_CLEANUP_PER_CYCLE`]).
 ///
 /// When drops are quick the spacing is 1s, so a backlog drains at up to 64
 /// transports per second instead of 64 per 30s.
@@ -1803,7 +1799,7 @@ mod tests {
         assert_eq!(
             slice_spacing(Duration::from_millis(6400)),
             Duration::from_millis(25_600),
-            "a worst-case 64 × 100ms slice waits 25.6s"
+            "a 6.4s slice waits 25.6s"
         );
     }
 
@@ -2028,6 +2024,7 @@ mod tests {
                 SocketAddr::from(([192, 0, 2, 1], port)),
                 ConnectionEntry {
                     sender,
+                    outbound_drops: 0,
                     identity: Default::default(),
                     receipt: None,
                     connection_id: 1,
@@ -2100,6 +2097,7 @@ mod tests {
         }
         ConnectionEntry {
             sender,
+            outbound_drops: 0,
             identity: Default::default(),
             receipt: None,
             connection_id: 1,
@@ -3127,6 +3125,7 @@ mod tests {
             remote,
             ConnectionEntry {
                 sender,
+                outbound_drops: 0,
                 identity: Default::default(),
                 receipt: None,
                 connection_id: 7,
