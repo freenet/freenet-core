@@ -1,3 +1,4 @@
+use crate::topology::constants::RATE_WINDOW;
 use crate::topology::rate::Rate;
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -130,7 +131,6 @@ impl TimeBucketWindow {
 pub(crate) struct RunningAverage {
     max_samples: usize,
     samples: VecDeque<(Instant, f64)>,
-    sum_samples: f64,
     total_sample_count: usize,
     /// Start of the current continuous run of SAMPLING activity (gap-reset on
     /// a silence longer than [`SUSTAINED_ACTIVITY_MAX_GAP`]).
@@ -152,7 +152,6 @@ impl RunningAverage {
         RunningAverage {
             max_samples,
             samples: VecDeque::with_capacity(max_samples),
-            sum_samples: 0.0,
             total_sample_count: 0,
             activity_start: None,
             time_buckets: None,
@@ -197,13 +196,10 @@ impl RunningAverage {
         }
 
         self.total_sample_count += 1;
-        if self.samples.len() < self.max_samples {
-            self.samples.push_back((now, value));
-            self.sum_samples += value;
-        } else if let Some((_, old_value)) = self.samples.pop_front() {
-            self.samples.push_back((now, value));
-            self.sum_samples += value - old_value;
+        if self.samples.len() >= self.max_samples {
+            self.samples.pop_front();
         }
+        self.samples.push_back((now, value));
 
         if let Some(buckets) = self.time_buckets.as_mut() {
             buckets.record(now, value);
@@ -251,28 +247,38 @@ impl RunningAverage {
         }
     }
 
+    /// Mean rate over the last [`RATE_WINDOW`], or since the oldest retained
+    /// sample if that is more recent. `None` for a source that never reported.
+    ///
+    /// A sample covers the time from its timestamp to the next sample, so the
+    /// mean goes back to the newest sample that is at least a window old. A
+    /// source that falls silent must therefore go on reporting, zeros included.
     pub(crate) fn get_rate_at_time(&self, now: Instant) -> Option<Rate> {
-        if self.samples.is_empty() {
-            return None;
-        }
-        let oldest_sample_time = self.samples.front().unwrap().0;
-        let sample_duration = now - oldest_sample_time;
         const MINIMUM_TIME_WINDOW: Duration = Duration::from_secs(1);
-        let divisor = sample_duration.max(MINIMUM_TIME_WINDOW);
-        Some(Rate::new(self.sum_samples, divisor))
+        let mut sum = 0.0;
+        let mut covered = None;
+        for (at, value) in self.samples.iter().rev() {
+            sum += value;
+            let age = now.saturating_duration_since(*at);
+            covered = Some(age);
+            if age >= RATE_WINDOW {
+                break;
+            }
+        }
+        Some(Rate::new(sum, covered?.max(MINIMUM_TIME_WINDOW)))
     }
 
     /// Cost-axis rate read for the cost-pressure eviction trigger
     /// (cost-aware eviction, #4861). Differs from [`Self::get_rate_at_time`]
     /// in three load-bearing ways:
     ///
-    /// 1. **Only samples within the last `min_window` participate** (the
-    ///    time-bound, review Fix 3). The sample buffer is COUNT-bounded, so
-    ///    without this a source that stormed and then went quiet would keep
-    ///    reading its stale high rate for as long as the buffer happened to
-    ///    retain the old samples — feeding both the eviction candidacy and
-    ///    the node-total denominator minutes after the activity stopped. The
-    ///    cost rate is defined as "attributed work within the last
+    /// 1. **Only samples within the last `min_window` participate**, a window
+    ///    the caller chooses (the time-bound, review Fix 3). The sample buffer
+    ///    is COUNT-bounded, so without this a source that stormed and then went
+    ///    quiet would keep reading its stale high rate for as long as the
+    ///    buffer happened to retain the old samples — feeding both the eviction
+    ///    candidacy and the node-total denominator minutes after the activity
+    ///    stopped. The cost rate is defined as "attributed work within the last
     ///    `min_window`", so a quiet source decays: partially at first (stale
     ///    samples drop out of the sum), and to `None` once every retained
     ///    sample is older than `min_window`.
@@ -470,23 +476,24 @@ mod tests {
         let max_samples = 3;
         let mut running_avg = RunningAverage::new(max_samples);
         let now = Instant::now();
+        let sum = |avg: &RunningAverage| avg.samples.iter().map(|(_, v)| v).sum::<f64>();
 
         running_avg.insert_with_time(now, 2.0);
         assert_eq!(running_avg.samples.len(), 1);
-        assert_eq!(running_avg.sum_samples, 2.0);
+        assert_eq!(sum(&running_avg), 2.0);
 
         running_avg.insert_with_time(now + Duration::from_secs(1), 4.0);
         assert_eq!(running_avg.samples.len(), 2);
-        assert_eq!(running_avg.sum_samples, 6.0);
+        assert_eq!(sum(&running_avg), 6.0);
 
         running_avg.insert_with_time(now + Duration::from_secs(2), 6.0);
         assert_eq!(running_avg.samples.len(), 3);
-        assert_eq!(running_avg.sum_samples, 12.0);
+        assert_eq!(sum(&running_avg), 12.0);
 
         // Test that the oldest value is removed when max_samples is exceeded
         running_avg.insert_with_time(now + Duration::from_secs(3), 8.0);
         assert_eq!(running_avg.samples.len(), 3);
-        assert_eq!(running_avg.sum_samples, 18.0);
+        assert_eq!(sum(&running_avg), 18.0);
     }
 
     /// Direct coverage for the cost-axis read (`windowed_rate`, #4861):
@@ -866,6 +873,27 @@ mod tests {
                 .per_second(),
             6.0
         );
+    }
+
+    /// A steady load must read the same wherever the window's edge falls, for
+    /// both tick lengths of the maintenance loop and with late ticks, even one
+    /// longer than the window.
+    #[test]
+    fn steady_rate_does_not_depend_on_sample_timing() {
+        for tick_ms in [5_000, 59_900, 60_000, 60_100, 72_000, 400_000] {
+            let tick = Duration::from_millis(tick_ms);
+            let mut avg = RunningAverage::new(100);
+            let mut at = Instant::now();
+            for n in 1..=300 {
+                avg.insert_with_time(at, 1_000.0 * tick.as_secs_f64());
+                at += tick;
+                let rate = avg.get_rate_at_time(at).unwrap().per_second();
+                assert!(
+                    (rate - 1_000.0).abs() < 1e-6,
+                    "{rate} B/s after {n} ticks of {tick:?}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -4,6 +4,16 @@ pub(super) const SLOW_CONNECTION_EVALUATOR_WINDOW_DURATION: Duration = Duration:
 pub(super) const FAST_CONNECTION_EVALUATOR_WINDOW_DURATION: Duration = Duration::from_secs(60);
 pub(super) const REQUEST_DENSITY_TRACKER_WINDOW_SIZE: usize = 10_000;
 pub(super) const SOURCE_RAMP_UP_DURATION: Duration = Duration::from_secs(5 * 60);
+
+/// Time over which a peer's bandwidth is averaged to decide whether the node
+/// is overloaded, rounded up to a whole maintenance tick. Without a limit the
+/// mean covered the whole sample buffer, 100 samples a minute apart, so a node
+/// went on dropping peers long after an overload and took as long to notice a
+/// new one. A shorter window would drop peers for shorter bursts. This one is
+/// as long as the ramp-up, the time a peer must be measured before its own
+/// rate counts.
+pub(super) const RATE_WINDOW: Duration = SOURCE_RAMP_UP_DURATION;
+
 pub(super) const OUTBOUND_REQUEST_COUNTER_WINDOW_SIZE: usize = 10000;
 pub(super) const MINIMUM_DESIRED_RESOURCE_USAGE_PROPORTION: f64 = 0.5;
 pub(super) const MAXIMUM_DESIRED_RESOURCE_USAGE_PROPORTION: f64 = 0.9;
