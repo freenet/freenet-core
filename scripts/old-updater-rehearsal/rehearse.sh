@@ -639,7 +639,7 @@ cmd_run() {
   # Every rehearsable release (0.2.172+) verifies the signature set.
   mock_served SHA256SUMS.txt.sigset || fail "SHA256SUMS.txt.sigset was not fetched from the mock"
   grep -qF "\"path\": \"/repos/$REPO/releases/tags/$TARGET_TAG\"" "$REHEARSAL_DIR/requests.jsonl" \
-    || log "note: the asset list was not fetched from the mocked API (staging may have used direct URLs only)"
+    || log "note: the asset list was not fetched from the mocked API (releases after 1.0.3 use direct URLs only)"
 
   if [ "$OS" = linux ]; then
     systemctl --user is-active --quiet freenet || fail "the freenet user service is not active after the update"
