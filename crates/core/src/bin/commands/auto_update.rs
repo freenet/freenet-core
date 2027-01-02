@@ -1833,7 +1833,7 @@ pub(crate) fn clear_update_failures_at(dir: &std::path::Path) {
 //
 // Issue #4073 aggregate-load bounding: every GitHub release poll is gated by an
 // on-disk token bucket so that no combination of restarts, peer signals, or
-// repeated failed installs can make one node hammer the GitHub REST API. The
+// repeated failed installs can make one node hammer GitHub. The
 // buckets are persisted in `state_dir()` (not in memory) precisely so the fresh,
 // short-lived `freenet update` process honours the limit across restarts: an
 // in-memory limiter would reset to full on every relaunch and not bound a
@@ -1872,7 +1872,7 @@ pub(crate) fn clear_update_failures_at(dir: &std::path::Path) {
 pub(crate) const GITHUB_POLL_BUCKET_CAPACITY: f64 = 8.0;
 
 /// Refill interval: one token returns every ~10 minutes, so the sustained poll
-/// rate of any loop is capped at ~6 GitHub REST calls/hour/node per path.
+/// rate of any loop is capped at ~6 GitHub calls/hour/node per path.
 pub(crate) const GITHUB_POLL_REFILL_SECS: f64 = 600.0;
 
 /// On-disk bucket file for the in-process node poll path (`get_latest_version`).
@@ -2192,24 +2192,6 @@ pub(crate) fn record_github_cooldown(retry_after: Option<Duration>) {
     if let Some(dir) = state_dir() {
         record_github_cooldown_at(&dir, retry_after, now_unix());
     }
-}
-
-/// Record the cooldown implied by a rate-limited response's headers and build
-/// the corresponding error.
-///
-/// Exposed so the installer's `api.github.com` asset fetch funnels its `403`/
-/// `429` handling through the same place as the redirect probe — a second,
-/// hand-rolled copy of "parse the header, persist the deadline" is exactly how
-/// one of the two paths ends up quietly not backing off.
-///
-/// `header` is a name → value lookup over the response headers.
-pub(crate) fn note_rate_limited_response<F>(header: F) -> GithubRateLimitedError
-where
-    F: Fn(&str) -> Option<String>,
-{
-    let retry_after = parse_retry_after(header);
-    record_github_cooldown(retry_after);
-    GithubRateLimitedError { retry_after }
 }
 
 /// Check if we should attempt an update based on failure history.
@@ -4913,7 +4895,7 @@ mod tests {
         //
         // Renamed with the #5102 split of `get_latest_release` into
         // `probe_latest_tag` (quota-free tag probe, runs every invocation) and
-        // `fetch_release_assets` (REST, runs only on a real install). The token
+        // `fetch_release_assets` (runs only on a real install). The token
         // must be spent on the PROBE: that is the call every invocation makes, so
         // it is the one that bounds a restart loop. Gating only the asset fetch
         // would leave the crash-loop path unbounded.
@@ -5898,12 +5880,8 @@ mod tests {
 
     #[test]
     fn rate_limited_paths_persist_the_cooldown_and_exit_without_failing() {
-        // #5102/#5104 split the previously-atomic `note_rate_limited_response`
-        // (parse header + persist deadline + build error) into two call sites.
-        // Its own rustdoc warns that a second hand-rolled copy of "parse the
-        // header, persist the deadline" is exactly how one of the two paths
-        // quietly stops backing off — and the split shipped without a test. Pin
-        // all three obligations.
+        // Two paths persist the deadline a rate limit asks for. Pin both, so
+        // that neither quietly stops backing off.
         let probe_body = fn_body(
             include_str!("auto_update.rs"),
             "pub(crate) async fn fetch_latest_release_tag(",
@@ -5933,7 +5911,7 @@ mod tests {
              rate-limits rather than bail — see the macOS give_up_if_failing path"
         );
         assert!(
-            assets.contains("note_rate_limited_response"),
+            assets.contains("record_github_cooldown(rate_limited.retry_after)"),
             "the asset-fetch path must persist the cooldown too"
         );
     }
@@ -6111,7 +6089,6 @@ mod tests {
     async fn run_update_clients_os_trust_checks(mode: &str) {
         let port = spawn_update_tls_test_server().await;
         let probe_url = format!("https://127.0.0.1:{port}/releases/latest");
-        let release_url = format!("https://127.0.0.1:{port}/release");
         let asset_url = format!("https://127.0.0.1:{port}/asset");
         let file_url = format!("https://127.0.0.1:{port}/file");
         let resumable_url = format!("https://127.0.0.1:{port}/resumable");
@@ -6140,19 +6117,12 @@ mod tests {
                     "expected UnknownIssuer from plain client, got: {plain_err:?}"
                 );
 
-                // Positive control: all 5 update clients trust the CA configured
+                // Positive control: all 4 update clients trust the CA configured
                 // via SSL_CERT_FILE (OS trust store override).
                 let probe = probe_release_tag_at(&probe_url)
                     .await
                     .expect("probe_release_tag_at should trust OS roots");
                 assert_eq!(probe, ProbeResult::Tag("v9.9.9".to_string()));
-
-                let release_resp =
-                    super::super::update::fetch_release_assets_response(&release_url)
-                        .await
-                        .expect("fetch_release_assets_response should trust OS roots");
-                assert_eq!(release_resp.status(), reqwest::StatusCode::OK);
-                assert_eq!(release_resp.text().await.unwrap(), "ok");
 
                 let asset = super::super::update::download_optional_bytes_within(
                     &asset_url,
@@ -6195,9 +6165,10 @@ mod tests {
                     "redirect refusal must not include OS trust summary: {downgrade_msg}"
                 );
 
-                let offhost_err = super::super::update::fetch_release_assets_response(&format!(
-                    "https://127.0.0.1:{port}/offhost"
-                ))
+                let offhost_err = super::super::update::download_optional_bytes_within(
+                    &format!("https://127.0.0.1:{port}/offhost"),
+                    Duration::from_secs(10),
+                )
                 .await
                 .expect_err("off-host HTTPS redirect must be refused");
                 let offhost_msg = format!("{offhost_err:#}");
@@ -6211,20 +6182,13 @@ mod tests {
                     "0 of 0 certificates from SSL_CERT_FILE={TLS_FIXTURE_MISSING_PEM} added, \
                      in place of the OS trust store; error reading the store:"
                 );
-                let cases: [(&str, &str, anyhow::Error); 5] = [
+                let cases: [(&str, &str, anyhow::Error); 4] = [
                     (
                         "probe_release_tag_at",
                         "Failed to query GitHub releases",
                         probe_release_tag_at(&probe_url)
                             .await
                             .expect_err("probe_release_tag_at must fail with missing CA"),
-                    ),
-                    (
-                        "fetch_release_assets_response",
-                        "Failed to fetch release info",
-                        super::super::update::fetch_release_assets_response(&release_url)
-                            .await
-                            .expect_err("fetch_release_assets_response must fail with missing CA"),
                     ),
                     (
                         "download_optional_bytes_within",
@@ -6399,17 +6363,19 @@ mod tests {
         let add_os_roots_needle = concat!("add_os_root", "_certificates(");
         let send_error_needle = concat!("send_error_with", "_os_trust(");
 
-        // Verify fetch_release_assets delegates its HTTP request to
-        // fetch_release_assets_response and validates asset download URLs.
+        // Verify fetch_release_assets goes through download_optional_bytes_within
+        // (below), and only ever with the GitHub download prefix.
         let fetch_assets =
             strip_comments_and_ws(fn_body(&update_src, "async fn fetch_release_assets("));
         assert!(
-            fetch_assets.contains("fetch_release_assets_response(&url)"),
-            "fetch_release_assets must delegate HTTP request to fetch_release_assets_response"
+            fetch_assets.contains("list_release_assets_at(staged::RELEASE_DOWNLOAD_PREFIX,tag)"),
+            "fetch_release_assets must list assets under the GitHub download prefix"
         );
+        let list_assets =
+            strip_comments_and_ws(fn_body(&update_src, "async fn list_release_assets_at("));
         assert!(
-            fetch_assets.contains("validate_release_asset_urls(&release)?;"),
-            "fetch_release_assets must validate asset download URLs"
+            list_assets.contains("download_optional_bytes_within("),
+            "list_release_assets_at must delegate its request to download_optional_bytes_within"
         );
         let resumable_entry = strip_comments_and_ws(fn_body(
             &staged_src,
@@ -6420,18 +6386,12 @@ mod tests {
             "download_resumable must delegate to download_resumable_within_cap"
         );
 
-        let sites: [(&str, &str, &str, bool); 5] = [
+        let sites: [(&str, &str, &str, bool); 4] = [
             (
                 "auto_update::probe_release_tag_chain",
                 &auto_update_src,
                 "async fn probe_release_tag_chain(",
                 false,
-            ),
-            (
-                "update::fetch_release_assets_response",
-                &update_src,
-                "pub(super) async fn fetch_release_assets_response(",
-                true,
             ),
             (
                 "update::download_optional_bytes_within",
@@ -6471,7 +6431,7 @@ mod tests {
             }
         }
 
-        // Guard against a future 6th HTTP client added to the update modules
+        // Guard against a future 5th HTTP client added to the update modules
         // without opting into OS trust.
         let prod_code = |src: &str| -> String {
             let tests_at = src
@@ -6481,7 +6441,7 @@ mod tests {
         };
         for (name, src, expected) in [
             ("auto_update.rs", auto_update_src.as_str(), 1usize),
-            ("update.rs", update_src.as_str(), 3usize),
+            ("update.rs", update_src.as_str(), 2usize),
             ("update/staged.rs", staged_src.as_str(), 1usize),
         ] {
             let code = prod_code(src);

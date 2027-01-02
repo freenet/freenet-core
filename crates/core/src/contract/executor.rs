@@ -3986,16 +3986,6 @@ mod tests {
                  not resident node memory",
             ),
             (
-                "MAX_RELEASE_JSON_BYTES",
-                "4 MiB transient body cap for one GitHub release API JSON response \
-                 during freenet update (bin::commands::update), not a resident node cache",
-            ),
-            (
-                "MAX_API_ERROR_BODY_BYTES",
-                "64 KiB transient body cap for one non-2xx GitHub API error response \
-                 during freenet update (bin::commands::update), not a resident node cache",
-            ),
-            (
                 "DESKTOP_MEMORY_LIMIT_BYTES",
                 "effective RAM cap applied by MemoryProfile::Desktop before feeding the \
                  summed cache budget functions (config::MemoryProfile); never applied to \

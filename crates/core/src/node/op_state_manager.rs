@@ -87,7 +87,7 @@ impl Ops {
 
 /// Max number of reconcile connection-drop SHADOW comparisons to BUILD per
 /// dropped connection (keystone step-2, #4642). Each build is a
-/// `ReconcileInputs` snapshot (a redb read + an `is_subscription_root`
+/// `ReconcileInputs` snapshot (including an `is_subscription_root`
 /// connection-map scan), so this bounds the expensive per-drop work. Contracts
 /// past the cap are unmeasured for that drop.
 const CONNECTION_DROP_SHADOW_SAMPLE_CAP: usize = 32;
@@ -1229,8 +1229,8 @@ impl OpManager {
     ///
     /// **Backend scope of the state gate.** `Ring::contract_state_present` is a
     /// REAL state-store existence check only on the **redb** backend (the
-    /// production default): it does a cheap synchronous point lookup on the
-    /// state table. On the **sqlite** backend, and whenever the storage handle
+    /// production default): it looks the key up in `ReDb`'s in-memory index
+    /// of the state table. On the **sqlite** backend, and whenever the storage handle
     /// is unset, it conservatively returns `true` — the same conservative shape
     /// as the #4610 summarize gate and #4782 register-after-state. So on sqlite
     /// a restored *metadata-only* key with no on-disk state WOULD be registered
@@ -1854,7 +1854,7 @@ impl OpManager {
         // The controller's interest gate (design §5a `contract_in_use`). This
         // wrapper only supplies the three demand signals; the decision lives in
         // the pure reconcile core. It builds no `ReconcileInputs`: the other
-        // fields play no part here and cost a redb read per contract, while the
+        // fields play no part here and cost extra lookups per contract, while the
         // renewal loop runs this for every due candidate (#5564).
         reconcile::in_demand(
             self.ring.has_client_subscriptions(contract),

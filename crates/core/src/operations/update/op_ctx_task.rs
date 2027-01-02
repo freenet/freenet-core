@@ -1,9 +1,10 @@
 //! Task-per-transaction UPDATE drivers.
 //!
 //! UPDATE is fire-and-forget end-to-end: the originator applies the
-//! update locally, optionally forwards a `RequestUpdate` to a remote
-//! peer, and delivers the result to the client without awaiting a
-//! response; no retry loop. One wait: a client UPDATE on a node that lacks
+//! update locally, sends a `RequestUpdate` to a remote peer or holds it
+//! back while `verify_soon` checks the fan-out, and delivers the result
+//! to the client without awaiting a response; no retry loop. One wait: a
+//! client UPDATE on a node that lacks
 //! the contract awaits the originator auto-fetch (up to
 //! `ORIGINATOR_AUTO_FETCH_WAIT`) and applies once more (#5809).
 //!
@@ -209,6 +210,213 @@ pub(crate) fn advertised_update_target(
     })
 }
 
+/// Where a client's write to one contract is requested, beside this node's own
+/// fan-out.
+struct RequestTarget {
+    peer: PeerKeyLocation,
+    /// `peer` says it hosts the contract, so it is a fan-out target too.
+    advertised: bool,
+}
+
+/// The peer to request a client's write to `key` from: a neighbour that says it
+/// hosts the contract, else the closest peer that may, else a configured gateway.
+fn client_update_target(
+    op_manager: &OpManager,
+    key: &ContractKey,
+    sender_addr: SocketAddr,
+) -> Option<RequestTarget> {
+    let proximity_neighbors: Vec<_> = op_manager.neighbor_hosting.neighbors_with_contract(key);
+
+    if let Some(peer) = advertised_update_target(op_manager, key, &proximity_neighbors, sender_addr)
+    {
+        tracing::debug!(
+            %key,
+            target = ?peer.socket_addr(),
+            proximity_neighbors_found = proximity_neighbors.len(),
+            "update: using proximity cache neighbor as target"
+        );
+        return Some(RequestTarget {
+            peer,
+            advertised: true,
+        });
+    }
+    op_manager
+        .ring
+        .closest_potentially_hosting(
+            crate::router::dataset::DecisionLog::Unlogged,
+            key,
+            [sender_addr].as_slice(),
+        )
+        // Bootstrap fallback (#4361 / #4365): with an empty ring there
+        // is no routing candidate, so route the UPDATE via a configured
+        // gateway instead of handling it locally. In the hosting case
+        // the remote-target branch applies the update locally and
+        // forwards it to the gateway, so it actually propagates instead
+        // of broadcasting to an empty ring. In the not-hosting case the
+        // local apply fails with missing params and the client is asked
+        // to retry: the originator auto-fetch (#5809) needs the target
+        // in the connection manager, which a node with an empty ring
+        // usually lacks. Still better than the flat NoHostingPeers a
+        // fresh node would otherwise hit.
+        .or_else(|| {
+            bootstrap_gateway_target(op_manager, |addr| addr == sender_addr).map(
+                |(gateway, gateway_addr)| {
+                    tracing::info!(
+                        %key,
+                        gateway = %gateway_addr,
+                        "update: ring empty, target falls back to configured gateway"
+                    );
+                    gateway
+                },
+            )
+        })
+        .map(|peer| RequestTarget {
+            peer,
+            advertised: false,
+        })
+}
+
+/// Ask `target` to apply a client's write: send it `state`, the whole state
+/// after the merge. Never the client's delta: the target may hold no state to
+/// apply it to, and receivers of every version merge the value as a full state.
+async fn send_update_request(
+    op_manager: &OpManager,
+    tx: Transaction,
+    key: ContractKey,
+    target: PeerKeyLocation,
+    target_addr: SocketAddr,
+    related_contracts: RelatedContracts<'static>,
+    state: WrappedState,
+) -> Result<(), OpError> {
+    // Emit telemetry: UPDATE request initiated (mirrors legacy line 2047)
+    if let Some(event) = NetEventLog::update_request(&tx, &op_manager.ring, key, target) {
+        op_manager.ring.register_events(Either::Left(event)).await;
+    }
+
+    let msg = NetMessage::from(UpdateMsg::RequestUpdate {
+        id: tx,
+        key,
+        related_contracts,
+        value: state,
+    });
+
+    // Record our own request as relayed here, so a routing cycle that
+    // brings it back to this node ends here instead of being relayed
+    // once more (#3911). The return value is irrelevant: `tx` is fresh.
+    let _ = op_manager
+        .recent_relay_update_requests
+        .first_sighting(tx, op_manager.ring.time_source.now());
+
+    // Fire-and-forget send to target peer. The test seam for the #6143
+    // failure class swallows it too: it is an inline message from the
+    // originator, the class that node lost.
+    if super::inline_leg_fault_injection::inline_leg_fate(op_manager, &key)
+        == super::inline_leg_fault_injection::LegFate::Send
+    {
+        let mut ctx = op_manager.op_ctx(tx);
+        ctx.send_fire_and_forget(target_addr, msg).await?;
+    }
+
+    // No release_pending_op_slot call: `send_fire_and_forget` leaves no slot.
+    Ok(())
+}
+
+/// Late requests sent at a time. Bounds the states in memory when many contracts
+/// are due at once, without one slow contract holding up all the others.
+const MAX_LATE_REQUESTS_AT_ONCE: usize = 4;
+
+/// Send the requests that `verify_soon` held back and whose target did not
+/// confirm the write (see `VerifySoon::owe_request`).
+pub(super) async fn send_owed_requests(op_manager: Arc<OpManager>, keys: Vec<ContractKey>) {
+    use super::propagation_stats::{PropagationEvent, record_propagation_event};
+    use futures::StreamExt;
+    let op_manager = &op_manager;
+    futures::stream::iter(keys)
+        .for_each_concurrent(MAX_LATE_REQUESTS_AT_ONCE, |key| async move {
+            let event = match send_owed_request(op_manager, key).await {
+                Ok(target) => {
+                    tracing::info!(
+                        contract = %key,
+                        %target,
+                        phase = "request_sent_late",
+                        "update: a client's write was not confirmed, so the whole \
+                         state was sent to one peer"
+                    );
+                    PropagationEvent::ClientRequestSentLate
+                }
+                Err(cause) => {
+                    tracing::warn!(
+                        contract = %key,
+                        %cause,
+                        phase = "request_late_failed",
+                        "update: a client's write was not confirmed, and the whole \
+                         state could not be sent to one peer"
+                    );
+                    PropagationEvent::ClientRequestLateFailed
+                }
+            };
+            record_propagation_event(op_manager, key.id(), event);
+        })
+        .await;
+}
+
+/// Choose the target again and read the state again: both may have changed
+/// since the write. Returns the address the request went to.
+async fn send_owed_request(op_manager: &OpManager, key: ContractKey) -> Result<SocketAddr, String> {
+    crate::operations::reject_if_contract_banned(op_manager, key.id())
+        .map_err(|err| err.to_string())?;
+    let sender_addr = op_manager
+        .ring
+        .connection_manager
+        .peer_addr()
+        .map_err(|err| err.to_string())?;
+    let (target, target_addr) = client_update_target(op_manager, &key, sender_addr)
+        .and_then(|target| {
+            let addr = target.peer.socket_addr()?;
+            Some((target.peer, addr))
+        })
+        .ok_or("no peer to send it to")?;
+    // In the client lane, like the write itself: relay load must not refuse it.
+    let state = match op_manager
+        .notify_contract_handler_prioritized(
+            ContractHandlerEvent::GetQuery {
+                instance_id: *key.id(),
+                return_contract_code: false,
+            },
+            crate::contract::Priority::ClientLocal,
+        )
+        .await
+    {
+        Ok(ContractHandlerEvent::GetResponse {
+            response: Ok(StoreResponse {
+                state: Some(state), ..
+            }),
+            ..
+        }) => state,
+        Ok(ContractHandlerEvent::GetResponse {
+            response: Err(err), ..
+        }) => return Err(format!("could not read the state: {err}")),
+        Err(err) => return Err(format!("could not read the state: {err}")),
+        Ok(_) => return Err("the contract is no longer stored here".into()),
+    };
+    let tx = Transaction::new::<UpdateMsg>();
+    op_manager.ring.record_tx_start(tx);
+    // No related contracts: receivers do not apply a relayed map.
+    let sent = send_update_request(
+        op_manager,
+        tx,
+        key,
+        target,
+        target_addr,
+        RelatedContracts::default(),
+        state,
+    )
+    .await;
+    op_manager.completed(tx);
+    sent.map_err(|err| err.to_string())?;
+    Ok(target_addr)
+}
+
 async fn drive_client_update(
     op_manager: &OpManager,
     client_tx: Transaction,
@@ -233,50 +441,7 @@ async fn drive_client_update(
     // --- Find target peer (proximity cache → ring routing) ---
     // Mirrors request_update's target selection at update.rs:1871-1995.
 
-    let proximity_neighbors: Vec<_> = op_manager.neighbor_hosting.neighbors_with_contract(&key);
-
-    let target = if let Some(proximity_neighbor) =
-        advertised_update_target(op_manager, &key, &proximity_neighbors, sender_addr)
-    {
-        tracing::debug!(
-            %key,
-            target = ?proximity_neighbor.socket_addr(),
-            proximity_neighbors_found = proximity_neighbors.len(),
-            "update: using proximity cache neighbor as target"
-        );
-        Some(proximity_neighbor)
-    } else {
-        op_manager
-            .ring
-            .closest_potentially_hosting(
-                crate::router::dataset::DecisionLog::Unlogged,
-                &key,
-                [sender_addr].as_slice(),
-            )
-            // Bootstrap fallback (#4361 / #4365): with an empty ring there
-            // is no routing candidate, so route the UPDATE via a configured
-            // gateway instead of handling it locally. In the hosting case
-            // the remote-target branch applies the update locally and
-            // forwards it to the gateway, so it actually propagates instead
-            // of broadcasting to an empty ring. In the not-hosting case the
-            // local apply fails with missing params and the client is asked
-            // to retry: the originator auto-fetch (#5809) needs the target
-            // in the connection manager, which a node with an empty ring
-            // usually lacks. Still better than the flat NoHostingPeers a
-            // fresh node would otherwise hit.
-            .or_else(|| {
-                bootstrap_gateway_target(op_manager, |addr| addr == sender_addr).map(
-                    |(gateway, gateway_addr)| {
-                        tracing::info!(
-                            %key,
-                            gateway = %gateway_addr,
-                            "update: ring empty — target falls back to configured gateway"
-                        );
-                        gateway
-                    },
-                )
-            })
-    };
+    let target = client_update_target(op_manager, &key, sender_addr);
 
     match target {
         None => {
@@ -410,6 +575,10 @@ async fn drive_client_update(
 
         Some(target) => {
             // --- Remote target: apply locally then forward ---
+            let RequestTarget {
+                peer: target,
+                advertised,
+            } = target;
             let target_addr = match target.socket_addr() {
                 Some(addr) => addr,
                 None => {
@@ -551,7 +720,7 @@ async fn drive_client_update(
 
             let UpdateExecution {
                 value: updated_value,
-                changed: _,
+                changed,
             } = match local_apply {
                 Ok(execution) => {
                     // Successful client-local DELTA merge on the remote-target
@@ -608,54 +777,58 @@ async fn drive_client_update(
                 }
             };
 
-            // Emit telemetry: UPDATE request initiated (mirrors legacy line 2047)
-            if let Some(event) =
-                NetEventLog::update_request(&client_tx, &op_manager.ring, key, target.clone())
+            // The fan-out carries this write to the peers that host the contract
+            // as a delta, so the request, with the whole state attached, mostly
+            // repeats it. Hold it back while `verify_soon` asks those peers; it
+            // is sent if the target does not confirm the write.
+            //
+            // Sent now when that check may not cover the write or the request:
+            // - the write changed nothing: there is no fan-out and no check;
+            // - no ring neighbour advertises the contract: the target is one
+            //   the fan-out does not reach;
+            // - nobody here uses the contract: it can be evicted before the
+            //   check ends (#5809), and then there is no state left to send;
+            // - `verify_soon` has no first round about to start for it.
+            use super::propagation_stats::{PropagationEvent, record_propagation_event};
+            if changed
+                && advertised
+                && op_manager.ring.contract_in_use(&key)
+                && op_manager.verify_soon.owe_request(
+                    &key,
+                    crate::ring::PeerKey::from(target.pub_key().clone()),
+                    op_manager.ring.time_source.now(),
+                )
             {
-                op_manager.ring.register_events(Either::Left(event)).await;
+                record_propagation_event(
+                    op_manager,
+                    key.id(),
+                    PropagationEvent::ClientRequestDeferred,
+                );
+                tracing::debug!(
+                    tx = %client_tx,
+                    %key,
+                    target_peer = %target_addr,
+                    "update: request held back until the fan-out is checked"
+                );
+            } else {
+                send_update_request(
+                    op_manager,
+                    client_tx,
+                    key,
+                    target,
+                    target_addr,
+                    related_contracts,
+                    updated_value,
+                )
+                .await?;
+                record_propagation_event(op_manager, key.id(), PropagationEvent::ClientRequestSent);
+                tracing::debug!(
+                    tx = %client_tx,
+                    %key,
+                    target_peer = %target_addr,
+                    "update: forwarded to target, operation complete"
+                );
             }
-
-            // Build the wire message with the UPDATED value (post-merge),
-            // not the original — mirrors legacy update.rs:2055.
-            let msg = NetMessage::from(UpdateMsg::RequestUpdate {
-                id: client_tx,
-                key,
-                related_contracts,
-                value: updated_value,
-            });
-
-            // Record our own request as relayed here, so a routing cycle that
-            // brings it back to this node ends here instead of being relayed
-            // once more (#3911). The return value is irrelevant: `client_tx`
-            // is fresh.
-            let _ = op_manager
-                .recent_relay_update_requests
-                .first_sighting(client_tx, op_manager.ring.time_source.now());
-
-            // Fire-and-forget send to target peer. The test seam for the #6143
-            // failure class swallows it too: it is an inline message from the
-            // originator, the class that node lost.
-            if super::inline_leg_fault_injection::inline_leg_fate(op_manager, &key)
-                == super::inline_leg_fault_injection::LegFate::Send
-            {
-                let mut ctx = op_manager.op_ctx(client_tx);
-                ctx.send_fire_and_forget(target_addr, msg).await?;
-            }
-
-            // No release_pending_op_slot call here: send_client_result()
-            // (called by deliver_outcome) emits TransactionCompleted which
-            // removes the pending_op_results entry. Calling release here
-            // would emit a second TransactionCompleted that races with
-            // handle_op_execution's insert due to channel priority ordering
-            // (notification channel is higher priority than op_execution),
-            // making the eager cleanup a no-op in the common case.
-
-            tracing::debug!(
-                tx = %client_tx,
-                %key,
-                target_peer = %target_addr,
-                "update: forwarded to target, operation complete"
-            );
 
             // #4923: same as the local-only arm — fetch the contract's REAL
             // summary post-commit for the client response (may describe a
@@ -4522,19 +4695,6 @@ mod tests {
         );
     }
 
-    /// Guard: in the remote-target path, the driver must send the UPDATED
-    /// value (post-merge) in RequestUpdate, not the original client value.
-    /// This mirrors legacy update.rs:2055.
-    #[test]
-    fn driver_sends_updated_value_in_request() {
-        let src = include_str!("op_ctx_task.rs");
-        assert!(
-            src.contains("value: updated_value"),
-            "RequestUpdate must use the post-merge updated_value, not the original \
-             client update_data (mirrors legacy update.rs:2055)"
-        );
-    }
-
     /// Source-grep pin (#4361 / #4365): the client UPDATE driver must
     /// consult `bootstrap_gateway_target` when neither the proximity
     /// cache nor `closest_potentially_hosting` yields a target, so a
@@ -4553,10 +4713,10 @@ mod tests {
         // review). Brace-matching bounds it structurally instead.
         const SOURCE: &str = include_str!("op_ctx_task.rs");
         let prod = production_source(SOURCE);
-        let body = extract_fn_body(prod, "async fn drive_client_update(");
+        let body = extract_fn_body(prod, "fn client_update_target(");
         assert!(
             body.contains("bootstrap_gateway_target("),
-            "drive_client_update must fall back to bootstrap_gateway_target \
+            "client_update_target must fall back to bootstrap_gateway_target \
              on an empty ring instead of applying locally to no audience or \
              failing with NoHostingPeers (#4361 / #4365)"
         );
@@ -6966,7 +7126,7 @@ mod tests {
 
     /// What the exec-reject stand-in handler returns for a DELTA `UpdateQuery`.
     #[derive(Clone, Copy)]
-    enum DeltaOutcome {
+    pub(super) enum DeltaOutcome {
         /// Fail with a contract-exec rejection (recorded by the backoff).
         ExecReject,
         /// Fail with `ContractQueueFull` (NOT recorded — transient load).
@@ -6990,7 +7150,7 @@ mod tests {
     /// post-success proactive-summary spawn) is answered benignly. The counter
     /// lets a test assert whether the backoff PREVENTS executor invocation
     /// (#4864 review testing H1 / P1).
-    async fn build_broadcast_test_node(
+    pub(super) async fn build_broadcast_test_node(
         id: &str,
         delta_outcome: DeltaOutcome,
     ) -> (
@@ -7012,16 +7172,18 @@ mod tests {
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
         Box<dyn std::any::Any>,
     ) {
-        build_broadcast_test_node_with_summary(id, delta_outcome, Vec::new(), observe).await
+        build_broadcast_test_node_with_summary(id, delta_outcome, Vec::new(), None, observe).await
     }
 
     /// [`build_broadcast_test_node`], with `observe` called on every event
-    /// that reaches the contract handler, before it is answered, and
-    /// `own_summary` as this node's summary of every contract.
-    async fn build_broadcast_test_node_with_summary(
+    /// that reaches the contract handler, before it is answered,
+    /// `own_summary` as this node's summary of every contract, and `stored` as
+    /// the state a `GetQuery` finds.
+    pub(super) async fn build_broadcast_test_node_with_summary(
         id: &str,
         delta_outcome: DeltaOutcome,
         own_summary: Vec<u8>,
+        stored: Option<WrappedState>,
         observe: impl Fn(&ContractHandlerEvent) + Send + 'static,
     ) -> (
         Arc<OpManager>,
@@ -7067,20 +7229,24 @@ mod tests {
         let update_query_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = update_query_count.clone();
         let handler = tokio::spawn(async move {
-            while let Ok((id, ev, _priority)) = ch_channel.recv_from_sender().await {
+            while let Ok((id, ev, priority)) = ch_channel.recv_from_sender().await {
                 observe(&ev);
                 #[allow(
                     clippy::wildcard_enum_match_arm,
                     reason = "a stand-in handler that serves exactly the two events this test drives; any other event is an unexpected-input panic, and enumerating all 20+ ContractHandlerEvent variants to reach the same panic would only rot"
                 )]
                 let response = match ev {
-                    ContractHandlerEvent::GetQuery { .. } => ContractHandlerEvent::GetResponse {
-                        key: None,
-                        response: Ok(StoreResponse {
-                            state: None,
-                            contract: None,
-                        }),
-                    },
+                    ContractHandlerEvent::GetQuery { .. } => {
+                        // A full relay lane would refuse the read.
+                        assert_eq!(priority, crate::contract::Priority::ClientLocal);
+                        ContractHandlerEvent::GetResponse {
+                            key: None,
+                            response: Ok(StoreResponse {
+                                state: stored.clone(),
+                                contract: None,
+                            }),
+                        }
+                    }
                     ContractHandlerEvent::GetSummaryQuery { key } => {
                         ContractHandlerEvent::GetSummaryResponse {
                             key,
@@ -11574,7 +11740,8 @@ mod tests {
         ] {
             let ours = vec![7u8; 2_000];
             let (op_manager, mut rx, _queries, _guard) =
-                build_broadcast_test_node_with_summary(id, outcome, ours.clone(), |_| {}).await;
+                build_broadcast_test_node_with_summary(id, outcome, ours.clone(), None, |_| {})
+                    .await;
             let key = crate::operations::test_utils::make_contract_key(41);
             host_for_test(&op_manager, key);
             let (sender, sender_key) = connect_test_peer(&op_manager, 12441, 0.3);
@@ -11604,6 +11771,7 @@ mod tests {
             "digest-mismatch",
             DeltaOutcome::Success,
             vec![7u8; 2_000],
+            None,
             |_| {},
         )
         .await;
@@ -11651,6 +11819,7 @@ mod tests {
             "digest-duplicate",
             DeltaOutcome::Success,
             ours.clone(),
+            None,
             |_| {},
         )
         .await;
@@ -12823,5 +12992,427 @@ mod relay_request_loop_tests {
                 "non-InvalidUpdate delta failure must log delta_apply_failed at WARN: {logs:#?}"
             );
         }
+    }
+}
+
+/// When a client write sends one peer the whole state in a `RequestUpdate`. Runs
+/// the real `drive_client_update` and the real verify-soon driver on paused time,
+/// with a stand-in contract handler. The test answers the check for the peers.
+#[cfg(test)]
+mod client_request_tests {
+    use super::super::propagation_stats::PropagationEvent as Ev;
+    use super::tests::{DeltaOutcome, build_broadcast_test_node_with_summary};
+    use super::*;
+    use crate::message::NetMessageV1;
+    use crate::ring::PeerKey;
+    use crate::transport::{TransportKeypair, TransportPublicKey};
+    use freenet_stdlib::prelude::{CodeHash, ContractInstanceId, StateDelta};
+
+    /// What the stand-in handler answers a write with.
+    const MERGED: [u8; 3] = [1, 2, 3];
+    /// What it holds when a late request reads it, later writes included.
+    const STORED: [u8; 4] = [1, 2, 3, 4];
+
+    const ANSWERS_CHECKS: Option<(u8, u8, u16)> =
+        Some(crate::node::HASH_FIRST_SUMMARIES_MIN_VERSION);
+
+    struct Node {
+        op_manager: Arc<OpManager>,
+        rx: crate::node::EventLoopNotificationsReceiver,
+        key: ContractKey,
+        client: crate::client_events::ClientId,
+        _guard: Box<dyn std::any::Any>,
+    }
+
+    impl Node {
+        /// A node hosting a contract that a local client subscribes to.
+        async fn new(id: &str, outcome: DeltaOutcome, stored: Option<&[u8]>) -> Self {
+            let stored = stored.map(|bytes| WrappedState::from(bytes.to_vec()));
+            let (op_manager, rx, _queries, guard) =
+                build_broadcast_test_node_with_summary(id, outcome, vec![], stored, |_| {}).await;
+            let key = ContractKey::from_id_and_code(
+                ContractInstanceId::new([0x17; 32]),
+                CodeHash::new([0x40; 32]),
+            );
+            op_manager.ring.host_contract(
+                key,
+                100,
+                crate::ring::AccessType::Put,
+                crate::ring::HostingCause::Other,
+            );
+            let client = crate::client_events::ClientId::next();
+            op_manager.ring.add_client_subscription(key.id(), client);
+            Self {
+                op_manager,
+                rx,
+                key,
+                client,
+                _guard: guard,
+            }
+        }
+
+        fn connect(&self, port: u16, version: Option<(u8, u8, u16)>) -> TransportPublicKey {
+            let peer = TransportKeypair::new().public().clone();
+            let addr = SocketAddr::from(([127, 0, 0, 1], port));
+            let connections = &self.op_manager.ring.connection_manager;
+            assert!(connections.add_connection(
+                crate::ring::Location::new(f64::from(port % 10) / 10.0),
+                addr,
+                peer.clone(),
+                false,
+            ));
+            connections.record_remote_version(addr, version);
+            peer
+        }
+
+        fn advertise(&self, peer: &TransportPublicKey) {
+            self.op_manager.neighbor_hosting.handle_message(
+                peer,
+                crate::message::NeighborHostingMessage::HostingAnnounce {
+                    added: vec![*self.key.id()],
+                    removed: vec![],
+                    is_response: true,
+                },
+            );
+        }
+
+        async fn write(&self) {
+            let outcome = drive_client_update(
+                &self.op_manager,
+                Transaction::new::<UpdateMsg>(),
+                self.key,
+                UpdateData::Delta(StateDelta::from(vec![7u8])),
+                RelatedContracts::default(),
+            )
+            .await;
+            assert!(
+                matches!(outcome, Ok(DriverOutcome::Publish(Ok(_)))),
+                "the client gets its answer whether or not a request is held back: {outcome:?}"
+            );
+        }
+
+        /// The state in each `RequestUpdate` sent since the last call.
+        fn requests(&mut self) -> Vec<Vec<u8>> {
+            let mut states = vec![];
+            while let Ok((_reply, msg, _target)) = self.rx.op_execution_receiver.try_recv() {
+                if let NetMessage::V1(NetMessageV1::Update(UpdateMsg::RequestUpdate {
+                    value,
+                    ..
+                })) = msg
+                {
+                    states.push(value.as_ref().to_vec());
+                }
+            }
+            states
+        }
+
+        /// Peers asked for their summary since the last call.
+        fn asked(&mut self) -> usize {
+            let mut asked = 0;
+            while let Ok(item) = self.rx.notifications_receiver.try_recv() {
+                if let Either::Right(NodeEvent::SendInterestMessage {
+                    message: InterestMessage::SummaryRequest { .. },
+                    ..
+                }) = item
+                {
+                    asked += 1;
+                }
+            }
+            asked
+        }
+
+        /// Let the first round go out, and check it asked `expected` peers.
+        async fn first_round(&mut self, expected: usize) {
+            assert_eq!(self.asked(), 0, "the check must not have started yet");
+            tokio::time::sleep(Duration::from_secs(7)).await;
+            assert_eq!(self.asked(), expected);
+        }
+
+        /// The peer the driver would send a request to now.
+        fn target(&self) -> TransportPublicKey {
+            let own = SocketAddr::from(([127, 0, 0, 1], 12000));
+            let target = client_update_target(&self.op_manager, &self.key, own).unwrap();
+            target.peer.pub_key().clone()
+        }
+
+        fn answer(&self, peer: &TransportPublicKey, stale: bool) {
+            self.answer_with(peer, stale, &[9]);
+        }
+
+        fn answer_with(&self, peer: &TransportPublicKey, stale: bool, summary: &[u8]) {
+            super::super::verify_soon::on_summary_comparison(
+                &self.op_manager,
+                &self.key,
+                &PeerKey::from(peer.clone()),
+                stale,
+                crate::ring::futile_repair::OutcomeEvidence::Verdict,
+                summary,
+            );
+        }
+
+        fn count(&self, event: Ev) -> u64 {
+            self.op_manager
+                .payload_mix
+                .propagation_event_for_test(event)
+        }
+    }
+
+    /// Long enough for every round of a check to end.
+    const SETTLED: Duration = Duration::from_secs(60);
+
+    #[tokio::test(start_paused = true)]
+    async fn no_request_once_the_target_confirms_the_write() {
+        let mut node = Node::new(
+            "client-request-confirmed",
+            DeltaOutcome::Success,
+            Some(&STORED),
+        )
+        .await;
+        for port in [17401, 17402] {
+            let host = node.connect(port, ANSWERS_CHECKS);
+            node.advertise(&host);
+        }
+
+        node.write().await;
+        assert!(node.requests().is_empty(), "held back");
+        node.first_round(2).await;
+        node.answer(&node.target(), false);
+        tokio::time::sleep(SETTLED).await;
+
+        assert!(node.requests().is_empty());
+        assert_eq!(node.count(Ev::ClientRequestDeferred), 1);
+        assert_eq!(node.count(Ev::ClientRequestSent), 0);
+        assert_eq!(node.count(Ev::ClientRequestSentLate), 0);
+    }
+
+    /// A target that evicted the contract, that drops broadcasts in its merge
+    /// backoff, or whose leg waits in this node's queue looks the same from
+    /// here: it does not confirm the write.
+    #[tokio::test(start_paused = true)]
+    async fn one_request_when_no_peer_answers() {
+        let mut node = Node::new(
+            "client-request-silent",
+            DeltaOutcome::Success,
+            Some(&STORED),
+        )
+        .await;
+        let host = node.connect(17411, ANSWERS_CHECKS);
+        node.advertise(&host);
+
+        // Two writes before the round: one request covers both.
+        node.write().await;
+        node.write().await;
+        node.first_round(1).await;
+        assert!(node.requests().is_empty(), "the round is still waiting");
+        tokio::time::sleep(SETTLED).await;
+
+        assert_eq!(
+            node.requests(),
+            [STORED.to_vec()],
+            "the state as stored now"
+        );
+        assert_eq!(node.count(Ev::ClientRequestDeferred), 2);
+        assert_eq!(node.count(Ev::ClientRequestSentLate), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_request_when_the_only_answer_is_stale() {
+        let mut node =
+            Node::new("client-request-stale", DeltaOutcome::Success, Some(&STORED)).await;
+        let host = node.connect(17421, ANSWERS_CHECKS);
+        node.advertise(&host);
+
+        node.write().await;
+        node.first_round(1).await;
+        node.answer(&host, true);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            node.requests(),
+            [STORED.to_vec()],
+            "sent when the round resolves, not after the confirm rounds"
+        );
+        tokio::time::sleep(SETTLED).await;
+        assert!(node.requests().is_empty(), "sent once");
+    }
+
+    /// Each fan-out leg names the other targets as covered, so a host that has
+    /// the write does not pass it on to a target that dropped its own leg.
+    #[tokio::test(start_paused = true)]
+    async fn one_request_when_only_another_host_confirms() {
+        let mut node =
+            Node::new("client-request-other", DeltaOutcome::Success, Some(&STORED)).await;
+        let hosts = [17431, 17432].map(|port| node.connect(port, ANSWERS_CHECKS));
+        hosts.iter().for_each(|host| node.advertise(host));
+        let target = node.target();
+
+        node.write().await;
+        node.first_round(2).await;
+        for host in &hosts {
+            node.answer(host, *host == target);
+        }
+        tokio::time::sleep(SETTLED).await;
+
+        assert_eq!(node.requests(), [STORED.to_vec()]);
+    }
+
+    /// A contract that does not summarize its state gives every peer the same
+    /// empty summary, whatever the peer holds.
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_summary_does_not_confirm_a_write() {
+        let mut node =
+            Node::new("client-request-empty", DeltaOutcome::Success, Some(&STORED)).await;
+        let host = node.connect(17501, ANSWERS_CHECKS);
+        node.advertise(&host);
+
+        node.write().await;
+        node.first_round(1).await;
+        node.answer_with(&host, false, &[]);
+        tokio::time::sleep(SETTLED).await;
+
+        assert_eq!(node.requests(), [STORED.to_vec()]);
+    }
+
+    /// A confirm round asks only the peers found stale before.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_before_a_confirm_round_is_sent_at_once() {
+        let mut node = Node::new(
+            "client-request-confirm",
+            DeltaOutcome::Success,
+            Some(&STORED),
+        )
+        .await;
+        let host = node.connect(17511, ANSWERS_CHECKS);
+        node.advertise(&host);
+
+        node.write().await;
+        node.first_round(1).await;
+        node.answer(&host, true);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(node.requests(), [STORED.to_vec()]);
+        node.write().await;
+        assert_eq!(node.requests(), [MERGED.to_vec()]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_that_finds_the_check_table_full_is_sent_at_once() {
+        let mut node = Node::new("client-request-full", DeltaOutcome::Success, Some(&STORED)).await;
+        let host = node.connect(17521, ANSWERS_CHECKS);
+        node.advertise(&host);
+        let now = node.op_manager.ring.time_source.now();
+        for n in 0..super::super::verify_soon::MAX_TRACKED_CONTRACTS {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&(n as u64).to_le_bytes());
+            let other =
+                ContractKey::from_id_and_code(ContractInstanceId::new(id), CodeHash::new(id));
+            node.op_manager.verify_soon.note_originated(other, now);
+        }
+
+        node.write().await;
+        assert_eq!(node.requests(), [MERGED.to_vec()]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_request_when_the_host_is_too_old_to_be_asked() {
+        let mut node = Node::new(
+            "client-request-old-host",
+            DeltaOutcome::Success,
+            Some(&STORED),
+        )
+        .await;
+        let host = node.connect(17441, None);
+        node.advertise(&host);
+
+        node.write().await;
+        assert!(node.requests().is_empty(), "held back");
+        node.first_round(0).await;
+
+        assert_eq!(node.requests(), [STORED.to_vec()]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_cannot_be_sent_late_is_counted() {
+        let mut node = Node::new("client-request-gone", DeltaOutcome::Success, None).await;
+        let host = node.connect(17451, ANSWERS_CHECKS);
+        node.advertise(&host);
+
+        node.write().await;
+        tokio::time::sleep(SETTLED).await;
+
+        assert!(node.requests().is_empty());
+        assert_eq!(node.count(Ev::ClientRequestSentLate), 0);
+        assert_eq!(node.count(Ev::ClientRequestLateFailed), 1);
+    }
+
+    /// The running round may have asked before this write, so its answers say
+    /// nothing about it.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_during_a_running_check_is_sent_at_once() {
+        let mut node = Node::new(
+            "client-request-running",
+            DeltaOutcome::Success,
+            Some(&STORED),
+        )
+        .await;
+        let host = node.connect(17461, ANSWERS_CHECKS);
+        node.advertise(&host);
+
+        node.write().await;
+        node.first_round(1).await;
+        node.write().await;
+        assert_eq!(node.requests(), [MERGED.to_vec()]);
+        node.answer(&host, false);
+        assert_eq!(node.count(Ev::ClientRequestDeferred), 1);
+        assert_eq!(node.count(Ev::ClientRequestSent), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_that_changed_nothing_is_sent_at_once() {
+        let mut node = Node::new(
+            "client-request-no-change",
+            DeltaOutcome::SuccessNoChange,
+            Some(&STORED),
+        )
+        .await;
+        let host = node.connect(17471, ANSWERS_CHECKS);
+        node.advertise(&host);
+
+        node.write().await;
+        assert_eq!(node.requests(), [MERGED.to_vec()]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_target_that_does_not_advertise_the_contract_is_sent_the_state_at_once() {
+        let mut node = Node::new(
+            "client-request-not-host",
+            DeltaOutcome::Success,
+            Some(&STORED),
+        )
+        .await;
+        node.connect(17481, ANSWERS_CHECKS);
+
+        node.write().await;
+        assert_eq!(node.requests(), [MERGED.to_vec()]);
+        tokio::time::sleep(SETTLED).await;
+        assert!(node.requests().is_empty(), "not sent a second time");
+    }
+
+    /// #5809: a contract nobody subscribes to can be evicted before the check
+    /// ends, and then there is no state left to send.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_to_a_contract_not_in_use_here_is_sent_at_once() {
+        let mut node = Node::new(
+            "client-request-not-in-use",
+            DeltaOutcome::Success,
+            Some(&STORED),
+        )
+        .await;
+        let host = node.connect(17491, ANSWERS_CHECKS);
+        node.advertise(&host);
+        node.op_manager
+            .ring
+            .remove_client_from_contract(node.key.id(), node.client);
+
+        node.write().await;
+        assert_eq!(node.requests(), [MERGED.to_vec()]);
     }
 }
