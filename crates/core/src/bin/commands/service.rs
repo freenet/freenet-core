@@ -7904,6 +7904,22 @@ malformed line without numbers
             let mut perms = std::fs::metadata(&path).unwrap().permissions();
             perms.set_mode(0o755);
             std::fs::set_permissions(&path, perms).unwrap();
+            // Another test's fork can briefly hold the file open for writing,
+            // and it cannot be executed until then.
+            for _ in 0..100 {
+                let mut command = std::process::Command::new(&path);
+                match command.stdout(std::process::Stdio::null()).spawn() {
+                    Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                        std::thread::sleep(Duration::from_millis(20))
+                    }
+                    Err(e) => panic!("cannot run {}: {e}", path.display()),
+                    Ok(mut child) => {
+                        child.kill().unwrap();
+                        child.wait().unwrap();
+                        break;
+                    }
+                }
+            }
             path
         };
 
