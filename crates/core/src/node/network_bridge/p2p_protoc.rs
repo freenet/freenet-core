@@ -5763,6 +5763,7 @@ pub(crate) mod tests {
             ))
         };
         let addr = "192.0.2.1:4000".parse().unwrap();
+        // channel-safety: ok: a test; the channel has room and no event loop runs.
         bridge
             .pipe_stream_with_progress(
                 addr,
@@ -5774,6 +5775,7 @@ pub(crate) mod tests {
             )
             .await
             .expect("enqueued");
+        // channel-safety: ok: a test; the channel has room and no event loop runs.
         bridge
             .pipe_stream(
                 addr,

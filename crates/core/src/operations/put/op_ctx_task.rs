@@ -2237,7 +2237,9 @@ struct HopSilent {
 /// [`RELAY_PUT_LAG_ALLOWANCE`] into the wait. So a hop that takes a large
 /// payload over a slow link and then stays silent is not marked as failing
 /// either: the two cannot be told apart from here. A hop to which fragments
-/// stopped leaving early, or never left, is blamed.
+/// stopped leaving early, or never left, is blamed. On QUIC a fragment counts as
+/// leaving once it is buffered for sending, so the last send window of a payload
+/// may arrive later than `sent` shows.
 async fn await_streamed_put_reply(
     reply: impl std::future::Future<Output = Result<NetMessage, OpError>>,
     sent: &crate::operations::stream_progress::StreamProgressHandle,

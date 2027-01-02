@@ -218,7 +218,9 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
   → PUT relay whose next hop does not answer (#5446): for a payload that
     streams, each hop's wait (`relay_put_reply_wait`) is
     `RELAY_PUT_HOP_STAGGER` shorter than the one before, so a hop gives up on
-    a silent one before its own upstream gives up on it. Never extend such a
+    a silent one before its own upstream gives up on it, as long as its store
+    and its answer fit in that step and a merge has not made its payload much
+    larger. Never extend such a
     wait for a slow transfer: the hops before cannot see it. Instead
     `await_streamed_put_reply` leaves the hop unlabelled if the payload was
     still leaving more than `RELAY_PUT_LAG_ALLOWANCE` into the wait; this also

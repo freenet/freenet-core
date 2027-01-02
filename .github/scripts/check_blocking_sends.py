@@ -123,8 +123,7 @@ def _build_regexes():
     guards against `my_events_tx_wrapper.send`). Two cases are ORed:
       * a WATCHED raw sender doing `.send(`;
       * a WRAPPER receiver (`bridge`) doing any of its enqueue methods
-        (`.send(`, `.send_stream(`, `.pipe_stream(`,
-        `.send_stream_with_completion(`).
+        (see WRAPPER_METHODS).
     None of these match `.try_send(` / `.send_timeout(` (the token after the `.`
     differs), so the matcher fires ONLY on the blocking form.
     """
@@ -419,6 +418,8 @@ BAD = [
     "+        self.bridge.send_stream(addr, sid, data, meta).await?;",
     "+        ctx.bridge\n+            .send_stream_with_completion(addr, sid, data, meta, tx)\n+            .await?;",
     "+        bridge.pipe_stream(addr, sid, handle, meta).await?;",
+    "+        bridge.send_stream_with_progress(addr, sid, data, meta, p, tx).await?;",
+    "+        bridge.pipe_stream_with_progress(addr, sid, handle, meta, p).await?;",
 ]
 
 
