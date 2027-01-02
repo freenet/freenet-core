@@ -53,12 +53,19 @@ pub(super) trait MacServiceOps {
     fn list_executables(&self) -> Option<Vec<PsRow>>;
     fn send_sigterm(&self, pid: u32);
     fn sleep_step(&self, duration: Duration);
-    /// Whether launchd has this agent loaded for the user, in any session.
-    fn agent_loaded(&self, label: &str) -> bool;
+    /// Where launchd has this agent loaded for the user, such as
+    /// `gui/501/org.freenet.node`: in the desktop session, or else outside it.
+    fn agent_target(&self, label: &str) -> Option<String>;
+    fn agent_loaded(&self, label: &str) -> bool {
+        self.agent_target(label).is_some()
+    }
     /// The process launchd runs for this agent. A loaded agent can have none.
     fn agent_pid(&self, label: &str) -> Option<u32>;
     /// Ask launchd to stop and unload the agent. The caller checks the result.
     fn boot_out(&self, label: &str);
+    /// Have launchd restart the agent without unloading it; the error is
+    /// launchd's reason.
+    fn restart_in_place(&self, target: &str) -> Result<(), String>;
     /// `open <bundle>`; the error is what `open` printed.
     fn open_app(&self, bundle: &Path) -> Result<(), String>;
 }
@@ -271,20 +278,37 @@ pub(super) fn stop_everything<O: MacServiceOps>(
     Ok(found)
 }
 
-/// Stop and unload the `install.sh` agent, wait until launchd is done with it,
-/// then load it again with `start_legacy_agent`. Unlike `service restart` it
-/// leaves Freenet.app and nodes started by hand alone, so neither can make
-/// `freenet update` leave the agent stopped.
+/// Restart the loaded `install.sh` agent: stop and unload it, wait until launchd
+/// is done with it, then load it again with `start_legacy_agent`. Unlike
+/// `service restart` it leaves Freenet.app and nodes started by hand alone, so
+/// neither can make `freenet update` leave the agent stopped.
+///
+/// `start_legacy_agent` loads the plist into the desktop session. An agent
+/// without a plist, or outside that session (as on a Mac used over SSH), might
+/// not load again, so launchd restarts that one in place.
 pub(super) fn restart_legacy_agent<O: MacServiceOps>(
     ops: &O,
+    plist_exists: bool,
     start_legacy_agent: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
+    let target = ops
+        .agent_target(LEGACY_SERVICE_LAUNCHD_LABEL)
+        .context("launchd no longer has the Freenet agent loaded")?;
+    if !plist_exists || !target.starts_with("gui/") {
+        return ops.restart_in_place(&target).map_err(|reason| {
+            anyhow::anyhow!("{reason}\nTo restart it, run `launchctl kickstart -k {target}`.")
+        });
+    }
     ops.boot_out(LEGACY_SERVICE_LAUNCHD_LABEL);
     let unloaded = wait_until(ops, AGENT_STOP_WAIT, || {
         Ok(!ops.agent_loaded(LEGACY_SERVICE_LAUNCHD_LABEL))
     })?;
-    anyhow::ensure!(unloaded, "launchd did not unload the Freenet agent");
-    start_legacy_agent()
+    let restarted = if unloaded {
+        start_legacy_agent()
+    } else {
+        Err(anyhow::anyhow!("launchd did not unload the Freenet agent"))
+    };
+    restarted.map_err(|e| anyhow::anyhow!("{e:#}\nTo restart it, run `freenet service restart`."))
 }
 
 /// [`stop_everything`], then `remove_files`, which deletes the agents' plists.
@@ -585,10 +609,23 @@ impl MacServiceOps for UnixMacServiceOps<'_> {
         Some(parse_ps_table(&String::from_utf8_lossy(&output.stdout)))
     }
 
-    fn agent_loaded(&self, label: &str) -> bool {
+    fn agent_target(&self, label: &str) -> Option<String> {
         Self::service_targets(label)
-            .iter()
-            .any(|target| self.is_loaded(target))
+            .into_iter()
+            .find(|target| self.is_loaded(target))
+    }
+
+    fn restart_in_place(&self, target: &str) -> Result<(), String> {
+        use super::macos::{LaunchctlOutcome, classify_launchctl};
+        let output = std::process::Command::new(self.launchctl)
+            .args(["kickstart", "-k", target])
+            .output()
+            .map_err(|e| e.to_string())?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        match classify_launchctl(output.status.code(), &stderr) {
+            LaunchctlOutcome::Failed(reason) => Err(reason),
+            LaunchctlOutcome::Ok | LaunchctlOutcome::AlreadyInState => Ok(()),
+        }
     }
 
     fn agent_pid(&self, label: &str) -> Option<u32> {

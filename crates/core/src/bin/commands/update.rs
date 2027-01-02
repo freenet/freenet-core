@@ -1384,9 +1384,7 @@ impl UpdateCommand {
                     println!("Restarting Freenet service...");
                     match restart_legacy_agent() {
                         Ok(()) => println!("Service restarted successfully."),
-                        Err(e) => stderr_line!(
-                            "Warning: Failed to restart service: {e:#}\nRun 'freenet service restart' manually."
-                        ),
+                        Err(e) => stderr_line!("Warning: Failed to restart service: {e:#}"),
                     }
                 }
             }

@@ -28,6 +28,9 @@ struct FakeMac {
     processes: RefCell<Vec<Process>>,
     /// Loaded agents, with the pid of the job each runs, if any.
     agents: RefCell<Vec<(&'static str, Option<u32>)>>,
+    /// The agents are loaded outside the desktop session.
+    agents_outside_desktop: bool,
+    restarted_in_place: RefCell<Vec<String>>,
     /// launchd never unloads an agent.
     stuck_agent: bool,
     /// How long launchd takes to stop an agent's job and unload it.
@@ -181,8 +184,19 @@ impl MacServiceOps for FakeMac {
             self.unload(&label);
         }
     }
-    fn agent_loaded(&self, label: &str) -> bool {
-        self.agents.borrow().iter().any(|(l, _)| *l == label)
+    fn agent_target(&self, label: &str) -> Option<String> {
+        let domain = if self.agents_outside_desktop {
+            "user"
+        } else {
+            "gui"
+        };
+        let agents = self.agents.borrow();
+        let (label, _) = agents.iter().find(|(l, _)| *l == label)?;
+        Some(format!("{domain}/{UID}/{label}"))
+    }
+    fn restart_in_place(&self, target: &str) -> Result<(), String> {
+        self.restarted_in_place.borrow_mut().push(target.into());
+        Ok(())
     }
     fn agent_pid(&self, label: &str) -> Option<u32> {
         let agents = self.agents.borrow();
@@ -855,7 +869,7 @@ fn starting_a_running_agent_leaves_it_alone() {
 #[test]
 fn starting_an_agent_that_is_shutting_down_waits_and_kickstarts_it() {
     // If launchd still calls it running, only time tells.
-    for (print, looks) in [(PRINT_STOPPING, 20), (PRINT_RUNNING, 4)] {
+    for (print, looks) in [(PRINT_STOPPING, 20), (PRINT_RUNNING, 15)] {
         let stopped = Some(PRINT_STOPPED);
         let (result, calls) = start_changing_agent(ERROR_5, Some(print), looks, stopped, "exit 0");
         assert_eq!(result, Ok(()));
@@ -863,6 +877,18 @@ fn starting_an_agent_that_is_shutting_down_waits_and_kickstarts_it() {
         assert_eq!(kickstart, KICKSTART);
         assert_eq!(before.len(), 1 + looks + 1, "{calls:?}");
     }
+}
+
+/// As when `service stop` runs at the same time.
+#[test]
+fn starting_an_agent_that_is_being_unloaded_loads_it_again() {
+    let (result, calls) = start_changing_agent(ERROR_5, Some(PRINT_STOPPING), 3, None, "exit 113");
+    assert!(result.unwrap_err().contains("Bootstrap failed: 5"));
+    assert_eq!(
+        calls,
+        [BOOTSTRAP, PRINT, PRINT, PRINT, PRINT, BOOTSTRAP],
+        "an unloaded agent cannot be kickstarted"
+    );
 }
 
 #[test]
@@ -883,7 +909,7 @@ fn an_update_starts_the_agent_only_after_launchd_unloaded_it() {
     };
     mac.add_install_sh_agent();
     let started = Cell::new(false);
-    restart_legacy_agent(&mac, || {
+    restart_legacy_agent(&mac, true, || {
         assert!(!mac.agent_loaded(LEGACY_SERVICE_LAUNCHD_LABEL));
         started.set(true);
         Ok(())
@@ -897,12 +923,70 @@ fn an_update_starts_the_agent_only_after_launchd_unloaded_it() {
         ..FakeMac::default()
     };
     stuck.add_install_sh_agent();
-    let error = restart_legacy_agent(&stuck, || panic!("started a loaded agent")).unwrap_err();
+    let error =
+        restart_legacy_agent(&stuck, true, || panic!("started a loaded agent")).unwrap_err();
     assert!(error.to_string().contains("did not unload"), "{error}");
 
     let failing = FakeMac::default();
     failing.add_install_sh_agent();
-    assert!(restart_legacy_agent(&failing, || anyhow::bail!("not started")).is_err());
+    assert!(restart_legacy_agent(&failing, true, || anyhow::bail!("not started")).is_err());
+}
+
+/// It could not be loaded again after unloading it, and the node would stay down.
+#[test]
+fn an_update_does_not_unload_an_agent_it_may_not_be_able_to_load() {
+    for (agents_outside_desktop, plist_exists, target) in [
+        (true, true, "user/501/org.freenet.node"),
+        (false, false, "gui/501/org.freenet.node"),
+    ] {
+        let mac = FakeMac {
+            agents_outside_desktop,
+            ..FakeMac::default()
+        };
+        mac.add_install_sh_agent();
+        restart_legacy_agent(&mac, plist_exists, || panic!("loaded the plist")).unwrap();
+        assert!(mac.agent_loaded(LEGACY_SERVICE_LAUNCHD_LABEL));
+        assert_eq!(*mac.restarted_in_place.borrow(), [target]);
+    }
+}
+
+/// The same through the real `launchctl` calls, and when launchd refuses.
+#[test]
+fn an_agent_outside_the_desktop_session_is_restarted_by_launchd_itself() {
+    // SAFETY: libc::getuid touches no memory.
+    let uid = unsafe { libc::getuid() };
+    for (kickstart, ok) in [
+        ("exit 0", true),
+        ("echo 'not permitted' >&2; exit 1", false),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("log");
+        let script = fake_launchctl(
+            tmp.path(),
+            &format!(
+                "case \"$*\" in\nprint\\ user/*/org.freenet.node) exit 0;;\nprint*) exit 113;;\nesac\n\
+                 [ $# -gt 0 ] && echo \"$*\" >> '{}'\n{kickstart}\n",
+                log.display()
+            ),
+        );
+        let never = || false;
+        let ops = UnixMacServiceOps {
+            processes: UnixOrphanReapOps::new(tmp.path(), &never),
+            launchctl: script.as_os_str(),
+        };
+        let result = restart_legacy_agent(&ops, true, || panic!("loaded the plist"));
+        let command = format!("kickstart -k user/{uid}/org.freenet.node");
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            format!("{command}\n")
+        );
+        assert_eq!(result.is_ok(), ok);
+        if let Err(error) = result {
+            let error = error.to_string();
+            assert!(error.contains("not permitted"), "{error}");
+            assert!(error.contains(&command), "{error}");
+        }
+    }
 }
 
 #[test]
