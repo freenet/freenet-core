@@ -5931,7 +5931,7 @@ mod tests {
         assert!(
             findings.len() > distinct.len() && distinct.len() > 1,
             "the probe returned {} findings across {} properties, so this test can \
-             no longer tell one row per LAW from one row per CASE",
+             no longer tell one row per LAW from one row per CASE: {report:?}",
             findings.len(),
             distinct.len()
         );

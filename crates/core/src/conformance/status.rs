@@ -1019,12 +1019,13 @@ mod tests {
             distinct.len() > 1,
             "the fixture stopped breaking more than one law, so this test can no \
              longer tell deduplication from collapsing everything into one row: \
-             {distinct:?}"
+             {distinct:?}, from {report:?}"
         );
         assert!(
             findings.len() > distinct.len(),
             "the probe returned no repeated property ({} findings, {} distinct), so \
-             this test would pass against an assembly that never deduplicates",
+             this test would pass against an assembly that never deduplicates: \
+             {report:?}",
             findings.len(),
             distinct.len()
         );
@@ -1103,7 +1104,7 @@ mod tests {
         );
         let after_first = status
             .record_for(&id)
-            .expect("the probed contract is in the window")
+            .unwrap_or_else(|| panic!("the probed contract is not in the window: {report:?}"))
             .findings
             .len();
 
