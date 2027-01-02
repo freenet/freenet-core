@@ -992,29 +992,31 @@ pub(crate) fn service_user(layout: &RunitLayout) -> Option<String> {
 }
 
 /// Stop, disable and delete the service. Returns false if it was not
-/// installed, or if the user wrote it: then it is left alone.
+/// installed. Fails, so that the caller deletes nothing else either, if the
+/// user wrote the service: it may be running the program being uninstalled.
 pub(crate) fn remove(layout: &RunitLayout) -> Result<bool> {
-    if layout.installed() && !layout.is_foreign() && !is_root() {
+    remove_with(layout, SV, &WAITS, is_root())
+}
+
+fn remove_with(layout: &RunitLayout, sv_cmd: &[&str], waits: &Waits, root: bool) -> Result<bool> {
+    let dir = &layout.service_dir;
+    if layout.is_foreign() {
+        bail!(
+            "The runit service {dir} was not created by `freenet service install`, so it was \
+             left alone, and nothing was removed.\n\
+             Stop it with `sudo sv down {dir}`, then rename or delete that directory and run \
+             this command again.",
+            dir = dir.display()
+        );
+    }
+    if !layout.installed() {
+        return Ok(false);
+    }
+    if !root {
         bail!(
             "Removing the Freenet runit service needs root; try:\n  {}",
             sudo_hint("uninstall")
         );
-    }
-    remove_with(layout, SV, &WAITS)
-}
-
-fn remove_with(layout: &RunitLayout, sv_cmd: &[&str], waits: &Waits) -> Result<bool> {
-    let dir = &layout.service_dir;
-    if layout.is_foreign() {
-        eprintln!(
-            "Note: the runit service {} was not created by `freenet service install`, so it \
-             was neither stopped nor removed. If it runs Freenet, stop and remove it yourself.",
-            dir.display()
-        );
-        return Ok(false);
-    }
-    if !layout.installed() {
-        return Ok(false);
     }
     // Best effort: it may already be stopped, or not supervised at all.
     if let Err(e) = stop_with(layout, sv_cmd, waits) {
@@ -1836,13 +1838,13 @@ mod tests {
         let layout = test_layout(root.path(), true);
         let installed = install_test_files(&layout).unwrap();
         let sv = unsupervised_sv(root.path());
-        assert!(remove_with(&layout, &sv.cmd(), &TEST_WAITS).unwrap());
+        assert!(remove_with(&layout, &sv.cmd(), &TEST_WAITS, true).unwrap());
         assert!(installed.link.symlink_metadata().is_err(), "link removed");
         assert!(!layout.service_dir.exists(), "service dir removed");
         let log = std::fs::read_to_string(root.path().join("sv.log")).unwrap();
         assert!(log.lines().next().unwrap().starts_with("down "), "{log}");
         // Not installed any more.
-        assert!(!remove_with(&layout, &sv.cmd(), &TEST_WAITS).unwrap());
+        assert!(!remove_with(&layout, &sv.cmd(), &TEST_WAITS, true).unwrap());
     }
 
     #[test]
@@ -1853,7 +1855,7 @@ mod tests {
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink("/elsewhere", &link).unwrap();
         let sv = unsupervised_sv(root.path());
-        assert!(remove_with(&layout, &sv.cmd(), &TEST_WAITS).unwrap());
+        assert!(remove_with(&layout, &sv.cmd(), &TEST_WAITS, true).unwrap());
         assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("/elsewhere"));
     }
 
@@ -1894,11 +1896,22 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let layout = hand_written_layout(root.path());
         let sv = unsupervised_sv(root.path());
-        assert!(!remove_with(&layout, &sv.cmd(), &TEST_WAITS).unwrap());
-        assert_hand_written_untouched(&layout);
-        assert!(!root.path().join("sv.log").exists(), "sv was called");
-        // Nor does it ask for root to remove what it will not remove.
-        assert!(!remove(&layout).unwrap());
+        // Without root too, where asking for root would be no help.
+        for as_root in [true, false] {
+            // An error, so that the uninstall does not go on to delete the
+            // program or data this service may be using.
+            let err = remove_with(&layout, &sv.cmd(), &TEST_WAITS, as_root)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("was not created by"), "{err}");
+            assert!(err.contains("nothing was removed"), "{err}");
+            assert_hand_written_untouched(&layout);
+            assert!(!root.path().join("sv.log").exists(), "sv was called");
+        }
+
+        // Once the user has moved it away, there is no service to remove.
+        std::fs::rename(&layout.service_dir, root.path().join("etc/sv/mine")).unwrap();
+        assert!(!remove_with(&layout, &sv.cmd(), &TEST_WAITS, false).unwrap());
     }
 
     #[test]
@@ -1912,7 +1925,7 @@ mod tests {
         std::fs::rename(&run, &mine).unwrap();
         std::os::unix::fs::symlink(&mine, &run).unwrap();
         let sv = unsupervised_sv(root.path());
-        assert!(!remove_with(&layout, &sv.cmd(), &TEST_WAITS).unwrap());
+        assert!(remove_with(&layout, &sv.cmd(), &TEST_WAITS, true).is_err());
         assert_eq!(std::fs::read_link(&run).unwrap(), mine);
         assert!(install_test_files(&layout).is_err());
         assert_eq!(std::fs::read_link(&run).unwrap(), mine);
@@ -1927,7 +1940,7 @@ mod tests {
         assert_hand_written_untouched(&layout);
     }
 
-    /// The start of `run` as v0.2.180 to v1.0.1 wrote it. Do not update it
+    /// The start of `run` as v0.2.180 to v1.0.3 wrote it. Do not update it
     /// with [`RUN_TEMPLATE`]: uninstall must keep recognising these services.
     const RELEASED_RUN: &str = r#"#!/bin/sh
 # Freenet node, supervised by runit (#5125). Written by
@@ -1948,7 +1961,10 @@ SERVICE_USER='alice'
 
         std::fs::write(&run, RELEASED_RUN).unwrap();
         let sv = unsupervised_sv(root.path());
-        assert!(remove_with(&layout, &sv.cmd(), &TEST_WAITS).unwrap());
+        let err = remove_with(&layout, &sv.cmd(), &TEST_WAITS, false).unwrap_err();
+        assert!(err.to_string().contains("needs root"), "{err}");
+        assert!(run.exists(), "removed without root");
+        assert!(remove_with(&layout, &sv.cmd(), &TEST_WAITS, true).unwrap());
         assert!(!layout.service_dir.exists());
     }
 
