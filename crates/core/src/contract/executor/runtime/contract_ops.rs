@@ -690,7 +690,8 @@ impl Executor<Runtime> {
     /// Deletes (1) the persisted state and parameters from the `StateStore`
     /// and (2) the WASM code blob from the `ContractStore`. The contract-store
     /// removal is code-hash refcount-safe: the shared `.wasm` blob is only
-    /// deleted once no other contract instance references the same code.
+    /// deleted once no other contract instance references the same code, and the
+    /// compiled module leaves the module cache with it.
     ///
     /// Both steps are best-effort and independent: if one fails, the other is
     /// still attempted so a partial reclaim is achieved rather than none. The
@@ -744,7 +745,7 @@ impl Executor<Runtime> {
                 Err(())
             }
         };
-        let code_result = match self.runtime.contract_store.remove_contract(key) {
+        let code_result = match self.runtime.remove_evicted_contract(key) {
             Ok(()) => Ok(()),
             Err(e) => {
                 tracing::warn!(

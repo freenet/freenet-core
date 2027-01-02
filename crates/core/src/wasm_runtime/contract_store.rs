@@ -780,7 +780,10 @@ impl ContractStore {
     /// instance still uses would break that instance. A row with a valid key
     /// and a bad value is rewritten when its instance is stored again, and
     /// removed when its instance is removed.
-    pub fn remove_contract(&mut self, key: &ContractKey) -> RuntimeResult<()> {
+    ///
+    /// Returns the code hash whose blob is now gone, or `None` if the blob was
+    /// kept, so the caller can drop what it derived from that code.
+    pub fn remove_contract(&mut self, key: &ContractKey) -> RuntimeResult<Option<CodeHash>> {
         // Serialize against concurrent `store_contract` on the SAME shared code
         // hash across sibling-executor `ContractStore`s (issue #4216). Holding
         // the shared lock from the index read through the blob delete and the
@@ -935,7 +938,7 @@ impl ContractStore {
         );
         super::delegate_interest::release_contract(key.id());
 
-        Ok(())
+        Ok((!code_still_referenced).then_some(contract_hash))
     }
 
     /// Returns true if the WASM code blob for `code_hash` is already present on

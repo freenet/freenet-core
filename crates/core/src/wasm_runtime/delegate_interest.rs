@@ -684,7 +684,7 @@ mod tests {
         // Contract removal, bounded to `ContractStore::remove_contract`.
         let remove_contract = region(
             include_str!("contract_store.rs"),
-            "pub fn remove_contract(&mut self, key: &ContractKey) -> RuntimeResult<()> {",
+            "pub fn remove_contract(&mut self, key: &ContractKey) -> RuntimeResult<Option<CodeHash>> {",
             "\n    pub fn ",
         );
         assert!(
