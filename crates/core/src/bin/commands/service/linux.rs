@@ -2172,7 +2172,8 @@ WantedBy=multi-user.target
 
 /// Stop, disable, and remove the Freenet service file. Does not purge data.
 /// Returns true if a service was found and removed. Fails, with nothing
-/// removed, if the service may still be running.
+/// removed, if the service may still be running or is a runit service that
+/// Freenet did not make.
 #[cfg(target_os = "linux")]
 fn stop_and_remove_service(system: bool) -> Result<bool> {
     if let Some(layout) = runit_host() {

@@ -98,9 +98,36 @@ impl RunitLayout {
         self.scan_dir.as_ref().map(|d| d.join(SERVICE_NAME))
     }
 
+    /// Whether there is a service, including one the user wrote, which the
+    /// `freenet service` commands control too.
     pub(crate) fn installed(&self) -> bool {
         self.service_dir.join("run").is_file()
     }
+
+    /// Whether something other than `freenet service install` made the service.
+    /// Freenet must not overwrite or delete it.
+    pub(crate) fn is_foreign(&self) -> bool {
+        let run = self.service_dir.join("run");
+        run.symlink_metadata().is_ok() && !is_managed_run(&run)
+    }
+}
+
+/// The line of [`RUN_TEMPLATE`] that tells Freenet's `run` script from one the
+/// user wrote. Every release with runit support writes it, so changing it would
+/// make uninstall leave their services behind. scripts/uninstall.sh looks for
+/// it too.
+const MANAGED_RUN_LINE: &str =
+    "# `freenet service install --system`; running that again rewrites this file.";
+
+/// Whether Freenet wrote the `run` script at `path`: a regular file, as
+/// [`replace_script`] makes, with [`MANAGED_RUN_LINE`].
+fn is_managed_run(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|m| m.is_file())
+        && std::fs::read(path).is_ok_and(|script| {
+            String::from_utf8_lossy(&script)
+                .lines()
+                .any(|line| line == MANAGED_RUN_LINE)
+        })
 }
 
 /// The runit layout of the host whose filesystem root is `root`, or `None`
@@ -582,6 +609,14 @@ fn install_files(
         );
     };
     let dir = &layout.service_dir;
+    if layout.is_foreign() {
+        bail!(
+            "{} already exists and was not created by `freenet service install`. \
+             Remove or rename {}, then install again.",
+            dir.join("run").display(),
+            dir.display()
+        );
+    }
     // Refuse before writing anything if the link name is taken by something
     // else, so a failed install leaves no half-made service behind.
     let ours = match std::fs::read_link(&link) {
@@ -957,21 +992,31 @@ pub(crate) fn service_user(layout: &RunitLayout) -> Option<String> {
 }
 
 /// Stop, disable and delete the service. Returns false if it was not
-/// installed.
+/// installed. Fails, so that the caller deletes nothing else either, if the
+/// user wrote the service: it may be running the program being uninstalled.
 pub(crate) fn remove(layout: &RunitLayout) -> Result<bool> {
-    if layout.installed() && !is_root() {
+    remove_with(layout, SV, &WAITS, is_root())
+}
+
+fn remove_with(layout: &RunitLayout, sv_cmd: &[&str], waits: &Waits, root: bool) -> Result<bool> {
+    let dir = &layout.service_dir;
+    if layout.is_foreign() {
+        bail!(
+            "The runit service {dir} was not created by `freenet service install`, so it was \
+             left alone, and nothing was removed.\n\
+             Stop it with `sudo sv down {dir}`, then rename or delete that directory and run \
+             this command again.",
+            dir = dir.display()
+        );
+    }
+    if !layout.installed() {
+        return Ok(false);
+    }
+    if !root {
         bail!(
             "Removing the Freenet runit service needs root; try:\n  {}",
             sudo_hint("uninstall")
         );
-    }
-    remove_with(layout, SV, &WAITS)
-}
-
-fn remove_with(layout: &RunitLayout, sv_cmd: &[&str], waits: &Waits) -> Result<bool> {
-    let dir = &layout.service_dir;
-    if !layout.installed() {
-        return Ok(false);
     }
     // Best effort: it may already be stopped, or not supervised at all.
     if let Err(e) = stop_with(layout, sv_cmd, waits) {
@@ -1723,14 +1768,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let layout = test_layout(root.path(), true);
         install_test_files(&layout).unwrap();
-        std::fs::write(layout.service_dir.join("run"), "stale").unwrap();
+        let run = layout.service_dir.join("run");
+        let fresh = std::fs::read_to_string(&run).unwrap();
+        std::fs::write(&run, format!("{fresh}# stale\n")).unwrap();
         let installed = install_test_files(&layout).unwrap();
         assert!(installed.rewritten);
-        assert!(
-            std::fs::read_to_string(layout.service_dir.join("run"))
-                .unwrap()
-                .starts_with("#!/bin/sh")
-        );
+        assert_eq!(std::fs::read_to_string(&run).unwrap(), fresh);
         assert_eq!(
             std::fs::read_link(&installed.link).unwrap(),
             layout.service_dir
@@ -1795,29 +1838,134 @@ mod tests {
         let layout = test_layout(root.path(), true);
         let installed = install_test_files(&layout).unwrap();
         let sv = unsupervised_sv(root.path());
-        assert!(remove_with(&layout, &sv.cmd(), &TEST_WAITS).unwrap());
+        assert!(remove_with(&layout, &sv.cmd(), &TEST_WAITS, true).unwrap());
         assert!(installed.link.symlink_metadata().is_err(), "link removed");
         assert!(!layout.service_dir.exists(), "service dir removed");
         let log = std::fs::read_to_string(root.path().join("sv.log")).unwrap();
         assert!(log.lines().next().unwrap().starts_with("down "), "{log}");
         // Not installed any more.
-        assert!(!remove_with(&layout, &sv.cmd(), &TEST_WAITS).unwrap());
+        assert!(!remove_with(&layout, &sv.cmd(), &TEST_WAITS, true).unwrap());
     }
 
     #[test]
     fn remove_leaves_a_foreign_link_alone() {
         let root = tempfile::tempdir().unwrap();
-        let layout = RunitLayout {
-            service_dir: root.path().join("etc/sv/freenet"),
-            scan_dir: Some(root.path().join("var/service")),
-        };
-        mkdirs(root.path(), &["etc/sv/freenet", "var/service"]);
-        std::fs::write(layout.service_dir.join("run"), "#!/bin/sh\n").unwrap();
+        let layout = installed_layout(root.path());
         let link = root.path().join("var/service/freenet");
+        std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink("/elsewhere", &link).unwrap();
         let sv = unsupervised_sv(root.path());
-        assert!(remove_with(&layout, &sv.cmd(), &TEST_WAITS).unwrap());
+        assert!(remove_with(&layout, &sv.cmd(), &TEST_WAITS, true).unwrap());
         assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("/elsewhere"));
+    }
+
+    /// A `run` script a user might write, which names Freenet's commands.
+    const HAND_WRITTEN_RUN: &str = "#!/bin/sh\n\
+        # Instead of `freenet service install --system`.\n\
+        exec chpst -u alice /home/alice/bin/freenet network\n";
+
+    /// A service the user wrote and enabled, with its own `finish` and log
+    /// service.
+    fn hand_written_layout(root: &Path) -> RunitLayout {
+        let layout = test_layout(root, true);
+        let dir = &layout.service_dir;
+        mkdirs(dir, &["log"]);
+        std::fs::write(dir.join("run"), HAND_WRITTEN_RUN).unwrap();
+        std::fs::write(dir.join("finish"), "my finish").unwrap();
+        std::fs::write(dir.join("log/run"), "my log").unwrap();
+        std::os::unix::fs::symlink(dir, layout.enable_link().unwrap()).unwrap();
+        layout
+    }
+
+    #[track_caller]
+    fn assert_hand_written_untouched(layout: &RunitLayout) {
+        let dir = &layout.service_dir;
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        assert_eq!(read("run"), HAND_WRITTEN_RUN);
+        assert_eq!(read("finish"), "my finish");
+        assert_eq!(read("log/run"), "my log");
+        assert!(dir.join("supervise").symlink_metadata().is_err());
+        assert_eq!(
+            std::fs::read_link(layout.enable_link().unwrap()).unwrap(),
+            *dir
+        );
+    }
+
+    #[test]
+    fn remove_leaves_a_hand_written_service_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = hand_written_layout(root.path());
+        let sv = unsupervised_sv(root.path());
+        // Without root too, where asking for root would be no help.
+        for as_root in [true, false] {
+            // An error, so that the uninstall does not go on to delete the
+            // program or data this service may be using.
+            let err = remove_with(&layout, &sv.cmd(), &TEST_WAITS, as_root)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("was not created by"), "{err}");
+            assert!(err.contains("nothing was removed"), "{err}");
+            assert_hand_written_untouched(&layout);
+            assert!(!root.path().join("sv.log").exists(), "sv was called");
+        }
+
+        // Once the user has moved it away, there is no service to remove.
+        std::fs::rename(&layout.service_dir, root.path().join("etc/sv/mine")).unwrap();
+        assert!(!remove_with(&layout, &sv.cmd(), &TEST_WAITS, false).unwrap());
+    }
+
+    #[test]
+    fn remove_leaves_a_linked_run_script_alone() {
+        // Freenet writes a regular file, so a link is the user's, even one to
+        // a copy of Freenet's script.
+        let root = tempfile::tempdir().unwrap();
+        let layout = installed_layout(root.path());
+        let run = layout.service_dir.join("run");
+        let mine = root.path().join("my-run");
+        std::fs::rename(&run, &mine).unwrap();
+        std::os::unix::fs::symlink(&mine, &run).unwrap();
+        let sv = unsupervised_sv(root.path());
+        assert!(remove_with(&layout, &sv.cmd(), &TEST_WAITS, true).is_err());
+        assert_eq!(std::fs::read_link(&run).unwrap(), mine);
+        assert!(install_test_files(&layout).is_err());
+        assert_eq!(std::fs::read_link(&run).unwrap(), mine);
+    }
+
+    #[test]
+    fn install_files_refuses_a_hand_written_service_before_writing() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = hand_written_layout(root.path());
+        let err = install_test_files(&layout).unwrap_err().to_string();
+        assert!(err.contains("was not created by"), "{err}");
+        assert_hand_written_untouched(&layout);
+    }
+
+    /// The start of `run` as v0.2.180 to v1.0.3 wrote it. Do not update it
+    /// with [`RUN_TEMPLATE`]: uninstall must keep recognising these services.
+    const RELEASED_RUN: &str = r#"#!/bin/sh
+# Freenet node, supervised by runit (#5125). Written by
+# `freenet service install --system`; running that again rewrites this file.
+# runsv restarts the node whenever it exits; ./finish runs first and applies
+# updates, like the systemd unit's ExecStopPost.
+SERVICE_USER='alice'
+"#;
+
+    #[test]
+    fn a_service_from_an_earlier_release_is_still_rewritten_and_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = installed_layout(root.path());
+        let run = layout.service_dir.join("run");
+        std::fs::write(&run, RELEASED_RUN).unwrap();
+        assert!(install_test_files(&layout).unwrap().rewritten);
+        assert_ne!(std::fs::read_to_string(&run).unwrap(), RELEASED_RUN);
+
+        std::fs::write(&run, RELEASED_RUN).unwrap();
+        let sv = unsupervised_sv(root.path());
+        let err = remove_with(&layout, &sv.cmd(), &TEST_WAITS, false).unwrap_err();
+        assert!(err.to_string().contains("needs root"), "{err}");
+        assert!(run.exists(), "removed without root");
+        assert!(remove_with(&layout, &sv.cmd(), &TEST_WAITS, true).unwrap());
+        assert!(!layout.service_dir.exists());
     }
 
     #[test]
