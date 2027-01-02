@@ -1830,6 +1830,7 @@ impl Ring {
             ring.contract_ban_list.cleanup();
             ring.broken_invariants.cleanup();
             ring.prune_stale_contract_connect_backoff();
+            ring.module_cache_metrics.evict_idle_modules();
         }
     }
 
@@ -10103,6 +10104,12 @@ mod k_closest_source_tests {
                 .lines()
                 .any(|l| l.trim() == "ring.prune_stale_contract_connect_backoff();"),
             "periodic_ring_cleanup_loop must call prune_stale_contract_connect_backoff"
+        );
+        assert!(
+            cleanup_body
+                .lines()
+                .any(|l| l.trim() == "ring.module_cache_metrics.evict_idle_modules();"),
+            "periodic_ring_cleanup_loop must drop idle compiled modules"
         );
     }
 

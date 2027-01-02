@@ -2611,6 +2611,82 @@ mod remove_contract_tests {
         );
     }
 
+    /// Evicting the last contract that runs some code also drops the compiled
+    /// module and its accounted bytes. While another instance of the code is
+    /// stored, the module stays. The evicted key carries another contract's code
+    /// hash, which must not decide whose module goes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn evicting_the_last_contract_of_a_code_drops_its_compiled_module() {
+        use crate::wasm_runtime::{ContractRuntimeInterface, ContractStoreBridge};
+
+        // The smallest valid module, made distinct by a custom section. It
+        // compiles, so it is cached, and then fails for want of exports.
+        let contract = |code_seed: u8, param_seed: u8| {
+            let mut code = b"\0asm\x01\0\0\0".to_vec();
+            code.extend([0, 2, 1, code_seed]);
+            let wrapped = WrappedContract::new(
+                Arc::new(ContractCode::from(code)),
+                Parameters::from(vec![param_seed; 8]),
+            );
+            let key = *wrapped.key();
+            (
+                ContractContainer::Wasm(ContractWasmAPIVersion::V1(wrapped)),
+                key,
+            )
+        };
+        let (mut executor, _contracts_dir, _temp) = build_disk_executor("module-cache").await;
+        let (first, first_key) = contract(b'a', 1);
+        let (second, second_key) = contract(b'a', 2);
+        let (other, other_key) = contract(b'b', 1);
+        for (container, key) in [(first, first_key), (second, second_key), (other, other_key)] {
+            let params = container.params();
+            executor.runtime.store_contract(container).expect("store");
+            drop(executor.runtime.validate_state(
+                &key,
+                &params,
+                &WrappedState::new(vec![]),
+                &Default::default(),
+            ));
+        }
+        let usage = |executor: &Executor<Runtime>| {
+            let cache = executor
+                .runtime
+                .contract_modules_for_tests()
+                .lock()
+                .unwrap();
+            (cache.len(), cache.total_bytes())
+        };
+        let (entries, both_bytes) = usage(&executor);
+        assert_eq!(entries, 2, "fixture: one module per code");
+
+        executor
+            .reclaim_contract_storage(&first_key)
+            .await
+            .expect("reclaim");
+        assert_eq!(
+            usage(&executor),
+            (2, both_bytes),
+            "the code still has a stored instance"
+        );
+
+        let mixed = ContractKey::from_id_and_code(*second_key.id(), *other_key.code_hash());
+        executor
+            .reclaim_contract_storage(&mixed)
+            .await
+            .expect("reclaim");
+        assert!(!executor.runtime.code_compiled(first_key.code_hash()));
+        assert!(executor.runtime.code_compiled(other_key.code_hash()));
+        let (entries, other_bytes) = usage(&executor);
+        assert_eq!(entries, 1);
+        assert!(0 < other_bytes && other_bytes < both_bytes);
+
+        executor
+            .reclaim_contract_storage(&other_key)
+            .await
+            .expect("reclaim");
+        assert_eq!(usage(&executor), (0, 0));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn reclaim_contract_storage_clears_corrupted_state_recovery_guard() {
         let (mut executor, _contracts_dir, _temp) = build_disk_executor("recovery-guard").await;

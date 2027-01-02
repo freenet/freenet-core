@@ -815,13 +815,15 @@ impl RuntimePool {
         ));
         let contract_interest: crate::wasm_runtime::InterestPredicate<CodeHash> =
             Arc::new(move |code: &CodeHash| in_use_codes.contains(code));
-        let shared_contract_modules: SharedModuleCache<CodeHash> =
-            Arc::new(Mutex::new(ModuleCache::with_label_and_interest(
+        let shared_contract_modules: SharedModuleCache<CodeHash> = Arc::new(Mutex::new(
+            ModuleCache::with_label_and_interest(
                 contract_cache_budget,
                 "contract",
                 Some(module_cache_metrics.clone()),
                 Some(contract_interest),
-            )));
+            )
+            .with_clock(Arc::new(op_manager.interest_manager.time_source())),
+        ));
         let shared_delegate_modules: SharedModuleCache<CodeHash> =
             Arc::new(Mutex::new(ModuleCache::with_label(
                 delegate_cache_budget,
@@ -849,6 +851,14 @@ impl RuntimePool {
                 if let Ok(mut cache) = cache.lock() {
                     cache.force_refresh_interest_shadow();
                 }
+            }
+        }));
+        // Let the ring's periodic cleanup drop idle modules. Weak for the same
+        // reason as above.
+        let idle_cache = Arc::downgrade(&shared_contract_modules);
+        module_cache_metrics.set_idle_evictor(Arc::new(move || {
+            if let Some(cache) = idle_cache.upgrade() {
+                crate::wasm_runtime::evict_idle(&cache);
             }
         }));
         // Shared delegate-context cache so a prompt round-trip routed to a
@@ -3322,6 +3332,93 @@ mod tests {
         );
 
         // Explicitly hold the guards to end of scope.
+        drop(task_monitor);
+    }
+
+    /// The node's periodic cleanup reaches the pool's contract module cache: a
+    /// compiled module unused for `MODULE_MAX_IDLE` is dropped through the hook
+    /// `RuntimePool::new` installs in the ring's metrics.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn periodic_cleanup_drops_idle_modules_from_the_pools_cache() {
+        use crate::wasm_runtime::{
+            ContractRuntimeInterface, ContractStoreBridge, MODULE_MAX_IDLE, ModuleCache,
+        };
+
+        let config_args = ConfigArgs {
+            id: Some("pool-idle-module-eviction".to_string()),
+            mode: Some(OperationMode::Local),
+            ..Default::default()
+        };
+        let node_config =
+            crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
+                .await
+                .expect("build NodeConfig");
+        let config = node_config.config.clone();
+        let (_notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, _ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, _result_router_rx) = tokio::sync::mpsc::channel(100);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = Arc::new(
+            OpManager::new(
+                notification_tx,
+                ops_ch_channel,
+                &node_config,
+                crate::tracing::DynamicRegister::new(vec![]),
+                connection_manager,
+                result_router_tx,
+                &task_monitor,
+            )
+            .expect("build OpManager"),
+        );
+        let mut pool = RuntimePool::new(
+            config,
+            op_manager.clone(),
+            NonZeroUsize::new(1).expect("nonzero pool size"),
+        )
+        .await
+        .expect("build RuntimePool");
+        let runtime = &mut pool.runtimes[0].as_mut().expect("executor").runtime;
+
+        // Same shared cache, but on a clock the test can advance.
+        let clock = crate::util::time_source::SharedMockTimeSource::new();
+        *runtime.contract_modules_for_tests().lock().unwrap() =
+            ModuleCache::new(64 * 1024 * 1024).with_clock(Arc::new(clock.clone()));
+
+        // The smallest valid module: it compiles, so it is cached, and then
+        // fails for want of exports.
+        let wrapped = WrappedContract::new(
+            Arc::new(ContractCode::from(b"\0asm\x01\0\0\0".to_vec())),
+            Parameters::from(vec![]),
+        );
+        let key = *wrapped.key();
+        runtime
+            .store_contract(ContractContainer::Wasm(ContractWasmAPIVersion::V1(wrapped)))
+            .expect("store");
+        let run = |runtime: &mut Runtime| {
+            drop(runtime.validate_state(
+                &key,
+                &Parameters::from(vec![]),
+                &WrappedState::new(vec![]),
+                &Default::default(),
+            ));
+            runtime.contract_modules_for_tests().lock().unwrap().len()
+        };
+        assert_eq!(run(runtime), 1, "fixture: the module is cached");
+
+        let metrics = op_manager.ring.module_cache_metrics();
+        metrics.evict_idle_modules();
+        let len = runtime.contract_modules_for_tests().lock().unwrap().len();
+        assert_eq!(len, 1, "a module in use recently stays");
+
+        clock.advance_time(MODULE_MAX_IDLE);
+        metrics.evict_idle_modules();
+        let len = runtime.contract_modules_for_tests().lock().unwrap().len();
+        assert_eq!(len, 0, "an idle module is dropped");
+        assert!(runtime.code_blob_stored(key.code_hash()));
+        assert_eq!(run(runtime), 1, "the next call loads it again");
+
         drop(task_monitor);
     }
 
