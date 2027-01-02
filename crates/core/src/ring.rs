@@ -6473,18 +6473,17 @@ fn evaluate_topology(
 ///
 /// `TRANSPORT_METRICS.per_peer_snapshot()` exposes *cumulative* sent/received
 /// byte counts per peer socket address. The topology meter, by contrast,
-/// sums the samples of the last five minutes and divides by the elapsed
-/// wall-time (`now − oldest_sample`, at most the five minutes) to produce a
-/// rate. We diff
-/// the current snapshot against the previous tick's counts (`prev`) to recover
-/// the bytes transferred *during the interval*, and feed that delta as one
-/// sample per direction:
+/// sums the samples of about the last five minutes and divides by the elapsed
+/// wall-time (`now − oldest of those samples`) to produce a rate. We diff the
+/// current snapshot against the previous tick's counts (`prev`) to recover the
+/// bytes transferred *during the interval*, and feed that delta as one sample
+/// per direction:
 ///   - received bytes → `InboundBandwidthBytes`
 ///   - sent bytes     → `OutboundBandwidthBytes`
 ///
 /// `interval_start` MUST be the time of the *previous* maintenance tick, not
 /// the current one. The meter divides the windowed byte sum by
-/// `query_time − oldest_sample_time`, between 1 second and 5 minutes
+/// `query_time − oldest_sample_time` with a 1-second floor
 /// (`RunningAverage::get_rate_at_time`). `adjust_topology` queries the meter at
 /// the current tick time immediately after this call, so timestamping the
 /// interval's whole byte delta at the interval START makes the very first
@@ -6495,9 +6494,9 @@ fn evaluate_topology(
 /// under ordinary traffic (#3453 review).
 ///
 /// A connected peer that moved no bytes, or that `snapshot` lacks, gets a zero
-/// sample for each direction. So the meter knows that it was quiet, averages a
-/// later transfer over that time too, and does not expire it while it is
-/// connected (`ATTRIBUTION_SOURCE_TTL`).
+/// sample for each direction. The meter relies on that: a sample covers the
+/// time up to the next one. It also keeps the meter from expiring the peer
+/// while it is connected (`ATTRIBUTION_SOURCE_TTL`).
 ///
 /// Only deltas with a resolvable `PeerKeyLocation` are reported: an address
 /// that doesn't (yet) map to a ring peer — e.g. a transient handshake
@@ -6517,9 +6516,9 @@ fn evaluate_topology(
 ///     alone does not say who is connected: its table is bounded and shared
 ///     with addresses that are not ring peers, so it can lack a connected peer.
 ///
-/// This takes the topology manager's write lock once. It performs no channel sends and no `.await`, so it is
-/// safe to call inline on the `connection_maintenance` tick
-/// (cf. `.claude/rules/channel-safety.md`).
+/// This takes the topology manager's write lock once. It performs no channel
+/// sends and no `.await`, so it is safe to call inline on the
+/// `connection_maintenance` tick (cf. `.claude/rules/channel-safety.md`).
 fn feed_peer_bandwidth_to_meter(
     connection_manager: &ConnectionManager,
     snapshot: &[(SocketAddr, u64, u64)],

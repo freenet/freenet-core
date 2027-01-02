@@ -1,4 +1,4 @@
-use crate::topology::constants::{RATE_SAMPLE_MAX_SPAN, RATE_WINDOW};
+use crate::topology::constants::RATE_WINDOW;
 use crate::topology::rate::Rate;
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -248,40 +248,24 @@ impl RunningAverage {
     }
 
     /// Mean rate over the last [`RATE_WINDOW`], or since the oldest retained
-    /// sample if that is more recent: zero for a source that was silent all that
-    /// time, `None` only for one that never reported.
+    /// sample if that is more recent. `None` for a source that never reported.
     ///
-    /// A sample stands for the time from its timestamp to the next sample, at
-    /// most [`RATE_SAMPLE_MAX_SPAN`]. One that began before the window counts
-    /// for the part of that time inside it, so a steady load reads the same
-    /// wherever the window's edge falls between two samples.
+    /// A sample covers the time from its timestamp to the next sample, so the
+    /// mean goes back to the newest sample that is at least a window old. A
+    /// source that falls silent must therefore go on reporting, zeros included.
     pub(crate) fn get_rate_at_time(&self, now: Instant) -> Option<Rate> {
         const MINIMUM_TIME_WINDOW: Duration = Duration::from_secs(1);
-        let (oldest, _) = self.samples.front()?;
         let mut sum = 0.0;
-        let mut samples = self.samples.iter().peekable();
-        while let Some((at, value)) = samples.next() {
-            let before_window = now
-                .saturating_duration_since(*at)
-                .saturating_sub(RATE_WINDOW);
-            let share = if before_window.is_zero() {
-                1.0
-            } else {
-                let span = samples.peek().map_or(RATE_SAMPLE_MAX_SPAN, |(next, _)| {
-                    next.saturating_duration_since(*at)
-                        .min(RATE_SAMPLE_MAX_SPAN)
-                });
-                if before_window >= span {
-                    continue;
-                }
-                1.0 - before_window.as_secs_f64() / span.as_secs_f64()
-            };
-            sum += value * share;
+        let mut covered = None;
+        for (at, value) in self.samples.iter().rev() {
+            sum += value;
+            let age = now.saturating_duration_since(*at);
+            covered = Some(age);
+            if age >= RATE_WINDOW {
+                break;
+            }
         }
-        let divisor = now
-            .saturating_duration_since(*oldest)
-            .clamp(MINIMUM_TIME_WINDOW, RATE_WINDOW);
-        Some(Rate::new(sum, divisor))
+        Some(Rate::new(sum, covered?.max(MINIMUM_TIME_WINDOW)))
     }
 
     /// Cost-axis rate read for the cost-pressure eviction trigger
@@ -892,10 +876,11 @@ mod tests {
     }
 
     /// A steady load must read the same wherever the window's edge falls, for
-    /// both tick lengths of the maintenance loop and with late ticks.
+    /// both tick lengths of the maintenance loop and with late ticks, even one
+    /// longer than the window.
     #[test]
     fn steady_rate_does_not_depend_on_sample_timing() {
-        for tick_ms in [5_000, 59_900, 60_000, 60_100, 61_000] {
+        for tick_ms in [5_000, 59_900, 60_000, 60_100, 72_000, 400_000] {
             let tick = Duration::from_millis(tick_ms);
             let mut avg = RunningAverage::new(100);
             let mut at = Instant::now();
@@ -904,50 +889,11 @@ mod tests {
                 at += tick;
                 let rate = avg.get_rate_at_time(at).unwrap().per_second();
                 assert!(
-                    (rate - 1_000.0).abs() < 5.0,
+                    (rate - 1_000.0).abs() < 1e-6,
                     "{rate} B/s after {n} ticks of {tick:?}"
                 );
             }
         }
-    }
-
-    #[test]
-    fn rate_counts_only_the_part_of_a_sample_inside_the_window() {
-        let t0 = Instant::now();
-        let rate = |avg: &RunningAverage, secs| {
-            avg.get_rate_at_time(t0 + Duration::from_secs(secs))
-                .map(|rate| rate.per_second())
-        };
-        let window = RATE_WINDOW.as_secs();
-        let mut avg = RunningAverage::new(100);
-        avg.insert_with_time(t0, 30_000.0);
-
-        // Alone, it covers the longest span a sample can.
-        assert_eq!(rate(&avg, 60), Some(500.0));
-        assert_eq!(rate(&avg, window), Some(100.0));
-        assert_eq!(rate(&avg, window + 15), Some(75.0));
-        assert_eq!(rate(&avg, window + 60), Some(0.0));
-        assert_eq!(rate(&avg, 100 * window), Some(0.0));
-
-        // The next sample ends it sooner.
-        avg.insert_with_time(t0 + Duration::from_secs(20), 0.0);
-        assert_eq!(rate(&avg, window + 15), Some(25.0));
-        assert_eq!(rate(&avg, window + 20), Some(0.0));
-    }
-
-    /// After a silence, a fresh sample is averaged over the whole window, not
-    /// over its own short age: the source is known to have sent nothing before.
-    #[test]
-    fn burst_after_silence_is_averaged_over_the_window() {
-        let t0 = Instant::now();
-        let mut avg = RunningAverage::new(100);
-        avg.insert_with_time(t0, 1_000_000.0);
-        let burst = t0 + RATE_WINDOW * 3;
-        avg.insert_with_time(burst, 30_000.0);
-        let rate = avg
-            .get_rate_at_time(burst + Duration::from_secs(1))
-            .unwrap();
-        assert_eq!(rate.per_second(), 30_000.0 / RATE_WINDOW.as_secs_f64());
     }
 
     #[test]
