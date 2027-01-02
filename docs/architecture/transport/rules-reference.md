@@ -709,6 +709,17 @@ answered the remote's intro):
     even though this side is answering; the drop log adds
     arm = "remote_inbound".
 
+The completing packet (RemoteInbound and gateway_connection):
+  → The remote's last ack is sent once. If it is lost or late, the remote's
+    first message completes the handshake instead. The handshake consumes
+    only an ack (`is_connection_ack`). It returns anything else as
+    `completing_packet` in `InboundRemoteConnection`, and the listener
+    queues it on the session first. The session meters it, so the handshake
+    does not.
+  → The StartOutbound arm needs no such step: a remote sends data only after
+    a packet of ours under its key, which this side does not have until it
+    leaves that arm.
+
 Packets behind the completing one (every handshake: both traverse_nat arms
 and gateway_connection):
   → The remote may send as soon as its side completes, and the listener

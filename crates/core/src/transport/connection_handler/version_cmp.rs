@@ -1801,10 +1801,16 @@ fn handshake_buffered_packets_are_stamped_when_forwarded() {
     time.advance(Duration::from_millis(5));
     let forwarded_at = time.now_nanos();
     assert_eq!(
-        super::forward_handshake_buffered(&mut buffer_rx, &tx, &time, addr),
-        2
+        super::forward_handshake_buffered(
+            Some(packet(PACKET_TYPE_SYMMETRIC, 0)),
+            &mut buffer_rx,
+            &tx,
+            &time,
+            addr
+        ),
+        3
     );
-    for id in [1u8, 2] {
+    for id in [0u8, 1, 2] {
         let packet = rx.try_recv().expect("forwarded packet");
         assert_eq!(packet.packet.data()[1], id, "forwarded in order");
         assert_eq!(packet.queued_nanos, forwarded_at);
@@ -1820,7 +1826,7 @@ fn handshake_buffered_packets_are_stamped_when_forwarded() {
     }
     let (small_tx, mut small_rx) = mpsc::channel(1);
     assert_eq!(
-        super::forward_handshake_buffered(&mut buffer_rx, &small_tx, &time, addr),
+        super::forward_handshake_buffered(None, &mut buffer_rx, &small_tx, &time, addr),
         1
     );
     assert_eq!(small_rx.try_recv().expect("forwarded").packet.data()[1], 3);
