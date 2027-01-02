@@ -667,6 +667,16 @@ impl IsotonicEstimator {
         self.refit_if_stale();
     }
 
+    /// The results in the window recorded for the peer at `addr`, oldest first.
+    #[cfg(test)]
+    pub(crate) fn results_for(&self, addr: std::net::SocketAddr) -> Vec<f64> {
+        self.raw_events
+            .iter()
+            .filter(|event| event.peer.socket_addr() == Some(addr))
+            .map(|event| event.result)
+            .collect()
+    }
+
     /// The incremental half of [`Self::add_event`]: extend the window by one
     /// event, rebuild the global fit over it, and update this peer's EWMA,
     /// WITHOUT considering a scheduled refit. The one refit it does make is

@@ -372,6 +372,7 @@ impl P2pConnManager {
                 outbound_stream_id,
                 inbound_handle,
                 metadata,
+                progress,
                 stream_kind,
             }) => EventResult::Event(
                 ConnEvent::PipeStream {
@@ -379,6 +380,7 @@ impl P2pConnManager {
                     outbound_stream_id,
                     inbound_handle,
                     metadata,
+                    progress,
                     stream_kind,
                 }
                 .into(),
@@ -567,7 +569,8 @@ pub(super) fn sweep_client_waiters(state: &mut EventListenerState, now: Instant)
 /// was recorded for is not checked.
 ///
 /// Every driver waits on a transaction of its own operation, so only messages of
-/// that operation are passed on.
+/// that operation are passed on. To a GET, PUT or SUBSCRIBE driver any other
+/// message is an answer that does not fit its request, which ends the attempt.
 pub(super) fn waiter_for_message(
     state: &EventListenerState,
     msg: &NetMessage,

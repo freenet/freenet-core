@@ -151,6 +151,18 @@ impl NodeProcess {
         home: Option<&Path>,
         env: &[(&str, &str)],
     ) -> anyhow::Result<Self> {
+        Self::spawn_with_stderr(dir, log_dir, extra_args, home, env, Stdio::null())
+    }
+
+    /// As [`Self::spawn_full`], with the node's stderr on `stderr`.
+    fn spawn_with_stderr(
+        dir: &Path,
+        log_dir: &Path,
+        extra_args: &[&str],
+        home: Option<&Path>,
+        env: &[(&str, &str)],
+        stderr: Stdio,
+    ) -> anyhow::Result<Self> {
         let ws_port = reserve_port()?;
         let network_port = reserve_port()?;
         let mut command = Command::new(freenet_bin());
@@ -210,7 +222,7 @@ impl NodeProcess {
                     .filter(|arg| **arg != AS_PEER && **arg != AUTO_UPDATE_ON),
             )
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(stderr);
         if let Some(home) = home {
             command
                 .env_remove("FREENET_QUIC_BREAKER_STOP_NOTE")
@@ -319,6 +331,26 @@ impl NodeProcess {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+}
+
+/// A clean stop exits 0 even when the node's stderr cannot be written, as when
+/// it goes to a file on a full disk. The `eprintln!` that reports the event
+/// loop's end panicked there, so the node exited 101, which the post-update
+/// rollback counts as a crash, and skipped the rest of its teardown.
+#[test]
+#[cfg(target_os = "linux")]
+fn graceful_shutdown_exits_zero_when_stderr_is_on_a_full_disk() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    // Every write to /dev/full fails with ENOSPC.
+    let full = std::fs::OpenOptions::new().write(true).open("/dev/full")?;
+    let mut node =
+        NodeProcess::spawn_with_stderr(dir.path(), dir.path(), &[], None, &[], full.into())?;
+    node.wait_until_ready(Duration::from_secs(120))?;
+    node.send_sigterm()?;
+    let status = node.wait_for_exit(Duration::from_secs(45))?;
+    assert_eq!(status.code(), Some(0), "{status:?}. Logs:\n{}", node.logs());
+    assert!(node.logs().contains(SHUTDOWN_MARKER));
+    Ok(())
 }
 
 /// SIGTERM a running node and assert the PROCESS exits 0.

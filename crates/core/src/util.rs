@@ -21,6 +21,7 @@ pub mod deterministic_select;
 #[doc(hidden)]
 pub mod os_trust;
 pub(crate) mod rate_limit_layer;
+mod stderr_line;
 /// Order-independent `tracing` capture for tests that assert on emitted events.
 /// Test-only: it registers process-global `tracing` state and must never be
 /// compiled into a shipped binary.

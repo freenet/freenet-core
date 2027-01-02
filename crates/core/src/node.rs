@@ -12277,8 +12277,8 @@ mod tests {
                  forwarded payload would exceed streaming_threshold."
             );
             assert!(
-                body.contains("send_stream("),
-                "drive_relay_put must call NetworkBridge::send_stream for the \
+                body.contains("send_stream_with_progress("),
+                "drive_relay_put must call send_stream_with_progress for the \
                  raw fragments after the RequestStreaming metadata send."
             );
         }

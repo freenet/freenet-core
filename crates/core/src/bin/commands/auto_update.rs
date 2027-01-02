@@ -360,7 +360,7 @@ fn remove_record_path(path: &std::path::Path) -> Result<()> {
 pub(crate) fn record_auto_update_opt_out(disabled: bool) -> bool {
     let Some(dir) = state_dir() else {
         if disabled {
-            eprintln!(
+            freenet::stderr_line!(
                 "freenet: no updater state directory, so the post-exit update cannot see that \
                  auto-update is disabled (#6664)"
             );
@@ -370,20 +370,22 @@ pub(crate) fn record_auto_update_opt_out(disabled: bool) -> bool {
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(e) => {
-            eprintln!("freenet: cannot locate this binary to record the auto-update opt-out: {e}");
+            freenet::stderr_line!(
+                "freenet: cannot locate this binary to record the auto-update opt-out: {e}"
+            );
             return false;
         }
     };
     let result = record_auto_update_opt_out_at(&dir, &exe, disabled);
     if let Err(e) = &result {
         if disabled {
-            eprintln!(
+            freenet::stderr_line!(
                 "freenet: could not record the auto-update opt-out in {} ({e:#}); the update a \
                  supervisor runs after this node exits will not honour it (#6664)",
                 dir.display()
             );
         } else {
-            eprintln!(
+            freenet::stderr_line!(
                 "freenet: ERROR: could not remove this binary from the auto-update opt-out \
                  record {} ({e:#}); until it is removed, the update a supervisor runs after this \
                  node exits will not install releases. Delete the file by hand (#6664)",

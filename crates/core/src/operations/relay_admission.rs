@@ -58,6 +58,10 @@ pub(crate) const NODE_WIDE_CAP: usize = 4096;
 /// (a gateway forwards all its joiners under one address). It is higher than
 /// [`PER_SOURCE_CAP`] because these drivers do not use the contract handler;
 /// at least four sources still share [`NODE_WIDE_CAP`].
+///
+/// In the first 28 hours of 1.0.3, the busiest node in telemetry relayed about
+/// 970 joins a minute from all its sources together (its highest half-hour
+/// average), and no join was seen refused.
 pub(crate) const CONNECT_PER_SOURCE_CAP: usize = NODE_WIDE_CAP / 4;
 
 // One source cannot fill the contract handler's relay lane on its own.

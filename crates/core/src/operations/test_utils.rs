@@ -37,6 +37,8 @@ pub struct MockNetworkBridge {
     piped_streams: Arc<Mutex<Vec<PipedStream>>>,
     /// Addresses whose `pipe_stream` fails.
     fail_pipe_addresses: Arc<Mutex<Vec<SocketAddr>>>,
+    /// Progress handles given to the `*_with_progress` calls.
+    progress: Arc<Mutex<Vec<crate::operations::stream_progress::StreamProgressHandle>>>,
 }
 
 /// One recorded `pipe_stream` call. `inbound` is the handle the caller gave
@@ -106,12 +108,21 @@ impl MockNetworkBridge {
         self.fail_pipe_addresses.lock().unwrap().push(addr);
     }
 
+    /// Act as the transport sending one more fragment of every stream that was
+    /// given a progress handle.
+    pub fn send_fragment(&self) {
+        for progress in self.progress.lock().unwrap().iter() {
+            progress.record();
+        }
+    }
+
     /// Clear all recorded data
     pub fn clear(&self) {
         self.sent_messages.lock().unwrap().clear();
         self.dropped_connections.lock().unwrap().clear();
         self.sent_streams.lock().unwrap().clear();
         self.piped_streams.lock().unwrap().clear();
+        self.progress.lock().unwrap().clear();
     }
 }
 
@@ -171,6 +182,41 @@ impl NetworkBridge for MockNetworkBridge {
             metadata,
         });
         Ok(())
+    }
+
+    async fn send_stream_with_progress(
+        &self,
+        target_addr: SocketAddr,
+        stream_id: crate::transport::StreamId,
+        data: bytes::Bytes,
+        metadata: Option<bytes::Bytes>,
+        progress: Option<crate::operations::stream_progress::StreamProgressHandle>,
+        _completion_tx: Option<tokio::sync::oneshot::Sender<crate::transport::StreamSendOutcome>>,
+        stream_kind: crate::node::OutboundStreamKind,
+    ) -> ConnResult<()> {
+        self.progress.lock().unwrap().extend(progress);
+        self.send_stream(target_addr, stream_id, data, metadata, stream_kind)
+            .await
+    }
+
+    async fn pipe_stream_with_progress(
+        &self,
+        target_addr: SocketAddr,
+        outbound_stream_id: crate::transport::StreamId,
+        inbound_handle: crate::transport::IncomingStream,
+        metadata: Option<bytes::Bytes>,
+        progress: Option<crate::operations::stream_progress::StreamProgressHandle>,
+        stream_kind: crate::node::OutboundStreamKind,
+    ) -> ConnResult<()> {
+        self.progress.lock().unwrap().extend(progress);
+        self.pipe_stream(
+            target_addr,
+            outbound_stream_id,
+            inbound_handle,
+            metadata,
+            stream_kind,
+        )
+        .await
     }
 }
 

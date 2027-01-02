@@ -782,6 +782,11 @@ pub(crate) mod driver_test_support {
         store_rejections().insert(id.to_string());
     }
 
+    /// Undo [`reject_stores`]: the stub of node `id` accepts stores again.
+    pub(crate) fn accept_stores(id: &str) {
+        store_rejections().remove(id);
+    }
+
     fn store_losses() -> &'static dashmap::DashSet<String> {
         static LOSSES: std::sync::OnceLock<dashmap::DashSet<String>> = std::sync::OnceLock::new();
         LOSSES.get_or_init(dashmap::DashSet::new)

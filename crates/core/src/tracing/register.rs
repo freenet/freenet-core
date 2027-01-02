@@ -1896,7 +1896,7 @@ impl EventRegister {
             Ok(file) => file,
             Err(err) => {
                 tracing::error!("Failed opening event log file {:?}: {err}", event_log_path);
-                eprintln!(
+                crate::stderr_line!(
                     "CRITICAL: Failed opening event log file {:?}: {err} - event logging disabled",
                     event_log_path
                 );

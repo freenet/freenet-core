@@ -4061,7 +4061,8 @@ impl Ring {
                 if let Some(op_manager) = &op_manager {
                     // A GET/PUT may have re-hosted it since the eviction decision
                     // (#5780); unregistering then would leave a hosted contract
-                    // outside anti-entropy (until a restart; see #5784).
+                    // outside anti-entropy until its next access or a restart
+                    // (see #5784).
                     if !ring.is_hosting_contract(&key)
                         && op_manager.interest_manager.unregister_local_hosting(&key)
                     {

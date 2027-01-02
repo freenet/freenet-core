@@ -215,6 +215,19 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
   → NOT YET MIGRATED: PUT relay's downstream forwarding still labels its own
     send/timeout failures with `record_relay_route_event` (router-only too),
     outside the recorder. Those failures are not in the per-cause counters.
+  → PUT relay whose next hop does not answer (#5446): for a payload that
+    streams, each hop's wait (`relay_put_reply_wait`) is
+    `RELAY_PUT_HOP_STAGGER` shorter than the one before, so a hop gives up on
+    a silent one before its own upstream gives up on it, as long as its store
+    and its answer fit in that step and a merge has not made its payload much
+    larger. Never extend such a
+    wait for a slow transfer: the hops before cannot see it. Instead
+    `await_streamed_put_reply` leaves the hop unlabelled if the payload was
+    still leaving more than `RELAY_PUT_LAG_ALLOWANCE` into the wait; this also
+    spares a hop that is really silent behind a slow link. Payloads that do
+    not stream wait `OPERATION_TTL` at every hop, without this order. The
+    relay then answers success if it holds the contract: a PUT `Response` says
+    that a node holds it, not that the whole path confirmed it.
   → Kill switch: `FREENET_ROUTING_LEGACY_LABELS=1` restores the pre-#5657
     labels exactly (`route_attempt::label_mode()`). Any label site outside
     the recorder must branch on `recorder.mode()`.
@@ -363,7 +376,9 @@ refusal is answered `Rejected`). It is separate because a CONNECT driver waits
 up to `OPERATION_TTL` on its downstream hop and never uses the relay lane, and
 its per-source cap is higher (`CONNECT_PER_SOURCE_CAP`) because a gateway
 relays all its joiners under one address. The driver ends when its transaction
-times out or when it has run for `OPERATION_TTL`, whichever is first.
+times out or when it has run for `OPERATION_TTL`, whichever is first. Keep both:
+a transaction's age is read from its id, which the peer that made it stamped
+with its own clock, so it does not bound how long this node's driver runs.
 
 Relay drivers bound the relay lane per peer. `start_relay_get`,
 `start_relay_put`, `start_relay_put_streaming`, `start_relay_probe`,
@@ -426,7 +441,7 @@ connection up, and on a one-peer node that hop is the only retry. A dispatch
 failure clears the hop, so it is never re-asked.
 A code-hash forward (#5707) waits on a transaction of its own, so once the
 loopback relay's wait for it (`relay_put_reply_wait`: grows with the payload,
-capped a minute below the originator's stall watchdog) elapses nothing can answer the
+capped a minute below the originator's stall watchdog, shorter at later hops) elapses nothing can answer the
 attempt: the relay reports `PUT_HOP_TIMED_OUT_CAUSE` and the driver treats it
 as an ambiguous timeout (#3465). A relay path that stops listening for an
 attempt's reply should likewise end the attempt, not leave it to the stall
@@ -846,11 +861,14 @@ Pins (source-scrape, fail the build on regression):
 A message for a waiting transaction reaches the waiter only if it comes from
 a peer this node sent a request awaiting a reply for that transaction to
 (`dispatch::waiter_for_message`, `EventListenerState::reply_sources`), and only
-if it is a message of the transaction's own operation. One exception: a relay's
+if it is a message of the transaction's own operation (a GET, PUT or SUBSCRIBE
+driver would end its attempt on any other message). One exception: a relay's
 CONNECT driver also takes a `ConnectFailed` from the peer that sent it the
 request, as `WaiterReply::UpstreamConnectFailed`. Only that one may count
 against an acceptor; the same message from a downstream hop is that hop's own
-failure to re-route. The
+failure to re-route. A failed acceptor counts against the hop that answered with
+it (`RelayedAcceptors`), which need not be the hop the relay is on now; if it
+is, that hop is first asked to re-route, and is not charged if it does. The
 peers are recorded in the `OutboundMessageWithTarget` arm, which every
 outbound message passes, and kept per transaction rather than per waiter, so a
 retry that reuses the transaction for another peer still accepts a late reply

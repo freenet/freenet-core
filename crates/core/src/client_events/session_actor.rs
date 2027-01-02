@@ -52,11 +52,11 @@
 use crate::client_events::{ClientId, HostResponse, HostResult, RequestId};
 use crate::contract::{ClientResponsesSender, SessionMessage};
 use crate::message::Transaction;
+use crate::util::DecisionHashMap;
 use crate::util::byte_bounded_lru::ByteBoundedLruCache;
 use crate::util::time_source::{InstantTimeSrc, TimeSource};
 use freenet_stdlib::client_api::{ContractResponse, ErrorKind};
 use freenet_stdlib::prelude::{ContractContainer, ContractWasmAPIVersion};
-use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -83,22 +83,34 @@ const MAX_PENDING_RESULTS: NonZeroUsize = NonZeroUsize::new(2048).unwrap();
 /// summary, and errors, so the limit is small enough to be the same on every host.
 const PENDING_RESULTS_MAX_BYTES: usize = 2 * 1024 * 1024;
 
+/// Most requests of one client that may wait for the same transaction.
+///
+/// Only identical UPDATEs sent while the first is running share a transaction. A
+/// client does that by retrying, or by sending the same change from a few places, so a
+/// handful is normal. Each request gets its own copy of the result, all queued at once
+/// for the client event loop, whose queue every client shares. A request over the limit
+/// is answered with an error at once.
+const MAX_JOINED_REQUESTS_PER_CLIENT: usize = 32;
+
 /// Simple session actor for client connection refactor.
 ///
 /// Generic over `T: TimeSource` to enable deterministic testing of cache eviction.
 /// For production use, see the type alias [`SessionActorImpl`] which uses real time.
 pub struct SessionActor<T: TimeSource> {
     message_rx: mpsc::Receiver<SessionMessage>,
-    client_transactions:
-        crate::util::DecisionHashMap<Transaction, crate::util::DecisionHashSet<ClientId>>,
-    // Track RequestId correlation for each (Transaction, ClientId) pair
-    client_request_ids: HashMap<(Transaction, ClientId), RequestId>,
+    /// The requests waiting for each transaction's result, in the order they were
+    /// registered. A client is listed once per request, because each request needs its
+    /// own reply: identical UPDATEs from one client share a transaction. At most
+    /// [`MAX_JOINED_REQUESTS_PER_CLIENT`] per client and transaction.
+    client_transactions: DecisionHashMap<Transaction, Vec<(ClientId, RequestId)>>,
+    /// Requests refused because of [`MAX_JOINED_REQUESTS_PER_CLIENT`].
+    refused_joins: u64,
     /// Cache of pending results for late-arriving subscribers.
     ///
     /// Uses lazy evaluation for cleanup - entries are pruned only during message processing.
     /// See module-level documentation for detailed cache eviction strategy and limitations.
-    /// Change an entry by popping it and caching it again ([`Self::cache_result`]), which
-    /// keeps the byte count exact and marks it most recently used.
+    /// Add or change an entry only through [`Self::cache_result`], which enforces the
+    /// limits, keeps the byte count exact and marks it most recently used.
     pending_results: ByteBoundedLruCache<Transaction, PendingResult>,
     /// Results evicted, or replaced by an error, because of the byte budget.
     dropped_for_bytes: u64,
@@ -113,7 +125,6 @@ pub type SessionActorImpl = SessionActor<InstantTimeSrc>;
 #[derive(Clone)]
 struct PendingResult {
     result: std::sync::Arc<HostResult>,
-    delivered_clients: HashSet<ClientId>,
     last_accessed: Instant,
 }
 
@@ -121,7 +132,6 @@ impl PendingResult {
     fn new(result: std::sync::Arc<HostResult>, now: Instant) -> Self {
         Self {
             result,
-            delivered_clients: HashSet::new(),
             last_accessed: now,
         }
     }
@@ -134,8 +144,7 @@ impl PendingResult {
     /// overhead per entry. State bytes are counted in full although their buffer may
     /// be shared with the copy sent to the client.
     fn payload_bytes(&self) -> usize {
-        let clients = self.delivered_clients.len() * std::mem::size_of::<ClientId>();
-        host_result_bytes(&self.result).saturating_add(clients)
+        host_result_bytes(&self.result)
     }
 }
 
@@ -224,7 +233,7 @@ impl<T: TimeSource> SessionActor<T> {
         Self {
             message_rx,
             client_transactions: Default::default(),
-            client_request_ids: HashMap::new(),
+            refused_joins: 0,
             pending_results: ByteBoundedLruCache::new(
                 MAX_PENDING_RESULTS,
                 PENDING_RESULTS_MAX_BYTES,
@@ -251,54 +260,21 @@ impl<T: TimeSource> SessionActor<T> {
         self.prune_pending_results();
         match msg {
             SessionMessage::DeliverHostResponse { tx, response } => {
-                self.handle_result_delivery(tx, response).await;
+                self.handle_result_delivery(tx, response);
             }
             SessionMessage::DeliverHostResponseWithRequestId {
                 tx,
                 response,
                 request_id,
             } => {
-                self.handle_result_delivery_with_request_id(tx, response, request_id)
-                    .await;
+                self.handle_result_delivery_with_request_id(tx, response, request_id);
             }
             SessionMessage::RegisterTransaction {
                 tx,
                 client_id,
                 request_id,
             } => {
-                let now = self.time_source.now();
-                if let Some(mut pending) = self.pending_results.pop(&tx) {
-                    pending.touch(now);
-                    let newly_delivered = pending.delivered_clients.insert(client_id);
-                    let result_arc = pending.result.clone();
-                    self.cache_result(tx, pending);
-                    if newly_delivered {
-                        self.client_request_ids.insert((tx, client_id), request_id);
-                        let mut recipients = HashSet::new();
-                        recipients.insert(client_id);
-                        self.deliver_result_to_clients(tx, recipients, result_arc);
-                    } else {
-                        self.client_request_ids.remove(&(tx, client_id));
-                    }
-                    self.cleanup_transaction_entry(tx, client_id);
-                    return;
-                }
-
-                self.client_transactions
-                    .entry(tx)
-                    .or_default()
-                    .insert(client_id);
-
-                // Track RequestId correlation
-                self.client_request_ids.insert((tx, client_id), request_id);
-
-                tracing::info!(
-                    "Registered transaction {} for client {} (request {}), total clients: {}",
-                    tx,
-                    client_id,
-                    request_id,
-                    self.client_transactions.get(&tx).map_or(0, |s| s.len())
-                );
+                self.register_request(tx, client_id, request_id);
             }
             SessionMessage::ClientDisconnect { client_id } => {
                 self.cleanup_client_transactions(client_id);
@@ -321,24 +297,72 @@ impl<T: TimeSource> SessionActor<T> {
         }
     }
 
-    fn deliver_result_to_clients(
-        &mut self,
-        tx: Transaction,
-        waiting_clients: HashSet<ClientId>,
-        result: std::sync::Arc<HostResult>,
-    ) {
-        let client_count = waiting_clients.len();
+    /// Make a request wait for the result of `tx`, or answer it now if the result is
+    /// already here. Each request is registered once, so each gets one reply.
+    fn register_request(&mut self, tx: Transaction, client_id: ClientId, request_id: RequestId) {
+        if let Some(mut pending) = self.pending_results.pop(&tx) {
+            pending.touch(self.time_source.now());
+            let result = pending.result.clone();
+            self.cache_result(tx, pending);
+            self.deliver_result(tx, vec![(client_id, request_id)], &result);
+            return;
+        }
+
+        let waiting = self.client_transactions.entry(tx).or_default();
+        let from_client = waiting.iter().filter(|(c, _)| *c == client_id).count();
+        if from_client >= MAX_JOINED_REQUESTS_PER_CLIENT {
+            self.refused_joins += 1;
+            if self.refused_joins.is_power_of_two() {
+                tracing::info!(
+                    %tx,
+                    %client_id,
+                    %request_id,
+                    limit = MAX_JOINED_REQUESTS_PER_CLIENT,
+                    total_refused = self.refused_joins,
+                    "Refused a request: its client already has the maximum number of \
+                     identical requests waiting. Logged at powers of two of the running total"
+                );
+            }
+            let refusal = Err(ErrorKind::OperationError {
+                cause: "too many identical requests are already waiting for this operation; \
+                        it is still running and they will get its result"
+                    .into(),
+            }
+            .into());
+            // A refused delivery is counted and logged by `deliver`.
+            self.client_responses
+                .deliver(client_id, request_id, refusal);
+            return;
+        }
+        waiting.push((client_id, request_id));
+
         tracing::info!(
-            "Delivering result for transaction {} to {} clients",
+            "Registered transaction {} for client {} (request {}), total requests: {}",
             tx,
-            client_count
+            client_id,
+            request_id,
+            waiting.len()
+        );
+    }
+
+    /// Send `result` to each of `requests`.
+    fn deliver_result(
+        &self,
+        tx: Transaction,
+        requests: Vec<(ClientId, RequestId)>,
+        result: &HostResult,
+    ) {
+        tracing::info!(
+            "Delivering result for transaction {} to {} requests",
+            tx,
+            requests.len()
         );
 
         if let Ok(HostResponse::ContractResponse(ContractResponse::GetResponse {
             key,
             state,
             ..
-        })) = result.as_ref()
+        })) = result
         {
             tracing::info!(
                 "Contract GET response ready for delivery: contract={} bytes={}",
@@ -347,25 +371,11 @@ impl<T: TimeSource> SessionActor<T> {
             );
         }
 
-        // Optimized 1→N delivery with RequestId correlation
-        for client_id in waiting_clients {
-            // Look up the RequestId for this (transaction, client) pair
-            let request_id = self
-                .client_request_ids
-                .remove(&(tx, client_id))
-                .unwrap_or_else(|| {
-                    tracing::warn!(
-                        "No RequestId found for transaction {} and client {}, using default",
-                        tx,
-                        client_id
-                    );
-                    RequestId::new()
-                });
-
+        for (client_id, request_id) in requests {
             // A refusal is counted and logged by `deliver`.
             if self
                 .client_responses
-                .deliver(client_id, request_id, (*result).clone())
+                .deliver(client_id, request_id, result.clone())
             {
                 tracing::debug!(
                     "Delivered result for transaction {} to client {} with request correlation {}",
@@ -375,45 +385,23 @@ impl<T: TimeSource> SessionActor<T> {
                 );
             }
         }
-
-        if client_count > 1 {
-            tracing::debug!(
-                "Successfully delivered result for transaction {} to {} clients via optimized 1→N fanout with RequestId correlation",
-                tx,
-                client_count
-            );
-        }
     }
 
-    /// CORE: 1→N Result Delivery with RequestId correlation
-    /// Optimized with Arc<HostResult> to minimize cloning overhead in 1→N delivery
-    async fn handle_result_delivery(
-        &mut self,
-        tx: Transaction,
-        result: std::sync::Arc<crate::client_events::HostResult>,
-    ) {
+    /// Answer every request waiting for `tx`, and cache the result for requests that
+    /// are registered later.
+    fn handle_result_delivery(&mut self, tx: Transaction, result: std::sync::Arc<HostResult>) {
         tracing::debug!(
             "Session actor attempting to deliver result for transaction {}, registered transactions: {}",
             tx,
             self.client_transactions.len()
         );
 
-        let mut recipients = HashSet::new();
-        let now = self.time_source.now();
-        let mut entry = self.take_or_new_entry(tx, &result, now);
-        if let Some(waiting_clients) = self.client_transactions.remove(&tx) {
-            for client_id in waiting_clients {
-                if entry.delivered_clients.insert(client_id) {
-                    recipients.insert(client_id);
-                } else {
-                    self.client_request_ids.remove(&(tx, client_id));
-                }
-            }
-        }
-        self.cache_result(tx, entry);
-
-        if !recipients.is_empty() {
-            self.deliver_result_to_clients(tx, recipients, result);
+        self.cache_result(
+            tx,
+            PendingResult::new(result.clone(), self.time_source.now()),
+        );
+        if let Some(requests) = self.client_transactions.remove(&tx) {
+            self.deliver_result(tx, requests, &result);
         } else {
             tracing::debug!(
                 "No clients waiting for transaction result: {}, caching response for deferred delivery",
@@ -422,103 +410,42 @@ impl<T: TimeSource> SessionActor<T> {
         }
     }
 
-    /// Handle result delivery with a specific RequestId
-    async fn handle_result_delivery_with_request_id(
+    /// Answer only the request `request_id`, leaving others waiting for `tx`.
+    fn handle_result_delivery_with_request_id(
         &mut self,
         tx: Transaction,
         result: std::sync::Arc<HostResult>,
         request_id: RequestId,
     ) {
-        let now = self.time_source.now();
-
-        // Find the specific client associated with this RequestId
-        let mut target_client = None;
-
-        // Search for the client that has this RequestId for this transaction
-        for ((tx_key, client_id), stored_request_id) in &self.client_request_ids {
-            if *tx_key == tx && *stored_request_id == request_id {
-                target_client = Some(*client_id);
-                break;
-            }
-        }
-
-        if let Some(client_id) = target_client {
-            // Remove the specific client from waiting
-            if let Some(waiting_clients) = self.client_transactions.get_mut(&tx) {
-                waiting_clients.remove(&client_id);
-
-                // Clean up if no more clients waiting
-                if waiting_clients.is_empty() {
-                    self.client_transactions.remove(&tx);
-                }
-            }
-
-            // Remove the RequestId correlation
-            self.client_request_ids.remove(&(tx, client_id));
-
-            // Deliver result to the specific client
-            // A refusal is counted and logged by `deliver`.
-            if self
-                .client_responses
-                .deliver(client_id, request_id, (*result).clone())
-            {
-                let mut entry = self.take_or_new_entry(tx, &result, now);
-                entry.delivered_clients.insert(client_id);
-                self.cache_result(tx, entry);
-
-                tracing::debug!(
-                    "Delivered result for transaction {} to specific client {} with request correlation {}",
-                    tx,
-                    client_id,
-                    request_id
-                );
-            }
-        } else {
+        let request = self.client_transactions.get_mut(&tx).and_then(|waiting| {
+            let index = waiting.iter().position(|(_, id)| *id == request_id)?;
+            Some(waiting.remove(index))
+        });
+        let Some(request) = request else {
             tracing::warn!(
                 "No client found for transaction {} with request ID {}, falling back to general delivery",
                 tx,
                 request_id
             );
-            // Fall back to general delivery mechanism
-            self.handle_result_delivery(tx, result).await;
+            self.handle_result_delivery(tx, result);
+            return;
+        };
+        if self.client_transactions.get(&tx).is_some_and(Vec::is_empty) {
+            self.client_transactions.remove(&tx);
         }
+        self.cache_result(
+            tx,
+            PendingResult::new(result.clone(), self.time_source.now()),
+        );
+        self.deliver_result(tx, vec![request], &result);
     }
 
     /// Clean up client from all transaction mappings on disconnect
     fn cleanup_client_transactions(&mut self, client_id: ClientId) {
-        // Remove the client from every transaction, remembering the
-        // transactions nobody else waits for.
-        let mut emptied: HashSet<Transaction> = HashSet::new();
-        self.client_transactions.retain(|tx, clients| {
-            clients.remove(&client_id);
-            if clients.is_empty() {
-                emptied.insert(*tx);
-            }
-            !clients.is_empty()
+        self.client_transactions.retain(|_, waiting| {
+            waiting.retain(|(client, _)| *client != client_id);
+            !waiting.is_empty()
         });
-
-        // One pass over the RequestId mappings: this client's, and those of
-        // transactions that no client waits for any more.
-        self.client_request_ids
-            .retain(|(t, c), _| *c != client_id && !emptied.contains(t));
-    }
-
-    /// The cached entry for `tx`, taken out of the cache and updated with `result`, or a
-    /// new one. Put it back with [`Self::cache_result`].
-    fn take_or_new_entry(
-        &mut self,
-        tx: Transaction,
-        result: &std::sync::Arc<HostResult>,
-        now: Instant,
-    ) -> PendingResult {
-        match self.pending_results.pop(&tx) {
-            Some(mut entry) => {
-                entry.result = result.clone();
-                entry.touch(now);
-                entry
-            }
-            None => PendingResult::new(result.clone(), now),
-        }
     }
 
     /// Cache `entry` as the most recently used, evicting the least recently used
@@ -565,8 +492,8 @@ impl<T: TimeSource> SessionActor<T> {
     /// # Cleanup Strategy (Lazy Evaluation)
     ///
     /// 1. **Skip if empty**: Early return if no cached results
-    /// 2. **Identify active transactions**: Collect all transactions that still have waiting clients
-    /// 3. **TTL-based removal**: Remove inactive entries older than `PENDING_RESULT_TTL`
+    /// 2. **TTL-based removal**: Remove entries older than `PENDING_RESULT_TTL`, except those
+    ///    of transactions that still have waiting clients
     ///
     /// # Lazy Evaluation Implications
     ///
@@ -578,16 +505,12 @@ impl<T: TimeSource> SessionActor<T> {
             return;
         }
 
-        let mut active_txs: HashSet<Transaction> =
-            self.client_transactions.keys().copied().collect();
-        active_txs.extend(self.client_request_ids.keys().map(|(tx, _)| *tx));
-
         let now = self.time_source.now();
         let stale: Vec<Transaction> = self
             .pending_results
             .iter()
             .filter_map(|(tx, pending)| {
-                if active_txs.contains(tx) {
+                if self.client_transactions.contains_key(tx) {
                     return None;
                 }
                 if now.duration_since(pending.last_accessed) > PENDING_RESULT_TTL {
@@ -600,15 +523,6 @@ impl<T: TimeSource> SessionActor<T> {
 
         for tx in stale {
             self.pending_results.pop(&tx);
-        }
-    }
-
-    fn cleanup_transaction_entry(&mut self, tx: Transaction, client_id: ClientId) {
-        if let Some(waiting_clients) = self.client_transactions.get_mut(&tx) {
-            waiting_clients.remove(&client_id);
-            if waiting_clients.is_empty() {
-                self.client_transactions.remove(&tx);
-            }
         }
     }
 }
@@ -995,29 +909,23 @@ mod tests {
         let client_id = ClientId::FIRST;
         let request_id = RequestId::new();
 
-        actor
-            .client_transactions
-            .entry(tx)
-            .or_default()
-            .insert(client_id);
-        actor.client_request_ids.insert((tx, client_id), request_id);
-
-        // Verify client is registered
-        assert!(
-            actor
-                .client_transactions
-                .get(&tx)
-                .unwrap()
-                .contains(&client_id)
-        );
-        assert!(actor.client_request_ids.contains_key(&(tx, client_id)));
+        // Two requests of this client and one of another wait for `tx`; only this
+        // client waits for `tx2`.
+        let tx2 = Transaction::new::<PutMsg>();
+        let other = (ClientId::next(), RequestId::new());
+        actor.register_request(tx, client_id, request_id);
+        actor.register_request(tx, other.0, other.1);
+        actor.register_request(tx, client_id, RequestId::new());
+        actor.register_request(tx2, client_id, RequestId::new());
+        assert_eq!(actor.client_transactions[&tx].len(), 3);
+        assert_eq!(actor.client_transactions[&tx2].len(), 1);
 
         // Simulate client disconnect
         actor.cleanup_client_transactions(client_id);
 
-        // Verify client and RequestId mappings removed
-        assert!(!actor.client_transactions.contains_key(&tx));
-        assert!(!actor.client_request_ids.contains_key(&(tx, client_id)));
+        // All of its requests are gone, and the other client's is not.
+        assert_eq!(actor.client_transactions[&tx], [other]);
+        assert!(!actor.client_transactions.contains_key(&tx2));
     }
 
     #[tokio::test]
@@ -1186,6 +1094,177 @@ mod tests {
         actor_handle.await.unwrap();
     }
 
+    /// Route `request_id` through the real deduplication layer and register it
+    /// with the actor, as the client event loop does for an UPDATE. Returns the
+    /// transaction and whether it is a new one.
+    async fn send_same_update(
+        router: &crate::node::RequestRouter,
+        actor: &mut SessionActorImpl,
+        client_id: ClientId,
+        request_id: RequestId,
+    ) -> (Transaction, bool) {
+        use freenet_stdlib::prelude::{
+            CodeHash, ContractInstanceId, ContractKey, RelatedContracts, StateDelta, UpdateData,
+        };
+        let (tx, is_new) = router
+            .route_request(crate::node::DeduplicatedRequest::Update {
+                key: ContractKey::from_id_and_code(
+                    ContractInstanceId::new([1; 32]),
+                    CodeHash::new([2; 32]),
+                ),
+                update_data: UpdateData::Delta(StateDelta::from(vec![3])),
+                related_contracts: RelatedContracts::new(),
+                client_id,
+                request_id,
+            })
+            .await
+            .unwrap();
+        actor
+            .process_message(SessionMessage::RegisterTransaction {
+                tx,
+                client_id,
+                request_id,
+            })
+            .await;
+        (tx, is_new)
+    }
+
+    /// A client that sends the same UPDATE again while the first is running gets a
+    /// reply to each request, in the order it sent them. Keeping one request per
+    /// client left the first one without a reply forever.
+    #[tokio::test]
+    async fn same_client_joined_requests_each_get_a_response() {
+        let (_session_tx, session_rx) = mpsc::channel(1);
+        let (mut responses, responses_tx) = crate::contract::client_responses_channel();
+        let mut actor = SessionActor::new(session_rx, responses_tx);
+        let router = crate::node::RequestRouter::new();
+
+        let client = ClientId::next();
+        let other = ClientId::next();
+        let sent = [client, other, client].map(|client| (client, RequestId::new()));
+        let mut txs = Vec::new();
+        for (client_id, request_id) in sent {
+            txs.push(send_same_update(&router, &mut actor, client_id, request_id).await);
+        }
+        let tx = txs[0].0;
+        assert_eq!(txs, [(tx, true), (tx, false), (tx, false)], "not joined");
+
+        let response = Arc::new(Ok(HostResponse::Ok));
+        for _ in 0..2 {
+            // The second delivery finds nobody waiting.
+            actor
+                .process_message(SessionMessage::DeliverHostResponse {
+                    tx,
+                    response: response.clone(),
+                })
+                .await;
+        }
+
+        let mut answered = Vec::new();
+        while let Ok((client_id, request_id, result)) = responses.try_recv() {
+            assert!(result.is_ok());
+            answered.push((client_id, request_id));
+        }
+        assert_eq!(answered, sent);
+        assert!(actor.client_transactions.is_empty());
+    }
+
+    /// A request that was joined to a running UPDATE but is registered only after the
+    /// result arrived gets that result, although its client already got a reply to an
+    /// earlier request.
+    #[tokio::test]
+    async fn same_client_request_joining_after_completion_gets_the_result() {
+        let (_session_tx, session_rx) = mpsc::channel(1);
+        let (mut responses, responses_tx) = crate::contract::client_responses_channel();
+        let mut actor = SessionActor::new(session_rx, responses_tx);
+        let router = crate::node::RequestRouter::new();
+
+        let client_id = ClientId::next();
+        let first = RequestId::new();
+        let (tx, _) = send_same_update(&router, &mut actor, client_id, first).await;
+        actor
+            .process_message(SessionMessage::DeliverHostResponse {
+                tx,
+                response: Arc::new(Ok(HostResponse::Ok)),
+            })
+            .await;
+        assert_eq!(responses.try_recv().expect("first reply").1, first);
+
+        for _ in 0..2 {
+            let late = RequestId::new();
+            let joined = send_same_update(&router, &mut actor, client_id, late).await;
+            assert_eq!(joined, (tx, false), "not joined");
+            let (to, request_id, result) = responses.try_recv().expect("late reply");
+            assert_eq!((to, request_id), (client_id, late));
+            assert!(result.is_ok());
+            assert!(responses.try_recv().is_err(), "one reply per request");
+        }
+        assert!(actor.client_transactions.is_empty());
+    }
+
+    /// Over the limit, a further identical request is answered with an error at once
+    /// instead of waiting, while those within it, and another client's, get the result.
+    #[tokio::test]
+    async fn joined_requests_over_the_limit_are_refused_with_an_error() {
+        let (_session_tx, session_rx) = mpsc::channel(1);
+        let (mut responses, responses_tx) = crate::contract::client_responses_channel();
+        let mut actor = SessionActor::new(session_rx, responses_tx);
+
+        let tx = Transaction::new::<PutMsg>();
+        let client = ClientId::next();
+        let mut waiting: Vec<_> = (0..MAX_JOINED_REQUESTS_PER_CLIENT)
+            .map(|_| (client, RequestId::new()))
+            .collect();
+        for (client_id, request_id) in &waiting {
+            actor.register_request(tx, *client_id, *request_id);
+        }
+        assert!(responses.try_recv().is_err(), "refused within the limit");
+
+        let over = RequestId::new();
+        actor.register_request(tx, client, over);
+        let (to, request_id, result) = responses.try_recv().expect("refused at once");
+        assert_eq!((to, request_id), (client, over));
+        assert!(result.unwrap_err().to_string().contains("too many"));
+        assert_eq!(actor.refused_joins, 1);
+
+        let other = (ClientId::next(), RequestId::new());
+        actor.register_request(tx, other.0, other.1);
+        waiting.push(other);
+
+        actor.handle_result_delivery(tx, Arc::new(Ok(HostResponse::Ok)));
+        let mut answered = Vec::new();
+        while let Ok((client_id, request_id, result)) = responses.try_recv() {
+            assert!(result.is_ok());
+            answered.push((client_id, request_id));
+        }
+        assert_eq!(answered, waiting);
+    }
+
+    /// Delivery to one request leaves the client's other request waiting.
+    #[tokio::test]
+    async fn delivery_by_request_id_answers_only_that_request() {
+        let (_session_tx, session_rx) = mpsc::channel(1);
+        let (mut responses, responses_tx) = crate::contract::client_responses_channel();
+        let mut actor = SessionActor::new(session_rx, responses_tx);
+
+        let tx = Transaction::new::<PutMsg>();
+        let [first, second] = [RequestId::new(), RequestId::new()];
+        actor.register_request(tx, ClientId::FIRST, first);
+        actor.register_request(tx, ClientId::FIRST, second);
+        for request_id in [second, first] {
+            actor
+                .process_message(SessionMessage::DeliverHostResponseWithRequestId {
+                    tx,
+                    response: Arc::new(Ok(HostResponse::Ok)),
+                    request_id,
+                })
+                .await;
+            assert_eq!(responses.try_recv().expect("delivered").1, request_id);
+            assert!(responses.try_recv().is_err());
+        }
+        assert!(actor.client_transactions.is_empty());
+    }
+
     // =========================================================================
     // Cache eviction tests using SharedMockTimeSource
     // =========================================================================
@@ -1263,10 +1342,7 @@ mod tests {
                 .put(tx, PendingResult::new(result, now));
             actor
                 .client_transactions
-                .entry(tx)
-                .or_default()
-                .insert(client_id);
-            actor.client_request_ids.insert((tx, client_id), request_id);
+                .insert(tx, vec![(client_id, request_id)]);
 
             // Advance time past TTL
             time_source.advance_time(Duration::from_secs(120));
@@ -1452,42 +1528,6 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn duplicate_delivery_cleans_up_client_request_id() {
-            let time_source = SharedMockTimeSource::new();
-            let (_session_tx, mut actor) = create_test_actor_with_time(time_source);
-
-            let tx = Transaction::new::<PutMsg>();
-            let client_id = ClientId::FIRST;
-            let req1 = RequestId::new();
-            let req2 = RequestId::new();
-            let result = Arc::new(Ok(HostResponse::Ok));
-
-            // First registration and delivery adds client_id to entry.delivered_clients.
-            actor
-                .client_transactions
-                .entry(tx)
-                .or_default()
-                .insert(client_id);
-            actor.client_request_ids.insert((tx, client_id), req1);
-            actor.handle_result_delivery(tx, result.clone()).await;
-            assert!(!actor.client_request_ids.contains_key(&(tx, client_id)));
-
-            // Second registration + delivery for the same (tx, client_id) while
-            // already in delivered_clients must still clean up client_request_ids.
-            actor
-                .client_transactions
-                .entry(tx)
-                .or_default()
-                .insert(client_id);
-            actor.client_request_ids.insert((tx, client_id), req2);
-            actor.handle_result_delivery(tx, result).await;
-            assert!(
-                !actor.client_request_ids.contains_key(&(tx, client_id)),
-                "duplicate delivery skip must remove (tx, client_id) from client_request_ids"
-            );
-        }
-
-        #[tokio::test]
         async fn duplicate_register_transaction_cleans_up_maps_and_allows_ttl_prune() {
             let time_source = SharedMockTimeSource::new();
             let (_session_tx, mut actor) = create_test_actor_with_time(time_source.clone());
@@ -1512,12 +1552,10 @@ mod tests {
                 })
                 .await;
             assert!(!actor.client_transactions.contains_key(&tx));
-            assert!(!actor.client_request_ids.contains_key(&(tx, client_id)));
             assert!(actor.pending_results.contains_key(&tx));
 
-            // A duplicate RegisterTransaction for an already-delivered (tx, client_id)
-            // must not leave stale entries in client_transactions or client_request_ids,
-            // nor pin pending_results past PENDING_RESULT_TTL.
+            // Another request of a client that already got the result must not leave a
+            // stale entry in client_transactions, nor pin pending_results past PENDING_RESULT_TTL.
             actor
                 .process_message(SessionMessage::RegisterTransaction {
                     tx,
@@ -1528,10 +1566,6 @@ mod tests {
             assert!(
                 !actor.client_transactions.contains_key(&tx),
                 "duplicate RegisterTransaction must not leak client_transactions"
-            );
-            assert!(
-                !actor.client_request_ids.contains_key(&(tx, client_id)),
-                "duplicate RegisterTransaction must not leak client_request_ids"
             );
 
             time_source.advance_time(PENDING_RESULT_TTL + Duration::from_secs(1));
@@ -1698,7 +1732,6 @@ mod tests {
                 assert!(result.unwrap_err().to_string().contains("too large"));
                 assert!(actor.pending_results.total_bytes() < 4 * KIB);
                 assert!(actor.client_transactions.is_empty());
-                assert!(actor.client_request_ids.is_empty());
             }
             assert!(actor.pending_results.contains_key(&small));
             assert_eq!(actor.dropped_for_bytes, 2);
