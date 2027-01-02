@@ -5235,6 +5235,10 @@ mod route_attempt_driver_tests {
     /// Peers tried by earlier attempts stay out of the wire filter: a mark
     /// there excludes the peer at every hop, so a sole host that merely timed
     /// out would become unreachable to the retry.
+    ///
+    /// Both are checked by comparing the filter's bits with a filter that holds
+    /// the originator alone. `!probably_visited(peer)` would fail now and then:
+    /// each attempt's transaction is random, and some ids give a false positive.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn originator_subscribe_wire_visited_matches_attempt_tx_keys() {
         let (op_manager, rx, peers, _guards) = op_manager_with_peers("sub-wire-visited", 3).await;
@@ -5250,18 +5254,14 @@ mod route_attempt_driver_tests {
             op_manager.clone(),
             rx,
             crate::message::TransactionType::Subscribe,
-            move |_, msg, target| {
+            move |_, msg, _| {
                 if let NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request {
                     id,
                     visited,
                     ..
                 })) = msg
                 {
-                    seen.lock().push((
-                        // As the receiving relay does.
-                        visited.clone().with_transaction(id),
-                        target.expect("subscribe attempts carry a target"),
-                    ));
+                    seen.lock().push((*id, visited.clone()));
                 }
                 Step {
                     hop: None,
@@ -5277,22 +5277,23 @@ mod route_attempt_driver_tests {
 
         let requests = requests.lock();
         assert!(requests.len() >= 2, "a retry must have been made");
-        let unrelated: std::net::SocketAddr = "203.0.113.7:4242".parse().unwrap();
-        for (attempt, (visited, _)) in requests.iter().enumerate() {
+        // Only the bits are serialized, as on the wire.
+        let bits = |filter: &VisitedPeers| bincode::serialize(filter).expect("serializes");
+        for (attempt, (id, visited)) in requests.iter().enumerate() {
+            // As the receiving relay does.
+            let received = visited.clone().with_transaction(id);
             assert!(
-                visited.probably_visited(own_addr),
+                received.probably_visited(own_addr),
                 "attempt {attempt}: the receiver must see the originator as visited"
             );
-            assert!(
-                !visited.probably_visited(unrelated),
-                "attempt {attempt}: an unrelated peer must not look visited"
+            let mut originator_only = VisitedPeers::new(id);
+            originator_only.mark_visited(own_addr);
+            assert_eq!(
+                bits(visited),
+                bits(&originator_only),
+                "attempt {attempt}: only the originator may be marked; peers tried \
+                 before must stay routable"
             );
-            for (_, tried) in &requests[..attempt] {
-                assert!(
-                    !visited.probably_visited(*tried),
-                    "attempt {attempt}: {tried} was tried before but must stay routable"
-                );
-            }
         }
     }
 
