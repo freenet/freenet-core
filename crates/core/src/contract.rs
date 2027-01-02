@@ -5674,13 +5674,11 @@ async fn admit_to_fair_queue<CH>(
 /// room when a higher-priority (foreground) event is rejected *for lack of
 /// global capacity* (#4534).
 ///
-/// Eviction is attempted ONLY when ALL of:
-/// - the rejected event is foreground (`> Background`), and
-/// - the rejection reason is [`RejectReason::GlobalCapacity`] — a
-///   [`RejectReason::PerContract`] rejection cannot be helped by evicting
-///   Background (a different tier/contract), so we skip the wasted shed and the
-///   identical-failure retry (review of #4534), and
-/// - there is queued `Background` to shed.
+/// Eviction is attempted ONLY when it will admit the event, which
+/// [`fair_queue::FairEventQueue::background_to_evict`] decides: the event is
+/// foreground (`> Background`), its contract is not at its own cap, and enough
+/// `Background` is queued to bring the queue under the event's cap. Otherwise
+/// nothing is shed, because the retry would fail identically.
 ///
 /// The evicted background events get best-effort queue-full responses (they
 /// re-emit on their next cycle), then the foreground event is retried once. If
@@ -5700,14 +5698,8 @@ async fn push_with_background_eviction<CH>(
         Err(rejected) => rejected,
     };
 
-    let eviction_can_help = priority > fair_queue::Priority::Background
-        && rejected.reason == fair_queue::RejectReason::GlobalCapacity
-        && fair_queue.background_queued() > 0;
-
-    if eviction_can_help {
-        // Reclaim at most the reserve's worth of slots in one shot — enough to
-        // admit a burst of client work without unbounded eviction churn.
-        let evicted = fair_queue.evict_background(fair_queue::CLIENT_LOCAL_RESERVE);
+    if let Some(to_evict) = fair_queue.background_to_evict(priority, rejected.reason) {
+        let evicted = fair_queue.evict_background(to_evict);
         for shed in evicted {
             track_pending_reclamation_if_evict(contract_handler, &shed);
             send_queue_full_response(contract_handler.channel(), Box::new(shed)).await;
@@ -5716,7 +5708,8 @@ async fn push_with_background_eviction<CH>(
         match fair_queue.try_push(rejected.id, rejected.event, rejected.priority) {
             Ok(()) => return,
             Err(still_rejected) => {
-                // Terminal: eviction did not free enough room (#4917).
+                // Not expected, as `background_to_evict` asked for enough room,
+                // but the event must still be answered and counted (#4917).
                 fair_queue.record_terminal_rejection(still_rejected.reason);
                 track_pending_reclamation_if_evict(contract_handler, &still_rejected);
                 send_queue_full_response(contract_handler.channel(), still_rejected).await;
@@ -5725,8 +5718,8 @@ async fn push_with_background_eviction<CH>(
         }
     }
 
-    // Terminal: eviction could not help (wrong priority, wrong reason, or no
-    // Background queued), so this event is refused (#4917).
+    // Terminal: eviction could not help (wrong priority, wrong reason, or too
+    // little Background queued), so this event is refused (#4917).
     fair_queue.record_terminal_rejection(rejected.reason);
     track_pending_reclamation_if_evict(contract_handler, &rejected);
     send_queue_full_response(contract_handler.channel(), rejected).await;
@@ -22508,5 +22501,160 @@ mod hol_4391_tests {
         .await;
         delegate_app_registry::remove_client(client);
         handle.abort();
+    }
+}
+
+/// `push_with_background_eviction` sheds `Background` work only when that
+/// admits the event it is making room for, and then sheds enough.
+#[cfg(test)]
+mod background_eviction_tests {
+    use super::*;
+    use fair_queue::{
+        CLIENT_LOCAL_RESERVE, FairEventQueue, FairQueueStats, MAX_QUEUED_PER_CONTRACT,
+        MAX_TOTAL_FAIR_QUEUE, Priority,
+    };
+
+    const SOFT_CAP: usize = MAX_TOTAL_FAIR_QUEUE - CLIENT_LOCAL_RESERVE;
+
+    /// A contract with nothing queued, and the first contract that `fill`
+    /// gives each foreground class.
+    const FRESH: u32 = 1;
+    const HOT_RELAY: u32 = 2000;
+    const HOT_CLIENT: u32 = 3000;
+
+    fn get_event(contract: u32) -> ContractHandlerEvent {
+        let mut id = [0u8; 32];
+        id[..4].copy_from_slice(&contract.to_le_bytes());
+        ContractHandlerEvent::GetQuery {
+            instance_id: ContractInstanceId::new(id),
+            return_contract_code: false,
+        }
+    }
+
+    /// Queue `count` events of `priority`, `MAX_QUEUED_PER_CONTRACT` to a
+    /// contract, starting at contract number `first`.
+    fn fill(queue: &mut FairEventQueue, priority: Priority, first: u32, count: usize) {
+        for n in 0..count {
+            queue
+                .try_push(
+                    handler::EventId { id: n as u64 },
+                    get_event(first + (n / MAX_QUEUED_PER_CONTRACT) as u32),
+                    priority,
+                )
+                .expect("the fill stays under every cap");
+        }
+    }
+
+    /// Fill a queue, push one more event for `contract` through
+    /// `push_with_background_eviction`, and return the stats before and after.
+    async fn push_into(
+        (background, relay, client): (usize, usize, usize),
+        contract: u32,
+        priority: Priority,
+    ) -> (FairQueueStats, FairQueueStats) {
+        let mut handler = MockWasmContractHandler::new_test(
+            handler::contract_handler_channel().1,
+            None,
+            "background_eviction",
+        )
+        .await;
+        let mut queue = FairEventQueue::new();
+        fill(&mut queue, Priority::Background, 1000, background);
+        fill(&mut queue, Priority::NetworkRelay, HOT_RELAY, relay);
+        fill(&mut queue, Priority::ClientLocal, HOT_CLIENT, client);
+        let before = queue.stats();
+        push_with_background_eviction(
+            &mut handler,
+            &mut queue,
+            handler::EventId { id: u64::MAX },
+            get_event(contract),
+            priority,
+        )
+        .await;
+        (before, queue.stats())
+    }
+
+    /// At the hard cap a relay event needs one more slot than the reserve.
+    /// Shedding exactly the reserve left the queue at the soft cap, so the
+    /// retry was refused after 256 `Background` events were lost.
+    #[tokio::test]
+    async fn relay_at_the_hard_cap_sheds_enough_background_to_be_admitted() {
+        let needed = CLIENT_LOCAL_RESERVE + 1;
+        let (before, after) = push_into(
+            (needed, SOFT_CAP - needed, CLIENT_LOCAL_RESERVE),
+            FRESH,
+            Priority::NetworkRelay,
+        )
+        .await;
+        assert_eq!(before.depth_total, MAX_TOTAL_FAIR_QUEUE);
+        assert_eq!(after.depth_network_relay, before.depth_network_relay + 1);
+        assert_eq!(after.background_shed, needed as u64);
+        assert_eq!(after.rejected_global_capacity, 0);
+    }
+
+    /// When shedding every `Background` event would still leave no room, the
+    /// relay event is refused and the `Background` work stays queued.
+    #[tokio::test]
+    async fn relay_that_cannot_be_admitted_sheds_no_background() {
+        // 156 over the soft cap with 10 to shed, and at the hard cap with one
+        // event too few to shed.
+        let one_short = CLIENT_LOCAL_RESERVE;
+        for fill in [
+            (10, SOFT_CAP - 10, 156),
+            (one_short, SOFT_CAP - one_short, CLIENT_LOCAL_RESERVE),
+        ] {
+            let (before, after) = push_into(fill, FRESH, Priority::NetworkRelay).await;
+            assert_eq!(after.background_shed, 0, "{fill:?}");
+            assert_eq!(after.depth_total, before.depth_total, "{fill:?}");
+            assert_eq!(after.rejected_global_capacity, 1, "{fill:?}");
+        }
+    }
+
+    /// A contract at its own cap is refused for that reason even when the
+    /// queue is full too, so no `Background` work is shed for it.
+    #[tokio::test]
+    async fn contract_at_its_own_cap_in_a_full_queue_sheds_no_background() {
+        for (client, priority, hot) in [
+            (0, Priority::NetworkRelay, HOT_RELAY),
+            (CLIENT_LOCAL_RESERVE, Priority::NetworkRelay, HOT_RELAY),
+            (CLIENT_LOCAL_RESERVE, Priority::ClientLocal, HOT_CLIENT),
+        ] {
+            let (before, after) = push_into((1000, SOFT_CAP - 1000, client), hot, priority).await;
+            assert_eq!(after.background_shed, 0, "{priority:?}, {client} client");
+            assert_eq!(after.depth_total, before.depth_total);
+            assert_eq!(after.rejected_per_contract, 1);
+            assert_eq!(after.rejected_global_capacity, 0);
+        }
+    }
+
+    /// A refused `Background` event never displaces other `Background` work.
+    #[tokio::test]
+    async fn background_in_a_full_queue_sheds_no_background() {
+        let (before, after) =
+            push_into((1000, SOFT_CAP - 1000, 0), FRESH, Priority::Background).await;
+        assert_eq!(after.background_shed, 0);
+        assert_eq!(after.depth_total, before.depth_total);
+        assert_eq!(after.rejected_global_capacity, 1);
+    }
+
+    /// Cases that already worked: one shed event is enough for a client at the
+    /// hard cap, and a relay at the soft cap sheds a whole reserve's worth, so
+    /// that a burst does not evict once per event.
+    #[tokio::test]
+    async fn background_is_still_shed_for_events_it_can_admit() {
+        let (before, after) = push_into(
+            (1, SOFT_CAP - 1, CLIENT_LOCAL_RESERVE),
+            FRESH,
+            Priority::ClientLocal,
+        )
+        .await;
+        assert_eq!(after.depth_client_local, before.depth_client_local + 1);
+        assert_eq!(after.background_shed, 1);
+
+        let (before, after) =
+            push_into((1000, SOFT_CAP - 1000, 0), FRESH, Priority::NetworkRelay).await;
+        assert_eq!(after.depth_network_relay, before.depth_network_relay + 1);
+        assert_eq!(after.background_shed, CLIENT_LOCAL_RESERVE as u64);
+        assert_eq!(after.rejected_global_capacity, 0);
     }
 }
