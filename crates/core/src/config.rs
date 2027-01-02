@@ -107,7 +107,7 @@ pub(crate) const MIN_COMPATIBLE_VERSION: &str = env!("FREENET_MIN_COMPATIBLE_VER
 // Initialize the executor once.
 static ASYNC_RT: LazyLock<Option<Runtime>> = LazyLock::new(GlobalExecutor::initialize_async_rt);
 
-const DEFAULT_TRANSIENT_BUDGET: usize = 2048;
+pub(crate) const DEFAULT_TRANSIENT_BUDGET: usize = 2048;
 const DEFAULT_TRANSIENT_TTL_SECS: u64 = 30;
 const DEFAULT_EVENT_LOOP_CHANNEL_CAPACITY: usize = 2048;
 

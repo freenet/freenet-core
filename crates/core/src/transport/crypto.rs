@@ -149,8 +149,47 @@ impl TransportKeypair {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone)]
 pub struct TransportPublicKey(PublicKey);
+
+impl TransportPublicKey {
+    /// The one reduced encoding of this key's X25519 u-coordinate:
+    /// little-endian, top bit clear, below the field prime `2^255 - 19`.
+    ///
+    /// Every key derived from a secret is already that. Only bytes a peer made
+    /// up can differ, because `from_bytes` and deserialization accept any 32.
+    fn canonical_bytes(&self) -> [u8; 32] {
+        let mut bytes = *self.0.as_bytes();
+        // X25519 ignores the top bit.
+        bytes[31] &= 0x7f;
+        // At least the prime, whose bytes are ed ff .. ff 7f: subtract it.
+        if bytes[31] == 0x7f && bytes[0] >= 0xed && bytes[1..31].iter().all(|b| *b == 0xff) {
+            let reduced = bytes[0] - 0xed;
+            bytes = [0; 32];
+            bytes[0] = reduced;
+        }
+        bytes
+    }
+}
+
+/// Equality, hash and order all use the canonical encoding, so they agree with
+/// each other, and equality and hash with `x25519_dalek::PublicKey`. That
+/// type's own comparison does Curve25519 field arithmetic on every call, which
+/// showed up in gateway profiles because peer scans compare keys once per
+/// connection. Public keys are not secret, so this need not be constant time.
+impl PartialEq for TransportPublicKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.canonical_bytes() == other.canonical_bytes()
+    }
+}
+
+impl Eq for TransportPublicKey {}
+
+impl std::hash::Hash for TransportPublicKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.canonical_bytes().hash(state);
+    }
+}
 
 impl PartialOrd for TransportPublicKey {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
@@ -160,7 +199,7 @@ impl PartialOrd for TransportPublicKey {
 
 impl Ord for TransportPublicKey {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.0.as_bytes().cmp(other.0.as_bytes())
+        self.canonical_bytes().cmp(&other.canonical_bytes())
     }
 }
 
@@ -1003,5 +1042,73 @@ pub(crate) mod contributory_tests {
             let packet = keypair.public.encrypt(b"intro payload");
             assert_eq!(keypair.secret.decrypt(&packet).unwrap(), b"intro payload");
         }
+    }
+}
+
+#[cfg(test)]
+mod public_key_equality_tests {
+    use super::*;
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+
+    /// Encodings around every boundary of `canonical_bytes`.
+    fn encodings() -> Vec<[u8; 32]> {
+        let with = |first: u8, middle: u8, last: u8| {
+            let mut bytes = [middle; 32];
+            bytes[0] = first;
+            bytes[31] = last;
+            bytes
+        };
+        let mut all = vec![
+            with(0, 0, 0),          // 0
+            with(1, 0, 0),          // 1
+            with(18, 0, 0),         // 18
+            with(0xec, 0xff, 0x7f), // p - 1, the largest canonical value
+            with(0xed, 0xff, 0x7f), // p, an alias of 0
+            with(0xee, 0xff, 0x7f), // p + 1, an alias of 1
+            with(0xff, 0xff, 0x7f), // p + 18, an alias of 18
+            with(0xff, 0xff, 0x7e),
+            with(0xff, 0xfe, 0x7f),
+            with(0, 0, 0x80),       // 0 with the ignored top bit set
+            with(0xed, 0xff, 0xff), // p with the ignored top bit set
+            with(0xec, 0xff, 0xff), // p - 1 with the ignored top bit set
+        ];
+        // Only byte 30 tells this from p.
+        let mut below_p = with(0xed, 0xff, 0x7f);
+        below_p[30] = 0xfe;
+        all.push(below_p);
+        // A real key, and the same key with the ignored top bit set.
+        let real = *TransportKeypair::new().public().as_bytes();
+        let mut aliased = real;
+        aliased[31] |= 0x80;
+        all.extend([real, aliased]);
+        all
+    }
+
+    #[test]
+    fn equality_hash_and_order_match_the_field_element_comparison() {
+        let hasher = BuildHasherDefault::<DefaultHasher>::default();
+        let mut equal_but_differently_encoded = 0;
+        for a in encodings() {
+            let (key_a, dalek_a) = (TransportPublicKey::from_bytes(a), PublicKey::from(a));
+            assert_eq!(
+                hasher.hash_one(&key_a),
+                hasher.hash_one(dalek_a),
+                "hash of {a:02x?}"
+            );
+            for b in encodings() {
+                let (key_b, dalek_b) = (TransportPublicKey::from_bytes(b), PublicKey::from(b));
+                assert_eq!(key_a == key_b, dalek_a == dalek_b, "{a:02x?} vs {b:02x?}");
+                assert_eq!(
+                    key_a.cmp(&key_b).is_eq(),
+                    key_a == key_b,
+                    "order of {a:02x?} vs {b:02x?}"
+                );
+                if key_a == key_b {
+                    assert_eq!(hasher.hash_one(&key_a), hasher.hash_one(&key_b));
+                    equal_but_differently_encoded += usize::from(a != b);
+                }
+            }
+        }
+        assert!(equal_but_differently_encoded > 0, "no aliased pair tested");
     }
 }

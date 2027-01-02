@@ -1427,7 +1427,9 @@ impl Ring {
         };
         let my_distance = my_location.distance(contract_location);
 
-        let connections = self.connection_manager.get_connections_by_location();
+        // Runs once per hosted contract per cycle, so it scans the live map
+        // under its read lock instead of cloning it.
+        let connections = self.connection_manager.read_connections_by_location();
         let neighbors = connections.values().flat_map(|conns| {
             conns.iter().map(|conn| {
                 // A peer counts as a "closer routable neighbor" (so I'm NOT the
@@ -5108,7 +5110,7 @@ impl Ring {
             let conns = connections.get(loc).expect("key exists");
             // Sort connections for deterministic iteration order
             let mut sorted_conns: Vec<_> = conns.iter().collect();
-            sorted_conns.sort_by_key(|c| c.location.clone());
+            sorted_conns.sort_by(|a, b| a.location.cmp(&b.location));
             for conn in sorted_conns {
                 if let Some(addr) = conn.location.socket_addr() {
                     if skip_list.has_element(addr) || !seen.insert(addr) {
@@ -9962,6 +9964,30 @@ mod k_closest_source_tests {
              is_peer_ready in the routability mapping): k_closest falls back to \
              not-ready peers, so a not-ready closer neighbor is still a valid route \
              target and must keep this node from short-circuiting its renewal (#4440)."
+        );
+    }
+
+    /// `is_subscription_root` runs once per hosted contract per cycle. Cloning
+    /// the whole connection map in it cost 2.7% of a live gateway's CPU.
+    #[test]
+    fn is_subscription_root_does_not_clone_the_connection_map() {
+        let body = extract_fn_body(
+            production_source(),
+            "fn is_subscription_root(&self, contract_key: &ContractKey) -> bool {",
+        );
+        let code: String = body
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(|line| line.chars())
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(
+            code.contains("=self.connection_manager.read_connections_by_location();"),
+            "is_subscription_root must scan the connection map in place"
+        );
+        assert!(
+            !code.contains("get_connections_by_location") && !code.contains(".clone()"),
+            "is_subscription_root must not clone the connection map"
         );
     }
 
