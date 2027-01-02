@@ -5136,6 +5136,16 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                         snapshot.contract_control_lane_peak,
                     ),
                     (
+                        "allocator_allocated_bytes",
+                        snapshot.allocator_allocated_bytes,
+                    ),
+                    ("allocator_active_bytes", snapshot.allocator_active_bytes),
+                    (
+                        "allocator_resident_bytes",
+                        snapshot.allocator_resident_bytes,
+                    ),
+                    ("process_anon_rss_bytes", snapshot.process_anon_rss_bytes),
+                    (
                         "hosting_offer_declined_total",
                         snapshot.hosting_offer_declined_total,
                     ),
@@ -6639,6 +6649,10 @@ mod tests {
         info.client_response_queue_peak = Some(47);
         info.contract_lane_refused_control_total = Some(48);
         info.contract_control_lane_peak = Some(49);
+        info.allocator_allocated_bytes = Some(50);
+        info.allocator_active_bytes = Some(51);
+        info.allocator_resident_bytes = Some(52);
+        info.process_anon_rss_bytes = Some(53);
         let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info.clone())));
         for (key, want) in [
             ("ring_connections", 21),
@@ -6674,6 +6688,10 @@ mod tests {
             ("client_response_queue_peak", 47),
             ("contract_lane_refused_control_total", 48),
             ("contract_control_lane_peak", 49),
+            ("allocator_allocated_bytes", 50),
+            ("allocator_active_bytes", 51),
+            ("allocator_resident_bytes", 52),
+            ("process_anon_rss_bytes", 53),
         ] {
             assert_eq!(json[key], want, "{key} must reach the OTLP body");
         }
@@ -6698,6 +6716,10 @@ mod tests {
         assert_eq!(snap.get_lost_route_wait_success_total, Some(43));
         assert_eq!(snap.not_found_backoff_suppressed_total, Some(44));
         assert_eq!(snap.not_found_backoff_inconclusive_total, Some(45));
+        assert_eq!(snap.allocator_allocated_bytes, Some(50));
+        assert_eq!(snap.allocator_active_bytes, Some(51));
+        assert_eq!(snap.allocator_resident_bytes, Some(52));
+        assert_eq!(snap.process_anon_rss_bytes, Some(53));
 
         // Wire-order / old-layout bincode reader compatibility (#6722):
         // The 4 GET lost-route wait fields must be strictly appended after
@@ -6717,20 +6739,25 @@ mod tests {
         baseline.client_response_queue_peak = None;
         baseline.contract_lane_refused_control_total = None;
         baseline.contract_control_lane_peak = None;
+        baseline.allocator_allocated_bytes = None;
+        baseline.allocator_active_bytes = None;
+        baseline.allocator_resident_bytes = None;
+        baseline.process_anon_rss_bytes = None;
         let baseline_bytes = bincode::serialize(&EventKind::RouterSnapshot(Box::new(baseline)))
             .expect("bincode serialize baseline RouterSnapshot");
-        // Ten appended fields: the 4 GET lost-route wait counters, then
+        // Fourteen appended fields: the 4 GET lost-route wait counters, then
         // `not_found_backoff_suppressed_total` and
         // `not_found_backoff_inconclusive_total` (#6782), then the 4 contract
-        // handler queue fields (#3333).
+        // handler queue fields (#3333), then the 4 memory gauges
+        // (`allocator_*_bytes`, `process_anon_rss_bytes`).
         assert!(
-            baseline_bytes.ends_with(&[0u8; 10]),
-            "the 10 appended Option<u64> fields must encode as 10 trailing zero tag bytes when None"
+            baseline_bytes.ends_with(&[0u8; 14]),
+            "the 14 appended Option<u64> fields must encode as 14 trailing zero tag bytes when None"
         );
         // Anchor: `ghost_ring_entries_same_key_relocated_total = Some(39)` sits
         // immediately before those trailing zero tag bytes (1-byte tag `1` +
         // 8-byte little-endian `39`).
-        let anchor_start = baseline_bytes.len() - 10 - 9;
+        let anchor_start = baseline_bytes.len() - 14 - 9;
         assert_eq!(
             &baseline_bytes[anchor_start..anchor_start + 9],
             &[1u8, 39, 0, 0, 0, 0, 0, 0, 0],
@@ -6739,16 +6766,19 @@ mod tests {
         // Every byte before the appended fields is identical between baseline
         // and populated encodings, and the trailing bytes decode cleanly as
         // the populated Option<u64> values.
-        let prefix_len = baseline_bytes.len() - 10;
+        let prefix_len = baseline_bytes.len() - 14;
         assert_eq!(
             &encoded[..prefix_len],
             &baseline_bytes[..prefix_len],
             "appending GET lost-route wait fields must not perturb any earlier bincode bytes"
         );
         // A fixed-size array encodes like a tuple in bincode: no length prefix.
-        let tail: [Option<u64>; 10] = bincode::deserialize(&encoded[prefix_len..])
-            .expect("trailing bytes must decode as the 10 appended counters");
-        assert_eq!(tail, [40, 41, 42, 43, 44, 45, 46, 47, 48, 49].map(Some));
+        let tail: [Option<u64>; 14] = bincode::deserialize(&encoded[prefix_len..])
+            .expect("trailing bytes must decode as the 14 appended fields");
+        assert_eq!(
+            tail,
+            [40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53].map(Some)
+        );
         // Exercise bincode::deserialize with extra appended trailing bytes
         // (matching what an old-layout reader executes on a newer record).
         let mut with_future_tail = encoded.clone();
@@ -6780,6 +6810,10 @@ mod tests {
             "client_response_queue_peak",
             "contract_lane_refused_control_total",
             "contract_control_lane_peak",
+            "allocator_allocated_bytes",
+            "allocator_active_bytes",
+            "allocator_resident_bytes",
+            "process_anon_rss_bytes",
         ] {
             assert!(
                 obj.remove(key).is_some(),
@@ -6806,6 +6840,10 @@ mod tests {
         assert_eq!(legacy.client_response_queue_peak, None);
         assert_eq!(legacy.contract_lane_refused_control_total, None);
         assert_eq!(legacy.contract_control_lane_peak, None);
+        assert_eq!(legacy.allocator_allocated_bytes, None);
+        assert_eq!(legacy.allocator_active_bytes, None);
+        assert_eq!(legacy.allocator_resident_bytes, None);
+        assert_eq!(legacy.process_anon_rss_bytes, None);
 
         // JSON forwards compatibility: unknown trailing fields are ignored.
         let mut future_val = serde_json::to_value(&info).expect("serialize RouterSnapshotInfo");

@@ -880,30 +880,16 @@ fn compile_offloaded(
     }
 }
 
-/// Approximate compiled byte size of a `Module`, used to bound the module cache
-/// by total compiled bytes.
+/// Compiled byte size of a `Module`, used to bound the module cache by total
+/// compiled bytes.
 ///
-/// Uses `Module::serialize().len()` — the size of the module's serialized
-/// compiled artifact (machine code + metadata), which closely tracks the
-/// resident `Arc<CodeMemory>` footprint. This is measured exactly once per
-/// module, at cache-insert time, so its cost is amortized across every
-/// subsequent cache hit. On the rare serialize failure we fall back to the raw
-/// estimate of the WASM module's own reported size so the cache still accounts
-/// *something* for the entry rather than treating it as free.
+/// This is the length of the module's compiled image (machine code + metadata),
+/// which closely tracks the resident `Arc<CodeMemory>` footprint. It equals
+/// `Module::serialize().len()`, which returns a copy of the same image, but is
+/// read without allocating that copy (often several MiB).
 fn compiled_module_size(module: &Module) -> usize {
-    match module.serialize() {
-        Ok(bytes) => bytes.len(),
-        Err(e) => {
-            tracing::warn!(
-                "failed to serialize module for size accounting: {e}; \
-                 falling back to a 1 MiB estimate"
-            );
-            // Conservative non-zero fallback so an unmeasurable module still
-            // counts against the byte budget (never treated as size 0, which
-            // would let unbounded unmeasurable modules accumulate).
-            1024 * 1024
-        }
-    }
+    let image = module.image_range();
+    image.end.addr() - image.start.addr()
 }
 
 /// WASM native call stack limit in bytes (512 KiB, matching wasmtime's default).
@@ -9401,8 +9387,21 @@ mod tests {
         let module = engine.compile(SIMPLE_WASM).unwrap();
         let size = engine.module_compiled_size(&module);
         assert!(size > 0, "compiled size must be non-zero, got {size}");
-        // Sanity: serialize() agrees with our size helper.
+        // The image length is the serialized length, so the cache accounts the
+        // same bytes as when it measured by serializing.
         assert_eq!(size, module.serialize().unwrap().len());
+    }
+
+    /// Measuring a module must not copy its compiled image: the copy was
+    /// 140 MB of allocations over a short run fetching 200 contracts.
+    #[test]
+    fn measuring_a_module_does_not_allocate() {
+        let mut engine = WasmtimeEngine::new(&RuntimeConfig::default(), false).unwrap();
+        let module = engine.compile(SIMPLE_WASM).unwrap();
+        let (size, allocated) =
+            crate::util::alloc_count::allocated_by(|| engine.module_compiled_size(&module));
+        assert!(size > 0);
+        assert_eq!(allocated, 0, "measuring a {size} B module allocated");
     }
 
     /// Pin (issue #4441): `compile()` MUST offload to `spawn_blocking` when

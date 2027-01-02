@@ -2232,6 +2232,10 @@ impl Ring {
             snapshot.open_fds = open_fds;
             snapshot.fd_soft_limit = fd_soft_limit;
 
+            // Live allocations versus memory the allocator retains versus other
+            // anonymous memory.
+            crate::node::resource_metrics::fill_router_snapshot(&mut snapshot);
+
             // Chain-blame soak histogram (#5657). Hand-mirrored into
             // `event_kind_to_json` like every field here (pinned by
             // `router_snapshot_json_includes_timeout_label_histogram`).
@@ -3127,6 +3131,10 @@ impl Ring {
                 contract_lane_refused_control_total =
                     ?snapshot.contract_lane_refused_control_total,
                 contract_control_lane_peak = ?snapshot.contract_control_lane_peak,
+                allocator_allocated_bytes = ?snapshot.allocator_allocated_bytes,
+                allocator_active_bytes = ?snapshot.allocator_active_bytes,
+                allocator_resident_bytes = ?snapshot.allocator_resident_bytes,
+                process_anon_rss_bytes = ?snapshot.process_anon_rss_bytes,
                 "router_snapshot"
             );
 

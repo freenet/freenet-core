@@ -1758,9 +1758,10 @@ type SharedClientCounts = Arc<dashmap::DashMap<ClientId, usize>>;
 // SHARED ACROSS THE POOL (#5795). Each budget below is derived PER EXECUTOR, but
 // a `RuntimePool` holds ONE summary cache and ONE delta cache shared by all its
 // executors, sized to the AGGREGATE `pool_size × per-executor budget`
-// (`pool_summary_budget_for` / `pool_delta_budget_for`). That is exactly the
-// product the node already declared (`declared_cache_ceiling`), so the DECLARED
-// ceiling is unchanged. What does change is how much of it is really used: with
+// (`pool_summary_budget_for` / `pool_delta_budget_for`; the delta aggregate is
+// additionally capped at `POOL_DELTA_CACHE_MAX_BYTES`). Those two functions are
+// the terms `declared_cache_ceiling` sums. Sharing changes how much of the
+// declared budget is really used: with
 // per-executor caches only about 1/pool_size of it ever filled, while a shared
 // cache can grow resident memory up to the full declared budget (at most an
 // eighth of the memory limit for summary + delta together, entries still capped
@@ -1845,9 +1846,9 @@ const SUMMARY_CACHE_MIN_BYTES: usize = 16 * 1024 * 1024;
 /// This is a CEILING, not the resolved budget. On a memory-constrained many-core
 /// host `summary_budget_for` composes it down to a share of the node-wide
 /// envelope (#5268 defect 3): a 2 GiB peer with 16 workers resolves to ~5 MiB,
-/// which at the entry floor still holds ~10k small summaries. `pool_size ×
-/// (summary + delta)` is what the node actually commits, and that product is
-/// what `cache_byte_budgets_are_aggregate_safe` bounds.
+/// which at the entry floor still holds ~10k small summaries. `pool_size ×` this
+/// is what the node actually commits for summaries, and that product is what
+/// `cache_byte_budgets_are_aggregate_safe` bounds.
 const SUMMARY_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 /// Fraction of "memory the node may use" that sizes the per-executor DELTA cache
@@ -1871,10 +1872,27 @@ const DELTA_CACHE_MIN_BYTES: usize = 8 * 1024 * 1024;
 /// budget is PER-EXECUTOR and `pool_size` tracks CPU COUNT, which `MemoryMax`
 /// does not constrain — multiplying a RAM-scaled per-executor budget by cores is
 /// exactly how a 2 GiB peer ended up declaring 1.5 GiB of summary+delta ceiling.
-/// `cache_byte_budgets_are_aggregate_safe` bounds the product, together with the
+/// [`POOL_DELTA_CACHE_MAX_BYTES`] limits the product, and
+/// `cache_byte_budgets_are_aggregate_safe` bounds the result together with the
 /// module caches, the redb page cache, the Store arenas and the source-byte
 /// caches, on both a 2 GiB peer and a production gateway.
 const DELTA_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Upper clamp for the ONE delta cache a `RuntimePool` shares (256 MiB),
+/// whatever the pool size.
+///
+/// The pool size follows the CPU count, which says nothing about how many
+/// deltas are worth keeping, so without this clamp a 16-core host got
+/// `15 × 64 MiB` = 960 MiB. A gateway kept that full for 15 hours (2027-01-01)
+/// with no sign that the size helped: it hit 75-83% of the time in the last
+/// hours at 1,006 MB, and 84-85% in quieter hours after it had dropped to
+/// 145-181 MB. A miss costs a state read and one `get_state_delta` WASM call;
+/// `contract_delta_cache_byte_budget_evictions_total` in `router_snapshot` shows
+/// whether the cap binds.
+///
+/// Binds from five workers up on a host whose memory does not already limit the
+/// budget further.
+const POOL_DELTA_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
 
 /// Per-executor SUMMARY-cache byte budget, scaled to the memory the node may use
 /// (host RAM, or a smaller cgroup limit when containerized) and clamped to a sane
@@ -1952,11 +1970,20 @@ pub(crate) fn pool_summary_budget_for(total_ram: usize, pool_size: usize) -> usi
 }
 
 /// Pure sizing math for the ONE delta cache a `RuntimePool` of `pool_size`
-/// executors shares.
+/// executors shares: the per-executor budget times the pool, at most
+/// [`POOL_DELTA_CACHE_MAX_BYTES`]. Never below one executor's budget, which is
+/// the largest single entry the shared cache admits.
 pub(crate) fn pool_delta_budget_for(total_ram: usize, pool_size: usize) -> usize {
     let pool_size = pool_size.max(1);
-    delta_budget_for(total_ram, pool_size).saturating_mul(pool_size)
+    delta_budget_for(total_ram, pool_size)
+        .saturating_mul(pool_size)
+        .min(POOL_DELTA_CACHE_MAX_BYTES)
 }
+
+const _: () = assert!(
+    DELTA_CACHE_MAX_BYTES <= POOL_DELTA_CACHE_MAX_BYTES,
+    "the shared delta cache must hold at least one executor's budget"
+);
 
 /// The summary fast-path cache: `ContractKey → (state_hash, summary)`.
 pub(crate) type SummaryCache = ByteBoundedLruCache<ContractKey, (u64, StateSummary<'static>)>;
@@ -2032,8 +2059,9 @@ pub(crate) fn lock_fast_path_cache<T>(cache: &std::sync::Mutex<T>) -> std::sync:
 }
 
 /// Sum of every cache ceiling a node with `memory_limit` bytes and `pool_size`
-/// workers declares: the per-executor summary, delta, and Store-arena caches
-/// times the pool, plus the single shared contract and delegate module caches,
+/// workers declares: the per-executor summary and Store-arena caches times the
+/// pool, plus the pool's shared delta cache (the same product up to a fixed
+/// cap), the single shared contract and delegate module caches,
 /// the shared source-WASM byte caches, the interest manager's delta cache, and
 /// the redb page cache.
 ///
@@ -2082,11 +2110,9 @@ pub(crate) fn declared_cache_ceiling_terms(
     pool_size: usize,
 ) -> Vec<(&'static str, usize)> {
     // PER-EXECUTOR — multiplied by the pool below. Since #5795 the pool holds
-    // one shared summary cache and one shared delta cache sized to exactly
-    // this product (`pool_summary_budget_for` / `pool_delta_budget_for`, which
-    // are defined as these terms times the pool).
+    // one shared summary cache sized to exactly this product
+    // (`pool_summary_budget_for`, defined as this term times the pool).
     let summary = summary_budget_for(memory_limit, pool_size);
-    let delta = delta_budget_for(memory_limit, pool_size);
     // One wasmtime Store per executor, each holding retired-instance bytes up
     // to its arena budget between refreshes. The node's ONE delegate executor
     // (`runtime::pool::PooledDelegateRunner`), outside the pool, has its own
@@ -2095,6 +2121,10 @@ pub(crate) fn declared_cache_ceiling_terms(
     let delegate_arena = crate::wasm_runtime::DELEGATE_STORE_ARENA_BYTES;
 
     // NODE-WIDE — one of each, shared by every executor.
+    //
+    // The pool's shared delta cache (#5795). It scales with the pool only up to
+    // a fixed cap, so the sum takes the function that applies the cap.
+    let delta = pool_delta_budget_for(memory_limit, pool_size);
     let contract_modules = crate::wasm_runtime::budget_for_ram(memory_limit);
     let delegate_modules =
         contract_modules / crate::wasm_runtime::DELEGATE_MODULE_CACHE_BUDGET_DIVISOR;
@@ -2142,18 +2172,16 @@ pub(crate) fn declared_cache_ceiling_terms(
     vec![
         // The pool multiplication IS #5268's defect 3.
         // `declared_cache_ceiling_names_every_budget` checks it by comparing
-        // each of these three against `pool_size *` its own budget function,
+        // each of these two against `pool_size *` its own budget function,
         // rather than by matching the multiplication as source text.
         //
         // NOT by scaling `pool_size` and watching the term scale, which is
         // what this comment said and what that test explicitly rejects: these
         // functions take `pool_size` themselves and split an envelope by it
-        // before clamping, so the product is deliberately not linear
-        // (`delta_budget_for` gives 67,108,864 at pool 1 and 89,478,484 at
-        // pool 2).
+        // before clamping, so the product is deliberately not linear.
         ("summary_budget_for", pool_size * summary),
-        ("delta_budget_for", pool_size * delta),
         ("store_arena_budget_for", pool_size * arena),
+        ("pool_delta_budget_for", delta),
         ("DELEGATE_STORE_ARENA_BYTES", delegate_arena),
         ("budget_for_ram", contract_modules),
         // Labelled by the DIVISOR because the delegate module cache has no
@@ -2747,9 +2775,9 @@ mod tests {
         for required in [
             // per-executor, multiplied by the pool
             "summary_budget_for",
-            "delta_budget_for",
             "store_arena_budget_for",
             // node-wide
+            "pool_delta_budget_for",
             "DELEGATE_STORE_ARENA_BYTES",
             "budget_for_ram",
             "DELEGATE_MODULE_CACHE_BUDGET_DIVISOR",
@@ -2778,11 +2806,10 @@ mod tests {
         // while the ceiling declares one -- so it is worth checking as
         // arithmetic.
         //
-        // NOT "doubling the pool doubles the term". These three budget
+        // NOT "doubling the pool doubles the term". These two budget
         // functions take `pool_size` THEMSELVES and split an envelope by it,
         // then clamp, so the per-executor figure shrinks as the pool grows and
-        // the product is deliberately not linear. Measured: `delta_budget_for`
-        // gives 67108864 at pool 1 and 89478484 at pool 2. An earlier version
+        // the product is deliberately not linear. An earlier version
         // of this assertion demanded exact doubling and failed on real values,
         // which is the right way round for a guess to be wrong.
         //
@@ -2808,7 +2835,6 @@ mod tests {
                 summary_budget_for(ONE_GIB, POOL),
                 POOL,
             ),
-            ("delta_budget_for", delta_budget_for(ONE_GIB, POOL), POOL),
             (
                 "store_arena_budget_for",
                 crate::wasm_runtime::engine::store_arena_budget_for(ONE_GIB, POOL),
@@ -2899,6 +2925,10 @@ mod tests {
                 "delegate_context_budget_for",
                 crate::wasm_runtime::delegate_context_budget_for(ONE_GIB),
             ),
+            (
+                "pool_delta_budget_for",
+                pool_delta_budget_for(ONE_GIB, POOL),
+            ),
         ] {
             assert_eq!(
                 value(&terms, label),
@@ -2907,6 +2937,16 @@ mod tests {
                  executor, so the aggregate must count it once"
             );
         }
+
+        // At a shape where the delta cap binds, the ceiling declares the capped
+        // figure, not the pool times the per-executor one.
+        assert_eq!(
+            value(
+                &declared_cache_ceiling_terms(125 * ONE_GIB, 15),
+                "pool_delta_budget_for"
+            ),
+            POOL_DELTA_CACHE_MAX_BYTES
+        );
     }
 
     /// The margin the aggregate passes by, asserted rather than assumed.
@@ -3104,6 +3144,10 @@ mod tests {
             ),
             ("DELTA_CACHE_MIN_BYTES", "clamp inside delta_budget_for"),
             ("DELTA_CACHE_MAX_BYTES", "clamp inside delta_budget_for"),
+            (
+                "POOL_DELTA_CACHE_MAX_BYTES",
+                "clamp inside pool_delta_budget_for",
+            ),
             (
                 "CACHE_ABSOLUTE_FLOOR_BYTES",
                 "floor shared by the clamps above",
@@ -3630,10 +3674,11 @@ mod tests {
                  summing it too would count that memory twice",
             ),
             (
-                "pool_delta_budget_for",
-                "the pool-shared delta cache (#5795), defined as delta_budget_for \
-                 times the pool, which IS the summed term; summing it too would \
-                 count that memory twice",
+                "delta_budget_for",
+                "one executor's share of the pool-shared delta cache (#5795); \
+                 pool_delta_budget_for, which IS the summed term, is this times \
+                 the pool up to a cap, so summing it too would count that memory \
+                 twice",
             ),
             (
                 "HOSTED_ENTRY_BYTES",
@@ -4339,6 +4384,45 @@ mod tests {
         // Never composed away to nothing.
         assert!(summary_budget_for(64 * 1024 * 1024, 16) >= CACHE_ABSOLUTE_FLOOR_BYTES);
         assert!(delta_budget_for(64 * 1024 * 1024, 16) >= CACHE_ABSOLUTE_FLOOR_BYTES);
+    }
+
+    /// The shared delta cache must not grow with the CPU count past a fixed
+    /// size: a 16-core gateway resolved it to 960 MiB and kept it full for
+    /// hours. Hosts below the cap keep exactly `pool × per-executor`.
+    #[test]
+    fn pool_delta_budget_is_capped_whatever_the_worker_count() {
+        const MIB: usize = 1024 * 1024;
+        let big = 125 * 1024 * MIB;
+
+        // The live gateway's shape, and one past any real pool size.
+        assert_eq!(pool_delta_budget_for(big, 15), 256 * MIB);
+        assert_eq!(pool_delta_budget_for(big, 16), 256 * MIB);
+        assert_eq!(pool_delta_budget_for(big, usize::MAX), 256 * MIB);
+
+        // At and below the cap nothing changes; the first worker past it is
+        // where the clamp starts to bind.
+        for pool_size in 1..=4 {
+            assert_eq!(pool_delta_budget_for(big, pool_size), pool_size * 64 * MIB);
+        }
+        assert_eq!(pool_delta_budget_for(big, 5), 256 * MIB);
+        // Zero workers is treated as one rather than as an empty cache.
+        assert_eq!(pool_delta_budget_for(big, 0), 64 * MIB);
+
+        // A memory-constrained host is limited by its envelope, not the cap.
+        let small = 2 * 1024 * MIB;
+        assert_eq!(
+            pool_delta_budget_for(small, 16),
+            16 * delta_budget_for(small, 16)
+        );
+        assert!(pool_delta_budget_for(small, 16) < 256 * MIB);
+
+        // One executor's budget is the largest entry the shared cache admits,
+        // so it must always fit.
+        for ram in [64 * MIB, small, 7_600 * MIB, big] {
+            for pool_size in [1, 2, 4, 5, 16] {
+                assert!(delta_budget_for(ram, pool_size) <= pool_delta_budget_for(ram, pool_size));
+            }
+        }
     }
 
     /// Boundary coverage for [`summary_cache_count_target`], the clamp + round-up

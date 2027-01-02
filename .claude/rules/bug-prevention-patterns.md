@@ -864,7 +864,7 @@ you will assume it tracks the machine, because every budget beside it does.
 #5544 introduced `MAX_PARKED_BYTES: usize = 64 * 1024 * 1024` precisely because
 `MAX_PARKED_DELEGATES` bounded the NUMBER of parks and not their footprint. The
 new cap was flat. Its siblings in `contract::executor::declared_cache_ceiling`
-(`summary_budget_for`, `delta_budget_for`, `store_arena_budget_for`,
+(`summary_budget_for`, `pool_delta_budget_for`, `store_arena_budget_for`,
 `budget_for_ram`, ...) are all RAM-derived, so a reader comparing them sees one
 term that does not move and has no reason to think it should.
 
