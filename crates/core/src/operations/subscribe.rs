@@ -1334,14 +1334,19 @@ pub(super) async fn finalize_host_subscribe(
             HostFormation::Unadmitted(UnadmittedCause::NoRoom)
         } else {
             // Only the forwarded path names a responder. Its requester has been
-            // told `Subscribed`, so register it when the body does arrive.
-            if let (Some(permit), Some(responder), Some(fetch_ended)) =
-                (driver_permit, upstream_peer, running_fetch)
-            {
+            // told `Subscribed`, so register it when the body does arrive. One
+            // that is no ring neighbour cannot be registered.
+            if let (Some(permit), Some(responder), Some(fetch_ended), Some(requester)) = (
+                driver_permit,
+                upstream_peer,
+                running_fetch,
+                resolve_downstream_peer(op_manager, requester_addr, source_addr),
+            ) {
                 crate::config::GlobalExecutor::spawn(register_when_body_arrives(
                     Arc::new(op_manager.clone()),
                     key,
                     requester_addr,
+                    requester,
                     responder,
                     *tx,
                     fetch_ended,
@@ -1420,17 +1425,20 @@ async fn register_and_announce(
 /// contract no subscriber, so a full node soon evicted it.
 ///
 /// Registers nothing when the GET ends without the body, after
-/// [`LATE_BODY_WAIT`], or when the requester is no longer a ring neighbour. A
+/// [`LATE_BODY_WAIT`], or when the requester is no longer our ring neighbour at
+/// that address. A
 /// requester that unsubscribed meanwhile is registered all the same (its
 /// `Unsubscribe` found no contract here), until that registration expires
 /// unrenewed.
 ///
 /// `_permit` is the relay driver permit of the request, which bounds these
 /// tasks per source and node-wide.
+#[allow(clippy::too_many_arguments)]
 async fn register_when_body_arrives(
     op_manager: Arc<OpManager>,
     key: ContractKey,
     requester_addr: std::net::SocketAddr,
+    requester: crate::ring::interest::PeerKey,
     responder: crate::ring::interest::PeerKey,
     tx: Transaction,
     fetch_ended: tokio::sync::oneshot::Receiver<()>,
@@ -1477,7 +1485,7 @@ async fn register_when_body_arrives(
             return;
         }
     }
-    if resolve_downstream_peer(&op_manager, requester_addr, None).is_none() {
+    if resolve_downstream_peer(&op_manager, requester_addr, None) != Some(requester) {
         tracing::debug!(
             %tx,
             contract = %key,
@@ -2632,6 +2640,72 @@ mod pr6636_subscribe_admission_tests {
             op_manager.ring.is_hosting_contract(&key),
             "scenario: the body arrived"
         );
+        assert_nothing_registered(&op_manager, &key);
+    }
+
+    /// Nor is another peer that has connected from the requester's address.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn late_body_registers_nobody_else_at_the_requesters_address() {
+        let (op_manager, key, [requester, holder], _guards) =
+            node_fetching_the_body_after("sub-late-body-other-peer", LATE_BODY_DELAY).await;
+        let requester = requester.socket_addr().expect("peer address");
+        finalize_forwarded(&op_manager, key, requester, Some(holder)).await;
+        let connections = &op_manager.ring.connection_manager;
+        connections.prune_alive_connection(requester);
+        assert!(connections.add_connection(
+            crate::ring::Location::from_address(&requester),
+            requester,
+            crate::transport::TransportKeypair::new().public().clone(),
+            false,
+        ));
+
+        tokio::time::sleep(LATE_BODY_DELAY).await;
+        assert!(
+            op_manager.ring.is_hosting_contract(&key),
+            "scenario: the body arrived"
+        );
+        assert_nothing_registered(&op_manager, &key);
+    }
+
+    /// The wait ends with the GET when that stores nothing, rather than keeping
+    /// the relay driver permit until the time limit.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_wait_for_a_late_body_ends_when_the_get_does() {
+        let node_id = "sub-late-body-rejected";
+        let (op_manager, key, [requester, holder], _guards) =
+            node_fetching_the_body_after(node_id, LATE_BODY_DELAY).await;
+        crate::operations::route_attempt::driver_test_support::reject_stores(node_id);
+        let requester = requester.socket_addr().expect("peer address");
+        finalize_forwarded(&op_manager, key, requester, Some(holder)).await;
+        assert_eq!(op_manager.relay_driver_admission.in_flight(), 1, "waiting");
+
+        tokio::time::sleep(LATE_BODY_DELAY).await;
+        assert_nothing_registered(&op_manager, &key);
+    }
+
+    /// The wait has a limit of its own, for a GET that runs longer.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_wait_for_a_late_body_has_a_time_limit() {
+        let (op_manager, _rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("sub-late-body-limit", 2).await;
+        let key = crate::operations::test_utils::make_test_contract(b"sub-late-limit").key();
+        let requester = peers[0].socket_addr().expect("peer address");
+        let (_get_still_running, fetch_ended) = tokio::sync::oneshot::channel();
+        let waiting = tokio::spawn(register_when_body_arrives(
+            op_manager.clone(),
+            key,
+            requester,
+            crate::ring::interest::PeerKey::from(peers[0].pub_key.clone()),
+            crate::ring::interest::PeerKey::from(peers[1].pub_key.clone()),
+            Transaction::new::<SubscribeMsg>(),
+            fetch_ended,
+            op_manager.relay_driver_admission.admit_for_test(requester),
+        ));
+
+        tokio::time::sleep(LATE_BODY_WAIT - Duration::from_secs(1)).await;
+        assert!(!waiting.is_finished());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(waiting.is_finished());
         assert_nothing_registered(&op_manager, &key);
     }
 

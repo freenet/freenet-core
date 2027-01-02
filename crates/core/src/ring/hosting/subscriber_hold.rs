@@ -35,8 +35,9 @@ pub(crate) const MAX_SUBSCRIBER_HOLDS: usize = 512;
 /// took one; later ones that join it do not extend it. The body fetch it covers
 /// waits at most 2 s (`CONTRACT_WAIT_TIMEOUT_MS`); the rest is for the contract
 /// handler. A SUBSCRIBE whose body comes later takes another hold when it
-/// arrives (`register_when_body_arrives`). A handler slower than that leaves the contract evictable before its
-/// subscriber is recorded, as before holds existed.
+/// arrives (`register_when_body_arrives`). A handler slower than that leaves
+/// the contract evictable before its subscriber is recorded, as before holds
+/// existed.
 pub(crate) const SUBSCRIBER_HOLD_MAX: Duration = Duration::from_secs(5);
 
 struct Held {
