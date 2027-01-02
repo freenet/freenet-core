@@ -68,6 +68,13 @@ pub(super) const RETRY_BASE_DELAY: Duration = Duration::from_millis(50);
 /// and while a subscription fetches the contract with a GET.
 pub(super) const CONTRACT_WAIT_TIMEOUT_MS: u64 = 2_000;
 
+/// How long a forwarded SUBSCRIBE whose body did not arrive within
+/// [`CONTRACT_WAIT_TIMEOUT_MS`] goes on waiting for it, off the driver, to
+/// register the requester then. The wait also ends when the GET does. On a busy
+/// gateway one relayed SUBSCRIBE in ten took longer than 2 s, and nearly all
+/// of those less than 60 s (January 2027).
+const LATE_BODY_WAIT: Duration = crate::config::OPERATION_TTL;
+
 /// Why a relayed SUBSCRIBE ended with no downstream subscriber registered
 /// although this node held, or was handed, the contract. A refusal on the local
 /// hit that the forwarded path later registers is not counted. Each cause has
@@ -106,7 +113,9 @@ impl UnadmittedCause {
 pub(super) enum HostFormation {
     /// The requester was registered and the node hosts the contract.
     Registered,
-    /// The body did not arrive; nothing was registered.
+    /// The body has not arrived; nothing was registered. On the forwarded path
+    /// [`register_when_body_arrives`] still registers the requester if the body
+    /// comes later.
     FetchFailed,
     /// The contract could not be admitted; nothing was registered.
     Unadmitted(UnadmittedCause),
@@ -716,6 +725,17 @@ async fn complete_local_subscription(
     Ok(())
 }
 
+/// Result of [`fetch_contract_if_missing`].
+pub(super) enum BodyFetch {
+    /// State and code are stored here.
+    Held,
+    /// They are not, or not yet. `running` resolves when the GET fetching them
+    /// for a relayed SUBSCRIBE ends; `None` when there is no such GET.
+    Missing {
+        running: Option<tokio::sync::oneshot::Receiver<()>>,
+    },
+}
+
 /// Fetch the contract body locally if we do not already have it.
 ///
 /// Fire-and-forget GET sub-op + bounded wait for the contract to land in
@@ -727,9 +747,9 @@ async fn complete_local_subscription(
 /// installed but no contract body, so 37% of GETs that routed through a
 /// subscriber were returning NotFound.
 ///
-/// Returns `Ok(Some(key))` if the contract is locally available after the
+/// Returns [`BodyFetch::Held`] if the contract is locally available after the
 /// fetch attempt (including the case where it was already present),
-/// `Ok(None)` if it could not be obtained within `CONTRACT_WAIT_TIMEOUT_MS`
+/// [`BodyFetch::Missing`] if it could not be obtained within `CONTRACT_WAIT_TIMEOUT_MS`
 /// (the originator's subscribe still completes — the contract may arrive
 /// later via UPDATE), and `Err` only for local infrastructure failures
 /// (channel closed, etc.).
@@ -742,11 +762,13 @@ pub(super) async fn fetch_contract_if_missing(
     instance_id: ContractInstanceId,
     directed_holder: Option<PeerKeyLocation>,
     driver_permit: Option<&Arc<RelayDriverPermit>>,
-) -> Result<Option<ContractKey>, OpError> {
+) -> Result<BodyFetch, OpError> {
     let originator_loopback = driver_permit.is_none();
     match has_contract_for_relay(op_manager, instance_id, originator_loopback).await? {
-        LocalContractWait::Found(key) => return Ok(Some(key)),
-        LocalContractWait::HandlerOverloaded if !originator_loopback => return Ok(None),
+        LocalContractWait::Found(_) => return Ok(BodyFetch::Held),
+        LocalContractWait::HandlerOverloaded if !originator_loopback => {
+            return Ok(BodyFetch::Missing { running: None });
+        }
         LocalContractWait::HandlerOverloaded | LocalContractWait::Missing => {}
     }
 
@@ -754,15 +776,16 @@ pub(super) async fn fetch_contract_if_missing(
     // about the structured `SubOpGetOutcome`, only the side effect of caching
     // the contract locally. `wait_for_contract_with_timeout_for_relay` (storage
     // poll + wait_for_contract channel + timeout) detects arrival.
-    match (driver_permit, directed_holder) {
+    let running = match (driver_permit, directed_holder) {
         // A relayed SUBSCRIBE's fetch is the peer's demand, not this node's.
         (Some(permit), holder) => {
-            let _tx = super::get::op_ctx_task::start_relay_subscribe_get(
+            let (_tx, ended) = super::get::op_ctx_task::start_relay_subscribe_get(
                 op_manager,
                 instance_id,
                 holder,
                 permit.clone(),
             );
+            Some(ended)
         }
         // Placement nudge: fetch the body THROUGH the holder, not greedily.
         // A greedy GET toward the key could dead-end at the close non-hosting
@@ -776,6 +799,7 @@ pub(super) async fn fetch_contract_if_missing(
                 crate::ring::DemandOrigin::RepairSubOp,
                 crate::contract::PutOrigin::GetCacheWrite,
             );
+            None
         }
         (None, None) => {
             let (_tx, _rx) = super::get::op_ctx_task::start_sub_op_get(
@@ -784,8 +808,9 @@ pub(super) async fn fetch_contract_if_missing(
                 true,
                 crate::ring::DemandOrigin::RepairSubOp,
             );
+            None
         }
-    }
+    };
 
     match wait_for_contract_with_timeout_for_relay(
         op_manager,
@@ -795,8 +820,10 @@ pub(super) async fn fetch_contract_if_missing(
     )
     .await?
     {
-        LocalContractWait::Found(key) => Ok(Some(key)),
-        LocalContractWait::Missing | LocalContractWait::HandlerOverloaded => Ok(None),
+        LocalContractWait::Found(_) => Ok(BodyFetch::Held),
+        LocalContractWait::Missing | LocalContractWait::HandlerOverloaded => {
+            Ok(BodyFetch::Missing { running })
+        }
     }
 }
 
@@ -955,8 +982,8 @@ pub(super) async fn finalize_originator_subscribe(
     });
     let have_body =
         match fetch_contract_if_missing(op_manager, *key.id(), directed_fetch_target, None).await {
-            Ok(Some(_)) => true,
-            Ok(None) => {
+            Ok(BodyFetch::Held) => true,
+            Ok(BodyFetch::Missing { .. }) => {
                 tracing::debug!(
                     contract = %key,
                     timeout_ms = CONTRACT_WAIT_TIMEOUT_MS,
@@ -1202,9 +1229,11 @@ pub(crate) async fn register_downstream_subscriber_if_hosted(
 /// 1. **Fetch the body if missing** (`fetch_contract_if_missing`). Greedy fetch
 ///    toward the key — the downstream that answered `Subscribed` holds the body,
 ///    so a route toward the key reaches it.
-/// 2. On fetch failure (timeout `Ok(None)` / infra `Err`) register NOTHING and
-///    return: the caller forwards / answers NotFound as before, and the chain
-///    hole heals on the requester's next lease renewal. This differs from the
+/// 2. On fetch failure (timeout / infra `Err`) register NOTHING and return. On
+///    the forwarded path, where the requester already has `Subscribed`, a body
+///    that is only late still registers it, from a task of its own
+///    ([`register_when_body_arrives`]); if none comes the chain hole heals on
+///    the requester's next lease renewal. This differs from the
 ///    pre-step-10 relay behavior, which registered the downstream subscriber
 ///    unconditionally and so left a stateless phantom (#4404/#4612).
 /// 3. **Admit into `HostingCache`** (`ensure_subscribed_contract_hosted`). If it
@@ -1239,7 +1268,8 @@ pub(super) async fn finalize_host_subscribe(
     // greedily routing toward the key and dead-ending at a closer non-hosting
     // peer (which would leave this hop registering nothing yet still bubbling
     // `Subscribed` upstream — a chain hole that drops updates). `None` = ordinary
-    // greedy fetch (used by the local-hit path, where state is already present).
+    // greedy fetch: the stranded-holder recovery, which has the state already and
+    // answers only afterwards, so nothing is registered for it after returning.
     directed_holder: Option<PeerKeyLocation>,
     // The relay driver permit of this request; `None` for this node's own. A
     // body fetch that outlives the driver keeps it.
@@ -1266,7 +1296,7 @@ pub(super) async fn finalize_host_subscribe(
 
     // Fetch BEFORE register (D-ORDER). `directed_holder` routes the fetch through
     // the responding peer when known, else greedy toward the key.
-    let have_body = match fetch_contract_if_missing(
+    let (have_body, running_fetch) = match fetch_contract_if_missing(
         op_manager,
         *key.id(),
         directed_holder,
@@ -1274,15 +1304,15 @@ pub(super) async fn finalize_host_subscribe(
     )
     .await
     {
-        Ok(Some(_)) => true,
-        Ok(None) => {
+        Ok(BodyFetch::Held) => (true, None),
+        Ok(BodyFetch::Missing { running }) => {
             tracing::debug!(
                 contract = %key,
                 timeout_ms = CONTRACT_WAIT_TIMEOUT_MS,
                 "subscribe host-formation: body did not arrive within timeout; \
-                 registering nothing (no phantom) — chain hole heals on next renewal"
+                 registering nothing yet (no phantom)"
             );
-            false
+            (false, running)
         }
         Err(err) => {
             tracing::warn!(
@@ -1292,7 +1322,7 @@ pub(super) async fn finalize_host_subscribe(
                  registering nothing (no phantom) — operator should investigate \
                  (contract handler / notification channel)"
             );
-            false
+            (false, None)
         }
     };
 
@@ -1303,10 +1333,53 @@ pub(super) async fn finalize_host_subscribe(
         return if !originator_loopback && !op_manager.ring.has_room_for_remote_host(key.id()) {
             HostFormation::Unadmitted(UnadmittedCause::NoRoom)
         } else {
+            // Only the forwarded path names a responder. Its requester has been
+            // told `Subscribed`, so register it when the body does arrive.
+            if let (Some(permit), Some(responder), Some(fetch_ended)) =
+                (driver_permit, upstream_peer, running_fetch)
+            {
+                crate::config::GlobalExecutor::spawn(register_when_body_arrives(
+                    Arc::new(op_manager.clone()),
+                    key,
+                    requester_addr,
+                    responder,
+                    *tx,
+                    fetch_ended,
+                    permit.clone(),
+                ));
+            }
             HostFormation::FetchFailed
         };
     }
 
+    register_and_announce(
+        op_manager,
+        key,
+        requester_addr,
+        source_addr,
+        upstream_peer,
+        originator_loopback,
+        hold,
+        tx,
+        warn_suffix,
+    )
+    .await
+}
+
+/// [`finalize_host_subscribe`] once the body is stored: register, release
+/// `hold`, then do the network-bound formation and announce.
+#[allow(clippy::too_many_arguments)]
+async fn register_and_announce(
+    op_manager: &OpManager,
+    key: ContractKey,
+    requester_addr: std::net::SocketAddr,
+    source_addr: Option<std::net::SocketAddr>,
+    upstream_peer: Option<crate::ring::interest::PeerKey>,
+    originator_loopback: bool,
+    hold: Option<crate::ring::SubscriberHold>,
+    tx: &Transaction,
+    warn_suffix: &str,
+) -> HostFormation {
     let registered = register_host(
         op_manager,
         key,
@@ -1338,6 +1411,117 @@ pub(super) async fn finalize_host_subscribe(
     // body was already present locally.
     super::announce_contract_hosted(op_manager, &key).await;
     HostFormation::Registered
+}
+
+/// Finish a forwarded SUBSCRIBE whose body did not arrive while its driver
+/// waited: register the requester when the GET stores the body, as
+/// [`finalize_host_subscribe`] would have. Without this the requester, already
+/// told `Subscribed`, had no registration here until its next renewal, and the
+/// contract no subscriber, so a full node soon evicted it.
+///
+/// Registers nothing when the GET ends without the body, after
+/// [`LATE_BODY_WAIT`], or when the requester is no longer a ring neighbour. A
+/// requester that unsubscribed meanwhile is registered all the same (its
+/// `Unsubscribe` found no contract here), until that registration expires
+/// unrenewed.
+///
+/// `_permit` is the relay driver permit of the request, which bounds these
+/// tasks per source and node-wide.
+async fn register_when_body_arrives(
+    op_manager: Arc<OpManager>,
+    key: ContractKey,
+    requester_addr: std::net::SocketAddr,
+    responder: crate::ring::interest::PeerKey,
+    tx: Transaction,
+    fetch_ended: tokio::sync::oneshot::Receiver<()>,
+    _permit: Arc<RelayDriverPermit>,
+) {
+    let started = tokio::time::Instant::now();
+    let stored = op_manager.wait_for_contract(*key.id());
+    let mut hold = op_manager.ring.hold_for_subscriber(key.id());
+    // The body may have been stored just before `stored` was set up.
+    let mut body = has_contract_for_relay(&op_manager, *key.id(), false).await;
+    if !matches!(body, Ok(LocalContractWait::Found(_))) {
+        // A hold lasts a few seconds from when it was taken, so take a new one
+        // when the body arrives.
+        drop(hold);
+        crate::deterministic_select! {
+            _ = stored => {},
+            _ = fetch_ended => {},
+            _ = sleep(LATE_BODY_WAIT) => {},
+        }
+        hold = op_manager.ring.hold_for_subscriber(key.id());
+        body = has_contract_for_relay(&op_manager, *key.id(), false).await;
+    }
+
+    let mut unadmitted = UnadmittedRecorder::new(&op_manager);
+    match body {
+        Ok(LocalContractWait::Found(_)) => {}
+        Ok(LocalContractWait::Missing) => {
+            if !op_manager.ring.has_room_for_remote_host(key.id()) {
+                unadmitted.note(UnadmittedCause::NoRoom);
+            }
+            return;
+        }
+        Ok(LocalContractWait::HandlerOverloaded) => {
+            unadmitted.note(UnadmittedCause::LaneOverload);
+            return;
+        }
+        Err(err) => {
+            tracing::warn!(
+                %tx,
+                contract = %key,
+                error = %err,
+                "SUBSCRIBE relay: could not look up a late body; registering nothing"
+            );
+            return;
+        }
+    }
+    if resolve_downstream_peer(&op_manager, requester_addr, None).is_none() {
+        tracing::debug!(
+            %tx,
+            contract = %key,
+            %requester_addr,
+            "SUBSCRIBE relay: requester gone before its body arrived; registering nothing"
+        );
+        return;
+    }
+    let upstream_peer = op_manager
+        .ring
+        .connection_manager
+        .get_peer_by_pub_key(&responder.0)
+        .is_some()
+        .then_some(responder);
+    let linked = upstream_peer.is_some();
+    let formation = register_and_announce(
+        &op_manager,
+        key,
+        requester_addr,
+        Some(requester_addr),
+        upstream_peer,
+        false,
+        hold,
+        &tx,
+        " (late body)",
+    )
+    .await;
+    match formation {
+        HostFormation::Registered => {
+            tracing::info!(
+                %tx,
+                contract = %key,
+                waited_ms = started.elapsed().as_millis() as u64,
+                "SUBSCRIBE relay: requester registered after a late body"
+            );
+            if !linked {
+                // The peer that answered has gone, so nothing links this host
+                // toward the key. Link it now rather than at lease renewal.
+                op_manager.spawn_local_hit_reroot(key, requester_addr);
+            }
+        }
+        HostFormation::Unadmitted(cause) => unadmitted.note(cause),
+        HostFormation::FetchFailed => {}
+    }
 }
 
 /// Host formation still owed after an admission: the network-bound announce and
@@ -2237,6 +2421,23 @@ mod pr6636_subscribe_admission_tests {
         std::net::SocketAddr,
         impl Sized,
     ) {
+        let (op_manager, key, [peer, _holder], guards) =
+            node_fetching_the_body_after(node_id, BODY_DELAY).await;
+        let peer = peer.socket_addr().expect("peer address");
+        (op_manager, key, peer, guards)
+    }
+
+    /// As [`node_fetching_the_body`], with the GETs answered after `delay`.
+    /// Returns both peers; the second is the one that answers.
+    async fn node_fetching_the_body_after(
+        node_id: &'static str,
+        delay: Duration,
+    ) -> (
+        std::sync::Arc<OpManager>,
+        ContractKey,
+        [PeerKeyLocation; 2],
+        impl Sized,
+    ) {
         use crate::message::{NetMessage, NetMessageV1};
         use crate::operations::get::{GetMsg, GetMsgResult};
         use crate::operations::route_attempt::driver_test_support::{Answer, Step, serve_attempts};
@@ -2259,7 +2460,7 @@ mod pr6636_subscribe_admission_tests {
                 Step {
                     hop: Some(hop.clone()),
                     answer: Answer::ReplyAfter(
-                        BODY_DELAY,
+                        delay,
                         NetMessage::from(GetMsg::Response {
                             id: *id,
                             instance_id: *key.id(),
@@ -2276,8 +2477,201 @@ mod pr6636_subscribe_admission_tests {
                 }
             },
         );
-        let peer = peers[0].socket_addr().expect("peer address");
-        (op_manager, key, peer, guards)
+        let peers = <[PeerKeyLocation; 2]>::try_from(peers).expect("two peers");
+        (op_manager, key, peers, guards)
+    }
+
+    /// A body delay past the 2 s that a relayed SUBSCRIBE waits for it.
+    const LATE_BODY_DELAY: Duration = Duration::from_secs(4);
+
+    /// Host formation of a SUBSCRIBE from `requester` that this node forwarded
+    /// and `holder` answered `Subscribed`.
+    async fn finalize_forwarded(
+        op_manager: &std::sync::Arc<OpManager>,
+        key: ContractKey,
+        requester: std::net::SocketAddr,
+        holder: Option<PeerKeyLocation>,
+    ) -> HostFormation {
+        finalize_host_subscribe(
+            op_manager,
+            key,
+            requester,
+            Some(requester),
+            holder,
+            Some(&op_manager.relay_driver_admission.admit_for_test(requester)),
+            &Transaction::new::<SubscribeMsg>(),
+            "",
+        )
+        .await
+    }
+
+    fn assert_nothing_registered(op_manager: &OpManager, key: &ContractKey) {
+        assert!(!op_manager.ring.has_downstream_subscribers(key));
+        assert!(!op_manager.ring.is_subscribed(key));
+        assert!(!op_manager.ring.contract_in_use(key));
+        assert_eq!(op_manager.ring.subscriber_hold_count(), 0);
+        assert_eq!(op_manager.relay_driver_admission.in_flight(), 0);
+    }
+
+    /// A forwarded SUBSCRIBE whose body takes 4 s registers the requester, this
+    /// node's lease and its upstream when the body arrives. Without that the
+    /// contract has no subscriber here, so a node at its limit of unsubscribed
+    /// contracts evicts it and the requester gets no UPDATE through this node
+    /// until it renews.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn late_body_registers_the_requester_and_keeps_the_contract() {
+        let (op_manager, key, [requester, holder], _guards) =
+            node_fetching_the_body_after("sub-late-body", LATE_BODY_DELAY).await;
+        op_manager.ring.configure_tier0_count_cap_for_test(1, false);
+        let requester = requester.socket_addr().expect("peer address");
+
+        let formed = finalize_forwarded(&op_manager, key, requester, Some(holder.clone())).await;
+        assert_eq!(formed, HostFormation::FetchFailed, "scenario: a late body");
+        assert!(!op_manager.ring.contract_in_use(&key), "no phantom");
+
+        tokio::time::sleep(LATE_BODY_DELAY).await;
+        for seed in 1..=3 {
+            op_manager.ring.host_contract(
+                crate::operations::test_utils::make_contract_key(seed),
+                8,
+                crate::ring::AccessType::Get,
+                crate::ring::HostingCause::ClientGet,
+            );
+        }
+        assert!(
+            op_manager.ring.is_hosting_contract(&key),
+            "evicted, so no UPDATE reaches the requester through this node"
+        );
+        assert!(op_manager.ring.has_downstream_subscribers(&key));
+        assert!(op_manager.ring.is_subscribed(&key), "our own lease");
+        let holder = crate::ring::interest::PeerKey::from(holder.pub_key);
+        assert!(
+            op_manager
+                .interest_manager
+                .get_peer_interest(&key, &holder)
+                .is_some_and(|interest| interest.is_upstream),
+            "the peer that answered is our upstream"
+        );
+        assert_eq!(op_manager.ring.subscriber_hold_count(), 0);
+        assert_eq!(op_manager.relay_driver_admission.in_flight(), 0);
+    }
+
+    /// The late body's contract is held from its arrival until the subscriber
+    /// is recorded, although the hold taken before the fetch has expired.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn late_body_is_not_evicted_before_the_subscriber_is_recorded() {
+        use crate::operations::route_attempt::driver_test_support::slow_gets;
+        let node_id = "sub-late-body-hold";
+        let delay = Duration::from_secs(10);
+        let (op_manager, key, [requester, holder], _guards) =
+            node_fetching_the_body_after(node_id, delay).await;
+        op_manager.ring.configure_tier0_count_cap_for_test(1, false);
+        let requester = requester.socket_addr().expect("peer address");
+        let started = tokio::time::Instant::now();
+        finalize_forwarded(&op_manager, key, requester, Some(holder)).await;
+
+        // From here each look at the store takes 1 s: the GET's before it
+        // stores the body, then the registration's after it.
+        tokio::time::sleep_until(started + delay - Duration::from_millis(100)).await;
+        slow_gets(node_id, Duration::from_secs(1));
+        while !op_manager.ring.is_hosting_contract(&key) {
+            assert!(started.elapsed() < delay * 2, "the body is stored");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            !op_manager.ring.has_downstream_subscribers(&key),
+            "scenario: the subscriber is not recorded yet"
+        );
+        for seed in 1..=3 {
+            op_manager.ring.host_contract(
+                crate::operations::test_utils::make_contract_key(seed),
+                8,
+                crate::ring::AccessType::Get,
+                crate::ring::HostingCause::ClientGet,
+            );
+        }
+        assert!(op_manager.ring.is_hosting_contract(&key), "evicted");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(op_manager.ring.has_downstream_subscribers(&key));
+        assert_eq!(op_manager.ring.subscriber_hold_count(), 0);
+    }
+
+    /// A requester that disconnected before its late body arrived is not
+    /// registered, and this node takes no lease for it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn late_body_registers_nothing_for_a_requester_that_has_gone() {
+        let (op_manager, key, [requester, holder], _guards) =
+            node_fetching_the_body_after("sub-late-body-gone", LATE_BODY_DELAY).await;
+        let requester = requester.socket_addr().expect("peer address");
+        finalize_forwarded(&op_manager, key, requester, Some(holder)).await;
+        op_manager
+            .ring
+            .connection_manager
+            .prune_alive_connection(requester);
+
+        tokio::time::sleep(LATE_BODY_DELAY).await;
+        assert!(
+            op_manager.ring.is_hosting_contract(&key),
+            "scenario: the body arrived"
+        );
+        assert_nothing_registered(&op_manager, &key);
+    }
+
+    /// When the peer that answered `Subscribed` has gone by the time the body
+    /// arrives, the requester is registered but that peer is not recorded as
+    /// our upstream.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn late_body_records_no_upstream_that_has_gone() {
+        let (op_manager, key, [requester, holder], _guards) =
+            node_fetching_the_body_after("sub-late-body-no-upstream", LATE_BODY_DELAY).await;
+        let requester = requester.socket_addr().expect("peer address");
+        finalize_forwarded(&op_manager, key, requester, Some(holder.clone())).await;
+        op_manager
+            .ring
+            .connection_manager
+            .prune_alive_connection(holder.socket_addr().expect("holder address"));
+
+        tokio::time::sleep(LATE_BODY_DELAY).await;
+        assert!(op_manager.ring.has_downstream_subscribers(&key));
+        let holder = crate::ring::interest::PeerKey::from(holder.pub_key);
+        assert!(
+            op_manager
+                .interest_manager
+                .get_peer_interest(&key, &holder)
+                .is_none()
+        );
+    }
+
+    /// A body that never arrives registers nothing, and the wait for it ends.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_body_that_never_arrives_registers_nothing() {
+        // Longer than the GET keeps trying.
+        let (op_manager, key, [requester, holder], _guards) =
+            node_fetching_the_body_after("sub-no-body", Duration::from_secs(36_000)).await;
+        let requester = requester.socket_addr().expect("peer address");
+        finalize_forwarded(&op_manager, key, requester, Some(holder)).await;
+
+        tokio::time::sleep(Duration::from_secs(1800)).await;
+        assert!(!op_manager.ring.is_hosting_contract(&key));
+        assert_nothing_registered(&op_manager, &key);
+    }
+
+    /// Without a holder to fetch from this is the stranded-holder recovery,
+    /// which answers `NotFound` when host formation fails: a late body must not
+    /// register a requester that was told so.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn late_body_registers_nothing_when_the_requester_was_refused() {
+        let (op_manager, key, [requester, _holder], _guards) =
+            node_fetching_the_body_after("sub-late-body-recovery", LATE_BODY_DELAY).await;
+        let requester = requester.socket_addr().expect("peer address");
+        finalize_forwarded(&op_manager, key, requester, None).await;
+
+        tokio::time::sleep(LATE_BODY_DELAY).await;
+        assert!(
+            op_manager.ring.is_hosting_contract(&key),
+            "scenario: the body arrived"
+        );
+        assert_nothing_registered(&op_manager, &key);
     }
 
     /// A relayed SUBSCRIBE for a contract this node lacks registers the
@@ -2350,7 +2744,7 @@ mod pr6636_subscribe_admission_tests {
             "async fn fetch_contract_if_missing(",
         );
         assert!(fetch.contains(
-            "(Some(permit),holder)=>{let_tx=super::get::op_ctx_task::start_relay_subscribe_get("
+            "(Some(permit),holder)=>{let(_tx,ended)=super::get::op_ctx_task::start_relay_subscribe_get("
         ));
         assert_eq!(fetch.matches("DemandOrigin::RepairSubOp").count(), 2);
         assert!(!fetch.contains("DemandOrigin::RemoteSubOp"));

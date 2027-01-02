@@ -159,6 +159,7 @@ pub(crate) use hosting::PROVISIONAL_RETRY_INTERVAL;
 pub(crate) use hosting::ReceivingUpdatesSource;
 pub(crate) use hosting::RefusedGrowthCounts;
 pub(crate) use hosting::StateHashToken;
+pub(crate) use hosting::SubscriberHold;
 /// Single source of truth for the default hosted-contract-state budget.
 pub(crate) use hosting::default_hosting_budget_bytes;
 /// The aggregate hosting-disk budget's own pure clamp math.
@@ -4569,7 +4570,7 @@ impl Ring {
     pub(crate) fn hold_for_subscriber(
         &self,
         contract: &ContractInstanceId,
-    ) -> Option<hosting::SubscriberHold> {
+    ) -> Option<SubscriberHold> {
         self.hosting_manager.hold_for_subscriber(contract)
     }
 

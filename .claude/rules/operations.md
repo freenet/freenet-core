@@ -390,7 +390,8 @@ the driver exits; the node's own operations (originator loopback) are not
 counted. Work a driver starts and does not wait out must keep the permit until
 it ends, or have a bound of its own. A relay SUBSCRIBE waits up to 2 s for the
 contract's body, and the GET that fetches it (`start_relay_subscribe_get`)
-shares the driver's permit; the auto-fetch a relayed UPDATE starts
+shares the driver's permit, as does the task that registers the requester if
+the body comes later (`register_when_body_arrives`); the auto-fetch a relayed UPDATE starts
 (`try_auto_fetch_contract`) has its own per-contract cooldown instead.
 `start_relay_put_streaming` takes the relay driver permit before the
 unclaimed-stream permit so a driver-capped source cannot evict an honest peer's
@@ -576,7 +577,9 @@ announcement, via `PendingFormation::complete`) still runs after the reply.
 The recovery path (`host_recovered_contract`) fetches, admits and registers
 before its reply for the same reason. The forwarded path does not: it relays
 the downstream's `Subscribed` first and registers after, so a failure there
-heals only on the requester's next renewal. Do not add other contract-handling
+heals only on the requester's next renewal. A body that takes longer than the
+driver's 2 s wait is not a failure: `register_when_body_arrives` registers the
+requester when the GET stores it, for up to 60 s. Do not add other contract-handling
 work to the pre-reply part of this arm.
 
 The originator (`drive_client_get_inner`, `drive_client_put_inner`,
