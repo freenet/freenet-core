@@ -4264,7 +4264,8 @@ mod queue {
                                     let mut left = entry.state_size;
                                     while left > 0 {
                                         let step = left.min(RELAY_CAP / 10);
-                                        sent.fetch_add(step as u64, Ordering::Relaxed);
+                                        // With 5% for packet headers.
+                                        sent.fetch_add(step as u64 * 21 / 20, Ordering::Relaxed);
                                         left -= step;
                                         tokio::time::sleep(Duration::from_millis(100)).await;
                                     }
@@ -4441,8 +4442,8 @@ mod queue {
         /// A round of updates to many peers goes out at the full rate of the
         /// idle share, without a stop each time the round's own bytes fill a
         /// measurement. The next round, after a quiet pause, starts at once.
-        /// FALSIFY: in `count_others`, set `own` to 0, or in `uplink_busy_for`
-        /// call every window older than `UPLINK_WINDOW_MAX` busy.
+        /// FALSIFY: in `uplink_busy_for`, set `own` to 0, or call every window
+        /// older than `UPLINK_WINDOW_MAX` busy.
         #[tokio::test(start_paused = true)]
         #[serial_test::serial(broadcast_queue_depth_gauge)]
         async fn a_round_of_idle_legs_goes_out_without_a_stop() {
