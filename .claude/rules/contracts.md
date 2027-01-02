@@ -108,7 +108,9 @@ the last `.wasm` file of that code. The rollback of a rejected new contract keep
 the module, so that disk admission does not charge its compile-cache entry again on
 each retry (`code_compiled`). Modules unused for `MODULE_MAX_IDLE` are dropped
 by the ring's periodic cleanup, subscribed or not; the next call reloads them from
-the on-disk compile cache.
+the on-disk compile cache, which with compile isolation needs a memory
+reservation and so can fail while memory is short. The delegate cache has no
+idle eviction.
 
 Adding a limit means adding its field to `ModuleShape`, a case to `limit_cases()`
 and a new entry in `engine/reference_shapes.json` for each reference module.

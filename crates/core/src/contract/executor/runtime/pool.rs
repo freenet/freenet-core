@@ -822,7 +822,7 @@ impl RuntimePool {
                 Some(module_cache_metrics.clone()),
                 Some(contract_interest),
             )
-            .with_clock(Arc::new(op_manager.interest_manager.time_source())),
+            .with_clock(op_manager.interest_manager.time_source()),
         ));
         let shared_delegate_modules: SharedModuleCache<CodeHash> =
             Arc::new(Mutex::new(ModuleCache::with_label(
@@ -3340,19 +3340,20 @@ mod tests {
     /// `RuntimePool::new` installs in the ring's metrics.
     #[tokio::test(flavor = "multi_thread")]
     async fn periodic_cleanup_drops_idle_modules_from_the_pools_cache() {
-        use crate::wasm_runtime::{
-            ContractRuntimeInterface, ContractStoreBridge, MODULE_MAX_IDLE, ModuleCache,
-        };
+        use crate::wasm_runtime::{ContractRuntimeInterface, ContractStoreBridge, MODULE_MAX_IDLE};
 
         let config_args = ConfigArgs {
             id: Some("pool-idle-module-eviction".to_string()),
             mode: Some(OperationMode::Local),
             ..Default::default()
         };
-        let node_config =
+        let mut node_config =
             crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
                 .await
                 .expect("build NodeConfig");
+        // The pool takes the node's clock, here one the test can advance.
+        let clock = crate::util::time_source::SharedMockTimeSource::new();
+        node_config.hosting_time_source_override = Some(Arc::new(clock.clone()));
         let config = node_config.config.clone();
         let (_notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
         let (ops_ch_channel, _ch_channel, _wait_for_event) =
@@ -3380,11 +3381,6 @@ mod tests {
         .await
         .expect("build RuntimePool");
         let runtime = &mut pool.runtimes[0].as_mut().expect("executor").runtime;
-
-        // Same shared cache, but on a clock the test can advance.
-        let clock = crate::util::time_source::SharedMockTimeSource::new();
-        *runtime.contract_modules_for_tests().lock().unwrap() =
-            ModuleCache::new(64 * 1024 * 1024).with_clock(Arc::new(clock.clone()));
 
         // The smallest valid module: it compiles, so it is cached, and then
         // fails for want of exports.

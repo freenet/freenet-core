@@ -40,7 +40,8 @@
 //! # When an entry leaves the cache
 //!
 //! Compiled code sits in private anonymous memory, so an entry nobody uses can
-//! only go to swap, never be dropped by the kernel. Three things remove one:
+//! only go to swap, never be dropped by the kernel. Three things remove a
+//! contract module (the delegate cache has its byte budget and unregistration):
 //!
 //! - **Byte budget:** an insert that goes over budget evicts (above).
 //! - **Contract eviction:** `Runtime::remove_evicted_contract` removes the module
@@ -141,16 +142,17 @@ const INTEREST_SHADOW_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 /// drops it, whether or not its contract is still hosted or subscribed.
 ///
 /// The cost of dropping a module that is needed again is one reload from
-/// wasmtime's on-disk compile cache (a full compile if that entry is gone), so
-/// this must be long enough that the reload is rare for any module: at one hour
-/// each module is reloaded at most once an hour. On two production nodes about
-/// 90% of compiled code had already been swapped out, so most entries are idle
-/// far longer than this.
+/// wasmtime's on-disk compile cache (a full compile if that entry is gone). With
+/// compile isolation the reload also has to reserve memory, like any cache miss,
+/// so the call fails with a transient error while the node is too short of memory
+/// for that. So this must be long enough that the reload is rare for any module:
+/// at one hour each module is reloaded at most once an hour. On two production
+/// nodes about 90% of compiled code had already been swapped out, so most entries
+/// are idle far longer than this.
 pub(crate) const MODULE_MAX_IDLE: Duration = Duration::from_secs(60 * 60);
 
-/// Most entries one [`evict_idle`] call drops. Unmapping compiled code takes
-/// time and the sweep runs on an async worker thread, so a large backlog is
-/// spread over several sweeps.
+/// Most entries one [`evict_idle`] call drops. This bounds how long a sweep holds
+/// the cache lock and, in simulations, where it runs inline, the async thread.
 const MAX_IDLE_EVICTIONS_PER_SWEEP: usize = 64;
 
 /// One cached value with what eviction needs to know about it.
@@ -342,10 +344,9 @@ impl<K: Hash + Eq + Clone, V> ModuleCache<K, V> {
         // signal (Codex review). `get` mutating recency is why the lookup must
         // precede the refresh. We then re-`get` to return the borrow (idempotent:
         // the key is already MRU, so the second lookup is a cheap hash probe).
-        let now = self.clock.now();
         let hit = match self.inner.get_mut(key) {
             Some(entry) => {
-                entry.last_used = now;
+                entry.last_used = self.clock.now();
                 true
             }
             None => false,
