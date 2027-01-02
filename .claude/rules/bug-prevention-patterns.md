@@ -1151,8 +1151,8 @@ eviction is cleared and its advertisement retracted by reconciliation, within
 the wait. The window is bounded, not closed. A re-host from state already on
 disk also requires the contract code on disk, because a partial reclamation
 can delete the code and leave the state. A contract admitted without its code
-forms no host then, and forms one on the first later GET, PUT or SUBSCRIBE that
-reads both back from disk. Gate that on `operations::host_is_formed`, not on
+forms no host then, and forms one on the first later GET or PUT that stores both
+or finds them on disk. Gate that on `operations::host_is_formed`, not on
 `is_new` alone: a one-shot gate skipped once is never tried again. (Startup
 rehydration advertises and registers restored contracts without checking for
 code, so the gate does not see those.) This is the "manually-inlined side

@@ -823,8 +823,7 @@ pub(super) async fn fetch_contract_if_missing(
 ///    cannot validate or store them. If the body lands later via the
 ///    sub-op GET's own cache path, `get/op_ctx_task.rs` announces
 ///    there when that cache newly hosts the contract with its state
-///    held locally, whether persisted now or already on disk (#5780),
-///    or brings the code a hosted contract lacked.
+///    held locally, whether persisted now or already on disk (#5780).
 ///    If the re-subscribe fetch times out, that fallback does not run
 ///    and neighbors learn we host the contract again either through
 ///    the next renewal cycle's finalization (if the body has arrived
@@ -1343,8 +1342,8 @@ pub(super) async fn finalize_host_subscribe(
 
 /// Host formation still owed after an admission: the network-bound announce and
 /// interest broadcast (`complete_host_formation`), carrying the contracts the
-/// admission evicted. `None` when the contract had already formed a host, or
-/// was hosted already and its state and code could not be confirmed on disk.
+/// admission evicted. `None` when the contract was already hosted or formation
+/// does not apply.
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "a dropped PendingFormation skips the host registration and the interest removals"]
 pub(super) struct PendingFormation(Option<Vec<ContractKey>>);
@@ -1543,16 +1542,12 @@ pub(super) async fn announce_local_host(
 /// `HostingCache` without incrementing `client_read_count`, `transit_read_count`,
 /// `recency_seq`, or `last_genuine_access` (legacy `read_count` keeps its
 /// existing `AccessType::Subscribe` behavior for backward-compatible gauges).
-///
-/// A contract that is hosted already is never refused. If it still owes host
-/// formation (`host_is_formed`), the same query decides whether it can run now.
 async fn ensure_subscribed_contract_hosted(
     op_manager: &OpManager,
     key: ContractKey,
     is_relay: bool,
 ) -> Result<PendingFormation, UnadmittedCause> {
-    let hosted = op_manager.ring.is_hosting_contract(&key);
-    if hosted && super::host_is_formed(op_manager, &key) {
+    if op_manager.ring.is_hosting_contract(&key) {
         return Ok(PendingFormation(None));
     }
     let query = crate::contract::ContractHandlerEvent::GetQuery {
@@ -1566,10 +1561,6 @@ async fn ensure_subscribed_contract_hosted(
             .notify_contract_handler_prioritized(query, crate::contract::Priority::ClientLocal)
             .await
     };
-    if hosted {
-        let complete = crate::operations::stored_state_and_code_match(&lookup, &key);
-        return Ok(PendingFormation(complete.then(Vec::new)));
-    }
     let overloaded = match &lookup {
         Err(
             crate::contract::ContractError::NoEvHandlerResponse
@@ -2096,45 +2087,6 @@ mod pr6636_subscribe_admission_tests {
             !op_manager.ring.is_hosting_contract(&key),
             "code-less subscribed contract must not be admitted to HostingCache"
         );
-    }
-
-    /// A SUBSCRIBE to a contract this node already hosts completes a host
-    /// formation that never ran, but only with the code on disk. Without it,
-    /// or when the handler refuses the check, the subscribe still succeeds.
-    #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn subscribe_to_a_hosted_contract_completes_an_owed_formation() {
-        use crate::operations::route_attempt::driver_test_support::{
-            overload_relay_lane, set_stored_contract,
-        };
-        let node_id = "sub-owed-formation";
-        let (op_manager, _rx, _peers, _guards, store) =
-            op_manager_with_peers_and_store(node_id, 1).await;
-        let contract = crate::operations::test_utils::make_test_contract(b"sub-owed-formation");
-        let key = contract.key();
-        *store.lock() = Some((key, WrappedState::new(vec![3u8; 16])));
-        let _ = op_manager.ring.host_contract(
-            key,
-            16,
-            crate::ring::AccessType::Get,
-            crate::ring::HostingCause::Other,
-        );
-        let owed = async |is_relay| {
-            ensure_subscribed_contract_hosted(&op_manager, key, is_relay)
-                .await
-                .expect("a hosted contract is never refused")
-        };
-
-        assert_eq!(owed(true).await, PendingFormation(None), "no code");
-        set_stored_contract(node_id, Some(contract));
-        let pending = owed(true).await;
-        assert_eq!(pending, PendingFormation(Some(Vec::new())));
-        overload_relay_lane(node_id);
-        assert_eq!(owed(true).await, PendingFormation(None), "handler full");
-
-        pending.complete(&op_manager, key).await;
-        assert!(op_manager.neighbor_hosting.is_hosted_locally(&key));
-        assert!(op_manager.interest_manager.is_registered_host(&key));
-        assert_eq!(owed(false).await, PendingFormation(None), "formed once");
     }
 
     /// A relayed SUBSCRIBE does not take a subscribed contract's place, while

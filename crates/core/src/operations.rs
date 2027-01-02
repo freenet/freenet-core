@@ -364,8 +364,8 @@ pub(crate) struct AdmitHostedOutcome {
 ///    re-hosts from existing state, #5782) and still hosted, runs
 ///    [`complete_host_formation`]; otherwise broadcasts any `removed_contracts`.
 ///    A contract admitted while its code was missing forms no host then, so it
-///    forms one on the first later access that finds state and code on disk
-///    ([`host_is_formed`]).
+///    forms one on the first later GET or PUT that stores them or finds them
+///    on disk ([`host_is_formed`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn admit_hosted_contract(
     op_manager: &OpManager,
@@ -454,15 +454,14 @@ pub(crate) async fn admit_hosted_contract_deferred(
         reclaim_evicted_contract(op_manager, *evicted_key, *expected_generation);
     }
 
+    // Not `is_new` alone: a contract admitted while its code was missing owes
+    // its formation until an access finds the code stored.
     let owes_formation = access_result.is_new || !host_is_formed(op_manager, &key);
-    // A contract hosted already that owes formation may lack its code, so it is
-    // always read back, even after a store that says it persisted the state.
-    let read_back = if access_result.is_new {
-        verify_code_on_rehost && !state_persisted_now
-    } else {
-        owes_formation
-    };
-    let stored_with_code = if read_back && op_manager.ring.is_hosting_contract(&key) {
+    let rehost_has_code = if owes_formation
+        && verify_code_on_rehost
+        && !state_persisted_now
+        && op_manager.ring.is_hosting_contract(&key)
+    {
         let query = crate::contract::ContractHandlerEvent::GetQuery {
             instance_id: *key.id(),
             return_contract_code: true,
@@ -482,7 +481,7 @@ pub(crate) async fn admit_hosted_contract_deferred(
     };
 
     let forms_host = owes_formation
-        && (stored_with_code || (access_result.is_new && state_persisted_now))
+        && (state_persisted_now || rehost_has_code)
         && op_manager.ring.is_hosting_contract(&key);
 
     let pending = if forms_host {
@@ -506,10 +505,10 @@ pub(crate) async fn admit_hosted_contract_deferred(
 
 /// Whether [`complete_host_formation`] has taken effect for `key`: it is both
 /// registered as hosted and advertised. A hosted contract that is not still
-/// owes formation. Usually it was admitted while its code was missing; it may
+/// owes formation. Usually it was admitted while its code was missing. It may
 /// also have a formation waiting on its announce (a second one is harmless,
-/// each half takes effect once), or have lost one half to an eviction that
-/// raced a re-host.
+/// each half takes effect once), have been advertised by a SUBSCRIBE only, or
+/// have lost one half to an eviction that raced a re-host.
 pub(crate) fn host_is_formed(op_manager: &OpManager, key: &ContractKey) -> bool {
     op_manager.interest_manager.is_registered_host(key)
         && op_manager.neighbor_hosting.is_hosted_locally(key)
@@ -531,7 +530,9 @@ pub(crate) fn host_is_formed(op_manager: &OpManager, key: &ContractKey) -> bool 
 /// Callers check `is_hosting_contract` first, and the helper checks again after
 /// the announce, which can wait up to 30s: if the contract was evicted in that
 /// window nothing is registered, so no local-hosting flag or `added` interest
-/// outlives the eviction. The retraction issued then is often a no-op, since
+/// outlives the eviction. Nor is anything registered if the eviction retracted
+/// the advertisement and a re-host without the code followed: that host still
+/// owes formation ([`host_is_formed`]). The retraction issued then is often a no-op, since
 /// the eviction already removed the advertisement entry; like every hosting
 /// retraction it is best-effort, and a dropped one is healed when a co-host
 /// re-requests our hosted set on the interest heartbeat (~5 min). Neither check
@@ -561,7 +562,9 @@ pub(crate) async fn complete_host_formation(
         }
         return;
     }
-    let added = if op_manager.interest_manager.register_local_hosting(&key) {
+    let added = if op_manager.neighbor_hosting.is_hosted_locally(&key)
+        && op_manager.interest_manager.register_local_hosting(&key)
+    {
         vec![key]
     } else {
         Vec::new()
@@ -2946,7 +2949,7 @@ fn a() {
 mod admit_hosted_contract_tests {
     use super::*;
     use crate::operations::route_attempt::driver_test_support::{
-        op_manager_with_peers_and_store, set_stored_contract,
+        op_manager_with_peers_and_store, op_manager_with_peers_and_store_on, set_stored_contract,
     };
 
     /// #4735 / #5780 / #6636: direct behavioral verification of the shared
@@ -3052,9 +3055,8 @@ mod admit_hosted_contract_tests {
     }
 
     /// A hosted contract whose host formation never ran (its code was missing
-    /// when it was admitted) forms a host on the first later access that finds
-    /// state and code on disk, and a formed host never does so again. Here the
-    /// later access is a PUT, which says its state was persisted.
+    /// when it was admitted) forms a host on the later PUT that stores it, and
+    /// a formed host does not form again unless it lost a half.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn a_hosted_contract_forms_a_host_once_when_its_code_arrives() {
         let node_id = "admit-late-code";
@@ -3082,34 +3084,66 @@ mod admit_hosted_contract_tests {
             )
             .await
         };
-        let advertised = || op_manager.neighbor_hosting.is_hosted_locally(&key);
-
-        // A local client's interest must not pass for the hosting registration.
+        // Neither a local client's interest nor an advertisement (a SUBSCRIBE
+        // sends one on its own) must pass for a formed host.
         op_manager.interest_manager.add_local_client(&key);
         let first = access(crate::ring::AccessType::Get, false).await;
         assert!(first.is_new && !first.forms_host);
-        let codeless = access(crate::ring::AccessType::Put, true).await;
+        assert!(!op_manager.neighbor_hosting.is_hosted_locally(&key));
+        announce_contract_hosted(&op_manager, &key).await;
+        let codeless = access(crate::ring::AccessType::Get, false).await;
         assert!(!codeless.is_new && !codeless.forms_host);
-        assert!(!advertised(), "a host without code is not advertised");
 
         set_stored_contract(node_id, Some(code));
         let restored = access(crate::ring::AccessType::Put, true).await;
         assert!(!restored.is_new && restored.forms_host);
-        assert!(advertised());
-        assert!(op_manager.interest_manager.is_registered_host(&key));
+        assert!(host_is_formed(&op_manager, &key));
 
         let refresh = access(crate::ring::AccessType::Get, false).await;
         assert!(refresh.admitted && !refresh.forms_host, "formed only once");
 
-        // An eviction and a re-host during a formation's announce can leave the
-        // registration without the advertisement: that is owed formation too.
-        assert!(
-            op_manager
-                .neighbor_hosting
-                .on_contract_unhosted(&key)
-                .is_some()
-        );
+        // Registered but no longer advertised is not formed either.
+        let retraction = op_manager.neighbor_hosting.on_contract_unhosted(&key);
+        assert!(retraction.is_some());
         let healed = access(crate::ring::AccessType::Get, false).await;
-        assert!(healed.forms_host && advertised());
+        assert!(healed.forms_host && host_is_formed(&op_manager, &key));
+    }
+
+    /// A contract evicted and re-hosted without its code while its formation
+    /// waits on the announce is not registered: the eviction retracted the
+    /// advertisement, and a registered contract would be served locally and
+    /// never fetch its code.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_formation_whose_advertisement_was_retracted_registers_nothing() {
+        let (op_manager, _rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store_on("admit-retracted", 1, Some(1)).await;
+        let key = crate::operations::test_utils::make_test_contract(b"admit-retracted").key();
+        op_manager.ring.host_contract(
+            key,
+            8,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::Other,
+        );
+        // Nothing drains the event loop channel. Fill it so the announce waits.
+        let sender = op_manager.to_event_listener.notifications_sender();
+        while sender
+            .try_send(either::Either::Right(
+                crate::message::NodeEvent::TransactionCompleted(
+                    crate::message::Transaction::new::<crate::operations::get::GetMsg>(),
+                ),
+            ))
+            .is_ok()
+        {}
+
+        let formation = complete_host_formation(&op_manager, key, Vec::new());
+        tokio::pin!(formation);
+        assert!(futures::poll!(formation.as_mut()).is_pending());
+        assert!(op_manager.neighbor_hosting.is_hosted_locally(&key));
+        let retraction = op_manager.neighbor_hosting.on_contract_unhosted(&key);
+        assert!(retraction.is_some());
+        formation.await;
+
+        assert!(op_manager.ring.is_hosting_contract(&key));
+        assert!(!op_manager.interest_manager.is_registered_host(&key));
     }
 }

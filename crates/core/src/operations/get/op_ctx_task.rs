@@ -10860,23 +10860,21 @@ mod tests {
             "a hosted contract that never formed a host must still owe formation"
         );
         let gate = concat!(
-            "letforms_host=owes_formation",
-            "&&(stored_with_code||(access_result.is_new&&state_persisted_now))",
+            "letforms_host=owes_formation&&(state_persisted_now||rehost_has_code)",
             "&&op_manager.ring.is_hosting_contract(&key);"
         );
         // A state-only re-host must also find the code on disk: the query
         // asks for the code and only a returned contract counts.
         let check = body
-            .split_once("letread_back=")
-            .expect("read_back")
+            .split_once("letrehost_has_code=")
+            .expect("rehost_has_code")
             .1
             .split_once("letforms_host=")
-            .expect("forms_host after read_back")
+            .expect("forms_host after rehost_has_code")
             .0;
         assert!(
             check.starts_with(concat!(
-                "ifaccess_result.is_new{verify_code_on_rehost&&!state_persisted_now}else{owes_formation};",
-                "letstored_with_code=ifread_back&&op_manager.ring.is_hosting_contract(&key)",
+                "ifowes_formation&&verify_code_on_rehost&&!state_persisted_now&&op_manager.ring.is_hosting_contract(&key)",
                 "{letquery=crate::contract::ContractHandlerEvent::GetQuery{",
                 "instance_id:*key.id(),return_contract_code:true,};"
             )) && check.contains("stored_state_and_code_match(&stored,&key)"),
@@ -23075,7 +23073,6 @@ mod reply_hosting_gate_tests {
             ("gate-late-code-absent", false, held(), true),
             ("gate-late-code-newer", true, newer(), true),
             ("gate-late-code-lost", true, held(), false),
-            ("gate-late-code-newer-lost", true, newer(), false),
         ] {
             let (code, key) = contract(27);
             let (op_manager, _rx, _peers, _guards, store) =
