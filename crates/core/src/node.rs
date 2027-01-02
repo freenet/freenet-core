@@ -7001,7 +7001,7 @@ async fn summary_if_hosted_or_in_use(
 /// `&&` short-circuits, so a contract that is neither hosted nor in use never
 /// reaches the state-store lookup at all. It costs two map reads.
 ///
-/// The one declining class that DOES pay a state-store point lookup is the
+/// The one declining class that DOES pay a state-store lookup (in memory on redb) is the
 /// hosted-or-in-use contract with no stored state (the #4610 phantom), which is
 /// a small population by construction and still makes no contract-handler round
 /// trip and runs no WASM, which is the cost the budget is sized against.
@@ -8927,8 +8927,8 @@ mod tests {
     /// DENYING new legit `(peer, contract)` keys (fail-closed → no response for
     /// contracts we actually host).
     ///
-    /// The `ResyncRequest` arm now does a cheap synchronous redb state-presence
-    /// point lookup BEFORE either limiter and bails on absence, so bogus keys
+    /// The `ResyncRequest` arm now does a cheap synchronous state-presence
+    /// lookup BEFORE either limiter and bails on absence, so bogus keys
     /// never touch a limiter slot. This test fires 50 distinct bogus keys and
     /// asserts (a) every response is `None`, and (b) both limiter maps stay
     /// EMPTY — proving the pre-limiter existence gate holds.
@@ -9090,9 +9090,9 @@ mod tests {
         );
 
         // Store its state into the hosting store BEFORE handing the store to
-        // the ring, so `contract_state_present_async(&key)` (the redb sync
-        // point lookup on the STATE table — the same table `store_state_sync`
-        // writes and `get_state_size` reads) returns true.
+        // the ring, so `contract_state_present_async(&key)` (the sync
+        // lookup in redb's index of the STATE table, which `store_state_sync`
+        // updates and `get_state_size` reads) returns true.
         let dir = tempfile::tempdir().expect("tempdir");
         let storage = crate::contract::storages::Storage::new(dir.path())
             .await

@@ -4860,8 +4860,9 @@ impl HostingManager {
     ///   is exactly why the gate must NOT key on `is_hosting_contract`, which
     ///   reads only the in-memory hosting cache.
     ///
-    /// Cheap: a single redb point lookup on the STATE table that does not
-    /// deserialize the value (`get_state_size` reads only the value length).
+    /// Cheap: on redb `get_state_size` answers from an in-memory index of the
+    /// STATE table, kept in step with every state write. (Asking the table
+    /// itself reads the whole state, however large.)
     /// It runs per-hosted-contract per-heartbeat, but REPLACES a far more
     /// expensive failing round-trip (a `GetSummaryQuery` on the serial
     /// contract-handling loop → full fetch → `MissingContract`) for every
@@ -4908,7 +4909,7 @@ impl HostingManager {
     /// The sync [`Self::contract_state_present`] only has a redb fast-path, so on
     /// a SQLite build (`--no-default-features --features sqlite`) it returns
     /// `true` for every key — reopening the responder limiter-map key-flood hole
-    /// there. This async variant keeps the redb SYNC fast-path (a cheap point
+    /// there. This async variant keeps the redb SYNC fast-path (an in-memory
     /// lookup, no `.await`) and adds a REAL SQLite existence probe via the async
     /// `get_state_size` (`SELECT LENGTH(state) … WHERE contract = ?`), so a bogus
     /// key is rejected before it can consume a limiter slot on EITHER backend.
@@ -4917,7 +4918,7 @@ impl HostingManager {
     pub(crate) async fn contract_state_present_async(&self, key: &ContractKey) -> bool {
         #[cfg(feature = "redb")]
         {
-            // redb: the synchronous point lookup is already cheap — no await.
+            // redb: the synchronous lookup is answered from memory, no await.
             self.contract_state_present(key)
         }
         #[cfg(all(feature = "sqlite", not(feature = "redb")))]
@@ -4960,10 +4961,10 @@ impl HostingManager {
     /// (`summarize_gate_skips_stateless_phantom_keeps_stateful_4610`) rather than
     /// needing one per call site.
     ///
-    /// `contract_state_present` does a deliberate cheap SYNCHRONOUS redb point
-    /// lookup on the state store. That is intentional and net-cheaper than the
+    /// `contract_state_present` asks the state store (on redb, its in-memory
+    /// index of stored states). That is intentional and net-cheaper than the
     /// pre-#4610 behavior (it replaces a failing full-fetch round-trip on the
-    /// serial contract-handling loop). Do NOT "optimize" it into an in-memory
+    /// serial contract-handling loop). Do NOT replace it with a
     /// hosting-cache check: that would reintroduce the evicted-but-on-disk
     /// regression (a contract whose state is still on disk but no longer in the
     /// cache must keep summarizing/broadcasting).
