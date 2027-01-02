@@ -910,11 +910,14 @@ impl BroadcastBudget {
         (now, rate, burst)
     }
 
-    /// Fast read-only check used by `QueueState::evict_oldest` to identify
-    /// entries belonging to a contract currently paced by its byte budget.
+    /// Whether a leg of `estimated_bytes` is held back by its contract's debt,
+    /// used by `QueueState::evict_oldest`. Same rule as [`Self::check_ready_at`],
+    /// but it records no deferral. A small leg that may take the fast path
+    /// (#6841), or is only waiting for another one to finish, is not deferred.
     pub(crate) fn is_deferred_at(
         &self,
         contract: &ContractInstanceId,
+        estimated_bytes: usize,
         now: Instant,
         rate: f64,
         burst: f64,
@@ -923,19 +926,18 @@ impl BroadcastBudget {
         if self.disabled.load(Ordering::Relaxed) {
             return false;
         }
-        if let Some(entry) = self.buckets.get(contract) {
-            return entry.projected_tokens(now, rate, burst) < 0.0;
-        }
-        if self.buckets.len() >= MAX_TRACKED {
-            return self.overflow.lock().projected_tokens(now, rate, burst) < 0.0;
-        }
-        false
+        matches!(
+            self.idle_candidacy(contract, estimated_bytes, now, rate, burst),
+            IdleCandidacy::InDebt { .. }
+        )
     }
 
+    /// Whether `contract`'s main bucket is in debt, which defers every leg too
+    /// big for the small-leg fast path.
     #[cfg(test)]
     pub(crate) fn is_deferred(&self, contract: &ContractInstanceId) -> bool {
         let (now, rate, burst) = self.snapshot();
-        self.is_deferred_at(contract, now, rate, burst)
+        self.is_deferred_at(contract, SMALL_LEG_BYTES + 1, now, rate, burst)
     }
 
     /// Non-acquiring readiness check called inside `BroadcastQueue::pop_ready`.
