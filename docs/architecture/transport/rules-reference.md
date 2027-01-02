@@ -712,13 +712,20 @@ answered the remote's intro):
 The completing packet (RemoteInbound and gateway_connection):
   → The remote's last ack is sent once. If it is lost or late, the remote's
     first message completes the handshake instead. The handshake consumes
-    only an ack (`is_connection_ack`). It returns anything else as
-    `completing_packet` in `InboundRemoteConnection`, and the listener
+    and meters only an ack (`packet_for_session`). It returns anything else
+    as `completing_packet` in `InboundRemoteConnection`, and the listener
     queues it on the session first. The session meters it, so the handshake
     does not.
-  → The StartOutbound arm needs no such step: a remote sends data only after
-    a packet of ours under its key, which this side does not have until it
-    leaves that arm.
+  → A failure ack under the key fails the handshake, so a pending restart
+    keeps the old session. RemoteInbound reads a version mismatch from its
+    text, as StartOutbound does. gateway_connection does not: anyone can
+    send an intro, and a mismatch can make this node update.
+  → The StartOutbound arm does not keep early data: a remote sends data only
+    after a packet of ours under its key, which this side does not have
+    until it leaves that arm. The exception is an acceptor before 0.2.164,
+    which reused one key per address and day: a stray packet of an earlier
+    session could complete its side. Its data is then left to its
+    retransmit.
 
 Packets behind the completing one (every handshake: both traverse_nat arms
 and gateway_connection):
