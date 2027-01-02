@@ -4319,8 +4319,8 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                     match task_result {
                         // Successful gateway connection. The success ack is
                         // not kept pending on the connection: our inbound key
-                        // is per remote address, so completing under it shows
-                        // the joiner holds that address's current key.
+                        // is new for each handshake, so completing under it
+                        // shows the joiner received the ack.
                         // Tracking the ack at id 0 made it collide with the
                         // first data packet (see `FIRST_DATA_PACKET_ID`).
                         Ok((outbound_remote_conn, inbound_remote_connection)) => {
@@ -4916,7 +4916,8 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                 .await
                 .map_err(|err| handshake_send_failed(remote_addr, "inbound", err))?;
 
-            // Wait until the remote sends the ack packet. The deadline is
+            // Wait until the remote sends the ack packet, or its first message
+            // if the ack was lost or is late. The deadline is
             // fixed once and the sleep is created once, so dropped packets do
             // not extend the wait. Like `traverse_nat`'s RemoteInbound arm
             // (#5977), a packet not encrypted under this attempt's inbound key
@@ -4934,14 +4935,14 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
             let deadline_nanos =
                 time_source.now_nanos() + GATEWAY_HANDSHAKE_DEADLINE.as_nanos() as u64;
             let mut deadline_sleep = time_source.sleep_until_cancelable(deadline_nanos);
-            loop {
+            let completing_packet = loop {
                 let timeout_result = crate::deterministic_select! {
                     result = next_inbound.recv() => Some(result),
                     _ = &mut deadline_sleep => None,
                 };
                 match timeout_result {
                     Some(Some(packet)) => {
-                        if packet.try_decrypt_sym(&inbound_key).is_err() {
+                        let Ok(decrypted) = packet.try_decrypt_sym(&inbound_key) else {
                             tracing::debug!(
                                 peer_addr = %remote_addr,
                                 direction = "inbound",
@@ -4951,12 +4952,15 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                             crate::transport::TRANSPORT_METRICS
                                 .record_handshake_unauthenticated_dropped(remote_addr);
                             continue;
-                        }
-                        // Authenticated handshake-completion ACK; meter it just
-                        // like any other authenticated inbound packet (#3999).
-                        crate::transport::TRANSPORT_METRICS
-                            .record_packet_received(remote_addr, packet.data().len() as u64);
-                        break;
+                        };
+                        // The refusal's text is not read as a version mismatch,
+                        // as it is for a peer we dialled: anyone can send an
+                        // intro, and a mismatch can make this node update.
+                        break packet_for_session(packet, &decrypted, remote_addr).map_err(
+                            |_refusal| TransportError::ConnectionEstablishmentFailure {
+                                cause: "remote refused the connection".into(),
+                            },
+                        )?;
                     }
                     Some(None) => {
                         return Err(TransportError::ConnectionEstablishmentFailure {
@@ -4969,7 +4973,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                         });
                     }
                 }
-            }
+            };
 
             let sent_tracker = Arc::new(parking_lot::Mutex::new(
                 SentPacketTracker::new_with_time_source(time_source.clone()),
@@ -5037,6 +5041,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
 
             let inbound_conn = InboundRemoteConnection {
                 inbound_packet_sender: inbound_packet_tx,
+                completing_packet,
                 handshake_packets: next_inbound,
             };
 
@@ -5484,6 +5489,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                                 },
                                                 InboundRemoteConnection {
                                                     inbound_packet_sender: inbound_sender,
+                                                    completing_packet: None,
                                                     handshake_packets: next_inbound,
                                                 },
                                             ));
@@ -5528,6 +5534,16 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                         | SymmetricMessagePayload::Ping { .. }
                                         | SymmetricMessagePayload::Pong { .. }
                                         | SymmetricMessagePayload::Upgrade(_) => {
+                                            // Not kept for the session: a remote
+                                            // sends data only once its side is
+                                            // complete, which takes a packet of
+                                            // ours under its key, and in this
+                                            // phase we do not have that key yet.
+                                            // Before 0.2.164 an acceptor reused
+                                            // one key per address and day, so a
+                                            // stray packet of our last session
+                                            // could complete its side; its data
+                                            // is then left to its retransmit.
                                             tracing::trace!(
                                                 peer_addr = %remote_addr,
                                                 direction = "outbound",
@@ -5581,9 +5597,8 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                 // per packet), and the attempt goes back to
                                 // receiving without sending, so the next ack
                                 // keeps its normal pacing.
-                                if !completes_on_any_packet(this_addr)
-                                    && packet.try_decrypt_sym(&inbound_sym_key).is_err()
-                                {
+                                let decrypted = packet.try_decrypt_sym(&inbound_sym_key).ok();
+                                if decrypted.is_none() && !completes_on_any_packet(this_addr) {
                                     crate::transport::TRANSPORT_METRICS
                                         .record_handshake_unauthenticated_dropped(remote_addr);
                                     // `direction` is "outbound" for every log in
@@ -5599,6 +5614,13 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                     resume_receive = true;
                                     continue;
                                 }
+                                let completing_packet = match decrypted {
+                                    Some(decrypted) => {
+                                        packet_for_session(packet, &decrypted, remote_addr)
+                                            .map_err(handle_ack_connection_error)?
+                                    }
+                                    None => None,
+                                };
                                 #[cfg(test)]
                                 record_remote_inbound_completion(this_addr, remote_addr);
                                 let (inbound_sender, inbound_recv) =
@@ -5671,6 +5693,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                     },
                                     InboundRemoteConnection {
                                         inbound_packet_sender: inbound_sender,
+                                        completing_packet,
                                         handshake_packets: next_inbound,
                                     },
                                 ));
@@ -6328,10 +6351,41 @@ pub(crate) enum ConnectionEvent<S = UdpSocket, TS: TimeSource = RealTime> {
     },
 }
 
-/// Move the packets a handshake buffered behind the one that completed it
-/// into the new connection's channel, stamped as the listener stamps packets
-/// (`InboundPacket`). Returns how many were forwarded; stops at the first
-/// that does not fit.
+/// What the first authenticated packet of a handshake (`packet`, decrypted as
+/// `decrypted`) leaves for the new session: nothing if it is the remote's
+/// success ack, otherwise the packet itself, even one that does not decode
+/// (the session reports it). `Err` is the remote's refusal.
+///
+/// An ack ends here, so it is metered here, like any other authenticated
+/// inbound packet (#3999). The session meters what it is given.
+fn packet_for_session(
+    packet: PacketData<UnknownEncryption>,
+    decrypted: &PacketData<SymmetricAES>,
+    remote_addr: SocketAddr,
+) -> Result<Option<PacketData<UnknownEncryption>>, Cow<'static, str>> {
+    let Ok(message) = SymmetricMessage::deser(decrypted.data()) else {
+        return Ok(Some(packet));
+    };
+    let outcome = match message.payload {
+        SymmetricMessagePayload::AckConnection { result: Err(cause) } => Err(cause),
+        SymmetricMessagePayload::AckConnection { result: Ok(_) }
+        | SymmetricMessagePayload::AckConnectionV2 { .. } => Ok(None),
+        SymmetricMessagePayload::ShortMessage { .. }
+        | SymmetricMessagePayload::StreamFragment { .. }
+        | SymmetricMessagePayload::NoOp
+        | SymmetricMessagePayload::Ping { .. }
+        | SymmetricMessagePayload::Pong { .. }
+        | SymmetricMessagePayload::Upgrade(_) => return Ok(Some(packet)),
+    };
+    crate::transport::TRANSPORT_METRICS
+        .record_packet_received(remote_addr, packet.data().len() as u64);
+    outcome
+}
+
+/// Move the packets a handshake leaves for the session into the new
+/// connection's channel, stamped as the listener stamps packets
+/// (`InboundPacket`): `completing_packet`, then those buffered behind it.
+/// Returns how many were forwarded; stops at the first that does not fit.
 ///
 /// Intros are dropped: a hole punch can queue repeats of the remote's intro,
 /// and a session never receives one.
@@ -6342,6 +6396,7 @@ pub(crate) enum ConnectionEvent<S = UdpSocket, TS: TimeSource = RealTime> {
 /// them as arriving together, which can raise the inbound concurrency
 /// estimate of a new connection.
 fn forward_handshake_buffered<T: TimeSource>(
+    mut completing_packet: Option<PacketData<UnknownEncryption>>,
     next_inbound: &mut mpsc::Receiver<PacketData<UnknownEncryption>>,
     inbound_packet_tx: &mpsc::Sender<InboundPacket>,
     time_source: &T,
@@ -6349,7 +6404,10 @@ fn forward_handshake_buffered<T: TimeSource>(
 ) -> usize {
     let mut forwarded_count = 0;
     let queued_nanos = time_source.now_nanos();
-    while let Ok(packet) = next_inbound.try_recv() {
+    while let Some(packet) = completing_packet
+        .take()
+        .or_else(|| next_inbound.try_recv().ok())
+    {
         if packet.is_intro_packet() {
             continue;
         }
@@ -6372,6 +6430,10 @@ fn forward_handshake_buffered<T: TimeSource>(
 /// The listener's end of a connection whose handshake completed.
 struct InboundRemoteConnection {
     inbound_packet_sender: mpsc::Sender<InboundPacket>,
+    /// The packet that completed the handshake, if it was not the remote's
+    /// ack. The ack is sent once, so if it is lost or late the remote's first
+    /// message completes the handshake, and the session must still get it.
+    completing_packet: Option<PacketData<UnknownEncryption>>,
     /// The handshake's own channel, still open. The remote may send as soon
     /// as its side of the handshake completes (a ConnectRequest, say), and
     /// the listener queues those packets here until it takes the handshake's
@@ -6382,8 +6444,8 @@ struct InboundRemoteConnection {
 }
 
 impl InboundRemoteConnection {
-    /// The new session's sender, with the packets the handshake left unread
-    /// already queued on it. The listener calls this right before it
+    /// The new session's sender, with the packets the handshake left for the
+    /// session already queued on it. The listener calls this right before it
     /// registers the session: it is the only sender on both channels, so no
     /// packet can arrive in between.
     fn into_session_sender<T: TimeSource>(
@@ -6392,6 +6454,7 @@ impl InboundRemoteConnection {
         remote_addr: SocketAddr,
     ) -> mpsc::Sender<InboundPacket> {
         let forwarded_count = forward_handshake_buffered(
+            self.completing_packet.take(),
             &mut self.handshake_packets,
             &self.inbound_packet_sender,
             time_source,
@@ -11488,6 +11551,177 @@ pub mod mock_transport {
                     .await?
                     .expect("the gateway hands over the connection");
                 assert_delivers_messages(&mut conn).await;
+                Ok(())
+            }
+
+            /// Where the remote's one ack arrives among [`MESSAGES`]: on time,
+            /// after the first message, or never.
+            const ACK_ARRIVALS: [Option<usize>; 3] = [Some(0), Some(1), None];
+
+            /// Sends `to` the [`MESSAGES`], with the remote's ack at `ack_at`.
+            /// Returns the bytes sent.
+            fn send_messages(
+                remote: &ScriptedRemote,
+                to: SocketAddr,
+                to_key: [u8; 16],
+                remote_key: [u8; 16],
+                ack_at: Option<usize>,
+            ) -> anyhow::Result<u64> {
+                let mut packets: Vec<Vec<u8>> = (1..)
+                    .zip(MESSAGES)
+                    .map(|(id, body)| data(to_key, id, body))
+                    .collect();
+                if let Some(ack_at) = ack_at {
+                    let ack = SymmetricMessage::ack_ok(&cipher(to_key), remote_key, to)?;
+                    packets.insert(ack_at, ack.data().to_vec());
+                }
+                for packet in &packets {
+                    remote.send(to, packet);
+                }
+                Ok(packets.iter().map(|packet| packet.len() as u64).sum())
+            }
+
+            /// `conn` delivers [`MESSAGES`] and its dashboard count is `sent`:
+            /// the packet that completed the handshake is counted exactly once,
+            /// by the handshake or by the session.
+            async fn assert_delivers_and_counts(
+                conn: &mut PeerConnection<MockSocket, VirtualTime>,
+                sent: u64,
+            ) {
+                assert_delivers_messages(conn).await;
+                let received = crate::transport::TRANSPORT_METRICS
+                    .per_peer_snapshot()
+                    .into_iter()
+                    .find(|(addr, _, _)| *addr == conn.remote_addr())
+                    .map(|(_, _, received)| received);
+                assert_eq!(received, Some(sent));
+            }
+
+            /// If the remote's ack is lost or late, its first message
+            /// completes the handshake, and is still delivered.
+            #[tokio::test]
+            async fn traverse_nat_delivers_the_message_that_completes_the_handshake()
+            -> anyhow::Result<()> {
+                let channels: Channels = Arc::new(crate::util::compact_dashmap());
+                for ack_at in ACK_ARRIVALS {
+                    let mut remote = ScriptedRemote::new(&channels);
+                    let (conn, peer_addr, _peer, peer_key, remote_key) =
+                        peer_waiting_for_completion(&mut remote, &channels).await?;
+
+                    let sent = send_messages(&remote, peer_addr, peer_key, remote_key, ack_at)?;
+
+                    let mut conn = established(conn).await;
+                    assert!(completed_in_remote_inbound(peer_addr, remote.addr));
+                    assert_delivers_and_counts(&mut conn, sent).await;
+                }
+                Ok(())
+            }
+
+            /// The same for a gateway admitting a joiner.
+            #[tokio::test]
+            async fn gateway_delivers_the_message_that_completes_the_handshake()
+            -> anyhow::Result<()> {
+                let channels: Channels = Arc::new(crate::util::compact_dashmap());
+                let (gw_pub, (_gw, mut gw_conns), gw_addr) = create_mock_peer_internal_vt(
+                    PacketDropPolicy::ReceiveAll,
+                    PacketDelayPolicy::NoDelay,
+                    true,
+                    channels.clone(),
+                    None,
+                    Some(VirtualTime::new()),
+                )
+                .await?;
+                for ack_at in ACK_ARRIVALS {
+                    let mut remote = ScriptedRemote::new(&channels);
+                    let mut joiner_key = [0u8; 16];
+                    GlobalRng::fill_bytes(&mut joiner_key);
+                    remote.send(gw_addr, &intro_to(&gw_pub, joiner_key));
+                    let gw_key = acked_key(&mut remote, joiner_key).await;
+
+                    let sent = send_messages(&remote, gw_addr, gw_key, joiner_key, ack_at)?;
+
+                    let mut conn = tokio::time::timeout(Duration::from_secs(10), gw_conns.recv())
+                        .await?
+                        .expect("the gateway hands over the connection");
+                    assert_delivers_and_counts(&mut conn, sent).await;
+                }
+                Ok(())
+            }
+
+            /// A refusal under the inbound key fails the handshake rather than
+            /// completing it. Only a peer we dialled is believed about versions:
+            /// a mismatch can make this node update, and anyone can send a
+            /// gateway an intro.
+            #[tokio::test]
+            async fn a_refusal_fails_the_handshake() -> anyhow::Result<()> {
+                let channels: Channels = Arc::new(crate::util::compact_dashmap());
+                // Older than us, so reading it never signals an update.
+                let refusal = |key| SymmetricMessage::ack_error_for_version(&cipher(key), "0.0.1");
+
+                let mut remote = ScriptedRemote::new(&channels);
+                let (conn, peer_addr, _peer, peer_key, _) =
+                    peer_waiting_for_completion(&mut remote, &channels).await?;
+                remote.send(peer_addr, refusal(peer_key)?.data());
+                let result = tokio::time::timeout(Duration::from_secs(10), conn).await??;
+                assert!(
+                    matches!(result, Err(TransportError::PeerVersionOutdated { .. })),
+                    "got {:?}",
+                    result.err()
+                );
+
+                let mut remote = ScriptedRemote::new(&channels);
+                let (mut gateway, _, _) = idle_listener(&channels, true).await;
+                let (remote_key, gw_key) = ([9u8; 16], [5u8; 16]);
+                let mut intro = PROTOC_VERSION.to_vec();
+                intro.extend_from_slice(&remote_key);
+                let (handshake, to_handshake) =
+                    gateway.gateway_connection(intro, remote.addr, gw_key);
+                let handshake = tokio::spawn(handshake);
+                assert_eq!(acked_key(&mut remote, remote_key).await, gw_key);
+                to_handshake.try_send(PacketData::from_buf(refusal(gw_key)?.data()))?;
+                let result = tokio::time::timeout(Duration::from_secs(10), handshake).await??;
+                assert!(
+                    matches!(
+                        &result,
+                        Err(TransportError::ConnectionEstablishmentFailure { cause })
+                            if cause == "remote refused the connection"
+                    ),
+                    "got {:?}",
+                    result.err()
+                );
+                Ok(())
+            }
+
+            /// Only an ack ends with the handshake. A keep-alive, or a packet
+            /// that does not decode, is left to the session.
+            #[test]
+            fn only_acks_are_kept_from_the_session() -> anyhow::Result<()> {
+                let key = [3u8; 16];
+                let addr: SocketAddr = (Ipv4Addr::LOCALHOST, 1).into();
+                let for_session = |packet: &[u8]| {
+                    let packet = PacketData::<UnknownEncryption>::from_buf(packet);
+                    let decrypted = packet.try_decrypt_sym(&cipher(key)).expect("decrypts");
+                    packet_for_session(packet, &decrypted, addr)
+                        .expect("not a refusal")
+                        .map(|packet| packet.data().to_vec())
+                };
+                let keep_alive = SymmetricMessage::serialize_msg_to_packet_data(
+                    1,
+                    SymmetricMessagePayload::Ping { sequence: 1 },
+                    &cipher(key),
+                    vec![],
+                )?;
+                let undecodable = PacketData::<_, MAX_PACKET_SIZE>::from_buf_plain([0xff; 40])
+                    .encrypt_symmetric(&cipher(key));
+                let ack = SymmetricMessage::ack_ok(&cipher(key), key, addr)?;
+                let ack_v2 =
+                    SymmetricMessage::ack_ok_with_version(&cipher(key), key, addr, PROTOC_VERSION)?;
+
+                assert_eq!(for_session(ack.data()), None);
+                assert_eq!(for_session(ack_v2.data()), None);
+                for packet in [keep_alive.data(), undecodable.data()] {
+                    assert_eq!(for_session(packet), Some(packet.to_vec()));
+                }
                 Ok(())
             }
 
