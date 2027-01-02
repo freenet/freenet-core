@@ -14951,6 +14951,7 @@ async fn a_full_peer_queue_does_not_delay_sends_to_other_peers() {
         bridge.try_send(stuck_addr, message()).unwrap();
         let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
         completions.push(completion_rx);
+        // channel-safety: ok, a test task queueing before the event loop starts.
         bridge
             .send_stream_with_completion(
                 stuck_addr,
@@ -14979,6 +14980,7 @@ async fn a_full_peer_queue_does_not_delay_sends_to_other_peers() {
     let wanted_tx = *wanted.id();
     bridge.try_send(healthy_addr, wanted).unwrap();
     let (wanted_stream, wanted_pipe) = (StreamId::next(), StreamId::next());
+    // channel-safety: ok, a test task queueing before the event loop starts.
     bridge
         .send_stream_with_completion(
             healthy_addr,
