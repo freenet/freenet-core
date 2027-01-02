@@ -250,6 +250,12 @@ impl EventKind {
         }
     }
 
+    /// Returns true if this is an Update Request event: a full-state
+    /// `RequestUpdate` sent or relayed by this peer.
+    pub fn is_update_request(&self) -> bool {
+        matches!(self, EventKind::Update(UpdateEvent::Request { .. }))
+    }
+
     /// Returns true if this is an Update BroadcastEmitted event.
     pub fn is_update_broadcast_emitted(&self) -> bool {
         matches!(

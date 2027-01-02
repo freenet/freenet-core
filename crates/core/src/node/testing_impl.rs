@@ -8837,6 +8837,15 @@ impl FinalStateHandle {
             .insert(*addr, storage.clone());
     }
 
+    /// `state_hash_full` of the copy of `key` the node at `addr` holds at the
+    /// end of the run, if it holds one.
+    pub fn state_hash(&self, addr: &SocketAddr, key: &ContractKey) -> Option<String> {
+        match self.stored_copy(addr, key) {
+            StoredCopy::Hash(hash) => Some(hash),
+            StoredCopy::Unregistered | StoredCopy::Absent => None,
+        }
+    }
+
     fn stored_copy(&self, addr: &SocketAddr, key: &ContractKey) -> StoredCopy {
         let map = self.0.lock().expect("final-state map poisoned");
         match map.get(addr) {

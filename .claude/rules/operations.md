@@ -1098,6 +1098,30 @@ Key invariants:
   `deferred_graft_heals`, uses `ring.time_source.now()`, and makes zero
   `GlobalRng` draws.
 
+## When a client UPDATE sends a `RequestUpdate`
+
+A `RequestUpdate` carries the whole merged state to one peer, beside the delta
+fan-out. `drive_client_update` holds it back while `verify_soon` checks the
+fan-out: a held-back request is owed until its target confirms the write. The
+target found converged in the check's `First` round drops it; otherwise
+`send_owed_requests` sends it, with the state stored then, when that round
+resolves. A write the check may not cover soon is sent at once (the cases are
+listed at the `owe_request` call).
+
+- Do not drop the request on any other sign that the target has the write: an
+  advertisement or a cached summary (our own delivery record writes one) can
+  outlive the contract there, and a queued or sent leg can be held by the byte
+  budget or dropped by the target's merge backoff. The request avoids all
+  three.
+- Another co-host's confirmation is not enough: every leg lists the other
+  targets as covered, so that co-host does not relay the write to the target.
+- One owed target per check. No per-write record and no timer of its own: a case that
+  would need one is sent at once instead.
+- Never put a delta in `RequestUpdate.value`: receivers of every version merge
+  it as a full state.
+- Counters: `client_request_{sent,deferred,sent_late,late_failed}`, on the
+  `update_propagation_summary verify` line.
+
 ## Summary digest on inline deltas (`UpdateMsg::BroadcastDeltaDigest`)
 
 An inline delta to a peer at or above `DELTA_SUMMARY_DIGEST_MIN_VERSION` names
