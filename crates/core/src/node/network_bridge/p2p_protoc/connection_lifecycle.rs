@@ -107,8 +107,12 @@ pub(super) enum Promotion {
 /// (`DEFAULT_BRIDGE_CHANNEL_CAPACITY`) should all of it be for one peer. The
 /// event loop never waits for room here (`P2pConnManager::queue_for_peer`), so
 /// this is all the slack a peer that is briefly behind gets before its sends are
-/// dropped. The channel allocates in small blocks as it fills, so an idle peer
-/// pays nothing for the size.
+/// dropped. (A gateway's bridge queue is larger, so a burst of more than this to
+/// one peer can lose its tail there.) The channel allocates in small blocks as
+/// it fills, so an idle peer pays nothing for the size. A stuck one holds up to
+/// this many items: messages are below the streaming threshold, broadcast
+/// streams each hold a permit, and served GET streams are charged to a byte
+/// budget.
 const PEER_OUTBOUND_CHANNEL_CAPACITY: usize = 512;
 
 impl P2pConnManager {
@@ -2945,6 +2949,7 @@ impl P2pConnManager {
             key,
             since: Instant::now(),
         };
+        entry.outbound_drops = 0;
         entry.native = false;
         entry.frame_seen = true;
         let link_use = entry.link_use.clone();
@@ -2999,6 +3004,7 @@ impl P2pConnManager {
         }
         let old_id = entry.connection_id;
         let old_sender = std::mem::replace(&mut entry.sender, held.sender);
+        entry.outbound_drops = 0;
         entry.connection_id = held.connection_id;
         entry.receipt = held.receipt;
         entry.remote_version = held.remote_version;

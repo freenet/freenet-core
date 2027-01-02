@@ -65,9 +65,9 @@ stalling the entire event loop. This has caused 6+ production deadlocks:
   #6127 the permit is held for at most `STREAM_PERMIT_HOLD`, 120 s,
   of a size-scaled wait). The timeout in (b) was itself a stall: the one
   event loop serves every peer, so each send to a peer with a full queue
-  held all other peers' traffic back for 500 ms. The loop now hands
-  everything over through `P2pConnManager::queue_for_peer`, which never
-  waits: a full queue (`PEER_OUTBOUND_CHANNEL_CAPACITY`) drops the send.
+  held all other peers' traffic back for 500 ms. The loop now
+  hands over messages, streams and pipes from its bridge queue through
+  `P2pConnManager::queue_for_peer`, which never waits: a full queue (`PEER_OUTBOUND_CHANNEL_CAPACITY`) drops the send.
   One emission site
   (`announce_contract_hosted`) intentionally kept the blocking variant
   because it carries a one-shot transition — see its inline

@@ -1658,6 +1658,34 @@ impl P2pConnManager {
         Ok(msg)
     }
 
+    /// Queue `msg` for the connected peer at `target_addr`, without waiting
+    /// (see [`Self::queue_for_peer`]). A message that is dropped is left to its
+    /// op's own timeout and retry, except this node's own CONNECT request: its
+    /// driver has no retry and would hold the bootstrap round, and blame the
+    /// gateway for not answering, for a request that never left. It is ended at
+    /// once, as when its connection fails (#5858).
+    fn queue_message_for_peer(
+        &mut self,
+        state: &mut EventListenerState,
+        target_addr: SocketAddr,
+        msg: NetMessage,
+    ) -> DirectSendOutcome {
+        let tx = *msg.id();
+        let own_key = &self.bridge.op_manager.ring.connection_manager.pub_key;
+        let is_own_connect_request =
+            unsent_message_notice(&msg, tx, target_addr, own_key).is_some();
+        let outcome = self.queue_for_peer(state, target_addr, Left(msg));
+        if is_own_connect_request && outcome != DirectSendOutcome::Sent {
+            orphan_transaction(
+                state,
+                &self.bridge.op_manager.ring.live_tx_tracker,
+                tx,
+                target_addr,
+            );
+        }
+        outcome
+    }
+
     /// Queue `item` for the connection task of the peer at `target_addr`,
     /// without waiting. This is how the event loop hands over a message, stream
     /// or pipe that reached it through its own queue.
@@ -1665,9 +1693,10 @@ impl P2pConnManager {
     /// The one event loop serves every peer, so it must not wait for room in
     /// one peer's queue: each wait would hold back the traffic of all the
     /// others. When the queue is full the peer is
-    /// `PEER_OUTBOUND_CHANNEL_CAPACITY` items behind, and `item` is dropped. A dropped stream reports
-    /// [`StreamSendOutcome::Dropped`] at once, so the broadcast queue releases
-    /// its permit and does not count a delivery (#4145, #4235).
+    /// `PEER_OUTBOUND_CHANNEL_CAPACITY` items behind, and `item` is dropped. A
+    /// dropped stream reports [`StreamSendOutcome::Dropped`] at once, so the
+    /// broadcast queue releases its permit and does not count a delivery
+    /// (#4145, #4235).
     fn queue_for_peer(
         &mut self,
         state: &mut EventListenerState,
@@ -1699,7 +1728,7 @@ impl P2pConnManager {
                         peer_addr = %target_addr,
                         drops_so_far = entry.outbound_drops,
                         phase = "backpressure",
-                        "Peer's outbound queue is full; dropping the send to keep                          the event loop responsive"
+                        "Peer's outbound queue is full; dropped the send"
                     );
                 }
                 report_stream_dropped(item);
@@ -2551,10 +2580,8 @@ impl P2pConnManager {
 
                             // Look up the connection using the explicit target address
                             match ctx.connections.get(&target_addr) {
-                                // A full queue drops the message and the op's
-                                // timeout retries it.
                                 Some(_) => {
-                                    ctx.queue_for_peer(&mut state, target_addr, Left(msg));
+                                    ctx.queue_message_for_peer(&mut state, target_addr, msg);
                                 }
                                 None => {
                                     // No existing connection - need to establish one first.
@@ -2616,8 +2643,8 @@ impl P2pConnManager {
                                     //
                                     // On Full/Closed we drop THIS outbound attempt: the
                                     // message is not sent, the op driver's retry loop / op
-                                    // TTL re-routes it (same recovery as the congested-peer
-                                    // 500ms-timeout drop above). We must NOT spawn the
+                                    // TTL re-routes it (same recovery as the full-queue
+                                    // drop above). We must NOT spawn the
                                     // resend-waiter in that case — its `callback` would never
                                     // be registered with any connect op, so dropping the
                                     // callback here closes `result` and the waiter would
@@ -3138,9 +3165,9 @@ impl P2pConnManager {
                                     count = all_addrs.len(),
                                     "DropAllConnections: closing all connections (suspend/resume recovery)"
                                 );
-                                // Use drop_connection_by_addr (blocking, 1s timeout) here
-                                // rather than drop_zombie_connection because these may be
-                                // healthy connections that need proper close notification.
+                                // Use drop_connection_by_addr here rather than
+                                // drop_zombie_connection because these may be healthy
+                                // connections, closed for a reason of their own.
                                 // The deadlock risk is low: DropAllConnections fires only
                                 // during suspend/resume recovery (rare), and during resume
                                 // there are few inbound connections to fill the events channel.
@@ -6667,8 +6694,8 @@ pub(crate) mod tests {
         assert!(inline < cont, "before the branch moves on");
     }
 
-    /// The event-loop function `run_event_listener_with_transport`, with all
-    /// whitespace removed. Scoped to that function: a whole-file scrape could
+    /// The event-loop function `run_event_listener_with_transport`, with `//`
+    /// comments and all whitespace removed. Scoped to that function: a whole-file scrape could
     /// match a literal anywhere, including in these tests.
     fn event_loop_code() -> String {
         const SOURCE: &str = include_str!("p2p_protoc.rs");
@@ -6695,7 +6722,12 @@ pub(crate) mod tests {
             }
         }
         assert!(end > open && end < tests_at, "unbalanced body slice");
-        SOURCE[open..end].split_whitespace().collect()
+        // A commented-out call must not satisfy a pin.
+        SOURCE[open..end]
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .flat_map(str::split_whitespace)
+            .collect()
     }
 
     /// The event loop's dial for a message with no transport is `Gateway`
@@ -7610,11 +7642,11 @@ pub(crate) mod tests {
     fn event_loop_reaches_peer_queues_only_through_queue_for_peer() {
         let code = event_loop_code();
         assert!(
-            !code.contains(".sender."),
+            !code.contains(".sender") && !code.contains("ConnectionEntry{"),
             "the event loop must not use a peer's queue directly (#4145)"
         );
         for arm in [
-            "ctx.queue_for_peer(&mutstate,target_addr,Left(msg))",
+            "ctx.queue_message_for_peer(&mutstate,target_addr,msg)",
             "ctx.queue_for_peer(&mutstate,target_addr,Right(ConnEvent::StreamSend{",
             "ctx.queue_for_peer(&mutstate,target_addr,Right(ConnEvent::PipeStream{",
         ] {
@@ -9649,11 +9681,20 @@ pub(crate) mod tests {
                 .find("\n                        }\n")
                 .expect("end");
         let body = &event_loop[start..end];
-        let record = body
-            .find("dispatch::record_request_target(")
-            .expect("the outbound arm records request targets");
-        let send = body.find(".send(").expect("the outbound arm sends");
-        assert!(record < send, "recorded before the message is sent");
+        assert!(
+            body.contains("dispatch::record_request_target("),
+            "the outbound arm records request targets"
+        );
+        for send in [
+            "ctx.queue_message_for_peer(",
+            "ctx.resolve_unconnected_outbound_target(",
+            ".send(",
+        ] {
+            let compact: String = body.split_whitespace().collect();
+            let record = compact.find("dispatch::record_request_target(");
+            let send_at = compact.find(send).unwrap_or_else(|| panic!("{send} moved"));
+            assert!(record < Some(send_at), "recorded before {send}");
+        }
 
         let start = event_loop
             .find("if state.last_pending_op_cleanup.elapsed() > PENDING_OP_CLEANUP_INTERVAL {")

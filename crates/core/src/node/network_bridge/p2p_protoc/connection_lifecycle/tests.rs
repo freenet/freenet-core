@@ -14923,7 +14923,7 @@ impl crate::transport::InboundAcceptor for SilentTransport {
 /// The node's one event loop must not wait for room in a peer's full outbound
 /// queue: every other peer's traffic waits with it. Runs the real event loop
 /// with one peer whose queue is full and never drains, sends that peer
-/// messages, streams and pipes, and then sends a healthy peer one message.
+/// messages, streams and pipes, and then sends a healthy peer one of each.
 #[tokio::test]
 async fn a_full_peer_queue_does_not_delay_sends_to_other_peers() {
     let mut h = Harness::new("full-peer-queue-event-loop").await;
@@ -14978,6 +14978,30 @@ async fn a_full_peer_queue_does_not_delay_sends_to_other_peers() {
     let wanted = message();
     let wanted_tx = *wanted.id();
     bridge.try_send(healthy_addr, wanted).unwrap();
+    let (wanted_stream, wanted_pipe) = (StreamId::next(), StreamId::next());
+    bridge
+        .send_stream_with_completion(
+            healthy_addr,
+            wanted_stream,
+            bytes::Bytes::from_static(b"stream"),
+            None,
+            None,
+            None,
+            stream_kind,
+        )
+        .await
+        .unwrap();
+    bridge
+        .ev_listener_tx
+        .try_send(P2pBridgeEvent::PipeStream {
+            target_addr: healthy_addr,
+            outbound_stream_id: wanted_pipe,
+            inbound_handle: crate::transport::StreamHandle::new(StreamId::next(), 2048).into(),
+            metadata: None,
+            progress: None,
+            stream_kind,
+        })
+        .unwrap();
 
     let Harness {
         mgr,
@@ -15008,17 +15032,36 @@ async fn a_full_peer_queue_does_not_delay_sends_to_other_peers() {
             notification_rx,
             controller_rx,
         ) => panic!("the event loop ended: {exit:?}"),
-        received = timeout(Duration::from_secs(60), healthy_rx.recv()) => received,
+        received = timeout(Duration::from_secs(60), async {
+            [
+                healthy_rx.recv().await,
+                healthy_rx.recv().await,
+                healthy_rx.recv().await,
+            ]
+        }) => received,
     };
     let waited = start.elapsed();
 
-    let Ok(Some(Left(received))) = received else {
-        panic!("the healthy peer's message never reached its queue: {received:?}");
+    let Ok(
+        [
+            Some(Left(received)),
+            Some(Right(ConnEvent::StreamSend { stream_id, .. })),
+            Some(Right(ConnEvent::PipeStream {
+                outbound_stream_id, ..
+            })),
+        ],
+    ) = received
+    else {
+        panic!("the healthy peer's sends did not all reach its queue: {received:?}");
     };
     assert_eq!(*received.id(), wanted_tx);
+    assert_eq!(
+        (stream_id, outbound_stream_id),
+        (wanted_stream, wanted_pipe)
+    );
     assert!(
         waited < Duration::from_millis(100),
-        "a full peer queue held the healthy peer's message back for {waited:?}"
+        "a full peer queue held the healthy peer's sends back for {waited:?}"
     );
     for mut completion in completions {
         assert_eq!(
@@ -15047,10 +15090,14 @@ async fn a_burst_to_one_peer_fits_its_queue_and_the_overflow_is_dropped() {
             crate::operations::get::GetMsg,
         >())))
     };
+    // Sending over a link that only a version probe used claims it (#6703).
+    let connection_id = h.mgr.connections[&addr].connection_id;
+    h.state.probe_only_links.insert(addr, connection_id);
     for _ in 0..super::super::DEFAULT_BRIDGE_CHANNEL_CAPACITY {
         let outcome = h.mgr.queue_for_peer(&mut h.state, addr, message());
         assert_eq!(outcome, DirectSendOutcome::Sent);
     }
+    assert!(h.state.probe_only_links.is_empty());
     let outcome = h.mgr.queue_for_peer(&mut h.state, addr, message());
     assert_eq!(outcome, DirectSendOutcome::ChannelFull);
     assert_eq!(h.mgr.connections[&addr].outbound_drops, 1);
@@ -15098,7 +15145,7 @@ async fn a_stream_to_a_closed_or_missing_peer_reports_dropped() {
 async fn dropping_a_zombie_with_a_full_queue_does_not_wait() {
     let mut h = Harness::new("zombie-full-queue").await;
     let addr: SocketAddr = "192.0.2.176:9476".parse().unwrap();
-    let _rx = insert_synthetic_connection(&mut h, addr, 1);
+    let mut rx = insert_synthetic_connection(&mut h, addr, 1);
     h.mgr.connections[&addr]
         .sender
         .try_send(Left(NetMessage::V1(NetMessageV1::Aborted(
@@ -15114,4 +15161,59 @@ async fn dropping_a_zombie_with_a_full_queue_does_not_wait() {
         .await;
     assert_eq!(start.elapsed(), Duration::ZERO);
     assert!(!h.mgr.connections.contains_key(&addr));
+    // The close notice follows once the queue has room.
+    assert!(matches!(rx.recv().await, Some(Left(_))));
+    assert!(matches!(
+        rx.recv().await,
+        Some(Right(ConnEvent::NodeAction(NodeEvent::DropConnection(..))))
+    ));
+}
+
+/// This node's own CONNECT request has no retry (#5858), so when a full queue
+/// drops it, its driver is told at once. A relayed request dropped the same way
+/// is left to its relay's own handling.
+#[tokio::test]
+async fn an_own_connect_request_dropped_by_a_full_queue_ends_its_driver() {
+    let mut h = Harness::new("own-connect-full-queue").await;
+    let addr: SocketAddr = "192.0.2.177:9477".parse().unwrap();
+    let mut rx = insert_synthetic_connection(&mut h, addr, 1);
+    let joiner_addr: SocketAddr = "192.0.2.178:9478".parse().unwrap();
+    let own = PeerKeyLocation::new(h.own_key(), joiner_addr);
+    let other = PeerKeyLocation::new(key(), joiner_addr);
+    let request = |joiner: PeerKeyLocation| {
+        let tx = Transaction::new::<ConnectMsg>();
+        let msg = NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request {
+            id: tx,
+            payload: ConnectRequest {
+                desired_location: Location::new(0.5),
+                joiner,
+                ttl: 4,
+                visited: VisitedPeers::new(&tx),
+                uphill_budget: 8,
+                native_offer: None,
+            },
+        }));
+        (tx, msg)
+    };
+    // The first is queued; the next two find the queue full.
+    for (joiner, outcome, ended) in [
+        (own.clone(), DirectSendOutcome::Sent, false),
+        (own, DirectSendOutcome::ChannelFull, true),
+        (other, DirectSendOutcome::ChannelFull, false),
+    ] {
+        let (tx, msg) = request(joiner);
+        let (waiter_tx, mut waiter) = mpsc::channel(1);
+        h.state.pending_op_results.insert(tx, waiter_tx);
+        let sent = h.mgr.queue_message_for_peer(&mut h.state, addr, msg);
+        assert_eq!(sent, outcome);
+        assert_eq!(h.state.pending_op_results.contains_key(&tx), !ended);
+        assert_eq!(
+            matches!(
+                waiter.try_recv(),
+                Ok(crate::node::WaiterReply::PeerDisconnected { peer }) if peer == addr
+            ),
+            ended
+        );
+    }
+    assert!(rx.try_recv().is_ok());
 }
