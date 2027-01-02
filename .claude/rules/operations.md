@@ -113,8 +113,9 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
     answered by then is "passed over": it is blamed for a `Timeout` without the
     `hop_had_budget_share` check, excluded from later picks, and given an
     attempt of its own before the GET ends (`reask_passed_over_hop`), then,
-    if silent again, a last one until `PASSED_OVER_PATIENCE` (the two full
-    attempts it had without the hedge) after it was first asked, so that a
+    if silent again, a last one until `passed_over_patience` (the full
+    attempts it could get without the hedge, at most two) after it was first
+    asked, so that a
     GET never gives up on a slow or recovering only host sooner than it did
     without the hedge (#6637). Pinned first hops are not hedged.
   → A relay that fully assembled a piped GET stream records a TIMED
