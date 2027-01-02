@@ -16,9 +16,10 @@
 //!   — not from `HOST_CLOCK_NAMESPACE` / `HOST_CLOCK_IMPORT`, which is what
 //!   every other test in this feature asserts against on BOTH sides of its own
 //!   assertion;
-//! - the call is `Runtime::prepare_contract_call`, the production entry point,
-//!   rather than `warn_on_host_clock_import` directly, so deleting the call site
-//!   fails here and not only in the source-scrape pin;
+//! - the call is `Runtime::prepare_contract_call`, which loads the module as
+//!   every production call does (`contract_module`), rather than
+//!   `warn_on_host_clock_import` directly, so deleting the call site fails here
+//!   and not only in the source-scrape pin;
 //! - the assertion anchors on `HOST_CLOCK_DEPRECATION_DOC`, so rewording the
 //!   message does not fail it.
 

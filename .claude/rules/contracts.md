@@ -91,7 +91,7 @@ drops it; a code-validity eviction trigger would be a new hosting mechanism and
 needs its own design against `hosting-invariants.md`.
 
 Compilation is a separate path from the guest calls below: it runs on the
-contract-handling path (a cache miss in `prepare_contract_call` or
+contract-handling path (a cache miss in `contract_module` or
 `prepare_delegate_call`; the offload to a blocking thread does not free that
 path, which waits for the result) and is not covered by the guest wall-clock
 backstop. The limits above apply to contract code on every node and to delegate

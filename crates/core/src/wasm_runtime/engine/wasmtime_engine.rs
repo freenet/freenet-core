@@ -2164,7 +2164,8 @@ impl TimeoutCause {
 #[derive(Debug)]
 struct MeterInner {
     /// Cap on host-call time per guest entry; set per job by
-    /// [`HostCallMeter::reset`] from the engine's current budget.
+    /// [`HostCallMeter::reset`] from the engine's current budget. The backstop
+    /// applies [`WallBounds::host_cap`] to the whole job instead.
     cap: Duration,
     /// Host-call time since [`HostCallMeter::reset`], completed calls only.
     host_total: Duration,
@@ -2747,7 +2748,7 @@ impl WasmEngine for WasmtimeEngine {
                         instance_id = id,
                         %contract,
                         export,
-                        "Contract call timed out in instance setup, or was abandoned"
+                        "Contract call timed out"
                     );
                 }
                 // As in `create_instance`: the store is gone or holds residue.
@@ -4668,7 +4669,7 @@ impl WallBounds {
 /// per-guest compute budget SEPARATELY.
 ///
 /// The epoch deadline is now armed INSIDE the blocking closure (at guest-start,
-/// see `call_2i64_blocking` / `call_3i64_blocking`), so the wall-clock loop
+/// see `GuestEntry::enter_guest`), so the wall-clock loop
 /// measures the guest's budget from `started_at`, not from enqueue. That closes
 /// two failure modes under blocking-pool saturation:
 ///
@@ -4875,8 +4876,8 @@ thread_local! {
     static BLOCKING_JOBS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Run a job that makes ONE guest entry under the wall-clock backstop for
-/// `max_execution_seconds` of budget. See [`execute_wasm_blocking_within`].
+/// Run a job under the wall-clock backstop, with `max_execution_seconds` of
+/// budget for each guest entry it makes. See [`execute_wasm_blocking_within`].
 fn execute_wasm_blocking<T, F>(
     f: F,
     max_execution_seconds: f64,
@@ -6823,7 +6824,11 @@ mod tests {
     /// How long `freenet_test.nap` blocks the thread that calls it.
     const NAP: Duration = Duration::from_secs(1);
 
-    /// A linker with two test imports: `freenet_test.nap`, which blocks the
+    /// Calls of `freenet_test.mark`, which only
+    /// `a_contract_call_abandoned_in_the_allocator_goes_no_further` makes.
+    static MARKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// A linker with test imports, among them `freenet_test.nap`, which blocks the
     /// calling thread for [`NAP`] (a stand-in for any slow host function), and
     /// `freenet_test.boom`, which panics (a stand-in for any host-side panic).
     fn test_host_linker(engine: &Engine) -> Linker<HostState> {
@@ -6841,6 +6846,9 @@ mod tests {
         }
         fn boom(_: Caller<'_, HostState>) {
             panic!("deliberate host-function panic (allocator / instance-setup test)");
+        }
+        fn mark(_: Caller<'_, HostState>) {
+            MARKS.fetch_add(1, Ordering::SeqCst);
         }
         // A METERED host function, as every real one is: sleeps `ms`.
         // Refuses, like the real blocking host functions, once the cap is spent.
@@ -6863,6 +6871,9 @@ mod tests {
         linker
             .func_wrap("freenet_test", "boom", boom)
             .expect("registering boom must succeed");
+        linker
+            .func_wrap("freenet_test", "mark", mark)
+            .expect("registering mark must succeed");
         linker
     }
 
@@ -8804,7 +8815,8 @@ mod tests {
         format!(
             r#"(module
               (import "freenet_test" "boom" (func $boom))
-              (import "freenet_test" "nap_ms" (func $nap (param i32)))
+              (import "freenet_test" "nap" (func $nap))
+              (import "freenet_test" "mark" (func $mark))
               (memory (export "memory") 2)
               (global $next (mut i32) (i32.const 1024))
               (func (export "__frnt__initiate_buffer") (param $cap i32) (result i64)
@@ -8882,6 +8894,36 @@ mod tests {
             // Four entries; the sum of their bounds would be over 2 s.
             assert!(elapsed < Duration::from_millis(1800), "took {elapsed:?}");
             assert_engine_still_usable(&mut engine, "an abandoned contract call");
+        });
+    }
+
+    /// A caller that gives up during the first allocator call stops the job
+    /// there: no second allocator call, no export, and the instance's record goes
+    /// when that entry ends.
+    #[test]
+    fn a_contract_call_abandoned_in_the_allocator_goes_no_further() {
+        run_abandoning_guest_test(|| {
+            let mut engine = engine_with_test_host(0.2, epoch_deadline_ticks(5.0));
+            let wat = contract_wat("(call $mark) (call $nap)", "(call $mark)");
+            let module = engine.compile(&wat::parse_str(wat).unwrap()).unwrap();
+            let contract = ContractInstanceId::new([8; 32]);
+            let recorded = || {
+                MEM_ADDR
+                    .iter()
+                    .any(|info| info.value().key() == contract.encode())
+            };
+            let inputs = vec![vec![1u8; 8].into(), vec![2u8; 8].into()];
+            let result = engine
+                .call_contract(&module, contract, "summarize_state", 64, inputs)
+                .and_then(|call| call.result);
+            assert!(is_compute_timeout(&result), "got {result:?}");
+            assert!(recorded(), "the guest is still running");
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while recorded() {
+                assert!(Instant::now() < deadline, "the record outlived its job");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(MARKS.load(Ordering::SeqCst), 1);
         });
     }
 
