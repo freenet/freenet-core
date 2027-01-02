@@ -74,7 +74,9 @@ where
     // Executor transaction handler - implements Stream directly
     executor_transaction_handler: E,
 
-    // Track which channels have been reported as closed (to avoid infinite loop of closure notifications)
+    // Channels whose stream has ended. They are not polled again, so the code
+    // that sets a flag must also report the closure (or, for P7/P8, set the
+    // `*_close_pending` flag): nothing finds it a second time.
     notification_closed: bool,
     op_execution_closed: bool,
     conn_bridge_closed: bool,
@@ -109,13 +111,10 @@ where
     p7_buffer: VecDeque<(ClientId, WaitingTransaction)>,
     p8_buffer: VecDeque<Transaction>,
 
-    /// Closure of the P7/P8 channels detected during a Phase 1 drain that
-    /// also collected items into the buffer. We defer emitting the
-    /// `SelectResult::*(Err(channel closed))` notification until the
-    /// buffer drains; otherwise the buffer return preempts the closure
-    /// signal and the consumer never learns the channel closed (the
-    /// `client_transaction_closed` / `executor_transaction_closed` flags
-    /// keep us from re-polling, so the signal would be lost forever).
+    /// Closure of the P7/P8 channels detected during a Phase 1 drain. The
+    /// `SelectResult::*(Err(channel closed))` notification waits here until
+    /// the items that drain buffered are out, so a closure follows the last
+    /// item of its channel. See `take_deferred_closure`.
     p7_close_pending: bool,
     p8_close_pending: bool,
 }
@@ -183,6 +182,20 @@ where
     /// (bounded so ConnBridge drains efficiently under P1-P4 load while
     /// preserving Handshake and Tier-2 burst bounds).
     pub(crate) const CONN_BRIDGE_FAIR_QUOTA: u32 = 8;
+
+    /// Takes a P7/P8 closure found by a Phase 1 drain, P7 first. Call only
+    /// with both buffers empty.
+    fn take_deferred_closure(&mut self) -> Option<SelectResult> {
+        debug_assert!(self.p7_buffer.is_empty() && self.p8_buffer.is_empty());
+        let closed = || anyhow::anyhow!("channel closed");
+        if std::mem::take(&mut self.p7_close_pending) {
+            return Some(SelectResult::ClientTransaction(Err(closed())));
+        }
+        if std::mem::take(&mut self.p8_close_pending) {
+            return Some(SelectResult::ExecutorTransaction(Err(closed())));
+        }
+        None
+    }
 }
 
 impl<H, C, E> Stream for PrioritySelectStream<H, C, E>
@@ -210,9 +223,9 @@ where
                 }
                 Poll::Ready(None) => {
                     this.handshake_closed = true;
-                    // Don't preempt buffer drain with the closure signal;
-                    // it'll be re-discovered by Phase 1/2 once the buffer
-                    // empties.
+                    // Report it now: a stream marked closed is never polled
+                    // again. The buffer drain resumes on the next poll.
+                    return Poll::Ready(Some(SelectResult::Handshake(None)));
                 }
                 Poll::Pending => {}
             }
@@ -227,21 +240,15 @@ where
         }
         // Buffer just drained; emit any closure signal Phase 1 deferred
         // so the consumer learns the channel closed exactly once.
-        if this.p7_close_pending {
-            this.p7_close_pending = false;
-            return Poll::Ready(Some(SelectResult::ClientTransaction(Err(anyhow::anyhow!(
-                "channel closed"
-            )))));
-        }
-        if this.p8_close_pending {
-            this.p8_close_pending = false;
-            return Poll::Ready(Some(SelectResult::ExecutorTransaction(Err(
-                anyhow::anyhow!("channel closed"),
-            ))));
+        if let Some(closed) = this.take_deferred_closure() {
+            return Poll::Ready(Some(closed));
         }
 
-        // Track if any channel closed (to report after checking all sources)
-        let mut first_closed_channel: Option<SelectResult> = None;
+        // Every closure found below is returned by the poll that finds it. A
+        // channel marked closed is never polled again, so a closure held back
+        // while this poll returned something else would be lost, and the event
+        // loop would neither shut down for a fatal one nor fail the dials that
+        // wait on the handshake stream.
 
         // Track whether protected channels were already polled in Phase 1
         // to avoid double-polling in Phase 2.
@@ -271,9 +278,7 @@ where
                     }
                     Poll::Ready(None) => {
                         this.handshake_closed = true;
-                        if first_closed_channel.is_none() {
-                            first_closed_channel = Some(SelectResult::Handshake(None));
-                        }
+                        return Poll::Ready(Some(SelectResult::Handshake(None)));
                     }
                     Poll::Pending => {}
                 }
@@ -298,19 +303,8 @@ where
                         }
                         Poll::Ready(None) => {
                             this.client_transaction_closed = true;
-                            // If items were buffered before the closure, defer
-                            // emitting the closure signal until Phase 0 has
-                            // returned them; otherwise the buffer return would
-                            // preempt and the closure would be lost forever.
-                            if this.p7_buffer.is_empty() {
-                                if first_closed_channel.is_none() {
-                                    first_closed_channel = Some(SelectResult::ClientTransaction(
-                                        Err(anyhow::anyhow!("channel closed")),
-                                    ));
-                                }
-                            } else {
-                                this.p7_close_pending = true;
-                            }
+                            // Reported once the buffered items are out.
+                            this.p7_close_pending = true;
                             break;
                         }
                         Poll::Pending => break,
@@ -325,15 +319,7 @@ where
                         }
                         Poll::Ready(None) => {
                             this.executor_transaction_closed = true;
-                            if this.p8_buffer.is_empty() {
-                                if first_closed_channel.is_none() {
-                                    first_closed_channel = Some(SelectResult::ExecutorTransaction(
-                                        Err(anyhow::anyhow!("channel closed")),
-                                    ));
-                                }
-                            } else {
-                                this.p8_close_pending = true;
-                            }
+                            this.p8_close_pending = true;
                             break;
                         }
                         Poll::Pending => break,
@@ -347,6 +333,9 @@ where
             if let Some(tx) = this.p8_buffer.pop_front() {
                 this.high_priority_streak = 0;
                 return Poll::Ready(Some(SelectResult::ExecutorTransaction(Ok(tx))));
+            }
+            if let Some(closed) = this.take_deferred_closure() {
+                return Poll::Ready(Some(closed));
             }
 
             // Neither Handshake, P7, nor P8 yielded an item. Decide whether to reset streak:
@@ -449,15 +438,13 @@ where
         if !this.notification_closed {
             match Pin::new(&mut this.notification).poll_next(cx) {
                 Poll::Ready(Some(msg)) => {
-                    this.high_priority_streak += 1;
+                    this.high_priority_streak = this.high_priority_streak.saturating_add(1);
                     this.pre_bridge_streak = this.pre_bridge_streak.saturating_add(1);
                     return Poll::Ready(Some(SelectResult::Notification(Some(msg))));
                 }
                 Poll::Ready(None) => {
                     this.notification_closed = true;
-                    if first_closed_channel.is_none() {
-                        first_closed_channel = Some(SelectResult::Notification(None));
-                    }
+                    return Poll::Ready(Some(SelectResult::Notification(None)));
                 }
                 Poll::Pending => {}
             }
@@ -468,15 +455,13 @@ where
         if !force_polled_in_phase1 && !handshake_polled_in_phase1b && !this.handshake_closed {
             match Pin::new(&mut this.handshake_handler).poll_next(cx) {
                 Poll::Ready(Some(event)) => {
-                    this.high_priority_streak += 1;
+                    this.high_priority_streak = this.high_priority_streak.saturating_add(1);
                     this.pre_bridge_streak = this.pre_bridge_streak.saturating_add(1);
                     return Poll::Ready(Some(SelectResult::Handshake(Some(event))));
                 }
                 Poll::Ready(None) => {
                     this.handshake_closed = true;
-                    if first_closed_channel.is_none() {
-                        first_closed_channel = Some(SelectResult::Handshake(None));
-                    }
+                    return Poll::Ready(Some(SelectResult::Handshake(None)));
                 }
                 Poll::Pending => {}
             }
@@ -486,15 +471,13 @@ where
         if !this.op_execution_closed {
             match Pin::new(&mut this.op_execution).poll_next(cx) {
                 Poll::Ready(Some(msg)) => {
-                    this.high_priority_streak += 1;
+                    this.high_priority_streak = this.high_priority_streak.saturating_add(1);
                     this.pre_bridge_streak = this.pre_bridge_streak.saturating_add(1);
                     return Poll::Ready(Some(SelectResult::OpExecution(Some(msg))));
                 }
                 Poll::Ready(None) => {
                     this.op_execution_closed = true;
-                    if first_closed_channel.is_none() {
-                        first_closed_channel = Some(SelectResult::OpExecution(None));
-                    }
+                    return Poll::Ready(Some(SelectResult::OpExecution(None)));
                 }
                 Poll::Pending => {}
             }
@@ -504,15 +487,13 @@ where
         if !this.conn_events_closed {
             match Pin::new(&mut this.conn_events).poll_next(cx) {
                 Poll::Ready(Some(event)) => {
-                    this.high_priority_streak += 1;
+                    this.high_priority_streak = this.high_priority_streak.saturating_add(1);
                     this.pre_bridge_streak = this.pre_bridge_streak.saturating_add(1);
                     return Poll::Ready(Some(SelectResult::PeerConnection(Some(event))));
                 }
                 Poll::Ready(None) => {
                     this.conn_events_closed = true;
-                    if first_closed_channel.is_none() {
-                        first_closed_channel = Some(SelectResult::PeerConnection(None));
-                    }
+                    return Poll::Ready(Some(SelectResult::PeerConnection(None)));
                 }
                 Poll::Pending => {}
             }
@@ -523,16 +504,14 @@ where
         if !conn_bridge_polled_in_phase1 && !this.conn_bridge_closed {
             match Pin::new(&mut this.conn_bridge).poll_next(cx) {
                 Poll::Ready(Some(msg)) => {
-                    this.high_priority_streak += 1;
+                    this.high_priority_streak = this.high_priority_streak.saturating_add(1);
                     this.pre_bridge_streak = 0;
                     return Poll::Ready(Some(SelectResult::ConnBridge(Some(msg))));
                 }
                 Poll::Ready(None) => {
                     this.conn_bridge_closed = true;
                     this.pre_bridge_streak = 0;
-                    if first_closed_channel.is_none() {
-                        first_closed_channel = Some(SelectResult::ConnBridge(None));
-                    }
+                    return Poll::Ready(Some(SelectResult::ConnBridge(None)));
                 }
                 Poll::Pending => {
                     // Normal polling reached P5 and found ConnBridge genuinely
@@ -549,14 +528,12 @@ where
         if !this.node_controller_closed {
             match Pin::new(&mut this.node_controller).poll_next(cx) {
                 Poll::Ready(Some(msg)) => {
-                    this.high_priority_streak += 1;
+                    this.high_priority_streak = this.high_priority_streak.saturating_add(1);
                     return Poll::Ready(Some(SelectResult::NodeController(Some(msg))));
                 }
                 Poll::Ready(None) => {
                     this.node_controller_closed = true;
-                    if first_closed_channel.is_none() {
-                        first_closed_channel = Some(SelectResult::NodeController(None));
-                    }
+                    return Poll::Ready(Some(SelectResult::NodeController(None)));
                 }
                 Poll::Pending => {}
             }
@@ -572,11 +549,9 @@ where
                 }
                 Poll::Ready(None) => {
                     this.client_transaction_closed = true;
-                    if first_closed_channel.is_none() {
-                        first_closed_channel = Some(SelectResult::ClientTransaction(Err(
-                            anyhow::anyhow!("channel closed"),
-                        )));
-                    }
+                    return Poll::Ready(Some(SelectResult::ClientTransaction(Err(
+                        anyhow::anyhow!("channel closed"),
+                    ))));
                 }
                 Poll::Pending => {}
             }
@@ -592,19 +567,12 @@ where
                 }
                 Poll::Ready(None) => {
                     this.executor_transaction_closed = true;
-                    if first_closed_channel.is_none() {
-                        first_closed_channel = Some(SelectResult::ExecutorTransaction(Err(
-                            anyhow::anyhow!("channel closed"),
-                        )));
-                    }
+                    return Poll::Ready(Some(SelectResult::ExecutorTransaction(Err(
+                        anyhow::anyhow!("channel closed"),
+                    ))));
                 }
                 Poll::Pending => {}
             }
-        }
-
-        // If a channel closed and nothing else is ready, report the closure
-        if let Some(closed) = first_closed_channel {
-            return Poll::Ready(Some(closed));
         }
 
         // All pending
