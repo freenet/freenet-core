@@ -28,7 +28,7 @@ pub(super) const AGENT_LABELS: [&str; 2] = [LEGACY_SERVICE_LAUNCHD_LABEL, LAUNCH
 
 /// How long launchd may take to finish stopping an agent. Its own limit before
 /// it kills the job is 20s by default.
-const AGENT_STOP_WAIT: Duration = Duration::from_secs(30);
+pub(super) const AGENT_STOP_WAIT: Duration = Duration::from_secs(30);
 
 /// How long Freenet.app may take to stop its node and exit. It gives the node
 /// 12s (`WRAPPER_CHILD_STOP_TIMEOUT`) before killing it.
@@ -53,10 +53,19 @@ pub(super) trait MacServiceOps {
     fn list_executables(&self) -> Option<Vec<PsRow>>;
     fn send_sigterm(&self, pid: u32);
     fn sleep_step(&self, duration: Duration);
-    /// Whether launchd has this agent loaded for the user, in any session.
-    fn agent_loaded(&self, label: &str) -> bool;
+    /// Where launchd has this agent loaded for the user, such as
+    /// `gui/501/org.freenet.node`: in the desktop session, or else outside it.
+    fn agent_target(&self, label: &str) -> Option<String>;
+    fn agent_loaded(&self, label: &str) -> bool {
+        self.agent_target(label).is_some()
+    }
+    /// The process launchd runs for this agent. A loaded agent can have none.
+    fn agent_pid(&self, label: &str) -> Option<u32>;
     /// Ask launchd to stop and unload the agent. The caller checks the result.
     fn boot_out(&self, label: &str);
+    /// Have launchd restart the agent without unloading it; the error is
+    /// launchd's reason.
+    fn restart_in_place(&self, target: &str) -> Result<(), String>;
     /// `open <bundle>`; the error is what `open` printed.
     fn open_app(&self, bundle: &Path) -> Result<(), String>;
 }
@@ -269,6 +278,39 @@ pub(super) fn stop_everything<O: MacServiceOps>(
     Ok(found)
 }
 
+/// Restart the loaded `install.sh` agent: stop and unload it, wait until launchd
+/// is done with it, then load it again with `start_legacy_agent`. Unlike
+/// `service restart` it leaves Freenet.app and nodes started by hand alone, so
+/// neither can make `freenet update` leave the agent stopped.
+///
+/// `start_legacy_agent` loads the plist into the desktop session. An agent
+/// without a plist, or outside that session (as on a Mac used over SSH), might
+/// not load again, so launchd restarts that one in place.
+pub(super) fn restart_legacy_agent<O: MacServiceOps>(
+    ops: &O,
+    plist_exists: bool,
+    start_legacy_agent: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let target = ops
+        .agent_target(LEGACY_SERVICE_LAUNCHD_LABEL)
+        .context("launchd no longer has the Freenet agent loaded")?;
+    if !plist_exists || !target.starts_with("gui/") {
+        return ops.restart_in_place(&target).map_err(|reason| {
+            anyhow::anyhow!("{reason}\nTo restart it, run `launchctl kickstart -k {target}`.")
+        });
+    }
+    ops.boot_out(LEGACY_SERVICE_LAUNCHD_LABEL);
+    let unloaded = wait_until(ops, AGENT_STOP_WAIT, || {
+        Ok(!ops.agent_loaded(LEGACY_SERVICE_LAUNCHD_LABEL))
+    })?;
+    let restarted = if unloaded {
+        start_legacy_agent()
+    } else {
+        Err(anyhow::anyhow!("launchd did not unload the Freenet agent"))
+    };
+    restarted.map_err(|e| anyhow::anyhow!("{e:#}\nTo restart it, run `freenet service restart`."))
+}
+
 /// [`stop_everything`], then `remove_files`, which deletes the agents' plists.
 /// They stay if anything is left: without its plist, an agent that launchd still
 /// has loaded would be harder to find and unload.
@@ -330,15 +372,38 @@ pub(super) struct StatusReport {
     pub running: bool,
 }
 
-/// What `freenet service status` says. `legacy_loaded` is the `install.sh`
-/// agent, whose own wrapper is a shell script and so not in `processes`.
-pub(super) fn status_report(legacy_loaded: bool, processes: &[Running]) -> StatusReport {
+/// The state of the agent `freenet service install` registers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LegacyAgent {
+    NotLoaded,
+    /// launchd knows it but runs no process for it, as after a clean exit.
+    Stopped,
+    Running,
+}
+
+pub(super) fn legacy_agent<O: MacServiceOps>(ops: &O) -> LegacyAgent {
+    if ops.agent_pid(LEGACY_SERVICE_LAUNCHD_LABEL).is_some() {
+        LegacyAgent::Running
+    } else if ops.agent_loaded(LEGACY_SERVICE_LAUNCHD_LABEL) {
+        LegacyAgent::Stopped
+    } else {
+        LegacyAgent::NotLoaded
+    }
+}
+
+/// What `freenet service status` says. `legacy` is the `install.sh` agent,
+/// whose own wrapper is a shell script and so not in `processes`.
+pub(super) fn status_report(legacy: LegacyAgent, processes: &[Running]) -> StatusReport {
     let mut report = StatusReport {
         lines: Vec::new(),
-        running: legacy_loaded,
+        running: legacy == LegacyAgent::Running,
     };
-    if legacy_loaded {
-        report.lines.push("Freenet service is running.".into());
+    match legacy {
+        LegacyAgent::NotLoaded => {}
+        LegacyAgent::Stopped => report.lines.push(
+            "Freenet service is loaded but stopped. Start it with `freenet service start`.".into(),
+        ),
+        LegacyAgent::Running => report.lines.push("Freenet service is running.".into()),
     }
     let (apps, others): (Vec<&Running>, Vec<&Running>) = processes
         .iter()
@@ -365,7 +430,7 @@ pub(super) fn status_report(legacy_loaded: bool, processes: &[Running]) -> Statu
     if report.lines.is_empty() {
         report.lines.push("Freenet service is not running.".into());
     }
-    if !legacy_loaded {
+    if legacy != LegacyAgent::Running {
         for other in others
             .iter()
             .filter(|p| !apps.iter().any(|app| app.pid == p.ppid))
@@ -451,7 +516,7 @@ pub(super) fn start<O: MacServiceOps>(
     };
     if app_is_running(&processes) {
         anyhow::ensure!(
-            status_report(false, &processes).running,
+            status_report(LegacyAgent::NotLoaded, &processes).running,
             "Freenet.app is running, but its node is not. Choose Start in its menu bar \
              menu, or run `freenet service restart`."
         );
@@ -544,10 +609,34 @@ impl MacServiceOps for UnixMacServiceOps<'_> {
         Some(parse_ps_table(&String::from_utf8_lossy(&output.stdout)))
     }
 
-    fn agent_loaded(&self, label: &str) -> bool {
+    fn agent_target(&self, label: &str) -> Option<String> {
         Self::service_targets(label)
-            .iter()
-            .any(|target| self.is_loaded(target))
+            .into_iter()
+            .find(|target| self.is_loaded(target))
+    }
+
+    fn restart_in_place(&self, target: &str) -> Result<(), String> {
+        use super::macos::{LaunchctlOutcome, classify_launchctl};
+        let output = std::process::Command::new(self.launchctl)
+            .args(["kickstart", "-k", target])
+            .output()
+            .map_err(|e| e.to_string())?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        match classify_launchctl(output.status.code(), &stderr) {
+            LaunchctlOutcome::Failed(reason) => Err(reason),
+            LaunchctlOutcome::Ok | LaunchctlOutcome::AlreadyInState => Ok(()),
+        }
+    }
+
+    fn agent_pid(&self, label: &str) -> Option<u32> {
+        Self::service_targets(label).iter().find_map(|target| {
+            let output = std::process::Command::new(self.launchctl)
+                .args(["print", target])
+                .output()
+                .ok()
+                .filter(|output| output.status.success())?;
+            super::macos::running_agent_pid(&String::from_utf8_lossy(&output.stdout))
+        })
     }
 
     /// By label rather than plist path, so an agent whose plist was already

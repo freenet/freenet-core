@@ -1379,27 +1379,12 @@ impl UpdateCommand {
 
             #[cfg(target_os = "macos")]
             {
-                if is_launchd_service_active() {
+                use super::service::{legacy_agent_loaded, restart_legacy_agent};
+                if legacy_agent_loaded() {
                     println!("Restarting Freenet service...");
-                    // launchctl doesn't have a restart command, so stop + start
-                    if let Err(e) = Command::new("launchctl")
-                        .args(["stop", "org.freenet.node"])
-                        .status()
-                    {
-                        stderr_line!("Warning: failed to stop service: {e}");
-                    }
-                    let status = Command::new("launchctl")
-                        .args(["start", "org.freenet.node"])
-                        .status();
-                    match status {
-                        Ok(s) if s.success() => println!("Service restarted successfully."),
-                        Ok(_) => stderr_line!(
-                            "Warning: Failed to restart service. Run 'freenet service restart' manually."
-                        ),
-                        Err(e) => stderr_line!(
-                            "Warning: Failed to restart service: {}. Run 'freenet service restart' manually.",
-                            e
-                        ),
+                    match restart_legacy_agent() {
+                        Ok(()) => println!("Service restarted successfully."),
+                        Err(e) => stderr_line!("Warning: Failed to restart service: {e:#}"),
                     }
                 }
             }
@@ -4189,15 +4174,6 @@ pub(crate) fn replace_binary(new_binary: &Path, dest: &Path) -> Result<()> {
         })?;
         Ok(())
     }
-}
-
-#[cfg(target_os = "macos")]
-fn is_launchd_service_active() -> bool {
-    std::process::Command::new("launchctl")
-        .args(["list", "org.freenet.node"])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
 }
 
 #[cfg(target_os = "windows")]
