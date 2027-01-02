@@ -212,6 +212,25 @@ pub trait StateStorage {
         key: ContractKey,
         state: Parameters<'static>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    /// Store a contract's state and parameters together. By default two writes,
+    /// state first, so a failure can leave the state without its parameters;
+    /// an implementation that can should make it one transaction.
+    ///
+    /// The change-detector invariant on [`StateStorage::store`] applies.
+    fn store_with_params(
+        &self,
+        key: ContractKey,
+        state: WrappedState,
+        params: Parameters<'static>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send
+    where
+        Self: Sync,
+    {
+        async move {
+            self.store(key, state).await?;
+            self.store_params(key, params).await
+        }
+    }
     fn get(
         &self,
         key: &ContractKey,
@@ -492,35 +511,21 @@ where
 
         // Persist first, then cache. If persist fails, the cache must not
         // hold data that was never written to disk. See issue #3487.
-        //
-        // Partial-failure window: if `store_params` fails after `store`
-        // succeeds, the on-disk state will be orphaned (state without
-        // params) and the cache will not be populated. This is strictly
-        // better than the pre-fix behavior (which could cache phantom
-        // state on any persist failure), but a transactional fix is
-        // tracked separately.
-        self.store
-            .store(key, state.clone())
-            .await
-            .map_err(Into::into)?;
+        let stored = self
+            .store
+            .store_with_params(key, state.clone(), params)
+            .await;
 
-        // The state is now committed to disk. Drop any stale cached view of it
-        // IMMEDIATELY — before store_params, which can fail and early-return via
-        // `?` (the partial-failure window noted above). If we deferred the
-        // invalidation to after store_params, an overwrite whose params write
-        // failed would leave the moka state cache and the change-detector
-        // holding the OLD state, and the summarize/delta fast path could serve a
-        // stale result (Codex review P2). The success path re-warms the state
-        // cache below.
+        // Drop any cached view of the old state BEFORE looking at the result: a
+        // backend that writes state and params separately can fail with the new
+        // state already on disk, and a cache still holding the old one would let
+        // the summarize/delta fast path serve a stale result. The success path
+        // re-warms the state cache below.
         self.state_hash_cache.invalidate(&key);
         if let Some(cache) = &self.state_mem_cache {
             cache.invalidate(&key);
         }
-
-        self.store
-            .store_params(key, params.clone())
-            .await
-            .map_err(Into::into)?;
+        stored.map_err(Into::into)?;
 
         if let Some(cache) = &self.state_mem_cache {
             cache.insert(key, state);

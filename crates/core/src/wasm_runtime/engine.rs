@@ -19,9 +19,8 @@
 //!   Offloads synchronous Wasmtime `TypedFunc::call` onto a blocking thread with
 //!   the epoch deadline, wall-clock backstop, and panic capture.
 //!
-//! - **Blocking with timeout** (`call_2i64_blocking`, `call_3i64_blocking`): Offloads
-//!   WASM to a blocking thread with timeout. Used for contract operations that may
-//!   take seconds.
+//! - **Contract execution** (`call_contract`): instance setup, the input buffers
+//!   and the export, as ONE job on a blocking thread, with the same safeguards.
 
 #[cfg(not(feature = "wasmtime-backend"))]
 compile_error!("The wasmtime-backend feature must be enabled.");
@@ -51,8 +50,11 @@ pub(crate) use wasmtime_engine::{STORE_ARENA_FALLBACK_TOTAL_RAM_BYTES, store_are
 /// `contract::executor::declared_cache_ceiling`.
 pub(crate) const DELEGATE_STORE_ARENA_BYTES: usize = 16 * 1024 * 1024;
 
-use super::ContractError;
+use freenet_stdlib::prelude::{ContractInstanceId, WrappedState};
+
+use super::contract::ContractInstanceRecord;
 use super::runtime::RuntimeConfig;
+use super::{ContractError, RuntimeResult};
 
 /// Default maximum memory limit in WASM pages (64 KiB each).
 /// 4096 pages = 256 MiB.
@@ -73,6 +75,39 @@ pub(crate) const UPDATE_VALIDATES_EXPORT: &str = "__frnt__update_validates";
 /// explicitly dropped via [`WasmEngine::drop_instance`] to clean up resources.
 pub(crate) struct InstanceHandle {
     pub(super) id: i64,
+}
+
+/// One argument of a contract export, owned so the blocking job that writes it
+/// into guest memory can hold it. A state is shared, not copied.
+pub(crate) enum ContractInput {
+    Bytes(Vec<u8>),
+    State(WrappedState),
+}
+
+impl AsRef<[u8]> for ContractInput {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            ContractInput::Bytes(bytes) => bytes,
+            ContractInput::State(state) => state.as_ref(),
+        }
+    }
+}
+
+impl From<Vec<u8>> for ContractInput {
+    fn from(bytes: Vec<u8>) -> Self {
+        ContractInput::Bytes(bytes)
+    }
+}
+
+/// A contract export that has run. The instance stays live so the caller can
+/// read the result out of its memory, and must then be released with
+/// [`WasmEngine::drop_instance`].
+pub(crate) struct ContractCall {
+    pub(super) handle: InstanceHandle,
+    /// What the export returned, or why it, an allocator call or an input
+    /// buffer before it failed.
+    pub(super) result: RuntimeResult<i64>,
+    pub(super) _record: ContractInstanceRecord,
 }
 
 /// Unified error type for WASM engine operations.
@@ -207,6 +242,23 @@ pub(crate) trait WasmEngine: Send {
         req_bytes: usize,
     ) -> Result<InstanceHandle, WasmError>;
 
+    /// Instantiate `module`, write `inputs` into buffers its allocator returns,
+    /// and call `export` with them, all as ONE blocking job: every job is a
+    /// thread handoff the caller waits for.
+    ///
+    /// Each guest entry (start function, `__frnt_set_id`, every allocator call,
+    /// the export) has its own full time budget. `Err` means there is no
+    /// instance to release: setup failed, or the job timed out or panicked and
+    /// the engine replaced its store.
+    fn call_contract(
+        &mut self,
+        module: &Self::Module,
+        contract: ContractInstanceId,
+        export: &'static str,
+        req_bytes: usize,
+        inputs: Vec<ContractInput>,
+    ) -> RuntimeResult<ContractCall>;
+
     /// Clean up a WASM instance and remove its MEM_ADDR entry.
     fn drop_instance(&mut self, handle: &InstanceHandle);
 
@@ -230,32 +282,35 @@ pub(crate) trait WasmEngine: Send {
     fn call_3i64(
         &mut self,
         handle: &InstanceHandle,
-        name: &str,
+        name: &'static str,
         a: i64,
         b: i64,
         c: i64,
     ) -> Result<i64, WasmError>;
 
     // -- Blocking WASM function calls with timeout --
-    // Used for contract operations. Offloads execution to a blocking thread.
+    // Test-only: a contract operation is one `call_contract`. These enter one
+    // export of an existing instance, through the same guest-entry code.
 
     /// Call a WASM function `name(a, b) -> i64` on a blocking thread with timeout.
     ///
     /// Uses `spawn_blocking` (tokio) or `std::thread::spawn` (no runtime).
     /// Returns `WasmError::Timeout` if execution exceeds `max_execution_seconds`.
+    #[cfg(test)]
     fn call_2i64_blocking(
         &mut self,
         handle: &InstanceHandle,
-        name: &str,
+        name: &'static str,
         a: i64,
         b: i64,
     ) -> Result<i64, WasmError>;
 
     /// Call a WASM function `name(a, b, c) -> i64` on a blocking thread with timeout.
+    #[cfg(test)]
     fn call_3i64_blocking(
         &mut self,
         handle: &InstanceHandle,
-        name: &str,
+        name: &'static str,
         a: i64,
         b: i64,
         c: i64,

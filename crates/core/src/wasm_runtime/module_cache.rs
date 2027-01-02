@@ -27,7 +27,8 @@
 //!
 //! # Relationship to wasmtime memory ownership
 //!
-//! The cached value is a wasmtime [`Module`](wasmtime::Module), which owns
+//! The cached value is a wasmtime [`Module`](wasmtime::Module) (with its
+//! resolved imports, which hold another clone of it), which owns
 //! its compiled machine code via an internal `Arc<CodeMemory>`. Wasmtime
 //! frees that compiled code when the last `Module` clone is dropped (see
 //! `wasmtime_engine::tests::test_module_drop_frees_memory`), so evicting an

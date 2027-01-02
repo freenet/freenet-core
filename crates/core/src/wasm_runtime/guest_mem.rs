@@ -61,7 +61,7 @@ pub(super) enum ContractResultKind {
 }
 
 impl ContractResultKind {
-    fn export(self) -> &'static str {
+    pub(super) fn export(self) -> &'static str {
         match self {
             ContractResultKind::ValidateState => "validate_state",
             ContractResultKind::UpdateState => "update_state",

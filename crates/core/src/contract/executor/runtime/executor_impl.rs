@@ -408,7 +408,7 @@ where
             // resolution that makes a `None` answerable.
             //
             // Resolve the same way the rest of the store already does
-            // (`ContractStore::fetch_contract`, `prepare_contract_call_inner`):
+            // (`ContractStore::fetch_contract`, `Runtime::contract_module_inner`):
             // the instance id is derived from the code hash and the parameters,
             // so the store's instance->code row is the authoritative answer and
             // a correct caller-supplied hash resolves to itself. This is also

@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeSet, HashSet},
     net::SocketAddr,
     sync::{
-        Arc, OnceLock,
+        Arc, OnceLock, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -245,6 +245,9 @@ pub(crate) struct OpManager {
     /// upstream and after verifying fetched WASM so immediate single-hop
     /// `GetMsg::FetchCode` and `PutMsg::RequestCodeHash` lookups hit O(1).
     pub(crate) contract_code_cache: crate::wasm_runtime::SharedCodeCache,
+    /// Code blobs already found sound, so a GET served again and again does not
+    /// hash and parse the same WASM for every reply.
+    pub(crate) verified_code: Arc<VerifiedCode>,
     /// On-disk `contracts/` directory populated by `RuntimePool::new` (#5707).
     /// When set, `lookup_local_code` offloads disk reads + BLAKE3 checks via
     /// `tokio::task::spawn_blocking` instead of blocking the single-threaded
@@ -538,6 +541,7 @@ impl Clone for OpManager {
             broadcast_dedup_cache: self.broadcast_dedup_cache.clone(),
             stream_offers: self.stream_offers.clone(),
             contract_code_cache: self.contract_code_cache.clone(),
+            verified_code: self.verified_code.clone(),
             contract_code_dir: self.contract_code_dir.clone(),
             broadcast_tree: self.broadcast_tree.clone(),
             broadcast_coverage: self.broadcast_coverage.clone(),
@@ -886,6 +890,54 @@ impl Drop for ClientOpGuard {
     }
 }
 
+/// Remembers which `ContractCode` blobs passed [`VerifiedCode::verify`].
+///
+/// What is remembered is the allocation, not the hash: a blob's own `hash()` is
+/// only a claim, so another blob claiming the same hash is verified for itself.
+/// A `Weak` keeps the allocation's address from being reused, and not the WASM
+/// bytes alive.
+pub(crate) struct VerifiedCode(Mutex<lru::LruCache<CodeHash, Weak<ContractCode<'static>>>>);
+
+impl VerifiedCode {
+    const REMEMBERED: std::num::NonZeroUsize = std::num::NonZeroUsize::new(1024).unwrap();
+
+    fn new() -> Self {
+        Self(Mutex::new(lru::LruCache::sparse(Self::REMEMBERED)))
+    }
+
+    /// Whether `code` is valid WASM without debug sections whose bytes hash to
+    /// `code.hash()`.
+    pub(crate) fn check(&self, code: &Arc<ContractCode<'static>>) -> bool {
+        self.check_with(code, Self::verify)
+    }
+
+    fn verify(code: &ContractCode<'_>) -> bool {
+        crate::contract::wasm_is_valid_without_debug_sections(code.data()).is_ok()
+            && CodeHash::from_code(code.data()) == *code.hash()
+    }
+
+    fn check_with(
+        &self,
+        code: &Arc<ContractCode<'static>>,
+        verify: impl FnOnce(&ContractCode<'static>) -> bool,
+    ) -> bool {
+        let remembered = self
+            .0
+            .lock()
+            .get(code.hash())
+            .is_some_and(|seen| std::ptr::eq(seen.as_ptr(), Arc::as_ptr(code)));
+        if remembered {
+            return true;
+        }
+        // Not under the lock: this reads the whole WASM.
+        let sound = verify(code);
+        if sound {
+            self.0.lock().put(*code.hash(), Arc::downgrade(code));
+        }
+        sound
+    }
+}
+
 /// Result of looking up locally held verified WASM bytes by `CodeHash` (#5707).
 #[derive(Debug)]
 pub(crate) enum LocalCodeLookup {
@@ -1104,6 +1156,7 @@ impl OpManager {
             contract_code_cache: crate::wasm_runtime::new_code_cache(
                 crate::contract::executor::SOURCE_CODE_CACHE_MAX_BYTES,
             ),
+            verified_code: Arc::new(VerifiedCode::new()),
             contract_code_dir: Arc::new(OnceLock::new()),
             broadcast_tree: Arc::new(
                 crate::operations::update::broadcast_tree::BroadcastTreeManager::new(),
@@ -2341,9 +2394,7 @@ impl OpManager {
     /// shared `ContractStore` cache.
     pub(crate) fn cache_recent_code(&self, code: Arc<ContractCode<'static>>) {
         let code_hash = *code.hash();
-        if crate::contract::wasm_is_valid_without_debug_sections(code.data()).is_err()
-            || CodeHash::from_code(code.data()) != code_hash
-        {
+        if !self.verified_code.check(&code) {
             tracing::debug!(
                 code_hash = %code_hash,
                 size_bytes = code.data().len(),
@@ -7806,6 +7857,31 @@ mod tests {
              after load_hosting_cache so restored hosted contracts serve locally and \
              rejoin anti-entropy (#4780)",
         );
+    }
+
+    /// A blob is verified once, and never on the word of its claimed hash.
+    #[test]
+    fn code_is_verified_once_per_blob_not_per_claimed_hash() {
+        let verified = VerifiedCode::new();
+        let calls = std::cell::Cell::new(0);
+        let check = |code: &Arc<ContractCode<'static>>| {
+            verified.check_with(code, |code| {
+                calls.set(calls.get() + 1);
+                VerifiedCode::verify(code)
+            })
+        };
+        let module = wat::parse_str("(module)").unwrap();
+        let good = Arc::new(ContractCode::from(module.clone()));
+        assert!(check(&good) && check(&good) && check(&good.clone()));
+        assert_eq!(calls.get(), 1);
+
+        // The same bytes in another blob, then a blob that is not WASM.
+        let twin = Arc::new(ContractCode::from(module));
+        assert!(check(&twin));
+        assert_eq!(calls.get(), 2, "another blob is verified for itself");
+        let bad = Arc::new(ContractCode::from(vec![1u8, 2, 3]));
+        assert!(!check(&bad) && !check(&bad));
+        assert_eq!(calls.get(), 4, "a refusal is not remembered as sound");
     }
 
     #[tokio::test]

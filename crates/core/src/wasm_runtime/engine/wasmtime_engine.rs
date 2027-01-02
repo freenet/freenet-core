@@ -200,13 +200,14 @@
 //! Wasmtime's `async` feature (`wasmtime-fiber`) is compiled out so Stores do
 //! not allocate 16 MiB fiber stacks or perform per-call fiber switches. All host
 //! functions are synchronous (`Linker::func_wrap`), and guest entries use
-//! synchronous `Linker::instantiate` and `TypedFunc::call` inside jobs passed to
-//! `execute_wasm_blocking` / `execute_wasm_blocking_within`, not on the
-//! caller's thread: every production guest entry (the typed calls through
-//! `call_typed_blocking`, the allocator export, and instance setup in
-//! `create_instance`) runs off the calling thread under the epoch deadline and
-//! wall-clock backstop, with a host-side panic returned as an error. `call_void`,
-//! used only by tests, is the exception.
+//! synchronous `InstancePre::instantiate` and `TypedFunc::call` inside jobs
+//! passed to `execute_wasm_blocking` / `execute_wasm_blocking_within`, not on
+//! the caller's thread: every production guest entry (the typed calls through
+//! `call_typed_blocking`, the allocator export, instance setup in
+//! `create_instance`, and a whole contract call in `call_contract`) runs off
+//! the calling thread under the epoch deadline and wall-clock backstop, with a
+//! host-side panic returned as an error. `call_void`, used only by tests, is
+//! the exception.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -216,7 +217,7 @@ use std::time::{Duration, Instant};
 use dashmap::DashMap;
 use wasmtime::{
     AsContextMut, Cache, CacheConfig, Caller, Config, Engine, EngineWeak, Error as WasmtimeError,
-    Instance, Linker, Module, OptLevel, ResourceLimiter, Store,
+    Instance, InstancePre, Linker, Module, OptLevel, ResourceLimiter, Store,
 };
 
 use super::compile_verdicts::CompileVerdictCache;
@@ -234,11 +235,16 @@ pub(crate) fn engine_compat_id(engine: &Engine) -> u64 {
     engine.precompile_compatibility_hash().hash(&mut hasher);
     hasher.finish()
 }
-use super::{InstanceHandle, WasmEngine, WasmError};
+use super::{ContractCall, ContractInput, InstanceHandle, WasmEngine, WasmError};
 use crate::util::time_source::{DynTimeSource, InstantTimeSrc};
-use crate::wasm_runtime::ContractError;
+use crate::wasm_runtime::contract::{
+    ContractInstanceRecord, classify_result, contract_buf_capacity, write_contract_buf,
+};
 use crate::wasm_runtime::native_api::{self, MEM_ADDR};
-use crate::wasm_runtime::runtime::RuntimeConfig;
+use crate::wasm_runtime::runtime::{InstanceInfo, Key, RuntimeConfig};
+use crate::wasm_runtime::{ContractError, RuntimeResult};
+use freenet_stdlib::memory::WasmLinearMem;
+use freenet_stdlib::prelude::ContractInstanceId;
 
 // Use shared constants from parent module to ensure consistency
 // with host function bounds validation
@@ -1981,9 +1987,8 @@ pub(crate) struct WasmtimeEngine {
     /// Taken during blocking operations, restored after. Recreated on timeout/panic
     /// or when `lifetime_instances` exceeds `store_refresh_threshold`.
     store: Option<Store<HostState>>,
-    /// Linker pre-configured with all host functions. Shared (`Arc`) so the
-    /// blocking job that instantiates a module can own a handle to it.
-    linker: Arc<Linker<HostState>>,
+    /// Linker pre-configured with all host functions.
+    linker: Linker<HostState>,
     /// Map of instance ID to wasmtime Instance.
     instances: HashMap<i64, Instance>,
     /// Maximum execution time in seconds.
@@ -2145,7 +2150,8 @@ impl TimeoutCause {
 #[derive(Debug)]
 struct MeterInner {
     /// Cap on host-call time per guest entry; set per job by
-    /// [`HostCallMeter::reset`] from the engine's current budget.
+    /// [`HostCallMeter::reset`] from the engine's current budget. The backstop
+    /// applies [`WallBounds::host_cap`] to the whole job instead.
     cap: Duration,
     /// Host-call time since [`HostCallMeter::reset`], completed calls only.
     host_total: Duration,
@@ -2240,6 +2246,15 @@ impl HostCallMeter {
     /// Host-call time so far in this job, including a call in flight.
     fn host_time(&self) -> Duration {
         self.lock().host_time(Instant::now())
+    }
+
+    /// When the latest guest entry began, as time since `job_start` net of the
+    /// host-call time before it. Zero if none has begun since `job_start`.
+    fn entry_start(&self, job_start: Instant) -> Duration {
+        let g = self.lock();
+        g.armed_at
+            .saturating_duration_since(job_start)
+            .saturating_sub(g.armed_host)
     }
 
     /// Whether the current guest entry has spent its host-call cap.
@@ -2417,6 +2432,12 @@ impl ResourceLimiter for HostState {
 }
 
 impl WasmtimeEngine {
+    /// How many blocking jobs the current thread has handed off so far.
+    #[cfg(test)]
+    pub(crate) fn blocking_jobs_on_this_thread_for_tests() -> usize {
+        BLOCKING_JOBS.with(std::cell::Cell::get)
+    }
+
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn engine_identity_for_tests(&self) -> u64 {
         engine_compat_id(&self.engine)
@@ -2466,8 +2487,50 @@ impl WasmtimeEngine {
     }
 }
 
+/// A compiled module and its resolved imports.
+///
+/// The imports are resolved on first instantiation and shared by every clone,
+/// so a cached module looks them up once. Any executor's linker may resolve
+/// them: every linker registers the same host functions, which reach
+/// per-executor state through the store.
+#[derive(Clone)]
+pub(crate) struct LinkedModule {
+    module: Module,
+    pre: Arc<OnceLock<InstancePre<HostState>>>,
+}
+
+impl LinkedModule {
+    fn new(module: Module) -> Self {
+        Self {
+            module,
+            pre: Arc::default(),
+        }
+    }
+
+    fn instance_pre(
+        &self,
+        linker: &Linker<HostState>,
+    ) -> Result<InstancePre<HostState>, WasmError> {
+        if let Some(pre) = self.pre.get() {
+            return Ok(pre.clone());
+        }
+        let pre = linker
+            .instantiate_pre(&self.module)
+            .map_err(|e| WasmError::Instantiation(e.to_string()))?;
+        Ok(self.pre.get_or_init(|| pre).clone())
+    }
+}
+
+impl std::ops::Deref for LinkedModule {
+    type Target = Module;
+
+    fn deref(&self) -> &Module {
+        &self.module
+    }
+}
+
 impl WasmEngine for WasmtimeEngine {
-    type Module = Module;
+    type Module = LinkedModule;
 
     fn new(config: &RuntimeConfig, host_mem: bool) -> Result<Self, ContractError> {
         let (engine, max_fuel, enabled_metering, cache) = Self::create_engine(config)?;
@@ -2512,7 +2575,7 @@ impl WasmEngine for WasmtimeEngine {
         Ok(Self {
             engine,
             store: Some(store),
-            linker: Arc::new(linker),
+            linker,
             instances: HashMap::new(),
             max_execution_seconds: config.max_execution_seconds,
             enabled_metering,
@@ -2544,19 +2607,21 @@ impl WasmEngine for WasmtimeEngine {
         self.store.is_some()
     }
 
-    fn compile(&mut self, code: &[u8]) -> Result<Module, WasmError> {
+    fn compile(&mut self, code: &[u8]) -> Result<LinkedModule, WasmError> {
         self.compile_kind(code, CodeKind::Delegate)
+            .map(LinkedModule::new)
     }
 
-    fn compile_contract(&mut self, code: &[u8]) -> Result<Module, WasmError> {
+    fn compile_contract(&mut self, code: &[u8]) -> Result<LinkedModule, WasmError> {
         self.compile_kind(code, CodeKind::Contract)
+            .map(LinkedModule::new)
     }
 
-    fn module_compiled_size(&self, module: &Module) -> usize {
+    fn module_compiled_size(&self, module: &LinkedModule) -> usize {
         compiled_module_size(module)
     }
 
-    fn module_declares_update_validates(&self, module: &Module) -> bool {
+    fn module_declares_update_validates(&self, module: &LinkedModule) -> bool {
         match module.get_export(super::UPDATE_VALIDATES_EXPORT) {
             Some(wasmtime::ExternType::Func(ty)) => {
                 ty.params().len() == 0
@@ -2572,39 +2637,14 @@ impl WasmEngine for WasmtimeEngine {
 
     fn create_instance(
         &mut self,
-        module: &Module,
+        module: &LinkedModule,
         req_bytes: usize,
     ) -> Result<InstanceHandle, WasmError> {
-        // Defense-in-depth orphan VA bound: if leaked handles prevented
-        // `drop_instance` from ever running on a `GuardElided` delegate Store,
-        // force-refresh before mapping another 4.06 GiB reservation.
-        if self.memory_reservation == MemoryReservation::GuardElided
-            && self.lifetime_instances >= GUARD_ELIDED_ORPHAN_FORCE_REFRESH_THRESHOLD
-        {
-            tracing::warn!(
-                lifetime_instances = self.lifetime_instances,
-                orphaned_instances = self.instances.len(),
-                "Force-refreshing guard-elided engine store before create_instance to bound orphaned VA"
-            );
-            self.replace_store();
-        }
+        self.prepare_store_for_instance()?;
         // Ids come from the one process-global allocator, never from the
         // caller. See `native_api::NEXT_INSTANCE_ID` for why (#4213 / #5023).
         let id = native_api::next_instance_id();
-        {
-            let store = self
-                .store
-                .as_mut()
-                .ok_or_else(|| WasmError::Other(anyhow::anyhow!("engine store not available")))?;
-
-            // Reset fuel if metering is enabled. (Pre-guest-entry; no arena
-            // residue if this fails, so no recovery needed on this early return.)
-            if self.enabled_metering {
-                store
-                    .set_fuel(self.max_fuel)
-                    .map_err(|e| WasmError::Other(anyhow::anyhow!(e)))?;
-            }
-        }
+        let pre = module.instance_pre(&self.linker)?;
 
         // The guest-entry half (instantiate + __frnt_set_id + ensure_memory) is
         // factored out so the store is REPLACED on ANY guest-entry failure
@@ -2613,56 +2653,14 @@ impl WasmEngine for WasmtimeEngine {
         // `instances` entry or a `lifetime_instances` count, so nothing else
         // would ever trigger a refresh that reclaims it.
         let epoch_ticks = self.epoch_deadline_ticks;
-        let mut store = self
-            .store
-            .take()
-            .ok_or_else(|| WasmError::Other(anyhow::anyhow!("engine store not available")))?;
-        let linker = Arc::clone(&self.linker);
-        let module = module.clone();
-        let meter = Arc::clone(&store.data().meter);
-        meter.reset(host_call_cap_for(self.max_execution_seconds));
-
-        // A module's start function and `__frnt_set_id` are guest code, so they
-        // run off the calling thread under the wall-clock backstop, with a
-        // host-side panic captured as an error, like every other guest entry
-        // (see `call_typed_blocking`). They run as ONE job, and each gets its
-        // own freshly armed epoch budget, so the wall-clock bound allows
-        // `INSTANCE_SETUP_GUEST_ENTRIES` budgets (see `WallBounds::for_entries`).
-        let result = execute_wasm_blocking_within(
-            move || {
-                let instance = Self::instantiate_and_init(
-                    &mut store,
-                    &linker,
-                    &module,
-                    id,
-                    req_bytes,
-                    epoch_ticks,
-                );
-                (Ok(instance), store)
-            },
-            WallBounds::for_entries(self.max_execution_seconds, INSTANCE_SETUP_GUEST_ENTRIES),
-            self.max_execution_seconds,
-            Some(meter),
-        );
-        let outcome = match result {
-            BlockingResult::Ok(Ok(instance), store) => {
-                self.store = Some(store);
-                Ok(instance)
-            }
-            BlockingResult::Ok(Err(e), _failed_store) => Err(e),
-            // The job classifies its own errors, so it never returns this.
-            BlockingResult::WasmError(e, _failed_store) => {
-                Err(WasmError::Instantiation(e.to_string()))
-            }
-            BlockingResult::Timeout => Err(WasmError::Timeout),
-            BlockingResult::QueuedTimeout => Err(WasmError::SchedulerOverloaded),
-            BlockingResult::Panic(e) => Err(WasmError::Other(e)),
-        };
+        let outcome = self.run_instance_job(move |store| {
+            Self::instantiate_and_init(store, &pre, id, req_bytes, epoch_ticks)
+        });
         let instance = match outcome {
             Ok(instance) => instance,
             Err(e) => {
-                // The failed store came back with the instance's arena residue
-                // in it, or did not come back at all (the job was abandoned, or
+                // The failed store has the instance's arena residue in it, or
+                // did not come back at all (the job was abandoned, or
                 // panicked). Either way the engine needs a fresh one.
                 self.recover_store();
                 return Err(e);
@@ -2676,6 +2674,74 @@ impl WasmEngine for WasmtimeEngine {
         self.lifetime_instances += 1;
 
         Ok(InstanceHandle { id })
+    }
+
+    fn call_contract(
+        &mut self,
+        module: &LinkedModule,
+        contract: ContractInstanceId,
+        export: &'static str,
+        req_bytes: usize,
+        inputs: Vec<ContractInput>,
+    ) -> RuntimeResult<ContractCall> {
+        classify_result(self.prepare_store_for_instance())?;
+        let id = native_api::next_instance_id();
+        let pre = classify_result(module.instance_pre(&self.linker))?;
+        let job = ContractJob {
+            contract,
+            export,
+            inputs,
+            streaming: self.module_has_streaming_io(module),
+            budget_secs: self.max_execution_seconds,
+            entry: GuestEntry {
+                instance_id: id,
+                epoch_ticks: self.epoch_deadline_ticks,
+                enabled_metering: self.enabled_metering,
+            },
+        };
+
+        // The job cannot be stopped from outside once it runs. If the waiter
+        // gives up on it, this drops, and the job makes no further guest entry.
+        let caller = Arc::new(());
+        let waiting = Arc::downgrade(&caller);
+        let outcome = self.run_instance_job(move |store| {
+            let still_wanted = || waiting.strong_count() > 0;
+            if !still_wanted() {
+                return Err(WasmError::SchedulerOverloaded);
+            }
+            // Owned by the job, and handed back with its result: if nobody is
+            // waiting for that result, dropping it removes the records.
+            let record = ContractInstanceRecord::new(id);
+            let instance =
+                Self::instantiate_and_init(store, &pre, id, req_bytes, job.entry.epoch_ticks)?;
+            let result = job.run(store, &instance, &still_wanted);
+            Ok((instance, record, result))
+        });
+        drop(caller);
+        match outcome {
+            Ok((instance, record, result)) => {
+                self.instances.insert(id, instance);
+                self.lifetime_instances += 1;
+                Ok(ContractCall {
+                    handle: InstanceHandle { id },
+                    result,
+                    _record: record,
+                })
+            }
+            Err(e) => {
+                if matches!(e, WasmError::Timeout) {
+                    tracing::warn!(
+                        instance_id = id,
+                        %contract,
+                        export,
+                        "Contract call timed out"
+                    );
+                }
+                // As in `create_instance`: the store is gone or holds residue.
+                self.recover_store();
+                classify_result(Err(e))
+            }
+        }
     }
 
     fn drop_instance(&mut self, handle: &InstanceHandle) {
@@ -2806,7 +2872,7 @@ impl WasmEngine for WasmtimeEngine {
     fn call_3i64(
         &mut self,
         handle: &InstanceHandle,
-        name: &str,
+        name: &'static str,
         a: i64,
         b: i64,
         c: i64,
@@ -2827,20 +2893,22 @@ impl WasmEngine for WasmtimeEngine {
         )
     }
 
+    #[cfg(test)]
     fn call_2i64_blocking(
         &mut self,
         handle: &InstanceHandle,
-        name: &str,
+        name: &'static str,
         a: i64,
         b: i64,
     ) -> Result<i64, WasmError> {
         self.call_typed_blocking(handle, name, (a, b), None, classify_runtime_error)
     }
 
+    #[cfg(test)]
     fn call_3i64_blocking(
         &mut self,
         handle: &InstanceHandle,
-        name: &str,
+        name: &'static str,
         a: i64,
         b: i64,
         c: i64,
@@ -2932,9 +3000,214 @@ fn delegate_caller(caller: &mut Caller<'_, HostState>) -> Result<(), i32> {
     Ok(())
 }
 
+/// What every guest entry of one instance has in common.
+#[derive(Clone, Copy)]
+struct GuestEntry {
+    instance_id: native_api::InstanceId,
+    epoch_ticks: u64,
+    enabled_metering: bool,
+}
+
+impl GuestEntry {
+    /// Call the export `name` of `instance` under a freshly armed epoch
+    /// deadline. Runs guest code, so it must only be called inside a job passed
+    /// to [`execute_wasm_blocking`].
+    fn enter_guest<P>(
+        self,
+        store: &mut Store<HostState>,
+        instance: &Instance,
+        name: &str,
+        args: P,
+        classify: GuestErrorClassifier,
+    ) -> Result<i64, WasmError>
+    where
+        P: wasmtime::WasmParams,
+    {
+        let func = instance
+            .get_typed_func::<P, i64>(&mut *store, name)
+            .map_err(|e| WasmError::Export(e.to_string()))?;
+        let _epoch_guard = arm_epoch_deadline(store, self.epoch_ticks, Some(self.instance_id));
+        let result = func.call(&mut *store, args);
+        // A refused host call (host-call cap spent) returns an error code that the
+        // stdlib reads as "absent" or "not found", and the guest may return
+        // normally before it is trapped. Anything it computed after that is built
+        // on false answers, so the whole execution is a timeout, not a result
+        // (`HostCallGuard::enter`).
+        if cap_was_spent(&store.data().meter) {
+            return Err(WasmError::Timeout);
+        }
+        result.map_err(|e| classify(self.enabled_metering, store, e))
+    }
+}
+
+/// The part of a contract call that follows instance setup.
+struct ContractJob {
+    contract: ContractInstanceId,
+    export: &'static str,
+    inputs: Vec<ContractInput>,
+    /// Whether the contract reads its input through the streaming refill
+    /// protocol; see [`WasmtimeEngine::module_has_streaming_io`].
+    streaming: bool,
+    budget_secs: f64,
+    entry: GuestEntry,
+}
+
+impl ContractJob {
+    /// Write the inputs and call the export. `still_wanted` turns false when
+    /// the caller has stopped waiting; no guest entry is made after that.
+    fn run(
+        mut self,
+        store: &mut Store<HostState>,
+        instance: &Instance,
+        still_wanted: &dyn Fn() -> bool,
+    ) -> RuntimeResult<i64> {
+        let id = self.entry.instance_id;
+        let memory = instance
+            .get_memory(&mut *store, "memory")
+            .ok_or_else(|| WasmError::Export("memory export not found".to_string()))?;
+        // Host functions called by the allocator or the export look this up.
+        MEM_ADDR.insert(
+            id,
+            InstanceInfo::new(
+                memory.data_ptr(&*store) as i64,
+                memory.data_size(&*store),
+                Key::Contract(self.contract),
+            ),
+        );
+
+        let inputs = std::mem::take(&mut self.inputs);
+        let mut offsets = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let capacity = contract_buf_capacity(input.as_ref().len(), self.streaming)?;
+            let builder = self.enter(
+                store,
+                instance,
+                "__frnt__initiate_buffer",
+                capacity,
+                classify_allocator_error,
+                still_wanted,
+            )?;
+            // Fetched after the guest call: the allocator may have grown, and
+            // so moved, linear memory.
+            // SAFETY: pointer and size describe this instance's live memory.
+            let linear_mem = unsafe {
+                WasmLinearMem::new(memory.data_ptr(&*store), memory.data_size(&*store) as u64)
+            };
+            // SAFETY: as above, and no guest code runs until this returns.
+            let offset = unsafe {
+                write_contract_buf(linear_mem, builder, capacity, input, self.streaming, id)
+            }?;
+            offsets.push(offset);
+        }
+
+        let (export, classify) = (self.export, classify_runtime_error);
+        match offsets[..] {
+            [a, b] => self.enter(store, instance, export, (a, b), classify, still_wanted),
+            [a, b, c] => self.enter(store, instance, export, (a, b, c), classify, still_wanted),
+            _ => Err(anyhow::anyhow!("no contract export takes {} inputs", offsets.len()).into()),
+        }
+    }
+
+    fn enter<P: wasmtime::WasmParams>(
+        &self,
+        store: &mut Store<HostState>,
+        instance: &Instance,
+        name: &str,
+        args: P,
+        classify: GuestErrorClassifier,
+        still_wanted: &dyn Fn() -> bool,
+    ) -> RuntimeResult<i64> {
+        if !still_wanted() {
+            return classify_result(Err(WasmError::Timeout));
+        }
+        let result = self
+            .entry
+            .enter_guest(store, instance, name, args, classify);
+        if matches!(result, Err(WasmError::Timeout)) {
+            log_guest_timeout_identity(
+                self.entry.instance_id,
+                None,
+                &store.data().meter,
+                self.budget_secs,
+                name,
+            );
+        }
+        classify_result(result)
+    }
+}
+
 impl WasmtimeEngine {
-    /// Shared body for EVERY guest entry point that runs contract or delegate
-    /// code: resolve the typed export, then run the call under
+    /// Get the store ready for one more instance.
+    fn prepare_store_for_instance(&mut self) -> Result<(), WasmError> {
+        // Defense-in-depth orphan VA bound: if leaked handles prevented
+        // `drop_instance` from ever running on a `GuardElided` delegate Store,
+        // force-refresh before mapping another 4.06 GiB reservation.
+        if self.memory_reservation == MemoryReservation::GuardElided
+            && self.lifetime_instances >= GUARD_ELIDED_ORPHAN_FORCE_REFRESH_THRESHOLD
+        {
+            tracing::warn!(
+                lifetime_instances = self.lifetime_instances,
+                orphaned_instances = self.instances.len(),
+                "Force-refreshing guard-elided engine store before create_instance to bound orphaned VA"
+            );
+            self.replace_store();
+        }
+        let store = self
+            .store
+            .as_mut()
+            .ok_or_else(|| WasmError::Other(anyhow::anyhow!("engine store not available")))?;
+        // Reset fuel if metering is enabled. (Pre-guest-entry; no arena
+        // residue if this fails, so no recovery needed on this early return.)
+        if self.enabled_metering {
+            store
+                .set_fuel(self.max_fuel)
+                .map_err(|e| WasmError::Other(anyhow::anyhow!(e)))?;
+        }
+        Ok(())
+    }
+
+    /// Run a job that creates an instance, as ONE blocking job: off the calling
+    /// thread, under the wall-clock backstop, with a host-side panic captured as
+    /// an error, like every other guest entry (see `call_typed_blocking`). Each
+    /// guest entry the job makes has its own budget ([`WallBounds`]).
+    ///
+    /// On `Err` the caller must `recover_store`.
+    fn run_instance_job<T, F>(&mut self, job: F) -> Result<T, WasmError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Store<HostState>) -> Result<T, WasmError> + Send + 'static,
+    {
+        let mut store = self
+            .store
+            .take()
+            .ok_or_else(|| WasmError::Other(anyhow::anyhow!("engine store not available")))?;
+        let meter = Arc::clone(&store.data().meter);
+        meter.reset(host_call_cap_for(self.max_execution_seconds));
+        let result = execute_wasm_blocking(
+            move || {
+                let result = job(&mut store);
+                (Ok(result), store)
+            },
+            self.max_execution_seconds,
+            Some(meter),
+        );
+        match result {
+            BlockingResult::Ok(result, store) => {
+                self.store = Some(store);
+                result
+            }
+            // The job classifies its own errors, so it never returns this.
+            BlockingResult::WasmError(e, _failed_store) => {
+                Err(WasmError::Instantiation(e.to_string()))
+            }
+            BlockingResult::Timeout => Err(WasmError::Timeout),
+            BlockingResult::QueuedTimeout => Err(WasmError::SchedulerOverloaded),
+            BlockingResult::Panic(e) => Err(WasmError::Other(e)),
+        }
+    }
+
+    /// Shared body for the guest entry points of an EXISTING instance: run
+    /// [`GuestEntry::enter_guest`] under
     /// [`execute_wasm_blocking`] so it gets all three safeguards at once —
     /// `spawn_blocking` (a stuck guest occupies a pool thread, not the caller's),
     /// the wall-clock backstop that aborts the task when the epoch trap cannot,
@@ -2968,7 +3241,7 @@ impl WasmtimeEngine {
     fn call_typed_blocking<P>(
         &mut self,
         handle: &InstanceHandle,
-        name: &str,
+        name: &'static str,
         args: P,
         delegate_instance: Option<i64>,
         classify: GuestErrorClassifier,
@@ -2976,33 +3249,22 @@ impl WasmtimeEngine {
     where
         P: wasmtime::WasmParams + Send + 'static,
     {
-        let enabled_metering = self.enabled_metering;
         let mut store = self
             .store
             .take()
             .ok_or_else(|| WasmError::Other(anyhow::anyhow!("engine store not available")))?;
 
-        let instance = match self.instances.get(&handle.id) {
-            Some(i) => i,
-            None => {
-                self.store = Some(store);
-                return Err(WasmError::Other(anyhow::anyhow!(
-                    "instance {} not found",
-                    handle.id
-                )));
-            }
+        let Some(instance) = self.instances.get(&handle.id).copied() else {
+            self.store = Some(store);
+            return Err(WasmError::Other(anyhow::anyhow!(
+                "instance {} not found",
+                handle.id
+            )));
         };
 
-        let func = match instance.get_typed_func::<P, i64>(&mut store, name) {
-            Ok(f) => f,
-            Err(e) => {
-                self.store = Some(store);
-                return Err(WasmError::Export(e.to_string()));
-            }
-        };
-
-        // #4864 round-7: arm the epoch deadline INSIDE the blocking closure, as
-        // the guest's first act — NOT here, before the closure is enqueued.
+        // #4864 round-7: arm the epoch deadline INSIDE the blocking closure (in
+        // `enter_guest`), as the guest's first act, NOT here, before the closure
+        // is enqueued.
         // Arming before enqueue let the queue wait on a saturated blocking pool
         // consume the epoch budget, so a queued job would insta-trap on start and
         // a HEALTHY contract would be quarantined (contract-wide Timeout). Arming
@@ -3011,8 +3273,11 @@ impl WasmtimeEngine {
         // wall-clock wait is only a backstop; the epoch trap is what actually stops a
         // runaway synchronous guest. Capture the tick budget by value since the
         // closure can't borrow `self`.
-        let epoch_ticks = self.epoch_deadline_ticks;
-        let calling_instance = handle.id;
+        let entry = GuestEntry {
+            instance_id: handle.id,
+            epoch_ticks: self.epoch_deadline_ticks,
+            enabled_metering: self.enabled_metering,
+        };
 
         // Registered HERE, on the calling thread, not inside the closure: see
         // `native_api::LIVE_DELEGATE_GUESTS`. Registering inside would leave a
@@ -3043,10 +3308,8 @@ impl WasmtimeEngine {
                 // every exit path (including a panic), so a reused blocking-pool
                 // thread never carries a stale delegate id into the next job.
                 let _delegate = delegate_instance.map(GuestDelegateInstance::install);
-                let _epoch_guard =
-                    arm_epoch_deadline(&mut store, epoch_ticks, Some(calling_instance));
-                let r = func.call(&mut store, args);
-                (r, store)
+                let r = entry.enter_guest(&mut store, &instance, name, args, classify);
+                (Ok(r), store)
             },
             self.max_execution_seconds,
             Some(meter_for_wait),
@@ -3062,37 +3325,17 @@ impl WasmtimeEngine {
             );
         };
         match result {
-            // A refused host call (host-call cap spent) returns an error code that
-            // the stdlib reads as "absent" or "not found", and the guest may
-            // return normally before it is trapped. Anything it computed after
-            // that is built on false answers, so the whole execution is a
-            // timeout, not a result (`HostCallGuard::enter`).
-            //
-            // Only here, for guest entries made through `call_typed_blocking`.
-            // `create_instance` (module start function, `__frnt_set_id`) does
-            // not convert: a start function that returns normally after a
-            // refused host call is accepted. The cap still ends a start
-            // function that keeps calling, by trap or backstop.
-            BlockingResult::Ok(_, store) if cap_was_spent(&meter) => {
-                identity(name);
-                self.store = Some(store);
-                Err(WasmError::Timeout)
-            }
-            BlockingResult::Ok(value, store) => {
-                self.store = Some(store);
-                Ok(value)
-            }
-            BlockingResult::WasmError(err, mut store) => {
-                let wasm_err = if cap_was_spent(&meter) {
-                    WasmError::Timeout
-                } else {
-                    classify(enabled_metering, &mut store, err)
-                };
-                if matches!(wasm_err, WasmError::Timeout) {
+            BlockingResult::Ok(result, store) => {
+                if matches!(result, Err(WasmError::Timeout)) {
                     identity(name);
                 }
                 self.store = Some(store);
-                Err(wasm_err)
+                result
+            }
+            // `enter_guest` classifies its own errors, so this is not returned.
+            BlockingResult::WasmError(e, store) => {
+                self.store = Some(store);
+                Err(WasmError::Runtime(e.to_string()))
             }
             BlockingResult::Timeout => {
                 identity(name);
@@ -3315,7 +3558,7 @@ impl WasmtimeEngine {
         Ok(Self {
             engine: backend,
             store: Some(store),
-            linker: Arc::new(linker),
+            linker,
             instances: HashMap::new(),
             max_execution_seconds: config.max_execution_seconds,
             enabled_metering,
@@ -3579,13 +3822,11 @@ impl WasmtimeEngine {
     /// this method).
     fn instantiate_and_init(
         store: &mut Store<HostState>,
-        linker: &Linker<HostState>,
-        module: &Module,
+        pre: &InstancePre<HostState>,
         id: i64,
         req_bytes: usize,
         epoch_deadline_ticks: u64,
     ) -> Result<Instance, WasmError> {
-        // Instantiate the module using the pre-configured linker.
         // Arm the epoch deadline before instantiation runs any guest start
         // function (#4861); the store is reused across calls so a stale deadline
         // would otherwise trap here. Keep `_inst_epoch_guard` alive across the
@@ -3594,7 +3835,7 @@ impl WasmtimeEngine {
         // An epoch interrupt here (a runaway module start function) is classified
         // as a timeout, not Instantiation (#4864 review); other errors keep it.
         let _inst_epoch_guard = arm_epoch_deadline(store, epoch_deadline_ticks, Some(id));
-        let instance = linker.instantiate(&mut *store, module).map_err(|e| {
+        let instance = pre.instantiate(&mut *store).map_err(|e| {
             classify_guest_entry_error(e, |e| WasmError::Instantiation(e.to_string()))
         })?;
 
@@ -3609,12 +3850,6 @@ impl WasmtimeEngine {
             // instantiation deadline armed above: a module whose start function
             // ran near the budget would leave set_id ~zero ticks and trap it
             // spuriously.
-            //
-            // Ceiling (#4864 round-5 item 10): with a fresh budget per entry,
-            // create_instance's worst-case guest time is
-            // `INSTANCE_SETUP_GUEST_ENTRIES` (2) x max_execution_seconds, and the
-            // wall-clock bound `create_instance` passes is sized to match. Adding
-            // a third guest entry here means raising that constant too.
             let _set_id_epoch_guard = arm_epoch_deadline(store, epoch_deadline_ticks, Some(id));
             typed_func.call(&mut *store, id).map_err(|e| {
                 classify_guest_entry_error(e, |e| WasmError::Runtime(e.to_string()))
@@ -4341,11 +4576,6 @@ enum WallVerdict {
     HostCapOverran,
 }
 
-/// Guest entries `instantiate_and_init` makes, each with its own freshly armed
-/// epoch budget: the module start function and `__frnt_set_id`. The wall-clock
-/// bound for instance setup allows this many budgets.
-const INSTANCE_SETUP_GUEST_ENTRIES: u32 = 2;
-
 /// Extra wall-clock time the backstop allows a RUNNING guest past the end of
 /// the epoch-trap window, so a live ticker's trap normally lands first.
 ///
@@ -4392,26 +4622,21 @@ impl WallBounds {
     /// store was usually discarded. Waking exactly at the bound would have made
     /// that every race; this bound makes the trap win instead, as the comments
     /// around `arm_epoch_deadline` always described.
+    ///
+    /// A job may make several guest entries, each with its own freshly armed
+    /// epoch budget (a contract call: instance setup, one allocator call per
+    /// input, the export). `guest` bounds the entry in progress, not their sum:
+    /// the waiter measures it from the latest arming
+    /// ([`HostCallMeter::entry_start`]), so an entry within budget is never cut
+    /// off for what came before it, and one the trap cannot stop is still
+    /// abandoned after one budget. `host_cap` is for the whole job.
     fn for_budget(max_execution_seconds: f64) -> Self {
-        Self::for_entries(max_execution_seconds, 1)
-    }
-
-    /// The bounds for a job that runs `entries` guest entries in sequence,
-    /// each with its own freshly armed `max_execution_seconds` epoch budget
-    /// (instance setup: the module start function, then `__frnt_set_id`).
-    /// `queue` is the same as for one entry; `guest` allows each entry its
-    /// full per-entry window, so a job whose entries each stay within budget
-    /// is never cut off by the backstop.
-    fn for_entries(max_execution_seconds: f64, entries: u32) -> Self {
         let queue = Duration::from_secs_f64(max_execution_seconds);
         let ticks = u32::try_from(epoch_deadline_ticks(max_execution_seconds)).unwrap_or(u32::MAX);
         let epoch_window = EPOCH_TICK_PERIOD.saturating_mul(ticks);
         Self {
             queue,
-            guest: queue
-                .max(epoch_window)
-                .saturating_mul(entries.max(1))
-                .saturating_add(WALL_BACKSTOP_MARGIN),
+            guest: queue.max(epoch_window).saturating_add(WALL_BACKSTOP_MARGIN),
             // The margin lets the in-guest check (see `HostCallGuard::enter`) end
             // a guest that makes many short host calls cleanly, with its store
             // kept. The backstop only decides WHEN the call is reported as a
@@ -4421,9 +4646,7 @@ impl WallBounds {
             // writing, so a stuck delegate host call still blocks the executor
             // thread (see `native_api::LIVE_DELEGATE_GUESTS`). Do not read this
             // cap as a bound on such a call.
-            host_cap: host_call_cap_for(max_execution_seconds)
-                .saturating_mul(entries.max(1))
-                .saturating_add(WALL_BACKSTOP_MARGIN),
+            host_cap: host_call_cap_for(max_execution_seconds).saturating_add(WALL_BACKSTOP_MARGIN),
         }
     }
 }
@@ -4432,7 +4655,7 @@ impl WallBounds {
 /// per-guest compute budget SEPARATELY.
 ///
 /// The epoch deadline is now armed INSIDE the blocking closure (at guest-start,
-/// see `call_2i64_blocking` / `call_3i64_blocking`), so the wall-clock loop
+/// see `GuestEntry::enter_guest`), so the wall-clock loop
 /// measures the guest's budget from `started_at`, not from enqueue. That closes
 /// two failure modes under blocking-pool saturation:
 ///
@@ -4632,8 +4855,15 @@ fn log_guest_timeout_identity(
     );
 }
 
-/// Run a job that makes ONE guest entry under the wall-clock backstop for
-/// `max_execution_seconds` of budget. See [`execute_wasm_blocking_within`].
+#[cfg(test)]
+thread_local! {
+    /// Blocking jobs the current thread has handed off, i.e. calls of
+    /// [`execute_wasm_blocking_within`].
+    static BLOCKING_JOBS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Run a job under the wall-clock backstop, with `max_execution_seconds` of
+/// budget for each guest entry it makes. See [`execute_wasm_blocking_within`].
 fn execute_wasm_blocking<T, F>(
     f: F,
     max_execution_seconds: f64,
@@ -4671,6 +4901,9 @@ where
     T: Send + 'static,
     F: FnOnce() -> WasmResult<T> + Send + 'static,
 {
+    #[cfg(test)]
+    BLOCKING_JOBS.with(|jobs| jobs.set(jobs.get() + 1));
+
     let start = std::time::Instant::now();
 
     // #4864 round-6/7: distinguish a guest that RAN and blew its budget (a real,
@@ -4724,11 +4957,16 @@ where
 
     // Read the guest-start clock as `Some` only once the guest has actually
     // started, so a stale started_at of 0 is never mistaken for a guest that
-    // began at t=0 while it is in fact still queued.
+    // began at t=0 while it is in fact still queued. Each further guest entry
+    // the job makes restarts the clock (see `WallBounds::for_budget`).
     let read_started_at = || -> Option<Duration> {
-        started
-            .load(Ordering::SeqCst)
-            .then(|| Duration::from_nanos(started_at_ns.load(Ordering::SeqCst)))
+        started.load(Ordering::SeqCst).then(|| {
+            let job_started = Duration::from_nanos(started_at_ns.load(Ordering::SeqCst));
+            let entry_started = meter
+                .as_ref()
+                .map_or(Duration::ZERO, |m| m.entry_start(start));
+            job_started.max(entry_started)
+        })
     };
     // Host-call time so far, including a call still in flight (river#1017).
     let read_host_time = || meter.as_ref().map_or(Duration::ZERO, |m| m.host_time());
@@ -5486,7 +5724,7 @@ mod tests {
             drop(contracts.compile_contract(SIMPLE_WASM).unwrap());
             drop(delegates.compile(SIMPLE_WASM).unwrap());
 
-            type Compile = fn(&mut WasmtimeEngine, &[u8]) -> Result<Module, WasmError>;
+            type Compile = fn(&mut WasmtimeEngine, &[u8]) -> Result<LinkedModule, WasmError>;
             let cases: [(&str, &mut WasmtimeEngine, Compile, Vec<u8>); 2] = [
                 (
                     "contracts",
@@ -6572,7 +6810,11 @@ mod tests {
     /// How long `freenet_test.nap` blocks the thread that calls it.
     const NAP: Duration = Duration::from_secs(1);
 
-    /// A linker with two test imports: `freenet_test.nap`, which blocks the
+    /// Calls of `freenet_test.mark`, which only
+    /// `a_contract_call_abandoned_in_the_allocator_goes_no_further` makes.
+    static MARKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// A linker with test imports, among them `freenet_test.nap`, which blocks the
     /// calling thread for [`NAP`] (a stand-in for any slow host function), and
     /// `freenet_test.boom`, which panics (a stand-in for any host-side panic).
     fn test_host_linker(engine: &Engine) -> Linker<HostState> {
@@ -6590,6 +6832,9 @@ mod tests {
         }
         fn boom(_: Caller<'_, HostState>) {
             panic!("deliberate host-function panic (allocator / instance-setup test)");
+        }
+        fn mark(_: Caller<'_, HostState>) {
+            MARKS.fetch_add(1, Ordering::SeqCst);
         }
         // A METERED host function, as every real one is: sleeps `ms`.
         // Refuses, like the real blocking host functions, once the cap is spent.
@@ -6613,6 +6858,9 @@ mod tests {
             .func_wrap("freenet_test", "boom", boom)
             .expect("registering boom must succeed");
         linker
+            .func_wrap("freenet_test", "mark", mark)
+            .expect("registering mark must succeed");
+        linker
     }
 
     /// An engine whose linker is [`test_host_linker`], under `max_secs` of wall
@@ -6625,7 +6873,7 @@ mod tests {
         let mut engine = WasmtimeEngine::new(&config, false).expect("engine must build");
         engine.max_execution_seconds = max_secs;
         engine.epoch_deadline_ticks = epoch_ticks;
-        engine.linker = test_host_linker(&engine.engine).into();
+        engine.linker = test_host_linker(&engine.engine);
         engine
     }
 
@@ -7884,9 +8132,8 @@ mod tests {
             // timeout; scrape the new home of those entries.
             "fn instantiate_and_init(",
             "fn call_void(",
-            // #5480: the single shared body for all three contract/delegate
-            // entry points.
-            "fn call_typed_blocking<",
+            // #5480: the single shared body for every other guest entry.
+            "fn enter_guest<",
         ];
 
         // The public entry points, which must NOT enter the guest themselves.
@@ -8511,7 +8758,7 @@ mod tests {
     /// A single host call that outlives the cap cannot be trapped; the backstop
     /// reports it at the cap, with the host-call cause. (For a DELEGATE host
     /// function this does not free the executor: see the note in
-    /// `WallBounds::for_entries`.)
+    /// `WallBounds::for_budget`.)
     #[test]
     fn a_stuck_host_call_is_reported_by_the_backstop_at_the_cap() {
         run_abandoning_guest_test(|| {
@@ -8531,6 +8778,194 @@ mod tests {
             assert_eq!(meter.snapshot().fired, Some(TimeoutCause::HostCallCap));
             assert_engine_still_usable(&mut engine, "a host-cap timeout");
         });
+    }
+
+    /// The backstop's clock restarts with each guest entry of a job, and does
+    /// not count host-call time before it.
+    #[test]
+    fn the_backstop_clock_restarts_at_each_guest_entry() {
+        let meter = HostCallMeter::new(Duration::from_secs(60));
+        let job_start = Instant::now();
+        let at = |secs| job_start + Duration::from_secs(secs);
+        meter.arm_at(at(1), Duration::from_secs(5));
+        assert_eq!(meter.entry_start(job_start), Duration::from_secs(1));
+        meter.lock().host_total = Duration::from_secs(2);
+        meter.arm_at(at(7), Duration::from_secs(5));
+        assert_eq!(meter.entry_start(job_start), Duration::from_secs(5));
+        // An entry of an earlier job does not count.
+        assert_eq!(meter.entry_start(at(8)), Duration::ZERO);
+    }
+
+    /// A contract whose allocator and `summarize_state` run `alloc` and `export`.
+    fn contract_wat(alloc: &str, export: &str) -> String {
+        format!(
+            r#"(module
+              (import "freenet_test" "boom" (func $boom))
+              (import "freenet_test" "nap" (func $nap))
+              (import "freenet_test" "mark" (func $mark))
+              (memory (export "memory") 2)
+              (global $next (mut i32) (i32.const 1024))
+              (func (export "__frnt__initiate_buffer") (param $cap i32) (result i64)
+                (local $b i32)
+                {alloc}
+                (local.set $b (global.get $next))
+                (i64.store (local.get $b) (i64.extend_i32_u (i32.add (local.get $b) (i32.const 48))))
+                (i32.store offset=8 (local.get $b) (local.get $cap))
+                (i64.store offset=16 (local.get $b)
+                  (i64.extend_i32_u (i32.add (local.get $b) (i32.const 32))))
+                (i64.store offset=24 (local.get $b)
+                  (i64.extend_i32_u (i32.add (local.get $b) (i32.const 40))))
+                (global.set $next (i32.add (local.get $b) (i32.const 1024)))
+                (i64.extend_i32_u (local.get $b)))
+              (func (export "summarize_state") (param i64 i64) (result i64)
+                {export}
+                (i64.sub (local.get 1) (local.get 0))))"#
+        )
+    }
+
+    fn summarize(engine: &mut WasmtimeEngine, wat: &str) -> RuntimeResult<i64> {
+        let module = engine.compile(&wat::parse_str(wat).unwrap()).unwrap();
+        let inputs = vec![vec![1u8; 8].into(), vec![2u8; 8].into()];
+        let contract = ContractInstanceId::new([7; 32]);
+        let call = engine.call_contract(&module, contract, "summarize_state", 64, inputs)?;
+        engine.drop_instance(&call.handle);
+        call.result
+    }
+
+    fn is_compute_timeout(result: &RuntimeResult<i64>) -> bool {
+        use crate::wasm_runtime::{ContractExecError, RuntimeInnerError};
+        matches!(
+            result.as_ref().map_err(|e| e.deref()),
+            Err(RuntimeInnerError::ContractExecError(
+                ContractExecError::MaxComputeTimeExceeded
+            ))
+        )
+    }
+
+    /// Each guest entry inside the one job of a contract call keeps its own
+    /// budget: a runaway one is trapped as a timeout with the store kept, a
+    /// host panic is an error, and the next call works.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_contract_call_survives_a_failure_of_any_entry() {
+        let mut engine = engine_with_test_host(0.3, epoch_deadline_ticks(0.3));
+        let honest = contract_wat("", "");
+        assert_eq!(summarize(&mut engine, &honest).unwrap(), 1024);
+        for (alloc, export) in [("(loop (br 0))", ""), ("", "(loop (br 0))")] {
+            let before = engine.lifetime_instances;
+            let result = summarize(&mut engine, &contract_wat(alloc, export));
+            assert!(is_compute_timeout(&result), "got {result:?}");
+            assert_eq!(engine.lifetime_instances, before + 1, "the store is kept");
+            assert!(engine.instances.is_empty());
+        }
+        engine.max_execution_seconds = 5.0;
+        engine.epoch_deadline_ticks = epoch_deadline_ticks(5.0);
+        for (alloc, export) in [("(call $boom)", ""), ("", "(call $boom)")] {
+            let result = summarize(&mut engine, &contract_wat(alloc, export));
+            assert!(result.is_err() && !is_compute_timeout(&result));
+            assert_eq!(summarize(&mut engine, &honest).unwrap(), 1024);
+        }
+    }
+
+    /// Contract exports take two or three inputs. Any other number is an error
+    /// before the export is entered, and the store is kept for the next call.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_contract_call_with_an_unsupported_number_of_inputs_is_an_error() {
+        let mut engine = engine_with_test_host(5.0, epoch_deadline_ticks(5.0));
+        let honest = contract_wat("", "");
+        let module = engine.compile(&wat::parse_str(&honest).unwrap()).unwrap();
+        let contract = ContractInstanceId::new([9; 32]);
+        for count in [0usize, 1, 4] {
+            let before = engine.lifetime_instances;
+            let inputs = (0..count).map(|_| vec![1u8; 8].into()).collect();
+            let call = engine
+                .call_contract(&module, contract, "summarize_state", 64, inputs)
+                .unwrap();
+            engine.drop_instance(&call.handle);
+            let err = call.result.unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("no contract export takes {count} inputs")),
+                "got {err}"
+            );
+            assert_eq!(engine.lifetime_instances, before + 1, "the store is kept");
+            assert!(engine.instances.is_empty());
+            assert_eq!(summarize(&mut engine, &honest).unwrap(), 1024);
+        }
+    }
+
+    /// With no epoch trap (a dead ticker), the backstop ends a runaway export
+    /// after ONE budget, not one for each entry the call makes.
+    #[test]
+    fn the_backstop_ends_a_contract_call_after_one_budget() {
+        run_abandoning_guest_test(|| {
+            // ~4 s of ticks, so the abandoned guest still ends.
+            let mut engine = engine_with_test_host(0.5, 40);
+            let start = Instant::now();
+            let result = summarize(&mut engine, &contract_wat("", "(loop (br 0))"));
+            let elapsed = start.elapsed();
+            assert!(is_compute_timeout(&result), "got {result:?}");
+            // Four entries; the sum of their bounds would be over 2 s.
+            assert!(elapsed < Duration::from_millis(1800), "took {elapsed:?}");
+            assert_engine_still_usable(&mut engine, "an abandoned contract call");
+        });
+    }
+
+    /// A caller that gives up during the first allocator call stops the job
+    /// there: no second allocator call, no export, and the instance's record goes
+    /// when that entry ends.
+    #[test]
+    fn a_contract_call_abandoned_in_the_allocator_goes_no_further() {
+        run_abandoning_guest_test(|| {
+            let mut engine = engine_with_test_host(0.2, epoch_deadline_ticks(5.0));
+            let wat = contract_wat("(call $mark) (call $nap)", "(call $mark)");
+            let module = engine.compile(&wat::parse_str(wat).unwrap()).unwrap();
+            let contract = ContractInstanceId::new([8; 32]);
+            let recorded = || {
+                MEM_ADDR
+                    .iter()
+                    .any(|info| info.value().key() == contract.encode())
+            };
+            let inputs = vec![vec![1u8; 8].into(), vec![2u8; 8].into()];
+            let result = engine
+                .call_contract(&module, contract, "summarize_state", 64, inputs)
+                .and_then(|call| call.result);
+            assert!(is_compute_timeout(&result), "got {result:?}");
+            assert!(recorded(), "the guest is still running");
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while recorded() {
+                assert!(Instant::now() < deadline, "the record outlived its job");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(MARKS.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    /// A job whose caller stopped waiting makes no further guest entry, and its
+    /// process-global records go with it.
+    #[test]
+    fn an_abandoned_contract_call_enters_no_guest() {
+        let mut engine = engine_with_test_host(5.0, epoch_deadline_ticks(5.0));
+        let id = native_api::next_instance_id();
+        // Entering the allocator would panic.
+        insert_raw_instance(&mut engine, id, &contract_wat("(call $boom)", ""));
+        let instance = engine.instances[&id];
+        let job = ContractJob {
+            contract: ContractInstanceId::new([7; 32]),
+            export: "summarize_state",
+            inputs: vec![vec![1u8].into(), vec![2u8].into()],
+            streaming: false,
+            budget_secs: 5.0,
+            entry: GuestEntry {
+                instance_id: id,
+                epoch_ticks: engine.epoch_deadline_ticks,
+                enabled_metering: false,
+            },
+        };
+        let record = ContractInstanceRecord::new(id);
+        let result = job.run(engine.store.as_mut().unwrap(), &instance, &|| false);
+        assert!(is_compute_timeout(&result), "got {result:?}");
+        assert!(MEM_ADDR.contains_key(&id));
+        drop(record);
+        assert!(!MEM_ADDR.contains_key(&id));
     }
 
     /// The waiter discounts host time from the guest bound (including a call in
@@ -9232,12 +9667,14 @@ mod tests {
         let ewb = code
             .find("execute_wasm_blocking(")
             .unwrap_or_else(|| panic!("`{fn_name}` must call execute_wasm_blocking"));
-        let arm = code
-            .find("arm_epoch_deadline(")
-            .unwrap_or_else(|| panic!("`{fn_name}` must arm the epoch deadline"));
+        // `enter_guest` arms the epoch deadline itself (pinned by
+        // `every_guest_entry_is_preceded_by_arm_epoch_deadline`).
+        let enter = code
+            .find("enter_guest(")
+            .unwrap_or_else(|| panic!("`{fn_name}` must enter the guest with enter_guest"));
         assert!(
-            arm > ewb,
-            "`{fn_name}`: arm_epoch_deadline must be INSIDE the execute_wasm_blocking \
+            enter > ewb && !code.contains("arm_epoch_deadline("),
+            "`{fn_name}`: the epoch deadline must be armed INSIDE the execute_wasm_blocking \
              closure (after the call), not before it: else queue wait consumes the \
              epoch budget and a healthy contract is quarantined (#4864 round-7)"
         );
@@ -9256,9 +9693,9 @@ mod tests {
              the guest, not the caller's thread (#5480)"
         );
         assert!(
-            install < arm,
-            "`{fn_name}`: install the delegate instance id BEFORE arming the epoch \
-             deadline, so a guest that traps immediately still had its env reachable \
+            install < enter,
+            "`{fn_name}`: install the delegate instance id BEFORE entering the \
+             guest, so a guest that traps immediately still had its env reachable \
              (#5480)"
         );
     }
@@ -11530,7 +11967,7 @@ mod tests {
         CONTRACT_IO.insert(
             (victim.id, 0),
             PendingContractData {
-                data: vec![0xA5; 64],
+                data: vec![0xA5; 64].into(),
                 cursor: 0,
             },
         );
@@ -11557,7 +11994,7 @@ mod tests {
         CONTRACT_IO.insert(
             (caller.id, 0),
             PendingContractData {
-                data: vec![0x5A; 64],
+                data: vec![0x5A; 64].into(),
                 cursor: 0,
             },
         );
@@ -11591,7 +12028,7 @@ mod tests {
         CONTRACT_IO.insert(
             (caller.id, 0),
             PendingContractData {
-                data: vec![0xA5; 64],
+                data: vec![0xA5; 64].into(),
                 cursor: 0,
             },
         );

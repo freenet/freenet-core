@@ -458,7 +458,7 @@ async fn test_compiled_module_size_is_in_expected_range() -> Result<(), Box<dyn 
 /// #5268 each parameterization had its own cache key, so concurrent calls for
 /// distinct instances never contended on the same entry at all. Now they all
 /// race the one key, and specifically the double-check-after-compile in
-/// `prepare_contract_call_inner` — the lock is released across the (slow)
+/// `contract_module_inner` — the lock is released across the (slow)
 /// Cranelift compile, so several threads can miss, compile, and then race to
 /// insert. That must converge on a single cached entry, not N inserts trading
 /// places or a torn byte total.

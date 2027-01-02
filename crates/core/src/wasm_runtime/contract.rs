@@ -1,11 +1,11 @@
-use super::engine::{WasmEngine, WasmError};
-use super::guest_mem::{ContractResultKind, contract_result_payload};
-use super::native_api::CONTRACT_IO;
-use super::runtime::RunningInstance;
+use super::engine::{ContractInput, WasmEngine, WasmError};
+use super::guest_mem::{ContractResultKind, check_buffer_builder, contract_result_payload};
+use super::native_api::{CONTRACT_IO, MEM_ADDR, PendingContractData};
 use super::state_store::MAX_STATE_SIZE;
 use super::{ContractExecError, RuntimeResult};
 use bincode::Options;
 use freenet_stdlib::memory::WasmLinearMem;
+use freenet_stdlib::memory::buf::{BufferBuilder, BufferMut};
 use freenet_stdlib::prelude::{
     CodeHash, ContractCode, ContractContainer, ContractError as StdContractError,
     ContractInstanceId, ContractKey, Parameters, RelatedContracts, StateDelta, StateSummary,
@@ -130,26 +130,99 @@ pub(crate) trait ContractRuntimeBridge:
 {
 }
 
-/// RAII guard that cleans up CONTRACT_IO entries for an instance on drop.
-/// Ensures cleanup runs even if the contract call panics.
-struct ContractIoGuard {
+/// Removes what one contract call recorded in process-global maps about its
+/// instance: the memory address (`MEM_ADDR`) and pending streamed input
+/// (`CONTRACT_IO`).
+///
+/// It belongs to whoever holds the instance: the blocking job while the guest
+/// runs, then the caller. So a guest the caller stopped waiting for keeps its
+/// own records until it ends, and they never outlive it.
+pub(crate) struct ContractInstanceRecord {
     instance_id: i64,
 }
 
-impl ContractIoGuard {
-    fn new(instance_id: i64) -> Self {
+impl ContractInstanceRecord {
+    pub(super) fn new(instance_id: i64) -> Self {
         Self { instance_id }
     }
 }
 
-impl Drop for ContractIoGuard {
+impl Drop for ContractInstanceRecord {
     fn drop(&mut self) {
+        MEM_ADDR.remove(&self.instance_id);
         // Each contract call inserts at most 3 entries (one per buffer argument),
         // so the total CONTRACT_IO size is bounded by concurrent contract calls.
         // The retain scan is acceptable at this scale; if concurrency grows
         // significantly, switch to a two-level map (instance_id → per-buffer map).
         CONTRACT_IO.retain(|(id, _), _| *id != self.instance_id);
     }
+}
+
+/// Bytes of the `[total_len: u32]` header that starts a streamed input.
+const STREAMING_HEADER: usize = 4;
+
+/// The buffer size to ask the guest allocator for, to pass `len` bytes.
+pub(super) fn contract_buf_capacity(len: usize, streaming: bool) -> RuntimeResult<u32> {
+    // The whole length must fit a `u32` either way: it is the streaming header.
+    let len32 = u32::try_from(len).map_err(|_| ContractExecError::InvalidArrayLength(len))?;
+    Ok(if streaming {
+        len32
+            .saturating_add(STREAMING_HEADER as u32)
+            .min(STREAMING_BUF_CAP as u32)
+    } else {
+        len32
+    })
+}
+
+/// Write one contract argument into the buffer of `capacity` bytes whose
+/// builder the guest's allocator returned, and return the builder's offset.
+///
+/// A contract compiled against stdlib >= 0.3.4 (`streaming`) gets a
+/// `[total_len: u32]` header and as much data as fits; the rest waits in
+/// `CONTRACT_IO` for the contract to refill the buffer. An older one gets the
+/// whole argument at once.
+///
+/// The builder offset and every field inside the builder are guest-controlled.
+/// They are checked against the instance's linear memory
+/// (`guest_mem::check_buffer_builder`) before stdlib's `BufferMut::from_ptr`
+/// turns them into references; a value outside memory is refused with
+/// `ContractExecError::InvalidGuestMemory`.
+///
+/// # Safety
+/// `linear_mem` must describe the instance's live memory, and no guest code may
+/// run until this returns.
+pub(super) unsafe fn write_contract_buf(
+    linear_mem: WasmLinearMem,
+    builder: i64,
+    capacity: u32,
+    input: ContractInput,
+    streaming: bool,
+    instance_id: i64,
+) -> RuntimeResult<i64> {
+    check_buffer_builder(&linear_mem, builder).map_err(ContractExecError::from)?;
+    // SAFETY: `check_buffer_builder` verified that the builder, its two position
+    // counters and its data region all lie inside `linear_mem`, are suitably
+    // aligned and pairwise disjoint, and that both positions are within the
+    // capacity. The caller guarantees the memory is live and no guest runs.
+    let mut buf = unsafe { BufferMut::from_ptr(builder as *mut BufferBuilder, linear_mem) };
+    let data = input.as_ref();
+    if !streaming {
+        buf.write(data)?;
+        return Ok(builder);
+    }
+    buf.write((data.len() as u32).to_le_bytes())?;
+    let first_chunk = data.len().min(capacity as usize - STREAMING_HEADER);
+    buf.write(&data[..first_chunk])?;
+    if first_chunk < data.len() {
+        CONTRACT_IO.insert(
+            (instance_id, builder),
+            PendingContractData {
+                data: input,
+                cursor: first_chunk,
+            },
+        );
+    }
+    Ok(builder)
 }
 
 /// Decode the result a contract export returned.
@@ -299,50 +372,53 @@ fn decode_state_delta_payload(bytes: &[u8]) -> Result<StateDelta<'static>, StdCo
 }
 
 impl super::Runtime {
-    /// Shared body of `validate_state`, parameterized over the already-running
-    /// WASM instance (obtained by the caller via either `prepare_contract_call`
-    /// or `prepare_contract_call_with_contract`). See [`Self::validate_state_with_contract`]
-    /// for why the latter exists.
+    /// Run one export of the contract `id`, compiled as `module`, and decode
+    /// what it returned.
+    fn call_contract<T>(
+        &mut self,
+        module: &<super::engine::Engine as WasmEngine>::Module,
+        id: &ContractInstanceId,
+        export: ContractResultKind,
+        req_bytes: usize,
+        inputs: Vec<ContractInput>,
+        decode: impl FnOnce(&[u8]) -> Result<T, StdContractError>,
+    ) -> RuntimeResult<T> {
+        let call = self
+            .engine
+            .call_contract(module, *id, export.export(), req_bytes, inputs)?;
+        let result = match call.result {
+            // The memory is fetched after the call: the guest may have grown,
+            // and so moved, its linear memory.
+            Ok(descriptor) => self.linear_mem(&call.handle).and_then(|linear_mem| {
+                decode_contract_result(&linear_mem, descriptor, export, decode)
+            }),
+            Err(e) => Err(e),
+        };
+        self.engine.drop_instance(&call.handle);
+        result
+    }
+
     fn run_validate_state(
         &mut self,
-        mut running: RunningInstance,
+        key: &ContractKey,
         parameters: &Parameters<'_>,
         state: &WrappedState,
         related: &RelatedContracts<'_>,
+        already_fetched: Option<&ContractContainer>,
     ) -> RuntimeResult<ValidateResult> {
-        let _io_guard = ContractIoGuard::new(running.id);
-
-        let result = (|| -> RuntimeResult<ValidateResult> {
-            let param_buf_ptr =
-                self.write_contract_buf(&running, parameters.as_ref(), STREAMING_BUF_CAP)?;
-            let state_buf_ptr =
-                self.write_contract_buf(&running, state.as_ref(), STREAMING_BUF_CAP)?;
-            let related_buf_ptr =
-                self.write_contract_buf_serialized(&running, related, STREAMING_BUF_CAP)?;
-
-            let result = self.engine.call_3i64_blocking(
-                &running.handle,
-                "validate_state",
-                param_buf_ptr as i64,
-                state_buf_ptr as i64,
-                related_buf_ptr as i64,
-            );
-            let result = classify_result(result)?;
-
-            // Fetched after the call: the guest may have grown, and so moved,
-            // its linear memory.
-            let linear_mem = self.linear_mem(&running.handle)?;
-            let is_valid = decode_contract_result(
-                &linear_mem,
-                result,
-                ContractResultKind::ValidateState,
-                decode_validate_state_payload,
-            )?;
-            Ok(is_valid)
-        })();
-
-        self.drop_running_instance(&mut running);
-        result
+        let module = self.contract_module_inner(key, parameters, already_fetched)?;
+        self.call_contract(
+            &module,
+            key.id(),
+            ContractResultKind::ValidateState,
+            parameters.size() + state.size(),
+            vec![
+                parameters.as_ref().to_vec().into(),
+                ContractInput::State(state.clone()),
+                bincode::serialize(related)?.into(),
+            ],
+            decode_validate_state_payload,
+        )
     }
 
     /// Like [`ContractRuntimeInterface::validate_state`], but takes the
@@ -363,10 +439,7 @@ impl super::Runtime {
         related: &RelatedContracts<'_>,
         contract: &ContractContainer,
     ) -> RuntimeResult<ValidateResult> {
-        let req_bytes = parameters.size() + state.size();
-        let running =
-            self.prepare_contract_call_with_contract(key, parameters, req_bytes, contract)?;
-        self.run_validate_state(running, parameters, state, related)
+        self.run_validate_state(key, parameters, state, related, Some(contract))
     }
 }
 
@@ -388,9 +461,7 @@ impl ContractRuntimeInterface for super::Runtime {
         state: &WrappedState,
         related: &RelatedContracts<'_>,
     ) -> RuntimeResult<ValidateResult> {
-        let req_bytes = parameters.size() + state.size();
-        let running = self.prepare_contract_call(key, parameters, req_bytes)?;
-        self.run_validate_state(running, parameters, state, related)
+        self.run_validate_state(key, parameters, state, related, None)
     }
 
     fn update_state(
@@ -402,40 +473,19 @@ impl ContractRuntimeInterface for super::Runtime {
     ) -> RuntimeResult<UpdateModification<'static>> {
         let req_bytes =
             parameters.size() + state.size() + update_data.iter().map(|e| e.size()).sum::<usize>();
-        let mut running = self.prepare_contract_call(key, parameters, req_bytes)?;
-        let _io_guard = ContractIoGuard::new(running.id);
-
-        let result = (|| -> RuntimeResult<UpdateModification<'static>> {
-            let param_buf_ptr =
-                self.write_contract_buf(&running, parameters.as_ref(), STREAMING_BUF_CAP)?;
-            let state_buf_ptr =
-                self.write_contract_buf(&running, state.as_ref(), STREAMING_BUF_CAP)?;
-            let update_data_buf_ptr =
-                self.write_contract_buf_serialized(&running, update_data, STREAMING_BUF_CAP)?;
-
-            let result = self.engine.call_3i64_blocking(
-                &running.handle,
-                "update_state",
-                param_buf_ptr as i64,
-                state_buf_ptr as i64,
-                update_data_buf_ptr as i64,
-            );
-            let result = classify_result(result)?;
-
-            // Fetched after the call: the guest may have grown, and so moved,
-            // its linear memory.
-            let linear_mem = self.linear_mem(&running.handle)?;
-            let update_res = decode_contract_result(
-                &linear_mem,
-                result,
-                ContractResultKind::UpdateState,
-                decode_update_state_payload,
-            )?;
-            Ok(update_res)
-        })();
-
-        self.drop_running_instance(&mut running);
-        result
+        let module = self.contract_module(key, parameters)?;
+        self.call_contract(
+            &module,
+            key.id(),
+            ContractResultKind::UpdateState,
+            req_bytes,
+            vec![
+                parameters.as_ref().to_vec().into(),
+                ContractInput::State(state.clone()),
+                bincode::serialize(update_data)?.into(),
+            ],
+            decode_update_state_payload,
+        )
     }
 
     fn summarize_state(
@@ -444,38 +494,18 @@ impl ContractRuntimeInterface for super::Runtime {
         parameters: &Parameters<'_>,
         state: &WrappedState,
     ) -> RuntimeResult<StateSummary<'static>> {
-        let req_bytes = parameters.size() + state.size();
-        let mut running = self.prepare_contract_call(key, parameters, req_bytes)?;
-        let _io_guard = ContractIoGuard::new(running.id);
-
-        let result = (|| -> RuntimeResult<StateSummary<'static>> {
-            let param_buf_ptr =
-                self.write_contract_buf(&running, parameters.as_ref(), STREAMING_BUF_CAP)?;
-            let state_buf_ptr =
-                self.write_contract_buf(&running, state.as_ref(), STREAMING_BUF_CAP)?;
-
-            let result = self.engine.call_2i64_blocking(
-                &running.handle,
-                "summarize_state",
-                param_buf_ptr as i64,
-                state_buf_ptr as i64,
-            );
-            let result = classify_result(result)?;
-
-            // Fetched after the call: the guest may have grown, and so moved,
-            // its linear memory.
-            let linear_mem = self.linear_mem(&running.handle)?;
-            let summary = decode_contract_result(
-                &linear_mem,
-                result,
-                ContractResultKind::SummarizeState,
-                decode_summarize_state_payload,
-            )?;
-            Ok(summary)
-        })();
-
-        self.drop_running_instance(&mut running);
-        result
+        let module = self.contract_module(key, parameters)?;
+        self.call_contract(
+            &module,
+            key.id(),
+            ContractResultKind::SummarizeState,
+            parameters.size() + state.size(),
+            vec![
+                parameters.as_ref().to_vec().into(),
+                ContractInput::State(state.clone()),
+            ],
+            decode_summarize_state_payload,
+        )
     }
 
     fn get_state_delta<'a>(
@@ -485,41 +515,19 @@ impl ContractRuntimeInterface for super::Runtime {
         state: &WrappedState,
         summary: &StateSummary<'a>,
     ) -> RuntimeResult<StateDelta<'static>> {
-        let req_bytes = parameters.size() + state.size() + summary.size();
-        let mut running = self.prepare_contract_call(key, parameters, req_bytes)?;
-        let _io_guard = ContractIoGuard::new(running.id);
-
-        let result = (|| -> RuntimeResult<StateDelta<'static>> {
-            let param_buf_ptr =
-                self.write_contract_buf(&running, parameters.as_ref(), STREAMING_BUF_CAP)?;
-            let state_buf_ptr =
-                self.write_contract_buf(&running, state.as_ref(), STREAMING_BUF_CAP)?;
-            let summary_buf_ptr =
-                self.write_contract_buf(&running, summary.as_ref(), STREAMING_BUF_CAP)?;
-
-            let result = self.engine.call_3i64_blocking(
-                &running.handle,
-                "get_state_delta",
-                param_buf_ptr as i64,
-                state_buf_ptr as i64,
-                summary_buf_ptr as i64,
-            );
-            let result = classify_result(result)?;
-
-            // Fetched after the call: the guest may have grown, and so moved,
-            // its linear memory.
-            let linear_mem = self.linear_mem(&running.handle)?;
-            let delta = decode_contract_result(
-                &linear_mem,
-                result,
-                ContractResultKind::StateDelta,
-                decode_state_delta_payload,
-            )?;
-            Ok(delta)
-        })();
-
-        self.drop_running_instance(&mut running);
-        result
+        let module = self.contract_module(key, parameters)?;
+        self.call_contract(
+            &module,
+            key.id(),
+            ContractResultKind::StateDelta,
+            parameters.size() + state.size() + summary.size(),
+            vec![
+                parameters.as_ref().to_vec().into(),
+                ContractInput::State(state.clone()),
+                summary.as_ref().to_vec().into(),
+            ],
+            decode_state_delta_payload,
+        )
     }
 }
 
@@ -739,6 +747,39 @@ mod decode_bounds_tests {
             err.to_string().to_ascii_lowercase().contains("size limit"),
             "expected SizeLimit before allocation, got: {err}"
         );
+    }
+
+    #[test]
+    fn contract_buf_capacity_at_its_boundaries() {
+        let cap = |len, streaming| contract_buf_capacity(len, streaming).unwrap() as usize;
+        // An older contract gets the whole argument at once, so no header or clamp.
+        for len in [0, 1, STREAMING_BUF_CAP + 1, u32::MAX as usize] {
+            assert_eq!(cap(len, false), len);
+        }
+        // A streamed input has a header, even when empty.
+        assert_eq!(cap(0, true), STREAMING_HEADER);
+        // The longest input that fits in one chunk, and its neighbours.
+        let fits = STREAMING_BUF_CAP - STREAMING_HEADER;
+        assert_eq!(cap(fits - 1, true), STREAMING_BUF_CAP - 1);
+        assert_eq!(cap(fits, true), STREAMING_BUF_CAP);
+        assert_eq!(cap(fits + 1, true), STREAMING_BUF_CAP);
+        // Adding the header must not wrap to a tiny buffer.
+        assert_eq!(cap(u32::MAX as usize, true), STREAMING_BUF_CAP);
+
+        // The length is the `u32` header, so a longer input is refused.
+        let too_long = u32::MAX as usize + 1;
+        for streaming in [false, true] {
+            let err = contract_buf_capacity(too_long, streaming).unwrap_err();
+            assert!(
+                matches!(
+                    err.deref(),
+                    crate::wasm_runtime::RuntimeInnerError::ContractExecError(
+                        ContractExecError::InvalidArrayLength(len)
+                    ) if *len == too_long
+                ),
+                "got {err:?}"
+            );
+        }
     }
 
     #[test]

@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use freenet_stdlib::prelude::*;
 
+use super::super::engine::Engine;
 use super::super::guest_mem::GuestMemoryError;
 use super::super::{ContractExecError, ContractRuntimeInterface, Runtime, RuntimeInnerError};
 use crate::contract::storages::Storage;
@@ -245,6 +246,26 @@ async fn honest_template_contract_round_trips_every_export() {
     );
     assert_eq!(h.summarize().unwrap().as_ref(), &[1, 2]);
     assert_eq!(h.delta().unwrap().as_ref(), &[3, 4]);
+}
+
+/// Instance setup, the input buffers and the export run as ONE blocking job.
+/// Each job is a thread handoff the caller waits for, and a contract call used
+/// to make one per step (four or five).
+#[tokio::test(flavor = "multi_thread")]
+async fn every_contract_export_runs_as_one_blocking_job() {
+    fn jobs(call: impl FnOnce()) -> usize {
+        let before = Engine::blocking_jobs_on_this_thread_for_tests();
+        call();
+        Engine::blocking_jobs_on_this_thread_for_tests() - before
+    }
+    let mut h = harness(Template::honest().wasm()).await;
+    let counts = [
+        jobs(|| drop(h.validate(vec![1, 2, 3, 4]).unwrap())),
+        jobs(|| drop(h.update().unwrap())),
+        jobs(|| drop(h.summarize().unwrap())),
+        jobs(|| drop(h.delta().unwrap())),
+    ];
+    assert_eq!(counts, [1; 4]);
 }
 
 // ---- ANT-2026-OJZPKU6V: buffer builder returned by the guest allocator ----
