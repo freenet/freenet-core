@@ -120,7 +120,12 @@ test.describe("custom domain", () => {
 });
 
 test.describe("without JavaScript", () => {
-  test.use({ javaScriptEnabled: false });
+  test.use({
+    javaScriptEnabled: false,
+    // Without JavaScript, Firefox hangs while storing the entry that
+    // playwright.config.ts puts in every profile. These pages do not need it.
+    storageState: { cookies: [], origins: [] },
+  });
 
   // Unchanged by this fix: the <noscript> meta keeps the dashboard fallback
   // (an app cannot run without JavaScript anyway).

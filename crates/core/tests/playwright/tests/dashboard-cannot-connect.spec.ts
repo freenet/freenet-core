@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test";
+import { test, expect } from "./fixtures";
 
 // What the dashboard shows when the node has no peers after its first minute
 // (`trouble_help_html` in `home_page/cards.rs`, `.connect-help` in
