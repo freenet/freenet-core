@@ -252,6 +252,33 @@ fn disk_used_beside_hosting(
         .saturating_add(reserve)
 }
 
+/// Whether evicting contracts can bring disk use under the write gate.
+///
+/// It cannot if what stays by then reaches the gate on its own: the `kept` bytes
+/// of hosted contracts, of the `held` ones now, code that no hosted contract uses,
+/// and the part of the compile cache that is never pruned. `known_code` is the code
+/// of hosted contracts, and that which awaits deletion.
+fn eviction_makes_room(
+    stats: &DiskUsageStats,
+    known_code: u64,
+    kept: u64,
+    held: u64,
+    disk_budget: u64,
+    available: u64,
+) -> bool {
+    let stays = stats
+        .wasm_bytes
+        .saturating_sub(known_code)
+        .saturating_add(
+            stats
+                .compile_cache_bytes
+                .min(MIN_RUNTIME_COMPILE_CACHE_FLOOR_BYTES),
+        )
+        .saturating_add(kept);
+    let available = available.saturating_add(held.saturating_sub(kept));
+    stays < write_gate_bytes(disk_budget, available)
+}
+
 /// Whether a shrink of the state budget may be paced: only when a configured
 /// cap (`max-hosting-disk` or `max-hosting-storage`) is what binds, and the
 /// mount still has at least [`SHRINK_PACE_MIN_FREE_DISK_BYTES`] free. When the
@@ -1918,6 +1945,20 @@ impl HostingManager {
             let mut cache = self.hosting_cache.write();
             let state = cache.current_bytes();
             let held = state.saturating_add(cache.code_bytes());
+            // Contracts are not evicted for room that this cannot make. What is
+            // held does not grow for it: the write gate stays at the budget.
+            let ceiling = if eviction_makes_room(
+                &stats,
+                hosted_code.saturating_add(unhosted_code),
+                floor.max(own_floor),
+                held,
+                disk_budget,
+                available,
+            ) {
+                ceiling
+            } else {
+                ceiling.max(held)
+            };
             cache.set_disk_ceilings(install(ceiling, held), install(configured_state_cap, state));
             (
                 cache.budget_bytes(),
@@ -14838,6 +14879,21 @@ mod shrink_pacing_tests {
         }
     }
 
+    /// Modules in use are pruned once the contracts that use them are gone, so they
+    /// are no reason to keep contracts.
+    #[tokio::test]
+    async fn compiled_modules_in_use_do_not_keep_contracts() {
+        let mut node = CodeHeavy {
+            contracts: 30,
+            compile_cache: 120 * MIB,
+            modules_in_use: true,
+            ..Default::default()
+        }
+        .node()
+        .await;
+        assert!(node.run(10) > 0);
+    }
+
     /// Compiled modules that nothing uses are pruned before contracts go.
     #[tokio::test]
     async fn unused_compiled_modules_go_before_contracts() {
@@ -15063,6 +15119,74 @@ mod shrink_pacing_tests {
         node.stuck = 5;
         let more = node.run(20);
         assert!((5..=6).contains(&more), "{more} shed");
+        assert!(node.admits());
+    }
+
+    /// Contracts stay if evicting them all would not bring disk use under the
+    /// write gate, and go if it would.
+    #[tokio::test]
+    async fn contracts_are_evicted_only_if_that_can_make_room() {
+        // The last ones have 50 own contracts, or compiled modules of which 32 MiB
+        // are never pruned.
+        for (available, contracts, orphaned, subscribed, compile_cache, makes_room) in [
+            (500 * MIB, 60, 140 * MIB, 0, 0, false),
+            (500 * MIB, 60, 115 * MIB, 0, 0, false),
+            (500 * MIB, 60, 108 * MIB, 0, 0, true),
+            (100 * GIB, 100, 220 * MIB, 0, 0, false),
+            (100 * GIB, 100, 170 * MIB, 0, 0, true),
+            (500 * MIB, 100, 80 * MIB, 50, 0, false),
+            (500 * MIB, 100, 70 * MIB, 50, 0, true),
+            (500 * MIB, 60, 85 * MIB, 0, 32 * MIB, false),
+            (500 * MIB, 60, 75 * MIB, 0, 60 * MIB, true),
+        ] {
+            for peer_subscribed in [0, contracts - subscribed] {
+                let mut node = CodeHeavy {
+                    contracts,
+                    subscribed,
+                    peer_subscribed,
+                    orphaned,
+                    compile_cache,
+                    available,
+                    ..Default::default()
+                }
+                .node()
+                .await;
+                let case = format!(
+                    "{} MiB beside {contracts} contracts, {subscribed} own, {} modules",
+                    orphaned / MIB,
+                    compile_cache / MIB
+                );
+                assert_eq!(node.run_with_writes(60) > 0, makes_room, "{case}");
+                assert_eq!(node.admits(), makes_room, "{case}");
+            }
+        }
+    }
+
+    /// A node that keeps its contracts although it is over its budget does not
+    /// admit writes past the gate for it.
+    #[tokio::test]
+    async fn keeping_contracts_over_the_budget_does_not_raise_the_write_gate() {
+        let mut node = CodeHeavy {
+            contracts: 100,
+            orphaned: 220 * MIB,
+            available: 100 * GIB,
+            ..Default::default()
+        }
+        .node()
+        .await;
+        for _ in 0..10 {
+            node.store_small_contracts(40);
+            node.run(1);
+        }
+        let gate = node
+            .manager
+            .write_admission_budget_bytes
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(gate, 128 * MIB + WRITE_ADMISSION_HEADROOM_BYTES);
+        assert!(!node.admits());
+        // The orphaned code goes, as at a restart: then there is room again.
+        std::fs::remove_file(node.contracts_dir.join("orphan.wasm")).expect("remove");
+        node.run(5);
         assert!(node.admits());
     }
 
