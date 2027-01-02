@@ -184,6 +184,10 @@ impl MacServiceOps for FakeMac {
     fn agent_loaded(&self, label: &str) -> bool {
         self.agents.borrow().iter().any(|(l, _)| *l == label)
     }
+    fn agent_pid(&self, label: &str) -> Option<u32> {
+        let agents = self.agents.borrow();
+        agents.iter().find(|(l, _)| *l == label)?.1
+    }
     fn boot_out(&self, label: &str) {
         if self.stuck_agent {
             return;
@@ -522,7 +526,7 @@ fn a_real_process_is_found_by_its_executable() {
 
 #[test]
 fn status_reports_a_running_app() {
-    let report = status_report(false, &FakeMac::with_app().running());
+    let report = status_report(LegacyAgent::NotLoaded, &FakeMac::with_app().running());
     assert!(report.running);
     assert_eq!(
         report.lines,
@@ -534,7 +538,7 @@ fn status_reports_a_running_app() {
 fn status_tells_an_app_without_its_node_from_a_running_service() {
     let mac = FakeMac::default();
     mac.add(100, 1, APP);
-    let report = status_report(false, &mac.running());
+    let report = status_report(LegacyAgent::NotLoaded, &mac.running());
     assert!(!report.running);
     assert_eq!(
         report.lines,
@@ -546,7 +550,7 @@ fn status_tells_an_app_without_its_node_from_a_running_service() {
 fn status_of_a_terminal_node_is_not_running_but_mentions_it() {
     let mac = FakeMac::default();
     mac.add(70, 60, "/usr/local/bin/freenet network");
-    let report = status_report(false, &mac.running());
+    let report = status_report(LegacyAgent::NotLoaded, &mac.running());
     assert!(!report.running);
     assert_eq!(report.lines[0], "Freenet service is not running.");
     assert!(report.lines[1].contains("pid 70"), "{:?}", report.lines);
@@ -556,13 +560,37 @@ fn status_of_a_terminal_node_is_not_running_but_mentions_it() {
 fn status_of_the_install_sh_agent_and_of_nothing() {
     let mac = FakeMac::default();
     mac.add_install_sh_agent();
-    let report = status_report(true, &mac.running());
+    assert_eq!(legacy_agent(&mac), LegacyAgent::Running);
+    let report = status_report(legacy_agent(&mac), &mac.running());
     assert!(report.running);
     assert_eq!(report.lines, ["Freenet service is running."]);
 
-    let report = status_report(false, &[]);
+    let report = status_report(LegacyAgent::NotLoaded, &[]);
     assert!(!report.running);
     assert_eq!(report.lines, ["Freenet service is not running."]);
+}
+
+/// launchd keeps an agent loaded after a clean exit. That used to be reported as
+/// running.
+#[test]
+fn status_of_a_loaded_but_stopped_agent_is_not_running() {
+    let mac = FakeMac::default();
+    assert_eq!(legacy_agent(&mac), LegacyAgent::NotLoaded);
+    mac.agents
+        .borrow_mut()
+        .push((LEGACY_SERVICE_LAUNCHD_LABEL, None));
+    let report = status_report(legacy_agent(&mac), &mac.running());
+    assert!(!report.running);
+    assert_eq!(
+        report.lines,
+        ["Freenet service is loaded but stopped. Start it with `freenet service start`."]
+    );
+
+    // Nor does it hide a node that someone started by hand.
+    mac.add(70, 60, "/usr/local/bin/freenet network");
+    let report = status_report(legacy_agent(&mac), &mac.running());
+    assert!(!report.running);
+    assert!(report.lines[1].contains("pid 70"), "{:?}", report.lines);
 }
 
 // ── Starting again: `start`, `restart`, and `disable`, which restarts ──
@@ -712,6 +740,10 @@ const PRINT_RUNNING: &str =
 const PRINT_STOPPED: &str =
     "gui/501/org.freenet.node = {\n\tstate = not running\n\n\tlast exit code = 0\n}";
 
+/// An agent that was told to stop while its node is still shutting down.
+const PRINT_STOPPING: &str =
+    "gui/501/org.freenet.node = {\n\tstate = SIGTERMed\n\n\tpid = 4242\n\tlast exit code = 0\n}";
+
 /// Runs `start_agent` against a launchd in which `bootstrap` and `kickstart` end
 /// with the given shell commands, and the agent is loaded if `print` has output.
 /// Returns the result and the launchctl calls, in order.
@@ -720,12 +752,31 @@ fn start_agent_with(
     print: Option<&str>,
     kickstart: &str,
 ) -> (Result<(), String>, Vec<String>) {
+    start_changing_agent(bootstrap, print, 1_000_000, print, kickstart)
+}
+
+/// [`start_agent_with`], but after `looks` calls `print` answers `later`.
+fn start_changing_agent(
+    bootstrap: &str,
+    print: Option<&str>,
+    looks: usize,
+    later: Option<&str>,
+    kickstart: &str,
+) -> (Result<(), String>, Vec<String>) {
     use crate::commands::service::macos::start_agent;
     let tmp = tempfile::tempdir().unwrap();
     let log = tmp.path().join("log");
-    let print = print.map_or("exit 113".to_string(), |out| {
-        format!("cat <<'EOF'\n{out}\nEOF\nexit 0")
-    });
+    let answer = |print: Option<&str>| {
+        print.map_or("exit 113".to_string(), |out| {
+            format!("cat <<'EOF'\n{out}\nEOF\nexit 0")
+        })
+    };
+    let print = format!(
+        "if [ \"$(grep -c '^print' '{}')\" -le {looks} ]; then\n{}\nfi\n{}",
+        log.display(),
+        answer(print),
+        answer(later)
+    );
     let script = fake_launchctl(
         tmp.path(),
         &format!(
@@ -734,7 +785,8 @@ fn start_agent_with(
             log.display()
         ),
     );
-    let result = start_agent(script.as_os_str(), "gui/501", Path::new("/agent.plist"));
+    let plist = Path::new("/agent.plist");
+    let result = start_agent(script.as_os_str(), "gui/501", plist, |_| {});
     let calls = std::fs::read_to_string(&log).unwrap();
     (
         result.map_err(|e| e.to_string()),
@@ -782,10 +834,75 @@ fn a_failed_kickstart_of_a_stopped_agent_is_reported() {
     assert!(error.contains("Could not kickstart service: 37"), "{error}");
 }
 
+/// Something else started it between the look and the kickstart.
 #[test]
 fn a_failed_kickstart_of_a_running_agent_is_success() {
-    let (result, _) = start_agent_with(ERROR_5, Some(PRINT_RUNNING), "exit 37");
+    let (stopped, running) = (Some(PRINT_STOPPED), Some(PRINT_RUNNING));
+    let (result, calls) = start_changing_agent(ERROR_5, stopped, 1, running, "exit 37");
     assert_eq!(result, Ok(()));
+    assert_eq!(calls, [BOOTSTRAP, PRINT, KICKSTART, PRINT]);
+}
+
+#[test]
+fn starting_a_running_agent_leaves_it_alone() {
+    let (result, calls) = start_agent_with(ERROR_5, Some(PRINT_RUNNING), "exit 1");
+    assert_eq!(result, Ok(()));
+    assert!(!calls.contains(&KICKSTART.to_string()), "{calls:?}");
+}
+
+/// `start` right after `launchctl stop` used to take the process that was about
+/// to exit for a running node, which then stayed down.
+#[test]
+fn starting_an_agent_that_is_shutting_down_waits_and_kickstarts_it() {
+    // If launchd still calls it running, only time tells.
+    for (print, looks) in [(PRINT_STOPPING, 20), (PRINT_RUNNING, 4)] {
+        let stopped = Some(PRINT_STOPPED);
+        let (result, calls) = start_changing_agent(ERROR_5, Some(print), looks, stopped, "exit 0");
+        assert_eq!(result, Ok(()));
+        let (kickstart, before) = calls.split_last().unwrap();
+        assert_eq!(kickstart, KICKSTART);
+        assert_eq!(before.len(), 1 + looks + 1, "{calls:?}");
+    }
+}
+
+#[test]
+fn an_agent_that_does_not_finish_shutting_down_is_reported() {
+    let (result, calls) = start_agent_with(ERROR_5, Some(PRINT_STOPPING), "exit 0");
+    let error = result.unwrap_err();
+    assert!(error.contains("still shutting down"), "{error}");
+    assert!(!calls.contains(&KICKSTART.to_string()), "{calls:?}");
+}
+
+/// `freenet update` used to run `launchctl start` while the old process was still
+/// exiting, which did nothing, and then report a successful restart.
+#[test]
+fn an_update_starts_the_agent_only_after_launchd_unloaded_it() {
+    let mac = FakeMac {
+        unload_delay: Duration::from_secs(20),
+        ..FakeMac::with_app()
+    };
+    mac.add_install_sh_agent();
+    let started = Cell::new(false);
+    restart_legacy_agent(&mac, || {
+        assert!(!mac.agent_loaded(LEGACY_SERVICE_LAUNCHD_LABEL));
+        started.set(true);
+        Ok(())
+    })
+    .unwrap();
+    assert!(started.get());
+    assert_eq!(mac.pids(), [100, 101], "it must leave the app alone");
+
+    let stuck = FakeMac {
+        stuck_agent: true,
+        ..FakeMac::default()
+    };
+    stuck.add_install_sh_agent();
+    let error = restart_legacy_agent(&stuck, || panic!("started a loaded agent")).unwrap_err();
+    assert!(error.to_string().contains("did not unload"), "{error}");
+
+    let failing = FakeMac::default();
+    failing.add_install_sh_agent();
+    assert!(restart_legacy_agent(&failing, || anyhow::bail!("not started")).is_err());
 }
 
 #[test]
@@ -822,7 +939,8 @@ fn agents_are_queried_and_booted_out_by_label_wherever_they_are() {
         tmp.path(),
         &format!(
             "case \"$*\" in\n\
-             print\\ gui/*/org.freenet.Freenet | print\\ user/*/org.freenet.node) exit 0;;\n\
+             print\\ gui/*/org.freenet.Freenet) exit 0;;\n\
+             print\\ user/*/org.freenet.node) echo 'pid = 4242'; exit 0;;\n\
              bootout*) echo \"$*\" >> '{}';;\nesac\nexit 113\n",
             log.display()
         ),
@@ -835,6 +953,8 @@ fn agents_are_queried_and_booted_out_by_label_wherever_they_are() {
     assert!(ops.agent_loaded(LAUNCH_AT_LOGIN_LABEL));
     assert!(ops.agent_loaded(LEGACY_SERVICE_LAUNCHD_LABEL));
     assert!(!ops.agent_loaded("org.freenet.other"));
+    assert_eq!(ops.agent_pid(LEGACY_SERVICE_LAUNCHD_LABEL), Some(4242));
+    assert_eq!(ops.agent_pid(LAUNCH_AT_LOGIN_LABEL), None);
     for label in AGENT_LABELS {
         ops.boot_out(label);
     }

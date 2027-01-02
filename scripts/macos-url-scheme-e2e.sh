@@ -741,6 +741,8 @@ launchctl stop "$OLD_AGENT" || fail "launchctl stop failed on the install.sh age
 agent_stopped() { ! pgrep -f "$BIN network|freenet-service-wrapper\.sh" >/dev/null; }
 wait_for 60 agent_stopped || fail "the install.sh agent did not stop"
 launchctl print "gui/$(id -u)/$OLD_AGENT" >/dev/null 2>&1 || fail "launchctl stop unloaded the install.sh agent"
+if cli_bin service status; then fail "status says a loaded but stopped agent is running"; fi
+said 'loaded but stopped' || fail "status does not say that the agent is loaded but stopped"
 cli_bin service start || fail "service start failed on a loaded but stopped agent"
 wait_for 120 node_answers || fail "service start did not start a loaded but stopped agent"
 # It leaves a running node alone.
@@ -751,6 +753,18 @@ sleep 5
 [[ "$(pgrep -f "$BIN network" | xargs || true)" == "$old_node" ]] \
     || fail "service start replaced the running node ($old_node)"
 echo "ok - service start runs a loaded but stopped agent and leaves a running one alone"
+# Right after a stop the agent still has its old process, which must not pass for
+# a running node.
+launchctl stop "$OLD_AGENT" || fail "launchctl stop failed on the restarted install.sh agent"
+launchctl print "gui/$(id -u)/$OLD_AGENT" | grep -E '^[[:space:]]*(state|pid) = ' || true
+cli_bin service start || fail "service start failed while the agent was shutting down"
+new_node_answers() {
+    local node
+    node="$(pgrep -f "$BIN network" | xargs)"
+    [[ -n "$node" && "$node" != "$old_node" ]] && node_answers
+}
+wait_for 120 new_node_answers || fail "service start did not start an agent that was shutting down"
+echo "ok - service start waits for an agent that is shutting down"
 # Running install.sh again restarts the loaded agent, so its node is a new process.
 old_node="$(pgrep -f "$BIN network" | xargs)"
 FREENET_INSTALL_SH_LIB=1 sh -c '. "$1"; os=macos; restart_loaded_macos_agent "$2"' \

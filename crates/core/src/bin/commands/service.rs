@@ -740,9 +740,9 @@ pub(crate) use cli_symlinks::{is_app_cli_link, remove_installed_cli_symlinks};
 #[cfg(target_os = "macos")]
 pub use macos::generate_wrapper_script;
 #[cfg(target_os = "macos")]
-pub(crate) use macos::installed_app;
-#[cfg(target_os = "macos")]
 pub use macos::stop_and_remove_service;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::{installed_app, legacy_agent_loaded, restart_legacy_agent};
 
 // Re-exports for tray.rs (Launch at Login toggle and state query).
 #[cfg(target_os = "macos")]
