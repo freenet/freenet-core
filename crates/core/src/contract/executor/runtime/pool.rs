@@ -3945,6 +3945,13 @@ mod tests {
                 .summarize_wasm_calls
         };
 
+        let _ = op_manager.ring.host_contract(
+            key,
+            4,
+            crate::ring::AccessType::Put,
+            crate::ring::HostingCause::Other,
+        );
+
         // No neighbour hosts it.
         pool.upsert_contract_state(
             key,
@@ -3978,7 +3985,7 @@ mod tests {
             let expected = StateSummary::from(blake3::hash(state.as_ref()).as_bytes().to_vec());
             assert_eq!(
                 op_manager.cached_stored_summary(&key),
-                Some(expected.clone()),
+                Some((crate::wasm_runtime::state_hash(&state), expected.clone())),
                 "the legs must find the summary of the state just committed"
             );
             assert_eq!(

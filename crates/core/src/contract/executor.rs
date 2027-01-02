@@ -805,6 +805,12 @@ impl ExecutorError {
         }
     }
 
+    /// Returns true if this node was too busy to run the contract at all: its
+    /// queue was full, or the blocking pool was. Says nothing about the contract.
+    pub fn is_handler_busy(&self) -> bool {
+        self.is_contract_queue_full() || self.is_scheduler_timeout()
+    }
+
     /// Returns true if this error is the typed `MissingRelated` request error:
     /// related contract state the operation needs is not available here.
     pub fn is_missing_related(&self) -> bool {

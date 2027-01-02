@@ -1214,7 +1214,7 @@ S1, but sent and cached the summary of whatever was stored when the leg ran
 (S2). The sender then believed the peer held S2, and S2's own fan-out skipped
 it as converged. Full-state legs now take state and summary from ONE
 contract-handler turn (`GetStateAndSummaryQuery`), or send the queued state with
-the cached summary of exactly that state (`cached_summary_for_state`). Two
+the cached summary of exactly that state (compared by hash). Two
 separate reads can straddle a commit.
 
 Audit question when touching the fan-out: *can this path send twice to one

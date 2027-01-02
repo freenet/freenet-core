@@ -8085,7 +8085,7 @@ pub(crate) mod tests {
              on the sim-inline broadcast path",
         );
         let summarize_pos = body
-            .find("get_contract_summary(")
+            .find("try_get_contract_summary(")
             .expect("broadcast_state_to_peers get_contract_summary call not found");
         assert!(
             gate_pos < summarize_pos,

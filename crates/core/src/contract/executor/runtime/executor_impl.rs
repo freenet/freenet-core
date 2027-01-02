@@ -2901,15 +2901,18 @@ where
     /// summary cache, where the broadcast legs read it without a contract-loop
     /// round-trip (`InterestManager::try_get_contract_summary`).
     ///
-    /// Does nothing when no neighbour hosts `key`: the fan-out then has no
-    /// targets, and the summary would cost a WASM call for nobody. Best-effort:
-    /// a leg that misses the cache asks the contract loop, as before.
+    /// Does nothing when no neighbour hosts `key`, as the fan-out then has no
+    /// targets, or when its legs would not run (`should_summarize_or_broadcast`).
+    /// When every neighbour already has the update the fan-out has no legs
+    /// either, but the proactive summary notification after a relayed update
+    /// uses the summary all the same. Best-effort: a leg that misses the cache
+    /// asks the contract loop.
     async fn warm_summary_for_fan_out(&mut self, key: &ContractKey) {
-        let has_targets = self
-            .op_manager
-            .as_ref()
-            .is_some_and(|om| !om.advertised_cohost_pub_keys(key).is_empty());
-        if !has_targets {
+        let may_send = self.op_manager.as_ref().is_some_and(|om| {
+            !om.advertised_cohost_pub_keys(key).is_empty()
+                && om.ring.should_summarize_or_broadcast(key)
+        });
+        if !may_send {
             return;
         }
         if let Err(error) = self.bridged_summarize_contract_state(*key).await {

@@ -63,7 +63,7 @@ use crate::message::{NetMessage, NodeEvent, Transaction};
 use crate::node::{NetworkBridge, OpManager};
 use crate::operations::update::UpdateMsg;
 use crate::ring::PeerKey;
-use crate::ring::interest::{SummaryPopulationOutcome, SummaryPopulationSource};
+use crate::ring::interest::{DeltaUnavailable, SummaryPopulationOutcome, SummaryPopulationSource};
 use crate::topology::meter::ResourceType;
 
 /// Global cap on simultaneously awaiting outbound stream offers.
@@ -125,6 +125,21 @@ pub(crate) const OFFER_STATE_MIN_SIZE: usize = 8 * 1024;
 pub(crate) fn should_offer_state(streaming_threshold: usize, payload_size: usize) -> bool {
     payload_size >= OFFER_STATE_MIN_SIZE
         || crate::operations::should_use_streaming(streaming_threshold, payload_size)
+}
+
+/// Whether a send that got no answer from an overloaded contract handler
+/// (`SummaryUnavailable::HandlerBusy`, `DeltaUnavailable::HandlerBusy`) may
+/// carry the `state_size`-byte full state instead of a delta.
+///
+/// Only a small one. A large full state costs far more bandwidth and merge work
+/// than the delta it replaces, and every leg takes this path at once when the
+/// handler falls behind, so the fallback would feed the overload that caused it.
+/// A leg refused here sends nothing. Its peer's cached summary is left alone, so
+/// the next delta to that peer carries this update too, and if there is none the
+/// verify-soon check (for this node's own updates) or the interest heartbeat
+/// finds the peer behind and heals it.
+pub(crate) fn full_state_allowed_when_handler_busy(state_size: usize) -> bool {
+    state_size < OFFER_STATE_MIN_SIZE
 }
 
 /// Buffer length threshold above which `blake3` hashing is offloaded via
@@ -286,6 +301,10 @@ pub(crate) enum StreamOfferOutcome {
     /// delta via the normal inline `BroadcastTo`/`BroadcastToV2` path instead
     /// of streaming full state.
     SendInlineDelta(Vec<u8>),
+    /// The contract handler was too busy to compute the delta, and the state is
+    /// too large to send whole instead. The receiver's summary was recorded, so
+    /// it stays known to be behind.
+    SkipHandlerBusy,
     /// Proceed with the normal full-state streaming path.
     ProceedStreaming,
 }
@@ -299,6 +318,7 @@ impl fmt::Debug for StreamOfferOutcome {
                 .debug_tuple("SendInlineDelta")
                 .field(&crate::util::bounded_debug::BytesPreview(bytes))
                 .finish(),
+            Self::SkipHandlerBusy => f.write_str("SkipHandlerBusy"),
             Self::ProceedStreaming => f.write_str("ProceedStreaming"),
         }
     }
@@ -1130,6 +1150,12 @@ pub(crate) async fn apply_offer_decision(
                 .interest_manager
                 .compute_delta(op_manager, &key, &peer_summary, ours, sent_state_size)
                 .await;
+            // Before the metering: the wait was not the contract's CPU.
+            if matches!(delta_res, Err(DeltaUnavailable::HandlerBusy(_)))
+                && !full_state_allowed_when_handler_busy(sent_state_size)
+            {
+                return StreamOfferOutcome::SkipHandlerBusy;
+            }
             let delta_elapsed_us = op_manager
                 .ring
                 .time_source
@@ -1679,9 +1705,9 @@ mod tests {
                                 Ok(freenet_stdlib::prelude::StateDelta::from(bytes))
                             }
                             HandlerDeltaBehavior::Err => {
-                                Err(crate::contract::ExecutorError::other(
-                                    crate::contract::ContractQueueFull,
-                                ))
+                                Err(crate::contract::ExecutorError::other(anyhow::anyhow!(
+                                    "get_state_delta failed"
+                                )))
                             }
                         };
                         let resp = ContractHandlerEvent::GetDeltaResponse { key, delta };

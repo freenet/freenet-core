@@ -1031,11 +1031,9 @@ impl P2pConnManager {
     ///   before any skip, so unhosted/non-broadcastable contracts never refresh
     ///   peer interest TTLs or emit convergence skip counters from a stale
     ///   summary-cache entry.
-    /// - Narrow cache-warmth scope: hits only when `shared_summary_cache` already
-    ///   holds a summary matching `state_hash(new_state)` (e.g. re-broadcast,
-    ///   retry, re-emit, or after an earlier leg warmed the cache). Brand-new
-    ///   mutations with a cold summary cache miss cleanly and fall through to
-    ///   `BroadcastQueue` without invoking WASM.
+    /// - Hits only when `shared_summary_cache` already holds a summary matching
+    ///   `state_hash(new_state)`, which the commit normally puts there. A miss
+    ///   falls through to `BroadcastQueue` without invoking WASM.
     /// - `CoveredPeers` (`fanout`) is built BEFORE this filter runs so remaining
     ///   recipients know already-converged eager peers have `new_state` and do
     ///   not relay it back to them.
@@ -1336,7 +1334,9 @@ impl P2pConnManager {
             .await;
         // Mirrors production: no large full state because the handler is busy.
         let full_state_allowed_when_busy =
-            super::super::broadcast_queue::full_state_allowed_when_handler_busy(new_state.size());
+            crate::operations::update::stream_offer::full_state_allowed_when_handler_busy(
+                super::super::broadcast_queue::leg_state_size(op_manager, &key, &new_state),
+            );
         let summary_busy = matches!(
             our_summary,
             Err(crate::ring::interest::SummaryUnavailable::HandlerBusy)
@@ -1356,18 +1356,16 @@ impl P2pConnManager {
         let mut send_success: usize = 0;
         let mut send_failed: usize = 0;
 
-        // Per-fan-out probe budget shared across all targets, mirroring the
-        // production `broadcast_to_single_peer` semantic skip and the
-        // `Summaries` handler's per-message MAX_STALENESS_PROBES_PER_SUMMARIES
-        // cap (see `broadcast_queue::fanout_send_needed`).
-        let mut staleness_probes_used = 0usize;
         // The state+summary snapshot full-state legs send (#5842), read at most
         // once per fan-out and only if some leg needs it.
         let mut full_state_snapshot: Option<
-            Option<(
-                freenet_stdlib::prelude::WrappedState,
-                freenet_stdlib::prelude::StateSummary<'static>,
-            )>,
+            Result<
+                (
+                    freenet_stdlib::prelude::WrappedState,
+                    freenet_stdlib::prelude::StateSummary<'static>,
+                ),
+                crate::ring::interest::SummaryUnavailable,
+            >,
         > = None;
         // Targets this contract was broadcast to too recently (#5842), and the
         // longest any of them must still wait. Sent by a timer below.
@@ -1434,7 +1432,7 @@ impl P2pConnManager {
 
             // Semantic skip (#4894's fan-out counterpart): byte-equal
             // summaries skip as before; byte-differing summaries consult the
-            // shared delta cache / a bounded contract probe so a
+            // shared delta cache (and then `compute_delta`) so a
             // converged-but-nondeterministic-summary pair does not re-flood
             // full state. Mirrors production `broadcast_to_single_peer`.
             if let (Some(ours), Some(theirs)) = (&our_summary, &their_summary) {
@@ -1443,7 +1441,8 @@ impl P2pConnManager {
                         op_manager,
                         &key,
                         super::super::broadcast_queue::SummaryPair { ours, theirs },
-                        &mut staleness_probes_used,
+                        // `compute_delta` below decides: this path ignores suppression.
+                        false,
                     )
                     .await
                 {
@@ -1590,12 +1589,21 @@ impl P2pConnManager {
                             .await,
                         );
                     }
-                    match full_state_snapshot.as_ref().and_then(Option::as_ref) {
-                        Some((state, summary)) => (
+                    match full_state_snapshot.as_ref() {
+                        Some(Err(crate::ring::interest::SummaryUnavailable::HandlerBusy))
+                            if !full_state_allowed_when_busy =>
+                        {
+                            op_manager
+                                .interest_manager
+                                .refresh_peer_interest(&key, &peer_key);
+                            count(PropagationEvent::SkipHandlerBusy);
+                            continue;
+                        }
+                        Some(Ok((state, summary))) => (
                             crate::message::DeltaOrFullState::FullState(state.as_ref().to_vec()),
                             Some(summary.clone()),
                         ),
-                        None => (
+                        Some(Err(_)) | None => (
                             crate::message::DeltaOrFullState::FullState(
                                 new_state.as_ref().to_vec(),
                             ),

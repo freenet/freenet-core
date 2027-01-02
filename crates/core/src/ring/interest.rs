@@ -1534,8 +1534,9 @@ pub enum DeltaUnavailable {
     /// A delta was attempted and the contract handler failed: a WASM error or
     /// an unexpected response.
     ComputeFailed(String),
-    /// The contract handler did not get to the request: it refused it with a
-    /// full queue, or did not answer within [`BROADCAST_CH_TIMEOUT`]. Says
+    /// The contract handler did not get to the request: it refused it
+    /// (`ExecutorError::is_handler_busy`), or did not answer within
+    /// [`BROADCAST_CH_TIMEOUT`]. Says
     /// nothing about the contract, only that this node is overloaded.
     HandlerBusy(String),
 }
@@ -5654,7 +5655,7 @@ impl<T: TimeSource + Sync> InterestManager<T> {
     ) -> Result<StateSummary<'static>, SummaryUnavailable> {
         use crate::contract::ContractHandlerEvent;
 
-        if let Some(summary) = op_manager.cached_stored_summary(key) {
+        if let Some((_, summary)) = op_manager.cached_stored_summary(key) {
             return Ok(summary);
         }
         match op_manager
@@ -5673,7 +5674,7 @@ impl<T: TimeSource + Sync> InterestManager<T> {
                     error = %e,
                     "Failed to get contract summary"
                 );
-                Err(if e.is_contract_queue_full() {
+                Err(if e.is_handler_busy() {
                     SummaryUnavailable::HandlerBusy
                 } else {
                     SummaryUnavailable::Failed
@@ -5865,7 +5866,7 @@ impl<T: TimeSource + Sync> InterestManager<T> {
                 }
             }
             Ok(ContractHandlerEvent::GetDeltaResponse { delta: Err(e), .. }) => {
-                Err(if e.is_contract_queue_full() {
+                Err(if e.is_handler_busy() {
                     DeltaUnavailable::HandlerBusy(format!("Delta computation refused: {e}"))
                 } else {
                     DeltaUnavailable::ComputeFailed(format!("Delta computation failed: {e}"))

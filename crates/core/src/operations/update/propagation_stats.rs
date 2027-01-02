@@ -2234,12 +2234,12 @@ mod tests {
                 "`{needle}` must end its leg"
             );
         }
-        // Counted where the summary and where the delta got no answer.
+        // Counted where the summary, the delta and the snapshot got no answer.
         let busy = "count(PropagationEvent::SkipHandlerBusy);";
-        assert_eq!(calls(busy), 2, "`{busy}`");
+        assert_eq!(calls(busy), 3, "`{busy}`");
         assert_eq!(
             per_leg.matches(&format!("{busy}continue;")).count(),
-            2,
+            3,
             "`{busy}` must end its leg"
         );
         let failed = "count(PropagationEvent::SendFailed);";
