@@ -4051,6 +4051,322 @@ async fn test_anti_starvation_conn_bridge_preserves_tier2_and_handshake_bounds()
 }
 
 // =============================================================================
+// Channel closure delivery: every closure is reported exactly once
+// =============================================================================
+
+/// The sources of a `PrioritySelectStream`, in P1-P8 order.
+const SOURCES: [&str; 8] = [
+    "notification",
+    "handshake",
+    "op_execution",
+    "peer_connection",
+    "conn_bridge",
+    "node_controller",
+    "client_transaction",
+    "executor_transaction",
+];
+
+/// Senders for every source of a stream built by [`all_receiver_stream`].
+/// Setting one to `None` closes that source.
+struct AllSenders {
+    notification: Option<mpsc::Sender<Either<NetMessage, NodeEvent>>>,
+    handshake: Option<mpsc::Sender<crate::node::network_bridge::handshake::Event>>,
+    op_execution: Option<mpsc::Sender<OpExecutionPayload>>,
+    peer_connection: Option<mpsc::Sender<ConnEvent>>,
+    conn_bridge: Option<mpsc::Sender<P2pBridgeEvent>>,
+    node_controller: Option<mpsc::Sender<NodeEvent>>,
+    client_transaction: Option<mpsc::Sender<(ClientId, WaitingTransaction)>>,
+    executor_transaction: Option<mpsc::Sender<Transaction>>,
+}
+
+impl AllSenders {
+    fn close(&mut self, source: &str) {
+        match source {
+            "notification" => self.notification = None,
+            "handshake" => self.handshake = None,
+            "op_execution" => self.op_execution = None,
+            "peer_connection" => self.peer_connection = None,
+            "conn_bridge" => self.conn_bridge = None,
+            "node_controller" => self.node_controller = None,
+            "client_transaction" => self.client_transaction = None,
+            "executor_transaction" => self.executor_transaction = None,
+            other => panic!("unknown source {other}"),
+        }
+    }
+
+    /// Queue one item on `source`.
+    fn send(&self, source: &str) {
+        let disconnect = || NodeEvent::Disconnect { cause: None };
+        let tx = || Transaction::new::<crate::operations::put::PutMsg>();
+        let sent = match source {
+            "notification" => self
+                .notification
+                .as_ref()
+                .map(|s| s.try_send(dummy_notif_msg()).is_ok()),
+            "handshake" => self
+                .handshake
+                .as_ref()
+                .map(|s| s.try_send(dummy_handshake_event()).is_ok()),
+            "op_execution" => self.op_execution.as_ref().map(|s| {
+                let msg = NetMessage::V1(crate::message::NetMessageV1::Aborted(tx()));
+                s.try_send((mpsc::channel(1).0, msg, None)).is_ok()
+            }),
+            "peer_connection" => self
+                .peer_connection
+                .as_ref()
+                .map(|s| s.try_send(ConnEvent::NodeAction(disconnect())).is_ok()),
+            "conn_bridge" => self
+                .conn_bridge
+                .as_ref()
+                .map(|s| s.try_send(P2pBridgeEvent::NodeAction(disconnect())).is_ok()),
+            "node_controller" => self
+                .node_controller
+                .as_ref()
+                .map(|s| s.try_send(disconnect()).is_ok()),
+            "client_transaction" => self
+                .client_transaction
+                .as_ref()
+                .map(|s| s.try_send(dummy_client_tx()).is_ok()),
+            "executor_transaction" => self
+                .executor_transaction
+                .as_ref()
+                .map(|s| s.try_send(tx()).is_ok()),
+            other => panic!("unknown source {other}"),
+        };
+        assert_eq!(sent, Some(true), "could not queue an item on {source}");
+    }
+}
+
+type AllReceiverStream = PrioritySelectStream<
+    MockHandshakeReceiverStream,
+    MockClientReceiverStream,
+    MockExecutorReceiverStream,
+>;
+
+fn all_receiver_stream() -> (AllSenders, AllReceiverStream) {
+    const CAPACITY: usize = 128;
+    let (notification, notif_rx) = mpsc::channel(CAPACITY);
+    let (handshake, hs_rx) = mpsc::channel(CAPACITY);
+    let (op_execution, op_rx) = mpsc::channel(CAPACITY);
+    let (peer_connection, conn_event_rx) = mpsc::channel(CAPACITY);
+    let (conn_bridge, bridge_rx) = mpsc::channel(CAPACITY);
+    let (node_controller, node_rx) = mpsc::channel(CAPACITY);
+    let (client_transaction, client_rx) = mpsc::channel(CAPACITY);
+    let (executor_transaction, executor_rx) = mpsc::channel(CAPACITY);
+    let stream = PrioritySelectStream::new(
+        notif_rx,
+        op_rx,
+        bridge_rx,
+        MockHandshakeReceiverStream { rx: hs_rx },
+        node_rx,
+        MockClientReceiverStream { rx: client_rx },
+        MockExecutorReceiverStream { rx: executor_rx },
+        conn_event_rx,
+    );
+    let senders = AllSenders {
+        notification: Some(notification),
+        handshake: Some(handshake),
+        op_execution: Some(op_execution),
+        peer_connection: Some(peer_connection),
+        conn_bridge: Some(conn_bridge),
+        node_controller: Some(node_controller),
+        client_transaction: Some(client_transaction),
+        executor_transaction: Some(executor_transaction),
+    };
+    (senders, stream)
+}
+
+/// The source of a result, and whether it reports that source's closure.
+fn classify(result: &SelectResult) -> (&'static str, bool) {
+    match result {
+        SelectResult::Notification(m) => ("notification", m.is_none()),
+        SelectResult::Handshake(m) => ("handshake", m.is_none()),
+        SelectResult::OpExecution(m) => ("op_execution", m.is_none()),
+        SelectResult::PeerConnection(m) => ("peer_connection", m.is_none()),
+        SelectResult::ConnBridge(m) => ("conn_bridge", m.is_none()),
+        SelectResult::NodeController(m) => ("node_controller", m.is_none()),
+        SelectResult::ClientTransaction(r) => ("client_transaction", r.is_err()),
+        SelectResult::ExecutorTransaction(r) => ("executor_transaction", r.is_err()),
+    }
+}
+
+/// Poll until `Pending`, returning `(source, is_closure)` in order.
+/// Panics if the stream is still ready after `max_polls`, i.e. it spins.
+fn poll_until_pending(
+    stream: &mut AllReceiverStream,
+    max_polls: usize,
+) -> Vec<(&'static str, bool)> {
+    let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+    let mut seen = Vec::new();
+    for _ in 0..max_polls {
+        match Pin::new(&mut *stream).poll_next(&mut cx) {
+            Poll::Ready(Some(result)) => seen.push(classify(&result)),
+            Poll::Ready(None) => panic!("the stream itself never ends"),
+            Poll::Pending => return seen,
+        }
+    }
+    panic!("stream still ready after {max_polls} polls: {seen:?}");
+}
+
+fn closures_of(seen: &[(&'static str, bool)], source: &str) -> usize {
+    seen.iter().filter(|s| **s == (source, true)).count()
+}
+
+/// A source that closes while another has items queued must still report its
+/// closure. The closure used to live in a local variable of one `poll_next`
+/// call, so any item that call returned discarded it for good, and the event
+/// loop never learned that, say, the notification channel was gone.
+#[test]
+fn closure_is_reported_when_another_source_has_items() {
+    const ITEMS: usize = 3;
+    for closed in SOURCES {
+        for busy in SOURCES.into_iter().filter(|s| *s != closed) {
+            let (mut senders, mut stream) = all_receiver_stream();
+            for _ in 0..ITEMS {
+                senders.send(busy);
+            }
+            senders.close(closed);
+
+            let seen = poll_until_pending(&mut stream, ITEMS + 5);
+            assert_eq!(
+                closures_of(&seen, closed),
+                1,
+                "{closed} closed while {busy} was busy: {seen:?}"
+            );
+            assert_eq!(
+                seen.iter().filter(|s| **s == (busy, false)).count(),
+                ITEMS,
+                "no {busy} item may be lost when {closed} closes: {seen:?}"
+            );
+        }
+    }
+}
+
+/// Items queued before a source closed come out before its closure does.
+#[test]
+fn closure_is_reported_after_the_items_of_its_own_source() {
+    for closed in SOURCES {
+        let (mut senders, mut stream) = all_receiver_stream();
+        senders.send(closed);
+        senders.send(closed);
+        senders.close(closed);
+        assert_eq!(
+            poll_until_pending(&mut stream, 10),
+            [(closed, false), (closed, false), (closed, true)]
+        );
+    }
+}
+
+/// Sources that close together are each reported, once, both from a fresh
+/// stream and on the anti-starvation path (Phase 1). One `poll_next` call
+/// used to keep only the first closure it found and drop the others.
+#[test]
+fn simultaneous_closures_are_each_reported_once() {
+    let burst = AllReceiverStream::MAX_HIGH_PRIORITY_BURST;
+    for streak in [0, burst - 1, burst, u32::MAX] {
+        let (mut senders, mut stream) = all_receiver_stream();
+        stream.high_priority_streak = streak;
+        for source in SOURCES {
+            senders.close(source);
+        }
+        let mut seen = poll_until_pending(&mut stream, SOURCES.len() + 5);
+        seen.sort_unstable();
+        let mut expected = SOURCES.map(|s| (s, true));
+        expected.sort_unstable();
+        assert_eq!(seen, expected, "streak {streak}");
+    }
+}
+
+/// The force-poll in Phase 1 finds Handshake, P7 and P8 closed while P1 is
+/// flooded. All three closures must come out, and every P1 item with them.
+#[test]
+fn closures_found_by_the_force_poll_survive_a_notification_flood() {
+    const FLOOD: usize = 100;
+    let (mut senders, mut stream) = all_receiver_stream();
+    for _ in 0..FLOOD {
+        senders.send("notification");
+    }
+    // P7 has items left when it closes, so its closure waits for its buffer.
+    senders.send("client_transaction");
+    senders.send("client_transaction");
+    for source in ["handshake", "client_transaction", "executor_transaction"] {
+        senders.close(source);
+    }
+
+    let seen = poll_until_pending(&mut stream, FLOOD + 10);
+    for source in ["handshake", "client_transaction", "executor_transaction"] {
+        assert_eq!(closures_of(&seen, source), 1, "{source}: {seen:?}");
+    }
+    assert_eq!(
+        seen.iter()
+            .filter(|s| **s == ("notification", false))
+            .count(),
+        FLOOD
+    );
+    let last_item = seen
+        .iter()
+        .rposition(|s| *s == ("client_transaction", false));
+    let closure = seen.iter().position(|s| *s == ("client_transaction", true));
+    assert!(last_item < closure, "P7 closed before its items: {seen:?}");
+}
+
+/// The handshake stream can close while Phase 0 is handing out the P7/P8
+/// items that a force-poll buffered. `Handshake(None)` is what fails the
+/// connection attempts that are waiting, so losing it left them waiting
+/// forever: Phase 0 marked the stream closed without reporting it, and no
+/// later phase polls a stream marked closed.
+#[test]
+fn handshake_closure_during_buffer_drain_is_reported() {
+    for buffered in ["client_transaction", "executor_transaction"] {
+        let (mut senders, mut stream) = all_receiver_stream();
+        for _ in 0..3 {
+            senders.send(buffered);
+        }
+        stream.high_priority_streak = AllReceiverStream::MAX_HIGH_PRIORITY_BURST;
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let first = Pin::new(&mut stream).poll_next(&mut cx);
+        assert!(
+            matches!(&first, Poll::Ready(Some(r)) if classify(r) == (buffered, false)),
+            "got {first:?}"
+        );
+        assert_eq!(
+            stream.p7_buffer.len() + stream.p8_buffer.len(),
+            2,
+            "premise: the force-poll left items in the buffer"
+        );
+
+        senders.close("handshake");
+        let seen = poll_until_pending(&mut stream, 10);
+        assert_eq!(closures_of(&seen, "handshake"), 1, "{seen:?}");
+        assert_eq!(
+            seen.iter().filter(|s| **s == (buffered, false)).count(),
+            2,
+            "{seen:?}"
+        );
+    }
+}
+
+/// The streak keeps growing while a protected source is open but idle, so it
+/// must saturate: overflowing would panic in a debug build, and in a release
+/// build wrap to 0 and switch the anti-starvation protection off.
+#[test]
+fn high_priority_streak_saturates() {
+    for source in [
+        "notification",
+        "op_execution",
+        "peer_connection",
+        "conn_bridge",
+        "node_controller",
+    ] {
+        let (senders, mut stream) = all_receiver_stream();
+        stream.high_priority_streak = u32::MAX;
+        senders.send(source);
+        assert_eq!(poll_until_pending(&mut stream, 5), [(source, false)]);
+        assert_eq!(stream.high_priority_streak, u32::MAX, "after {source}");
+    }
+}
+
+// =============================================================================
 // Property-based tests (issue #3074)
 // =============================================================================
 
