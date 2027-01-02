@@ -1811,6 +1811,12 @@ impl ConfigArgs {
                 Gateways::default()
             };
 
+            let unreadable = |e: &dyn std::fmt::Display| {
+                format!(
+                    "it could not be read, so this node starts with the gateways \
+                     built into this release and tries to replace the file: {e}"
+                )
+            };
             let mut gateways = match File::open(&*gateways_file) {
                 Ok(mut file) => {
                     let mut content = String::new();
@@ -1826,15 +1832,13 @@ impl ConfigArgs {
                         // in place) must not stop the node. The save at the end
                         // of `build()` replaces it.
                         Err(e) if !fallback.gateways.is_empty() => {
-                            gateways_file_problems.push(format!(
-                                "it could not be read, so this node starts with the \
-                                 gateways built into this release and replaces the file: {e}"
-                            ));
+                            gateways_file_problems.push(unreadable(&e));
                             Gateways::default()
                         }
                         // Under --skip-load-from-network the operator wrote this
                         // file, and nothing else says which network to join
-                        // (`fallback` is empty), so refuse to guess.
+                        // (`fallback` is empty), so refuse to guess. Also reached
+                        // without the flag if no compiled-in gateway could be used.
                         Err(e) => {
                             return Err(anyhow::anyhow!(
                                 "could not read the gateway list in {}: {e}",
@@ -1844,6 +1848,10 @@ impl ConfigArgs {
                     }
                 }
                 Err(err) => {
+                    // The file exists but cannot be opened (e.g. its permissions).
+                    if err.kind() != std::io::ErrorKind::NotFound && !fallback.gateways.is_empty() {
+                        gateways_file_problems.push(unreadable(&err));
+                    }
                     // A gateway is allowed to start with an empty bootstrap
                     // list (an isolated gateway is a valid configuration), so
                     // exempt `is_gateway` nodes from this guard. A gateway
@@ -18628,6 +18636,39 @@ shutdown-drain-secs = 42
             let next = boot().await.unwrap();
             assert!(replay_gateways_file_problems(&next).is_empty(), "{label}");
         }
+    }
+
+    /// A cache that exists but may not be opened is reported too: the save then
+    /// replaces it, so the warning is the only notice.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn index_down_with_unopenable_cache_warns_and_starts() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file = temp_dir.path().join("gateways.toml");
+        fs::write(&file, "gateways = []\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        if File::open(&file).is_ok() {
+            return; // root ignores permissions
+        }
+        let (_server, index_url) = failing_gateways_index_server();
+        let key = random_key_hex();
+
+        let cfg = plain_peer_args(temp_dir.path())
+            .build_with_gateway_sources(
+                &index_url,
+                &gateway_index::test_signing::TEST_KEYSET,
+                &one_fallback(&key),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(cfg.gateways.len(), 1);
+        let replay = replay_gateways_file_problems(&cfg);
+        assert!(
+            replay.len() == 1 && replay[0].contains("could not be read"),
+            "{replay:?}"
+        );
     }
 
     /// With no compiled-in gateway to stand in for it, a damaged cache is still
