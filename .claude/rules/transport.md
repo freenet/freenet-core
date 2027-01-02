@@ -402,7 +402,7 @@ without re-introducing the raw path. The reference-ping probe uses
 methods (NOT the `Socket` trait impl), because the trait's `send_to`
 calls `TRANSPORT_METRICS.record_packet_sent` — which would pollute the
 per-peer dashboard LRU with the reference target IP (`1.1.1.1:53` by
-default), occupying one of the `MAX_TRACKED_PEERS = 256` slots
+default), occupying one of the `MAX_TRACKED_PEERS` slots
 permanently.
 
 `DefaultSocket` is acceptable ONLY for:

@@ -1863,17 +1863,17 @@ impl RelayContext for RelayEnv<'_> {
                     // P(holepunch_success) — the partial overlap means we slightly
                     // over-penalize, but this is preferable to under-penalizing.
                     let combined_score = estimator_score * reliability;
-                    scored.push((combined_score, cand.clone()));
+                    scored.push((combined_score, cand));
                     continue;
                 }
                 // No estimator data — keep as fallback to avoid ranking untrained
                 // peers above routes with learned history (score 0.5 from raw
                 // reliability could beat a trained route at 0.4 * 1.0 = 0.4).
-                fallbacks.push(cand.clone());
+                fallbacks.push(cand);
                 continue;
             }
             // Candidates without a location go to fallback pool.
-            fallbacks.push(cand.clone());
+            fallbacks.push(cand);
         }
 
         // Filter out low-score peers when alternatives exist.

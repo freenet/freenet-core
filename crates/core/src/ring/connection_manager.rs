@@ -4151,6 +4151,18 @@ impl ConnectionManager {
         self.connections_by_location.read().clone()
     }
 
+    /// The live connection map, without the clone
+    /// [`Self::get_connections_by_location`] makes.
+    ///
+    /// Hold the guard briefly, and call nothing that takes this lock again
+    /// while holding it: a second read deadlocks when a writer is waiting.
+    /// [`Self::is_transient`] is safe, as in [`Self::routing_candidates`].
+    pub(crate) fn read_connections_by_location(
+        &self,
+    ) -> parking_lot::RwLockReadGuard<'_, BTreeMap<Location, Vec<Connection>>> {
+        self.connections_by_location.read()
+    }
+
     /// Route an op to the most optimal target.
     /// Note: this applies readiness gating (`check_readiness=true`). For CONNECT
     /// operations that need to bypass readiness, use `routing_candidates` directly.
@@ -4217,27 +4229,26 @@ impl ConnectionManager {
         check_readiness: bool,
     ) -> Vec<PeerKeyLocation> {
         let connections = self.connections_by_location.read();
-        // Sort keys for deterministic iteration order (HashMap iteration is non-deterministic)
-        // This ensures GlobalRng is called in the same order across runs
-        let mut sorted_keys: Vec<_> = connections.keys().collect();
-        sorted_keys.sort();
-        let mut candidates: Vec<PeerKeyLocation> = Vec::new();
+        let mut candidates: Vec<PeerKeyLocation> = Vec::with_capacity(connections.len());
         let mut not_ready_fallback: Vec<PeerKeyLocation> = Vec::new();
+        // Reused for every location, so the scan does not allocate per location.
+        let mut sorted_conns: Vec<&Connection> = Vec::new();
+        let mut ready: Vec<&PeerKeyLocation> = Vec::new();
+        let mut not_ready: Vec<&PeerKeyLocation> = Vec::new();
 
-        for loc in sorted_keys {
-            let conns = match connections.get(loc) {
-                Some(c) => c,
-                None => continue,
-            };
+        // A BTreeMap iterates in key order, so GlobalRng is called in the same
+        // order across runs.
+        for conns in connections.values() {
             // Sort connections for deterministic selection
             // (Vec ordering may vary based on async connection establishment order)
-            let mut sorted_conns: Vec<_> = conns.iter().collect();
-            sorted_conns.sort_by_key(|c| c.location.clone());
+            sorted_conns.clear();
+            sorted_conns.extend(conns);
+            sorted_conns.sort_by(|a, b| a.location.cmp(&b.location));
             let first_pick = GlobalRng::choose(&sorted_conns).map(|c| &c.location);
             // Peers in one IPv4 /24 or IPv6 /48 share a location, so check them all: an
             // ineligible first pick must not hide the others.
-            let mut ready = Vec::new();
-            let mut not_ready = Vec::new();
+            ready.clear();
+            not_ready.clear();
             for conn in &sorted_conns {
                 let Some(addr) = conn.location.socket_addr() else {
                     continue;
@@ -9012,6 +9023,50 @@ mod tests {
             candidates.iter().filter_map(|p| p.socket_addr()).collect();
         assert!(addrs.contains(&peer2_addr));
         assert!(addrs.contains(&peer3_addr));
+    }
+
+    /// The candidates, their order and the number of GlobalRng draws must stay
+    /// those of the original gather (sorted keys, one sorted clone per
+    /// location, one draw per location), or every seeded simulation changes.
+    #[test]
+    fn routing_candidates_keeps_its_order_and_rng_draws() {
+        let cm = make_connection_manager(Some(make_addr(8000)), 1, 100, false);
+        // Locations out of order, and peers at one location added in
+        // descending address order.
+        for (loc, ports) in [
+            (0.7, vec![8001]),
+            (0.1, vec![8009, 8005, 8003]),
+            (0.4, vec![8008, 8002]),
+            (0.2, vec![8004]),
+        ] {
+            for port in ports {
+                let key = TransportKeypair::new().public().clone();
+                assert!(cm.add_connection(Location::new(loc), make_addr(port), key, false));
+            }
+        }
+        let skip: HashSet<SocketAddr> = HashSet::new();
+        let mut picked = HashSet::new();
+        for seed in 0..32 {
+            let (expected, expected_next) = {
+                let _guard = GlobalRng::seed_guard(seed);
+                let connections = cm.get_connections_by_location();
+                let mut keys: Vec<_> = connections.keys().collect();
+                keys.sort();
+                let mut expected = Vec::new();
+                for key in keys {
+                    let mut conns = connections[key].clone();
+                    conns.sort_by_key(|c| c.location.clone());
+                    expected.push(GlobalRng::choose(&conns).unwrap().location.clone());
+                }
+                (expected, GlobalRng::random_u64())
+            };
+            let _guard = GlobalRng::seed_guard(seed);
+            let actual = cm.routing_candidates(Location::new(0.5), None, &skip, false);
+            assert_eq!(actual, expected, "seed {seed}");
+            assert_eq!(GlobalRng::random_u64(), expected_next, "seed {seed}");
+            picked.extend(actual.iter().filter_map(|p| p.socket_addr()));
+        }
+        assert_eq!(picked.len(), 7, "every peer must be pickable: {picked:?}");
     }
 
     /// Test that should_accept rejects self-connection with IPv6 addresses
