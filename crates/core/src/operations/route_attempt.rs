@@ -2130,6 +2130,47 @@ mod tests {
         assert_eq!(events[0].0.op_type, Some(OpType::Subscribe));
     }
 
+    /// An attempt sent to a second peer belongs to the first only if the first
+    /// ended it; otherwise the first was passed over.
+    #[tokio::test(start_paused = true)]
+    async fn second_hop_takes_the_attempt_unless_the_first_ended_it() {
+        let registry = Arc::new(AttemptHopRegistry::new());
+        let tx = Transaction::new::<crate::operations::get::GetMsg>();
+        let (first, second, third) = (peer(4101), peer(4102), peer(4103));
+        assert!(!registry.record_second_hop(&tx, &second), "not registered");
+
+        let slot = registry.register_excluding(tx, Vec::new(), None);
+        assert!(!registry.record_second_hop(&tx, &second), "no first hop");
+        registry.record_hop(&tx, &first);
+        registry.touch_hop(&tx);
+        let sent_to_first = slot.hop_record().unwrap().1;
+        assert!(sent_to_first.is_some());
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+
+        // A second send that failed leaves the first as it was.
+        assert!(registry.record_second_hop(&tx, &second));
+        registry.clear_second_hop(&tx);
+        let (hop, passed_over) = slot.settle(None);
+        assert_eq!(hop, Some((first.clone(), sent_to_first)));
+        assert!(passed_over.is_none());
+
+        assert!(registry.record_second_hop(&tx, &second));
+        assert!(!registry.record_second_hop(&tx, &third), "only one more");
+        registry.touch_hop(&tx);
+        let (hop, passed_over) = slot.settle(first.socket_addr());
+        assert_eq!(hop, Some((first.clone(), sent_to_first)));
+        assert!(passed_over.is_none());
+        for ended_by in [second.socket_addr(), None, third.socket_addr()] {
+            let (hop, passed_over) = slot.settle(ended_by);
+            let (hop, sent_at) = hop.unwrap();
+            assert_eq!(hop, second);
+            assert!(sent_at > sent_to_first);
+            assert_eq!(passed_over, Some(first.clone()));
+        }
+        drop(slot);
+        assert!(!registry.is_registered(&tx));
+    }
+
     #[test]
     fn hop_registry_reports_recorded_hop_and_cleans_up() {
         let registry = Arc::new(AttemptHopRegistry::new());

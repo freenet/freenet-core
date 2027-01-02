@@ -629,7 +629,7 @@ pub(crate) trait RetryDriver {
 
     /// Called before [`Self::on_attempt_hop`] with the peer an attempt went to
     /// first, when that peer was silent for so long that the loopback relay
-    /// also asked another, and was still silent when the attempt ended. It did
+    /// also asked another, whose answer then ended the attempt. The first did
     /// not have a full attempt, so this is not a verdict on what it holds.
     /// Only GET attempts are hedged. Default: ignore.
     fn on_hop_passed_over(&mut self, _hop: &crate::ring::PeerKeyLocation) {}
@@ -1001,12 +1001,21 @@ pub(crate) async fn drive_retry_loop<D: RetryDriver>(
         // Nor does an attempt the driver itself gave up on.
         if !infra_retry && !given_up {
             if let Some(hop) = passed_over {
-                driver.on_hop_passed_over(&hop);
-                record_attempt_failure(
-                    driver,
-                    Some(hop),
-                    crate::operations::route_attempt::AttemptFailure::Timeout,
-                );
+                // It had the whole attempt if the second never answered, and
+                // is then blamed on the same terms.
+                let whole_attempt = round_trip.is_err();
+                if whole_attempt {
+                    driver.on_attempt_hop(Some(&hop));
+                } else {
+                    driver.on_hop_passed_over(&hop);
+                }
+                if !whole_attempt || blames_timeout {
+                    record_attempt_failure(
+                        driver,
+                        Some(hop),
+                        crate::operations::route_attempt::AttemptFailure::Timeout,
+                    );
+                }
             }
             driver.on_attempt_hop(attempt_hop.as_ref());
         }
@@ -2536,6 +2545,36 @@ mod tests {
             .await
             .expect("Reply item must resolve to Ok");
         assert_eq!(reply.id(), &tx);
+    }
+
+    /// `reply_source` names the sender of the last item only if it was a reply
+    /// that carried one.
+    #[tokio::test]
+    async fn reply_source_is_the_sender_of_the_last_reply() {
+        let (_receiver, sender) = event_loop_notification_channel();
+        let tx = Transaction::new::<ConnectMsg>();
+        let mut ctx = OpCtx::new(tx, sender.op_execution_sender.clone());
+        let source: SocketAddr = "1.2.3.4:5678".parse().unwrap();
+        let named = || WaiterReply::ReplyFrom {
+            reply: dummy_reply_with_tx(tx),
+            source,
+        };
+        for after in [
+            Some(WaiterReply::Reply(dummy_reply_with_tx(tx))),
+            Some(WaiterReply::PeerDisconnected { peer: source }),
+            None,
+        ] {
+            let (waiter_sender, mut rx) = mpsc::channel::<WaiterReply>(2);
+            waiter_sender.try_send(named()).unwrap();
+            if let Some(after) = after {
+                waiter_sender.try_send(after).unwrap();
+            }
+            drop(waiter_sender);
+            assert!(ctx.recv_waiter_reply(&mut rx).await.is_ok());
+            assert_eq!(ctx.reply_source(), Some(source));
+            let _second = ctx.recv_waiter_reply(&mut rx).await;
+            assert_eq!(ctx.reply_source(), None);
+        }
     }
 
     /// A `WaiterReply::PeerDisconnected` item (the prune signal) surfaces as

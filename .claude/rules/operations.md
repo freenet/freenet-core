@@ -95,19 +95,25 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
     the streamed body it piped or assembled is unusable (undecodable, for
     another contract, or failing verification); its other failures after the
     claim label nothing, as before #5657.
-  → A GET whose first peer is silent for `hedge_delay` (3 s, plus 0.5 s per
-    remaining hop, at most half the relay's budget) also goes to a second
-    peer, on the SAME transaction and waiter; the first reply that is not a
-    NotFound wins. The originator's loopback relay does this for a client
-    attempt (`hedge_originator_attempt`), a relay for its own forward
-    (`await_either_peer`). Attribute by the reply's sender
-    (`WaiterReply::ReplyFrom`, `OpCtx::reply_source`,
-    `AttemptHopGuard::settle`), never by "the peer last sent to". At most one
-    second peer per forward, and only within the node's `HedgeAllowance` (a
-    tenth of its forwards): without that bound, slow relays would multiply a
-    request by 2^HTL. Pinned first hops and terminal consults are not hedged.
-    A client GET gives a passed-over first hop one whole attempt before it
-    ends (`reask_passed_over_hop`).
+  → A GET relay whose peer is silent for `hedge_delay` (3 s, plus 0.5 s per
+    remaining hop, at most half its budget) also asks a second peer, on the
+    SAME transaction and waiter (`await_either_peer`). The first reply that is
+    not a NotFound wins; a NotFound or disconnect of one peer only shortens
+    the wait for the other. Attribute by the reply's sender
+    (`WaiterReply::ReplyFrom`, `OpCtx::reply_source`), never by "the peer last
+    sent to". At most one second peer per forward, and only within the node's
+    `HedgeAllowance` (a tenth of its forwards): without that bound, slow
+    relays would multiply a request by 2^HTL. Terminal consults are not
+    hedged. The second peer is not blamed for silence when the first answered:
+    it may have dropped the request as a duplicate.
+  → A GET originator's loopback relay hedges a client attempt the same way
+    (`hedge_originator_attempt`), but the client's waiter takes ONE reply, so
+    a NotFound from either peer ends the attempt. A first hop that had not
+    answered by then is "passed over": it is blamed for a `Timeout` without the
+    `hop_had_budget_share` check, excluded from later picks, and given one
+    attempt of its own before the GET ends (`reask_passed_over_hop`), so that
+    a GET never gives up on a slow or recovering only host sooner than it did
+    without the hedge (#6637). Pinned first hops are not hedged.
   → A relay that fully assembled a piped GET stream records a TIMED
     `Success` for the downstream peer (`relay_stream_route_outcome`, #6643)
     when the stream has at least `RELAY_SAMPLE_MIN_PAYLOAD` bytes and a

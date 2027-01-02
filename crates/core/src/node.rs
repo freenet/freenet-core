@@ -12614,6 +12614,50 @@ mod tests {
             }
         }
 
+        /// A GET driver is told which peer a reply came from: a relay may be
+        /// waiting for two. A reply this node made itself names nobody.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn a_get_reply_reaches_its_driver_with_its_sender() {
+            use crate::message::NetMessageV1;
+            use crate::node::WaiterReply;
+            use crate::operations::get::{GetMsg, GetMsgResult};
+            use crate::operations::route_attempt::driver_test_support::op_manager_with_peers;
+            use crate::operations::test_utils::MockNetworkBridge;
+            use crate::tracing::NetEventRegister;
+
+            let (op_manager, _rx, peers, _guards) =
+                op_manager_with_peers("get-reply-sender", 1).await;
+            let peer = peers[0].socket_addr().expect("peer addr");
+            let tx = Transaction::new::<GetMsg>();
+            for source in [Some(peer), None] {
+                let (sender, mut driver) = tokio::sync::mpsc::channel(1);
+                let mut listener: Box<dyn NetEventRegister> =
+                    Box::new(crate::tracing::DynamicRegister::new(vec![]));
+                super::super::handle_pure_network_message_v1(
+                    NetMessageV1::Get(GetMsg::Response {
+                        id: tx,
+                        instance_id: freenet_stdlib::prelude::ContractInstanceId::new([7; 32]),
+                        result: GetMsgResult::NotFound,
+                        hop_count: 1,
+                    }),
+                    source,
+                    op_manager.clone(),
+                    MockNetworkBridge::new(),
+                    listener.as_mut(),
+                    Some(sender),
+                )
+                .await
+                .expect("dispatch succeeds");
+                let named = match driver.try_recv().expect("the driver gets the reply") {
+                    WaiterReply::ReplyFrom { source, .. } => Some(source),
+                    WaiterReply::Reply(_) => None,
+                    other @ (WaiterReply::PeerDisconnected { .. }
+                    | WaiterReply::UpstreamConnectFailed { .. }) => panic!("{other:?}"),
+                };
+                assert_eq!(named, source);
+            }
+        }
+
         /// Wire-compatibility guard (#6636): an inbound `NetMessageV1::SubscribeHint`
         /// from an older peer must deserialize and be silently ignored without
         /// failing dispatch, emitting outbound traffic, or hosting the contract.
