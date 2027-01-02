@@ -5025,8 +5025,8 @@ mod tests {
         }
     }
 
-    /// A loopback port that refuses connections and that no other test can take
-    /// until this is dropped.
+    /// A loopback port that refuses connections and that the OS gives to nobody
+    /// who binds port 0 until this is dropped.
     ///
     /// Binding port 0 and dropping the listener also gives a port that refuses,
     /// but the kernel may then hand that port to any test running in parallel,
@@ -5043,6 +5043,10 @@ mod tests {
     /// the port is in use but nobody listens on it. Being bound is not enough
     /// on every OS: BSD-derived stacks may drop a SYN to a bound, unconnected
     /// socket, and the probe then times out instead of being refused.
+    ///
+    /// This does not stop a bind to this exact port with `SO_REUSEADDR` on macOS
+    /// and the BSDs, which ignore connected sockets in that case. std's
+    /// `TcpListener` sets that option on Unix, but tests only bind port 0.
     fn reserve_closed_port(addr: std::net::SocketAddr) -> std::io::Result<ClosedPort> {
         let peer = std::net::TcpListener::bind((addr.ip(), 0))?;
         let holder = socket2::Socket::new(
@@ -5068,9 +5072,9 @@ mod tests {
     const REFUSED_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
     /// A [`ClosedPort`] must refuse the probe and, unlike a port whose listener
-    /// was dropped, must not be available to anyone else meanwhile.
+    /// was dropped, must stay in use meanwhile.
     #[test]
-    fn closed_port_refuses_probes_and_cannot_be_taken_while_held() {
+    fn closed_port_refuses_probes_and_stays_in_use_while_held() {
         use super::{HttpProbeResult, probe_http_occupant_with_timeout};
         use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 
@@ -5083,8 +5087,15 @@ mod tests {
                 continue;
             }
             let closed = reserve_closed_port(SocketAddr::from((ip, 0))).unwrap();
-            let taken = TcpListener::bind(closed.addr)
-                .expect_err("another listener must not get the reserved port");
+            // Not std's `TcpListener`: see `reserve_closed_port` on `SO_REUSEADDR`.
+            let taken = socket2::Socket::new(
+                socket2::Domain::for_address(closed.addr),
+                socket2::Type::STREAM,
+                Some(socket2::Protocol::TCP),
+            )
+            .unwrap()
+            .bind(&closed.addr.into())
+            .expect_err("the reserved port must stay in use");
             assert_eq!(taken.kind(), std::io::ErrorKind::AddrInUse, "{ip}");
             assert_eq!(
                 probe_http_occupant_with_timeout(closed.addr, REFUSED_PROBE_TIMEOUT),
@@ -5995,6 +6006,7 @@ mod tests {
         }
 
         // `freenet open` parses the real server's instance id on both sockets.
+        // The id belongs to the process, so both servers report the same one.
         use super::commands::open_link::{FreenetVersionMatch, probe_version_on};
         let (v4_addr, v6_addr) = (addrs[0], addrs[1]);
         let [v4, v6] = tokio::task::spawn_blocking(move || {
