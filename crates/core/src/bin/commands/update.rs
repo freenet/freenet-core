@@ -27,13 +27,6 @@ use super::service::generate_wrapper_script;
 #[cfg(target_os = "linux")]
 use super::service::{generate_system_service_file, generate_user_service_file};
 
-/// Prefix for the by-exact-tag release endpoint; the caller appends `v{version}`.
-///
-/// This is the ONLY `api.github.com` request left in the update path (#5102), and
-/// it is reached only when an install is actually going ahead — we need the asset
-/// list, which the quota-free redirect cannot provide. The former
-/// `/releases/latest` REST call that ran on every invocation is gone: see
-/// `auto_update::GITHUB_LATEST_REDIRECT_URL`.
 /// Total deadline for the small release assets (`SHA256SUMS.txt`, `.sig`).
 const MANIFEST_DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -46,15 +39,10 @@ const STALLED_TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_
 /// or `--force` runs where the daily byte meter is unlimited.
 pub(super) const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 
-/// Maximum bytes read for a GitHub release API JSON response.
-const MAX_RELEASE_JSON_BYTES: usize = 4 * 1024 * 1024;
-
-/// Maximum bytes read from a non-2xx GitHub API error response before
-/// sanitizing and truncating it for operator display.
-const MAX_API_ERROR_BODY_BYTES: usize = 64 * 1024;
-
-const GITHUB_API_TAG_URL_PREFIX: &str =
-    "https://api.github.com/repos/freenet/freenet-core/releases/tags/";
+/// Total deadline for the manifest request that lists a release's assets. Short,
+/// because this request runs on every install, including one from the staged
+/// cache inside systemd's `TimeoutStopSec`.
+const RELEASE_LISTING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Ed25519 release public key (raw 32-byte, little-endian compressed point).
 /// The matching private key lives only in the `FREENET_RELEASE_SIGNING_KEY` CI
@@ -465,7 +453,6 @@ pub fn classify_update_subprocess(
 /// filename embeds the bare version, per the release pipeline in
 /// `.github/workflows/cross-compile.yml`). Pure so the derivation is
 /// testable without a real `Release` fixture.
-#[allow(dead_code)]
 pub fn macos_dmg_asset_name(tag_name: &str) -> String {
     // `strip_prefix` removes at most one leading `v`, unlike
     // `trim_start_matches` which would eat multiple (e.g. a typo tag
@@ -779,12 +766,12 @@ impl UpdateCommand {
         }
 
         // #5102: resolve the tag over the quota-free `releases/latest` redirect.
-        // The REST asset list is fetched further down, ONLY once we know an
-        // install is actually going to happen — so the two overwhelmingly common
-        // outcomes of this command now cost zero api.github.com quota:
+        // The release's asset list is fetched further down, ONLY once we know an
+        // install is actually going to happen, so the two overwhelmingly common
+        // outcomes of this command cost GitHub one request:
         //   * "already up to date", which the systemd `ExecStopPost` hook reaches
-        //     on EVERY non-clean node exit (so a crash-looping node used to burn
-        //     REST quota once per crash), and
+        //     on EVERY non-clean node exit (so a crash-looping node repeats it
+        //     once per crash), and
         //   * `--check`, which never installs by definition.
         // `--check` installs nothing, so it never touches the cooldown.
         let hold_on_skip = holds_on_skip(self.check);
@@ -902,11 +889,9 @@ impl UpdateCommand {
         if !self.quiet {
             println!("Downloading update...");
         }
-        // #5102: only NOW do we spend an api.github.com request, because only now
-        // do we need the asset list (names + download URLs, including the
-        // gnu→musl fallback search and the macOS DMG lookup). Requested by exact
-        // tag rather than `/releases/latest` so we install the release we just
-        // decided about, even if a newer one is published in between.
+        // Only now do we need the release's assets. Requested by exact tag, so we
+        // install the release we just decided about, even if a newer one is
+        // published in between.
         let latest = match fetch_release_assets(&latest_tag, self.quiet).await {
             Ok(latest) => latest,
             Err(e) => {
@@ -1743,13 +1728,13 @@ impl UpdateCommand {
     }
 }
 
-#[derive(serde::Deserialize, Debug)]
+#[derive(Debug)]
 struct Release {
     tag_name: String,
     assets: Vec<Asset>,
 }
 
-#[derive(serde::Deserialize, Debug)]
+#[derive(Debug)]
 struct Asset {
     name: String,
     browser_download_url: String,
@@ -1789,6 +1774,11 @@ impl Checksums {
 
     pub(super) fn get(&self, filename: &str) -> Option<&str> {
         self.entries.get(filename).and_then(|s| s.as_deref())
+    }
+
+    /// Whether the manifest names `filename`, even ambiguously.
+    fn lists(&self, filename: &str) -> bool {
+        self.entries.contains_key(filename)
     }
 }
 
@@ -1894,28 +1884,22 @@ async fn probe_latest_tag(force: bool, quiet: bool, hold_on_skip: bool) -> Resul
     }
 }
 
-/// Fetch the full release record (asset names + download URLs) for an exact tag.
+/// The assets of the release tagged `tag` that an install can use.
 ///
-/// This is the one remaining `api.github.com` request in the update path, and it
-/// runs only when an install is actually going ahead (#5102). Keyed by exact tag
+/// Runs only when an install is actually going ahead (#5102). Keyed by exact tag
 /// rather than `latest` so the assets we install match the version we decided to
 /// install, even if a new release lands between the probe and here.
+///
+/// On a rate limit this records the cooldown, holds the release and exits the
+/// process.
 async fn fetch_release_assets(tag: &str, quiet: bool) -> Result<Release> {
-    // `tag` is verbatim from the redirect, so it is used as-is — no `v` is
-    // re-added. See `version_from_tag` for why the round trip was removed.
-    let url = format!("{GITHUB_API_TAG_URL_PREFIX}{tag}");
-    let response = fetch_release_assets_response(&url).await?;
-
-    let status = response.status();
-    if super::auto_update::is_rate_limited_status(status) {
+    let error = match list_release_assets_at(staged::RELEASE_DOWNLOAD_PREFIX, tag).await {
+        Ok(release) => return Ok(release),
+        Err(error) => error,
+    };
+    if let Some(rate_limited) = error.downcast_ref::<super::auto_update::GithubRateLimitedError>() {
         // Record the cooldown so subsequent polls (from any path) stay quiet.
-        let rate_limited = super::auto_update::note_rate_limited_response(|name| {
-            response
-                .headers()
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned)
-        });
+        super::auto_update::record_github_cooldown(rate_limited.retry_after);
         // Exit as up-to-date rather than returning an error, matching
         // `probe_latest_tag`. Being rate-limited is "we could not find out", not
         // "the install failed".
@@ -1948,139 +1932,57 @@ async fn fetch_release_assets(tag: &str, quiet: bool) -> Result<Release> {
         );
         std::process::exit(EXIT_CODE_ALREADY_UP_TO_DATE);
     }
-
-    if !status.is_success() {
-        let shown = read_sanitized_api_error_body(response).await;
-        anyhow::bail!("GitHub API returned error: {} {}", status, shown);
-    }
-
-    let body = read_capped_release_json(response).await?;
-    let release: Release = serde_json::from_slice(&body).context("Failed to parse release info")?;
-    validate_release_tag(&release, tag)?;
-    validate_release_asset_urls(&release)?;
-    Ok(release)
+    Err(error)
 }
 
-/// Reads at most [`MAX_API_ERROR_BODY_BYTES`] from a non-2xx GitHub API
-/// response and sanitizes it for terminal/log display (stripping escape
-/// sequences, bidi overrides, and line breaks, and truncating length).
-async fn read_sanitized_api_error_body(mut response: reqwest::Response) -> String {
-    let mut raw = Vec::new();
-    while raw.len() < MAX_API_ERROR_BODY_BYTES {
-        match response.chunk().await {
-            Ok(Some(chunk)) => {
-                let room = MAX_API_ERROR_BODY_BYTES - raw.len();
-                raw.extend_from_slice(&chunk[..chunk.len().min(room)]);
-            }
-            Ok(None) | Err(_) => break,
-        }
-    }
-    super::report::printable_error_body(&String::from_utf8_lossy(&raw))
-}
-
-/// Reads a release JSON response body up to [`MAX_RELEASE_JSON_BYTES`].
-/// Bounds memory against oversized captive-portal or proxy responses.
-async fn read_capped_release_json(response: reqwest::Response) -> Result<Vec<u8>> {
-    read_capped_release_json_with_cap(response, MAX_RELEASE_JSON_BYTES).await
-}
-
-async fn read_capped_release_json_with_cap(
-    response: reqwest::Response,
-    max_bytes: usize,
-) -> Result<Vec<u8>> {
-    use futures::StreamExt;
-    if let Some(len) = response.content_length() {
-        if len > max_bytes as u64 {
-            anyhow::bail!("release metadata is {len} bytes, exceeding the {max_bytes}-byte cap");
-        }
-    }
-    let mut buf = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.context("Failed to read release info body")?;
-        if buf.len() + chunk.len() > max_bytes {
-            anyhow::bail!("release metadata exceeds the {max_bytes}-byte cap");
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(buf)
-}
-
-/// Sends the release-asset lookup request for [`fetch_release_assets`].
+/// List the assets of release `tag` under `download_prefix` from the release's
+/// own `SHA256SUMS.txt`.
 ///
-/// Split out so tests can exercise the real HTTP client and TLS trust wiring
-/// against a local HTTPS server while keeping `fetch_release_assets` intact.
-pub(super) async fn fetch_release_assets_response(url: &str) -> Result<reqwest::Response> {
-    let (builder, os_trust) = freenet::util::os_trust::add_os_root_certificates(
-        reqwest::Client::builder()
-            .user_agent(super::auto_update::GITHUB_USER_AGENT)
-            .redirect(super::auto_update::update_redirect_policy())
-            // Bound the request. The broadened post-stop ExecStopPost reaches the
-            // update path on every committed crash's Proceed path, so a hung GitHub
-            // connection during a crash must not stall the post-stop updater (only
-            // loosely bounded by TimeoutStopSec on systemd, and worse under the
-            // mac/in-process wrapper).
-            .timeout(std::time::Duration::from_secs(10)),
+/// The GitHub API could list them too, but it allows 60 requests per hour per IP
+/// address, and a refusal there put the update off.
+///
+/// The manifest read here is NOT authenticated and supplies only which of our
+/// known asset names exist; every URL is built from `download_prefix`. Installing
+/// downloads the manifest again with its signature
+/// ([`UpdateCommand::download_and_verify_checksums`]) and takes every hash from
+/// that verified copy.
+///
+/// The request is made even when the release is already staged: a release that
+/// was withdrawn answers `404` here, which refuses the staged copy too.
+async fn list_release_assets_at(download_prefix: &str, tag: &str) -> Result<Release> {
+    // `tag` is verbatim from the redirect, so it is used as-is: no `v` is
+    // re-added. See `version_from_tag` for why the round trip was removed.
+    let asset = |name: &str| Asset {
+        name: name.to_string(),
+        browser_download_url: format!("{download_prefix}{tag}/{name}"),
+    };
+    let manifest_asset = asset(MANIFEST_ASSET);
+    let manifest = download_optional_bytes_within(
+        &manifest_asset.browser_download_url,
+        RELEASE_LISTING_TIMEOUT,
+    )
+    .await
+    .with_context(|| format!("Failed to fetch {MANIFEST_ASSET} of release {tag}"))?
+    .ok_or_else(|| anyhow::anyhow!("Release {tag} does not publish {MANIFEST_ASSET}"))?;
+    let checksums = Checksums::parse(&String::from_utf8_lossy(&manifest));
+
+    // The manifest cannot list its own signature. Naming it always means a
+    // release without one is refused when the signature is downloaded.
+    let mut assets = vec![manifest_asset, asset(SIGSET_ASSET)];
+    assets.extend(
+        [
+            staged::freenet_asset_name(),
+            staged::fdev_asset_name(),
+            macos_dmg_asset_name(tag),
+        ]
+        .iter()
+        .filter(|name| checksums.lists(name))
+        .map(|name| asset(name)),
     );
-    let client = builder.build()?;
-
-    client
-        .get(url)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|error| {
-            super::auto_update::send_error_with_os_trust(
-                error,
-                &os_trust,
-                "Failed to fetch release info",
-            )
-        })
-}
-
-/// Verify that every asset download URL returned by the release API uses HTTPS
-/// on an allowed GitHub host without embedded credentials. Prevents an
-/// OS-trusted intercepting proxy from steering updater downloads onto loopback,
-/// LAN, or arbitrary hosts.
-fn validate_release_asset_urls(release: &Release) -> Result<()> {
-    for asset in &release.assets {
-        let parsed = reqwest::Url::parse(&asset.browser_download_url).with_context(|| {
-            format!(
-                "Release asset '{}' has invalid download URL '{}'",
-                super::report::printable_error_body(&asset.name),
-                super::report::printable_error_body(&asset.browser_download_url),
-            )
-        })?;
-        let allowed = parsed.scheme() == "https"
-            && parsed.username().is_empty()
-            && parsed.password().is_none()
-            && parsed
-                .host_str()
-                .is_some_and(super::auto_update::is_allowed_github_release_host);
-        if !allowed {
-            anyhow::bail!(
-                "Release asset '{}' download URL leaves allowed GitHub HTTPS hosts: {}",
-                super::report::printable_error_body(&asset.name),
-                super::report::printable_error_body(&asset.browser_download_url),
-            );
-        }
-    }
-    Ok(())
-}
-
-/// Verify that a fetched release's `tag_name` matches the exact tag requested.
-///
-/// Prevents a spoofed `/releases/tags/{tag}` response from substituting an
-/// older release's metadata and signed assets.
-fn validate_release_tag(release: &Release, requested_tag: &str) -> Result<()> {
-    if release.tag_name != requested_tag {
-        anyhow::bail!(
-            "Release tag mismatch: requested {requested_tag}, API returned {}. \
-             Refusing to install.",
-            release.tag_name
-        );
-    }
-    Ok(())
+    Ok(Release {
+        tag_name: tag.to_string(),
+        assets,
+    })
 }
 
 /// Download a small release asset fully into memory. Used for the
@@ -7399,7 +7301,7 @@ done
     }
 
     #[test]
-    fn already_up_to_date_and_check_never_reach_the_rest_api() {
+    fn already_up_to_date_and_check_never_fetch_the_asset_list() {
         // The bug this pins (#5102): `freenet update` used to hit
         // api.github.com/releases/latest on EVERY invocation, before knowing
         // whether anything needed installing. systemd's ExecStopPost runs this
@@ -7407,15 +7309,16 @@ done
         // one request from the IP's shared 60/hr budget per crash — and
         // `--check`, which by definition never installs, paid the same cost.
         //
-        // The REST call must therefore come strictly AFTER both early exits.
+        // That request is gone, but the asset list still costs one, so it must
+        // come strictly AFTER both early exits.
         let src = strip_line_comments_for_pin(include_str!("update.rs"));
 
         let probe = src
             .find("probe_latest_tag(")
             .expect("run() must resolve the tag via the quota-free probe");
-        let rest_call = src
+        let asset_list = src
             .find("fetch_release_assets(")
-            .expect("the REST asset fetch must still exist for real installs");
+            .expect("real installs must still list the release's assets");
         let up_to_date = src
             .find("You are already running the latest version.")
             .expect("already-up-to-date branch not found");
@@ -7428,13 +7331,13 @@ done
             "the tag must be probed before the already-up-to-date comparison"
         );
         assert!(
-            up_to_date < rest_call,
-            "the already-up-to-date exit must precede the REST asset fetch, or \
-             every ExecStopPost run after a crash spends REST quota (#5102)"
+            up_to_date < asset_list,
+            "the already-up-to-date exit must precede the asset list request, or \
+             every ExecStopPost run after a crash makes it (#5102)"
         );
         assert!(
-            check_branch < rest_call,
-            "`--check` must return before the REST asset fetch (#5102)"
+            check_branch < asset_list,
+            "`--check` must return before the asset list request (#5102)"
         );
     }
 
@@ -7474,29 +7377,143 @@ done
     }
 
     #[test]
-    fn only_the_install_asset_fetch_uses_api_github_com() {
-        // Any NEW api.github.com URL in this file is a regression unless it is
-        // similarly gated behind "we are actually installing". Keeping the count
-        // at one makes that a deliberate decision rather than a drift.
-        // Counted as a URL prefix rather than as bare prose, so this test's own
-        // assertion messages cannot inflate the count.
-        let src = strip_line_comments_for_pin(include_str!("update.rs"));
-        // Assembled from fragments so this test's own needle is not present in
-        // the source it scans — otherwise the pin counts itself and the expected
-        // total drifts every time the test is edited.
+    fn update_path_never_uses_api_github_com() {
+        // api.github.com allows 60 requests per hour per IP address, shared with
+        // everyone behind it, and a refused request puts the update off. Use the
+        // `releases/latest` redirect (auto_update::GITHUB_LATEST_REDIRECT_URL)
+        // and the download URLs (staged::RELEASE_DOWNLOAD_PREFIX) instead.
+        // Counted as a URL prefix, assembled from fragments so this test does
+        // not count itself.
         let needle = concat!("https://", "api.github.com");
-        let hits = src.matches(needle).count();
+        for (name, src) in [
+            ("update.rs", include_str!("update.rs")),
+            ("update/staged.rs", include_str!("update/staged.rs")),
+        ] {
+            let hits = strip_line_comments_for_pin(src).matches(needle).count();
+            assert_eq!(hits, 0, "{name} must not request {needle}");
+        }
+    }
+
+    const LISTING_TAG: &str = "v9.9.9";
+
+    /// Serve `response` as `LISTING_TAG`'s manifest, once, and list its assets.
+    async fn list_assets_from(
+        response: impl httptest::responders::Responder + 'static,
+    ) -> (String, Result<Release>) {
+        use httptest::{Expectation, Server, matchers::*};
+        let server = Server::run();
+        server.expect(
+            Expectation::matching(request::method_path(
+                "GET",
+                format!("/download/{LISTING_TAG}/{MANIFEST_ASSET}"),
+            ))
+            .times(1)
+            .respond_with(response),
+        );
+        let prefix = server.url_str("/download/");
+        let listed = list_release_assets_at(&prefix, LISTING_TAG).await;
+        (prefix, listed)
+    }
+
+    fn manifest_naming(names: &[&str]) -> String {
+        names
+            .iter()
+            .map(|name| format!("{}  {name}\n", "ab".repeat(32)))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn release_assets_are_listed_from_the_manifest() {
+        use httptest::responders::*;
+        let (freenet, fdev) = (staged::freenet_asset_name(), staged::fdev_asset_name());
+        // Names we do not install, hostile ones included, are never listed.
+        let manifest = manifest_naming(&[
+            &freenet,
+            &fdev,
+            "Freenet-9.9.9.dmg",
+            "Freenet.dmg",
+            "../../../evil/evil/releases/download/v1/x",
+            "https://evil.example/x",
+        ]);
+        let (prefix, listed) = list_assets_from(status_code(200).body(manifest)).await;
+        let release = listed.unwrap();
+        assert_eq!(release.tag_name, LISTING_TAG);
+        let listed: Vec<_> = release
+            .assets
+            .iter()
+            .map(|a| (a.name.as_str(), a.browser_download_url.clone()))
+            .collect();
+        let expected: Vec<_> = [
+            MANIFEST_ASSET,
+            SIGSET_ASSET,
+            &freenet,
+            &fdev,
+            "Freenet-9.9.9.dmg",
+        ]
+        .into_iter()
+        .map(|name| (name, format!("{prefix}{LISTING_TAG}/{name}")))
+        .collect();
+        assert_eq!(listed, expected);
+    }
+
+    #[tokio::test]
+    async fn release_assets_missing_from_the_manifest_are_not_listed() {
+        use httptest::responders::*;
+        let freenet = staged::freenet_asset_name();
+        let names = |release: Release| -> Vec<String> {
+            release.assets.into_iter().map(|a| a.name).collect()
+        };
+        // fdev and the DMG are optional.
+        let only_freenet = manifest_naming(&[&freenet]);
+        let (_, listed) = list_assets_from(status_code(200).body(only_freenet)).await;
         assert_eq!(
-            hits, 1,
-            "expected exactly one api.github.com URL (the by-tag asset fetch); found {hits}. \
-             Detection must use the quota-free redirect — see \
-             auto_update::GITHUB_LATEST_REDIRECT_URL (#5102)"
+            names(listed.unwrap()),
+            [MANIFEST_ASSET, SIGSET_ASSET, &freenet]
         );
-        assert!(
-            src.contains("releases/tags/"),
-            "the remaining REST call must request an exact tag, so the assets we \
-             install match the version we decided on"
+        // An entry listed twice is ambiguous. It stays listed, so that
+        // `required_checksum` refuses it with the real reason.
+        let twice = manifest_naming(&[&freenet, &freenet]);
+        let (_, listed) = list_assets_from(status_code(200).body(twice)).await;
+        assert_eq!(
+            names(listed.unwrap()),
+            [MANIFEST_ASSET, SIGSET_ASSET, &freenet]
         );
+        // A captive portal's page names nothing installable.
+        let (_, listed) =
+            list_assets_from(status_code(200).body("<html>Please log in</html>")).await;
+        assert_eq!(names(listed.unwrap()), [MANIFEST_ASSET, SIGSET_ASSET]);
+    }
+
+    /// A rate limit must stay typed: `fetch_release_assets` holds the release
+    /// for it instead of failing. Every other refusal is an ordinary retryable
+    /// error that never gates the version.
+    #[tokio::test]
+    async fn a_refused_manifest_lists_nothing_and_keeps_its_cause() {
+        use super::super::auto_update::GithubRateLimitedError;
+        use httptest::responders::*;
+        for status in [403, 429] {
+            let (_, listed) =
+                list_assets_from(status_code(status).append_header("retry-after", "120")).await;
+            let err = listed.unwrap_err();
+            let limited = err
+                .downcast_ref::<GithubRateLimitedError>()
+                .unwrap_or_else(|| panic!("{status} must be a rate limit: {err:#}"));
+            assert_eq!(
+                limited.retry_after,
+                Some(std::time::Duration::from_secs(120))
+            );
+        }
+        for (status, reason) in [(404, "does not publish"), (502, "502")] {
+            let (_, listed) = list_assets_from(status_code(status)).await;
+            let err = listed.unwrap_err();
+            assert!(err.downcast_ref::<GithubRateLimitedError>().is_none());
+            assert!(!is_release_verification_failure(&err));
+            let shown = format!("{err:#}");
+            assert!(
+                shown.contains(reason) && shown.contains(LISTING_TAG),
+                "{status}: {shown}"
+            );
+        }
     }
 
     #[test]
@@ -7588,26 +7605,6 @@ done
         let non_freenet_none = verify_version_output("unrelated 1.0.0\n", None)
             .expect_err("non-Freenet output must be rejected even when expected_version is None");
         assert!(is_release_verification_failure(&non_freenet_none));
-    }
-
-    #[test]
-    fn validate_release_tag_enforces_exact_tag_match() {
-        let release = Release {
-            tag_name: "v0.2.167".to_string(),
-            assets: Vec::new(),
-        };
-        validate_release_tag(&release, "v0.2.167").expect("matching release tag must pass");
-
-        let mismatched = Release {
-            tag_name: "v0.2.100".to_string(),
-            assets: Vec::new(),
-        };
-        let err = validate_release_tag(&mismatched, "v0.2.167")
-            .expect_err("mismatched API release tag must be refused");
-        assert!(
-            err.to_string().contains("Release tag mismatch"),
-            "expected Release tag mismatch error, got: {err}"
-        );
     }
 
     #[cfg(unix)]
@@ -7813,7 +7810,7 @@ done
 
     #[test]
     fn version_verification_binds_freenet_and_bundle_installs() {
-        // Method-bounded structural pins covering the release-tag check, the
+        // Method-bounded structural pins covering the
         // Linux/Windows binary install path, and the cfg(target_os = "macos")
         // bundle-swap path (not compiled on Linux CI).
         let src = strip_line_comments_for_pin(include_str!("update.rs"));
@@ -7833,12 +7830,6 @@ done
                 .collect::<String>()
                 .replace(",)", ")")
         };
-
-        let fetch_assets = region("\nasync fn fetch_release_assets(", "\n}\n");
-        assert!(
-            fetch_assets.contains("validate_release_tag(&release,tag)?;"),
-            "fetch_release_assets must verify release.tag_name against the requested tag"
-        );
 
         let download_install = region("\n    async fn download_and_install(", "\n    }\n");
         assert!(
@@ -8889,153 +8880,55 @@ done
         assert_eq!(tied, vec![rotated_multi, primary, rotated_older]);
     }
 
-    #[test]
-    fn validate_release_asset_urls_allows_only_github_https_hosts() {
-        let make_release = |url: &str| Release {
-            tag_name: "v0.2.170".to_string(),
-            assets: vec![Asset {
-                name: "freenet.tar.gz".to_string(),
-                browser_download_url: url.to_string(),
-            }],
-        };
-
-        for good in [
-            "https://github.com/freenet/freenet-core/releases/download/v0.2.170/freenet.tar.gz",
-            "https://objects.githubusercontent.com/github-production-release-asset/1234",
-            "https://release-assets.githubusercontent.com/github-production-release-asset/1234",
-            "https://codeload.github.com/freenet/freenet-core/tar.gz/v0.2.170",
-        ] {
-            validate_release_asset_urls(&make_release(good))
-                .unwrap_or_else(|e| panic!("expected allowed URL `{good}`, got: {e:#}"));
-        }
-
-        for bad in [
-            "http://github.com/freenet/freenet-core/releases/download/v0.2.170/freenet.tar.gz",
-            "https://127.0.0.1:7509/api",
-            "https://169.254.169.254/latest/meta-data/",
-            "https://evilgithub.com/freenet.tar.gz",
-            "https://github.com.evil.example/freenet.tar.gz",
-            "https://user:pass@github.com/freenet/freenet-core/releases/download/v0.2.170/freenet.tar.gz",
-            "file:///etc/passwd",
-        ] {
-            assert!(
-                validate_release_asset_urls(&make_release(bad)).is_err(),
-                "expected rejected URL `{bad}`"
-            );
-        }
-    }
-
+    /// The asset list and the signature come through here before anything is
+    /// verified, so the body must stay bounded whether or not its length is
+    /// announced.
     #[tokio::test]
-    async fn release_api_response_readers_bound_size_and_sanitize_errors() {
-        use httptest::{Expectation, Server, matchers::*, responders::*};
-
-        let server = Server::run();
-        let hostile_error = format!(
-            "\x1b[31mProxy Block\x1b[0m\u{202e}\n{}\n",
-            "A".repeat(MAX_API_ERROR_BODY_BYTES + 4096)
-        );
-        server.expect(
-            Expectation::matching(request::method_path("GET", "/err"))
-                .respond_with(status_code(502).body(hostile_error)),
-        );
-        let err_resp = fetch_release_assets_response(&server.url_str("/err"))
-            .await
-            .unwrap();
-        let shown = read_sanitized_api_error_body(err_resp).await;
-        assert!(!shown.contains('\x1b'), "ANSI escape kept: {shown:?}");
-        assert!(!shown.contains('\u{202e}'), "bidi override kept: {shown:?}");
-        assert!(!shown.contains('\n'), "newline kept: {shown:?}");
-        assert!(
-            shown.ends_with('…'),
-            "oversized error body should be truncated: {shown:?}"
-        );
-        assert!(
-            shown.chars().count() <= 501,
-            "len={}",
-            shown.chars().count()
-        );
-
-        let huge_json = vec![b'x'; MAX_RELEASE_JSON_BYTES + 1];
-        server.expect(
-            Expectation::matching(request::method_path("GET", "/huge"))
-                .respond_with(status_code(200).body(huge_json)),
-        );
-        let huge_resp = fetch_release_assets_response(&server.url_str("/huge"))
-            .await
-            .unwrap();
-        let err = read_capped_release_json(huge_resp)
-            .await
-            .expect_err("oversized release metadata must be rejected");
-        assert!(
-            format!("{err:#}").contains("exceeding") || format!("{err:#}").contains("exceeds"),
-            "unexpected error: {err:#}"
-        );
-    }
-
-    #[tokio::test]
-    async fn read_capped_release_json_enforces_streaming_cap_without_content_length() {
+    async fn small_asset_download_is_capped_with_and_without_content_length() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        async fn spawn_chunked_json_server(
-            chunks: &'static [&'static [u8]],
-        ) -> (u16, tokio::task::JoinHandle<()>) {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        const CAP: usize = 4 * 1024 * 1024;
+        for (len, announced, fits) in [
+            (CAP, false, true),
+            (CAP + 1, false, false),
+            (CAP, true, true),
+            (CAP + 1, true, false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
-            let handle = tokio::spawn(async move {
-                if let Ok((mut tcp, _)) = listener.accept().await {
-                    let mut req = Vec::with_capacity(512);
-                    let mut buf = [0u8; 1024];
-                    while !req.windows(4).any(|w| w == b"\r\n\r\n") && req.len() < 8192 {
-                        match tcp.read(&mut buf).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => req.extend_from_slice(&buf[..n]),
-                        }
+            let server = tokio::spawn(async move {
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                let mut req = Vec::new();
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    if tcp.read_buf(&mut req).await.unwrap() == 0 {
+                        return;
                     }
-                    let hdr = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
-                    tcp.write_all(hdr.as_bytes()).await.ok();
-                    for chunk in chunks {
-                        let ch = format!("{:x}\r\n", chunk.len());
-                        tcp.write_all(ch.as_bytes()).await.ok();
-                        tcp.write_all(chunk).await.ok();
-                        tcp.write_all(b"\r\n").await.ok();
-                    }
-                    tcp.write_all(b"0\r\n\r\n").await.ok();
-                    tcp.shutdown().await.ok();
                 }
+                let length = if announced {
+                    format!("Content-Length: {len}\r\n")
+                } else {
+                    String::new()
+                };
+                let head = format!("HTTP/1.1 200 OK\r\n{length}Connection: close\r\n\r\n");
+                // The client hangs up early on a body it refuses.
+                tcp.write_all(head.as_bytes()).await.ok();
+                tcp.write_all(&vec![b'x'; len]).await.ok();
+                tcp.shutdown().await.ok();
             });
-            (port, handle)
+            let result = download_optional_bytes(&format!("http://127.0.0.1:{port}/asset")).await;
+            let case = format!("len {len}, announced {announced}");
+            if fits {
+                assert_eq!(result.unwrap().unwrap().len(), len, "{case}");
+            } else {
+                let err = format!("{:#}", result.expect_err(&case));
+                let expected = if announced {
+                    "exceeding the"
+                } else {
+                    "exceeds the"
+                };
+                assert!(err.contains(expected), "{case}: {err}");
+            }
+            server.await.unwrap();
         }
-
-        let max_bytes = 16usize;
-
-        // Exact boundary (10 + 6 == 16) with no Content-Length succeeds.
-        let (ok_port, ok_srv) = spawn_chunked_json_server(&[b"0123456789", b"abcdef"]).await;
-        let ok_resp = fetch_release_assets_response(&format!("http://127.0.0.1:{ok_port}/ok"))
-            .await
-            .unwrap();
-        assert_eq!(ok_resp.content_length(), None);
-        let body = read_capped_release_json_with_cap(ok_resp, max_bytes)
-            .await
-            .expect("chunked body == max_bytes must succeed");
-        ok_srv.await.unwrap();
-        assert_eq!(body, b"0123456789abcdef");
-
-        // Over boundary (10 + 7 == 17) with no Content-Length hits the streaming branch.
-        let (over_port, over_srv) = spawn_chunked_json_server(&[b"0123456789", b"abcdefg"]).await;
-        let over_resp =
-            fetch_release_assets_response(&format!("http://127.0.0.1:{over_port}/over"))
-                .await
-                .unwrap();
-        assert_eq!(over_resp.content_length(), None);
-        let err = read_capped_release_json_with_cap(over_resp, max_bytes)
-            .await
-            .expect_err("chunked body > max_bytes must fail");
-        assert!(
-            format!("{err:#}").contains("exceeds"),
-            "expected streaming cap error, got: {err:#}"
-        );
-        over_srv.await.unwrap();
     }
 
     #[tokio::test]

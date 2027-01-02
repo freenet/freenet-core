@@ -60,9 +60,10 @@ use super::{MANIFEST_ASSET as MANIFEST, SIGSET_ASSET as SIGNATURE};
 /// Directory under the auto-update state directory holding at most one
 /// release, in a subdirectory named after its tag.
 const CACHE_DIR: &str = "staged_update";
-/// The asset-download path GitHub serves for a tag. Unlike the asset list this
-/// is not an `api.github.com` request, so staging spends no REST quota (#5102).
-const RELEASE_DOWNLOAD_PREFIX: &str = "https://github.com/freenet/freenet-core/releases/download/";
+/// The asset-download path GitHub serves for a tag. Not an `api.github.com`
+/// request, so staging and the updater spend no REST quota (#5102).
+pub(super) const RELEASE_DOWNLOAD_PREFIX: &str =
+    "https://github.com/freenet/freenet-core/releases/download/";
 
 /// How long one staging run may take, retries included. The node keeps
 /// serving on its current version meanwhile, including after an urgent or
