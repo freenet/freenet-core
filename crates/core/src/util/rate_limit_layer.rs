@@ -404,7 +404,7 @@ impl PerCallsiteRateLimiter {
             return;
         }
 
-        // Snapshot offenders, then emit one line per. Use eprintln so the
+        // Snapshot offenders, then emit one line per. Use stderr so the
         // summary itself bypasses the tracing layer (and therefore this
         // limiter). Don't hold the DashMap iter across allocation-heavy
         // work — copy out into a small Vec first.

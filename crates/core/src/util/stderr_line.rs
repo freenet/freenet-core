@@ -51,7 +51,8 @@ mod tests {
     /// Code that runs in the node, or in the run-wrapper that supervises it,
     /// writes to stderr only through `stderr_line!`: `eprintln!` panics when
     /// the write fails, which loses the exit code or ends the task it is in.
-    /// (`update.rs` has its own pin, beside its tests.)
+    /// (`tray.rs` runs in the run-wrapper. `update.rs` has its own pin, beside
+    /// its tests. Commands a person runs may keep `eprintln!`.)
     #[test]
     fn node_and_supervisor_code_never_panics_writing_stderr() {
         let files = [
@@ -65,6 +66,11 @@ mod tests {
                 "bin/commands/service/wrapper.rs",
                 include_str!("../bin/commands/service/wrapper.rs"),
                 7,
+            ),
+            (
+                "bin/commands/tray.rs",
+                include_str!("../bin/commands/tray.rs"),
+                3,
             ),
             ("config.rs", include_str!("../config.rs"), 2),
             ("node/p2p_impl.rs", include_str!("../node/p2p_impl.rs"), 9),
