@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use dashmap::DashMap;
 use freenet_stdlib::prelude::*;
 use redb::{
     Database, DatabaseError, ReadTransaction, ReadableDatabase, ReadableTable,
@@ -720,6 +721,28 @@ impl<T> IndexRows<T> {
     }
 }
 
+/// In-memory copy of the keys of [`STATE_TABLE`] and the length of each value.
+///
+/// redb answers a lookup by reading the value's whole page run, so asking the
+/// table for a state's size (or only whether it exists) reads the entire state,
+/// which can be tens of MB. The node asks that per contract on every
+/// interest-sync message.
+///
+/// Not built from [`HOSTING_METADATA_TABLE`], whose rows are also written and
+/// removed separately from the state, so a row there does not prove that the
+/// state exists.
+///
+/// Holds one small entry per row of `STATE_TABLE`, so it is bounded by what the
+/// hosting budget lets the node keep on disk.
+struct StateSizeIndex {
+    /// Keyed by the raw table key (the contract instance id).
+    sizes: DashMap<Vec<u8>, u64>,
+    /// Held from before a state write begins until `sizes` reflects its commit.
+    /// Without it two writers of one key could commit in one order and update
+    /// `sizes` in the other, leaving a wrong entry until the next write.
+    write_order: parking_lot::Mutex<()>,
+}
+
 /// ReDb wraps a redb Database in Arc for thread-safe sharing.
 /// redb supports MVCC (multiple concurrent readers, single writer) internally,
 /// so multiple clones of ReDb can safely access the same database.
@@ -745,6 +768,10 @@ pub struct ReDb {
     /// with no constructor plumbing, while stores over *different* databases
     /// (per-test isolation) get independent locks.
     contract_blob_lock: Arc<Mutex<()>>,
+    /// Size of every state in [`STATE_TABLE`], shared by all clones of this
+    /// handle. `None` if the scan that fills it failed on open; size and key
+    /// lookups then read the table.
+    state_sizes: Option<Arc<StateSizeIndex>>,
     /// Page cache size in bytes that this database handle was opened with.
     #[cfg(test)]
     page_cache_bytes: usize,
@@ -844,6 +871,74 @@ impl ReDb {
                     }
                 }
                 Err(e.into())
+            }
+        }
+    }
+
+    /// Take the lock that orders writes to [`STATE_TABLE`]. Call it before
+    /// `begin_write` and hand the guard to [`ReDb::commit_state_write`].
+    ///
+    /// redb allows one write transaction at a time, so writers wait here
+    /// instead of in `begin_write`, not any longer.
+    fn lock_state_writes(&self) -> Option<parking_lot::MutexGuard<'_, ()>> {
+        self.state_sizes.as_ref().map(|i| i.write_order.lock())
+    }
+
+    /// Commit a transaction that set the state of `key` to `new_size` bytes
+    /// (`None`: removed it), then record that size in the index.
+    ///
+    /// Every write to [`STATE_TABLE`] MUST commit through here, or
+    /// [`ReDb::get_state_size`] goes stale. If the commit fails the index keeps
+    /// the previous size, as redb keeps serving the previous snapshot.
+    fn commit_state_write(
+        &self,
+        txn: WriteTransaction,
+        _order: Option<parking_lot::MutexGuard<'_, ()>>,
+        key: &ContractKey,
+        new_size: Option<u64>,
+    ) -> Result<(), redb::Error> {
+        Self::commit_guarded(txn)?;
+        if let Some(index) = &self.state_sizes {
+            match new_size {
+                Some(size) => {
+                    index.sizes.insert(key.as_bytes().to_vec(), size);
+                }
+                None => {
+                    index.sizes.remove(key.as_bytes());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Build the [`StateSizeIndex`] by scanning [`STATE_TABLE`].
+    ///
+    /// Reads every state once. Startup already paid for that scan in
+    /// [`ReDb::iter_all_state_keys`], which now answers from the index.
+    /// An unreadable table must not stop the node from opening its store, so a
+    /// failed scan is logged and leaves the handle without an index.
+    fn load_state_sizes(&self) -> Option<Arc<StateSizeIndex>> {
+        let sizes = self.read_guarded(|txn| {
+            let tbl = txn.open_table(STATE_TABLE)?;
+            let sizes = DashMap::new();
+            for entry in tbl.iter()? {
+                let (key, value) = entry?;
+                sizes.insert(key.value().to_vec(), value.value().len() as u64);
+            }
+            Ok(sizes)
+        });
+        match sizes {
+            Ok(sizes) => Some(Arc::new(StateSizeIndex {
+                sizes,
+                write_order: parking_lot::Mutex::new(()),
+            })),
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    phase = "state_size_scan_failed",
+                    "Could not index contract state sizes; each size lookup will read the whole state"
+                );
+                None
             }
         }
     }
@@ -1652,9 +1747,10 @@ impl ReDb {
         db: Database,
         #[cfg_attr(not(test), allow(unused_variables))] page_cache_bytes: usize,
     ) -> Result<Self, redb::Error> {
-        let db = Self {
+        let mut db = Self {
             db: Arc::new(db),
             contract_blob_lock: Arc::new(Mutex::new(())),
+            state_sizes: None,
             #[cfg(test)]
             page_cache_bytes,
         };
@@ -1829,6 +1925,7 @@ impl ReDb {
                 })?;
         }
         txn.commit()?;
+        db.state_sizes = db.load_state_sizes();
         Ok(db)
     }
 
@@ -1974,8 +2071,14 @@ impl ReDb {
         })
     }
 
-    /// Get the size of a contract's state (for populating hosting cache).
+    /// Size of a contract's state in bytes, or `None` if no state is stored.
+    ///
+    /// Answered from memory, so it is cheap however large the state is, unless
+    /// the index could not be built (see [`ReDb::load_state_sizes`]).
     pub fn get_state_size(&self, key: &ContractKey) -> Result<Option<u64>, redb::Error> {
+        if let Some(index) = &self.state_sizes {
+            return Ok(index.sizes.get(key.as_bytes()).map(|size| *size));
+        }
         self.read_guarded(|txn| {
             let tbl = txn.open_table(STATE_TABLE)?;
             Ok(tbl.get(key.as_bytes())?.map(|v| v.value().len() as u64))
@@ -2003,12 +2106,13 @@ impl ReDb {
         key: &ContractKey,
         state: WrappedState,
     ) -> Result<(), redb::Error> {
+        let order = self.lock_state_writes();
         let txn = self.begin_write()?;
         {
             let mut tbl = txn.open_table(STATE_TABLE)?;
             tbl.insert(key.as_bytes(), state.as_ref())?;
         }
-        Self::commit_guarded(txn)
+        self.commit_state_write(txn, order, key, Some(state.size() as u64))
     }
 
     /// Read a contract's state synchronously.
@@ -2026,8 +2130,13 @@ impl ReDb {
     }
 
     /// Iterate all contract keys that have stored state.
-    /// Returns the raw key bytes - caller must reconstruct ContractKey.
+    /// Returns the raw key bytes in key order - caller must reconstruct ContractKey.
     pub fn iter_all_state_keys(&self) -> Result<Vec<Vec<u8>>, redb::Error> {
+        if let Some(index) = &self.state_sizes {
+            let mut keys: Vec<_> = index.sizes.iter().map(|e| e.key().clone()).collect();
+            keys.sort_unstable();
+            return Ok(keys);
+        }
         self.read_guarded(|txn| {
             let tbl = txn.open_table(STATE_TABLE)?;
 
@@ -3675,6 +3784,7 @@ impl StateStorage for ReDb {
 
     async fn store(&self, key: ContractKey, state: WrappedState) -> Result<(), Self::Error> {
         let state_size = state.size() as u64;
+        let order = self.lock_state_writes();
         let txn = self.begin_write()?;
 
         {
@@ -3716,7 +3826,7 @@ impl StateStorage for ReDb {
             tbl.insert(key.as_bytes(), metadata.to_bytes().as_slice())?;
         }
 
-        Self::commit_guarded(txn)
+        self.commit_state_write(txn, order, &key, Some(state_size))
     }
 
     async fn get(&self, key: &ContractKey) -> Result<Option<WrappedState>, Self::Error> {
@@ -3758,6 +3868,7 @@ impl StateStorage for ReDb {
         // Delete from all three per-key tables in a single write transaction
         // so the removal is atomic. `redb`'s `Table::remove` does not error
         // when the key is absent, so this is naturally idempotent.
+        let order = self.lock_state_writes();
         let txn = self.begin_write()?;
         {
             let mut tbl = txn.open_table(STATE_TABLE)?;
@@ -3771,7 +3882,7 @@ impl StateStorage for ReDb {
             let mut tbl = txn.open_table(HOSTING_METADATA_TABLE)?;
             tbl.remove(key.as_bytes())?;
         }
-        Self::commit_guarded(txn)
+        self.commit_state_write(txn, order, key, None)
     }
 }
 
@@ -6050,6 +6161,246 @@ mod tests {
             self.check()?;
             self.inner.write(offset, data)
         }
+    }
+
+    /// An in-memory [`redb::StorageBackend`] that counts the bytes read from it.
+    #[derive(Debug, Clone, Default)]
+    struct CountingBackend {
+        inner: Arc<redb::backends::InMemoryBackend>,
+        bytes_read: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl CountingBackend {
+        fn bytes_read(&self) -> u64 {
+            self.bytes_read.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl redb::StorageBackend for CountingBackend {
+        fn len(&self) -> std::io::Result<u64> {
+            self.inner.len()
+        }
+        fn read(&self, offset: u64, out: &mut [u8]) -> std::io::Result<()> {
+            self.bytes_read
+                .fetch_add(out.len() as u64, std::sync::atomic::Ordering::SeqCst);
+            self.inner.read(offset, out)
+        }
+        fn set_len(&self, len: u64) -> std::io::Result<()> {
+            self.inner.set_len(len)
+        }
+        fn sync_data(&self) -> std::io::Result<()> {
+            self.inner.sync_data()
+        }
+        fn write(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+            self.inner.write(offset, data)
+        }
+    }
+
+    fn size_test_key(seed: u8) -> ContractKey {
+        ContractKey::from_id_and_code(
+            ContractInstanceId::new([seed; 32]),
+            CodeHash::new([seed; 32]),
+        )
+    }
+
+    /// The size recorded in redb itself, bypassing the in-memory index.
+    fn size_in_redb(db: &ReDb, key: &ContractKey) -> Option<u64> {
+        db.get_state_sync(key).unwrap().map(|s| s.size() as u64)
+    }
+
+    /// redb reads a value's whole page run to answer a lookup, so asking for a
+    /// state's size through the table cost a full read of a state that can be
+    /// tens of MB. The states together exceed the page cache, so a lookup that
+    /// goes to redb has to go to the backend.
+    #[tokio::test]
+    async fn state_size_lookup_does_not_read_the_state() {
+        const STATE_LEN: usize = 8 * 1024 * 1024;
+        let backend = CountingBackend::default();
+        // `open_redb_with_backend` keeps redb's 1 GiB default cache, which would
+        // hold every state and hide the reads.
+        let db = Database::builder()
+            .set_cache_size(PAGE_CACHE_MIN_BYTES)
+            .create_with_backend(backend.clone())
+            .unwrap();
+        let db = ReDb::initialize_database(db, PAGE_CACHE_MIN_BYTES).unwrap();
+        let keys: Vec<_> = (1..=4).map(size_test_key).collect();
+        assert!(keys.len() * STATE_LEN > PAGE_CACHE_MIN_BYTES);
+        for key in &keys {
+            db.store(*key, WrappedState::new(vec![7; STATE_LEN]))
+                .await
+                .unwrap();
+        }
+
+        // The harness must be able to see a full read, or the assertion below
+        // would hold for any implementation.
+        let before = backend.bytes_read();
+        for key in &keys {
+            assert_eq!(size_in_redb(&db, key), Some(STATE_LEN as u64));
+        }
+        assert!(backend.bytes_read() - before >= STATE_LEN as u64);
+
+        let before = backend.bytes_read();
+        for key in &keys {
+            assert_eq!(db.get_state_size(key).unwrap(), Some(STATE_LEN as u64));
+        }
+        assert_eq!(db.get_state_size(&size_test_key(9)).unwrap(), None);
+        assert_eq!(
+            backend.bytes_read() - before,
+            0,
+            "a state size lookup must not read from the database file"
+        );
+    }
+
+    /// The index must agree with the table after every kind of state write, and
+    /// a metadata row on its own must not count as state.
+    #[tokio::test]
+    async fn state_size_index_follows_put_update_remove_and_restart() {
+        let dir = TempDir::new().unwrap();
+        let [updated, removed, emptied, metadata_only] = [3, 1, 2, 4].map(size_test_key);
+        let check = |db: &ReDb, expected: [Option<u64>; 4]| {
+            for (key, size) in [updated, removed, emptied, metadata_only]
+                .iter()
+                .zip(expected)
+            {
+                assert_eq!(db.get_state_size(key).unwrap(), size);
+                assert_eq!(size_in_redb(db, key), size);
+            }
+        };
+        let state = |len| WrappedState::new(vec![1; len]);
+
+        let db = ReDb::new(dir.path()).await.unwrap();
+        check(&db, [None; 4]);
+        assert!(db.iter_all_state_keys().unwrap().is_empty());
+
+        for key in [updated, removed, emptied] {
+            db.store(key, state(100)).await.unwrap();
+        }
+        let metadata = HostingMetadata::new(1, 0, 500, [4; 32], false);
+        db.store_hosting_metadata(&metadata_only, metadata).unwrap();
+        check(&db, [Some(100), Some(100), Some(100), None]);
+
+        // A clone shares the index in both directions.
+        let clone = db.clone();
+        clone.store(updated, state(300)).await.unwrap();
+        clone.remove(&removed).await.unwrap();
+        // Removing an absent state is a no-op.
+        clone.remove(&removed).await.unwrap();
+        // An empty state is present, with size 0.
+        db.store(emptied, state(0)).await.unwrap();
+        // Dropping the metadata leaves the state in place.
+        db.remove_hosting_metadata(&updated).unwrap();
+        let expected = [Some(300), None, Some(0), None];
+        check(&db, expected);
+        check(&clone, expected);
+        drop((db, clone));
+
+        let db = ReDb::new(dir.path()).await.unwrap();
+        check(&db, expected);
+        // In key order, as the table yields them.
+        assert_eq!(
+            db.iter_all_state_keys().unwrap(),
+            [emptied, updated].map(|k| k.as_bytes().to_vec())
+        );
+        db.store(removed, state(7)).await.unwrap();
+        check(&db, [Some(300), Some(7), Some(0), None]);
+    }
+
+    /// A writer must hold `write_order` until the index has its commit.
+    /// Otherwise a second writer of the key could commit and update the index in
+    /// between, and the first would then overwrite the newer size.
+    ///
+    /// Holding a read guard on the index entry stops the writer exactly there:
+    /// committed to redb, not yet in the index.
+    #[tokio::test]
+    async fn state_writer_excludes_others_until_the_index_has_its_commit() {
+        let db = open_redb_with_backend(CountingBackend::default());
+        let key = size_test_key(1);
+        db.store(key, WrappedState::new(vec![1; 10])).await.unwrap();
+
+        let index = db.state_sizes.clone().unwrap();
+        let entry = index.sizes.get(key.as_bytes()).unwrap();
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| db.store_state_sync(&key, WrappedState::new(vec![1; 20])));
+            // Bounded (10 s), so a writer that updates the index before it
+            // commits, and so waits for `entry` uncommitted, fails the test
+            // instead of hanging it.
+            let mut polls = 0;
+            while size_in_redb(&db, &key) != Some(20) && polls < 10_000 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                polls += 1;
+            }
+            let committed = size_in_redb(&db, &key) == Some(20);
+            let excluded = index.write_order.is_locked();
+            // Release the writer before asserting, or a failure would hang.
+            drop(entry);
+            writer.join().unwrap().unwrap();
+            assert!(committed, "the index was updated before the commit");
+            assert!(
+                excluded,
+                "another writer could commit before the index update"
+            );
+        });
+        assert!(!index.write_order.is_locked());
+        assert_eq!(db.get_state_size(&key).unwrap(), Some(20));
+    }
+
+    /// A write that fails must not be recorded: redb keeps serving the previous
+    /// state.
+    #[tokio::test]
+    #[serial_test::serial(redb_poison_recovery)]
+    async fn failed_state_write_leaves_the_indexed_size_unchanged() {
+        let backend = FailingBackend::new();
+        let db = open_redb_with_backend(backend.clone());
+        let (held, absent) = (size_test_key(1), size_test_key(2));
+        db.store(held, WrappedState::new(vec![1; 10]))
+            .await
+            .unwrap();
+
+        backend.start_failing();
+        let bigger = WrappedState::new(vec![1; 20]);
+        db.store(held, bigger.clone()).await.unwrap_err();
+        db.store(absent, bigger).await.unwrap_err();
+        db.remove(&held).await.unwrap_err();
+
+        assert_eq!(db.get_state_size(&held).unwrap(), Some(10));
+        assert_eq!(db.get_state_size(&absent).unwrap(), None);
+    }
+
+    /// If the opening scan cannot read the table the store must still work, with
+    /// lookups answered by the table instead of by an index missing entries.
+    #[tokio::test]
+    #[serial_test::serial(redb_poison_recovery)]
+    async fn lookups_fall_back_to_the_table_when_the_size_scan_fails() {
+        let backend = FailingBackend::new();
+        let db = Database::builder()
+            .set_cache_size(PAGE_CACHE_MIN_BYTES)
+            .create_with_backend(backend.clone())
+            .unwrap();
+        let db = ReDb::initialize_database(db, PAGE_CACHE_MIN_BYTES).unwrap();
+        // More than the cache holds, so the scan has to reach the backend.
+        for seed in 1..=4 {
+            let state = WrappedState::new(vec![1; 8 * 1024 * 1024]);
+            db.store(size_test_key(seed), state).await.unwrap();
+        }
+        backend.start_failing();
+        assert!(db.load_state_sizes().is_none());
+
+        let mut db = open_redb_with_backend(FailingBackend::new());
+        db.state_sizes = None;
+        let (kept, removed) = (size_test_key(1), size_test_key(2));
+        db.store(kept, WrappedState::new(vec![1; 10]))
+            .await
+            .unwrap();
+        db.store(removed, WrappedState::new(vec![1; 20]))
+            .await
+            .unwrap();
+        db.remove(&removed).await.unwrap();
+        assert_eq!(db.get_state_size(&kept).unwrap(), Some(10));
+        assert_eq!(db.get_state_size(&removed).unwrap(), None);
+        assert_eq!(
+            db.iter_all_state_keys().unwrap(),
+            [kept.as_bytes().to_vec()]
+        );
     }
 
     /// Open a fully-initialised [`ReDb`] over an arbitrary backend (test-only).

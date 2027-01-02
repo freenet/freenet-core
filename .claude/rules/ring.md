@@ -583,7 +583,8 @@ shared handle_peer_interests_hashes helper):
     SUBSCRIBE / placement path marks a contract is_hosting/in_use WITHOUT
     its state ever being fetched/stored, so phantom (interested-but-stateless)
     contracts still passed and re-drove the storm (~70-80/sec on 0.2.84/0.2.85).
-    contract_state_present (a cheap on-disk STATE-store existence check, NOT the
+    contract_state_present (whether the STATE store holds the contract, answered
+    on redb from ReDb's in-memory index of that table, NOT from the
     in-memory hosting cache) is the term that excludes them. It MUST read the
     state store so an evicted-but-on-disk contract (state present, not in the
     hosting cache, still in_use) keeps summarizing — keying on is_hosting_contract
