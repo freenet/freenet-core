@@ -398,21 +398,30 @@ impl ContractBucket {
         check
     }
 
+    /// Whether this (refilled) bucket's debt holds back a leg, when small legs
+    /// totalling `small_bytes_ahead` are to go before it. Small legs may go
+    /// despite the debt for as long as the small allowance covers them (#6841).
+    fn debt_defers(&self, estimated_bytes: usize, small_bytes_ahead: usize) -> bool {
+        self.tokens < 0.0
+            && (estimated_bytes > SMALL_LEG_BYTES
+                || (small_bytes_ahead + estimated_bytes) as f64 > self.small_tokens)
+    }
+
     /// What `check_state` answers for a refilled bucket, without recording
     /// that a leg was held back.
     fn verdict(&self, rate_bps: f64, burst: f64, estimated_bytes: usize) -> BudgetCheck {
         if self.tokens < 0.0 {
+            if !self.debt_defers(estimated_bytes, 0) {
+                if self.fast_in_flight > 0 {
+                    return BudgetCheck::InFlightSerialized;
+                }
+                // Small-leg fast path (#6841): `try_acquire` debits the
+                // small allowance, never the main bucket.
+                return BudgetCheck::Ready;
+            }
             let mut wake_in = clamped_wait(-self.tokens, rate_bps);
             if estimated_bytes <= SMALL_LEG_BYTES {
                 let shortfall = estimated_bytes as f64 - self.small_tokens;
-                if shortfall <= 0.0 {
-                    if self.fast_in_flight > 0 {
-                        return BudgetCheck::InFlightSerialized;
-                    }
-                    // Small-leg fast path (#6841): `try_acquire` debits the
-                    // small allowance, never the main bucket.
-                    return BudgetCheck::Ready;
-                }
                 wake_in = wake_in.min(clamped_wait(shortfall, SMALL_LEG_RATE_BYTES_PER_SEC));
             }
             return BudgetCheck::Deferred {
@@ -613,7 +622,7 @@ impl Drop for IdleSlot {
         let charge = held.as_secs_f64() * budget.idle_rate() * IDLE_HOLD_CHARGE_SHARE;
         let at_least = self.start.saturating_add(charge as u64);
         // Before the slot is free, so the next turn is chosen knowing this.
-        budget.with_idle_bucket(&self.contract, |bucket| {
+        budget.with_bucket(&self.contract, |bucket| {
             bucket.idle_used = bucket.idle_used.max(at_least);
         });
         if let Some(idle) = &budget.idle {
@@ -832,7 +841,7 @@ impl BroadcastBudget {
         // Only the holder of the idle slot, taken above, moves the clock.
         let clock = self.idle_clock.load(Ordering::Relaxed);
         let start = self
-            .with_idle_bucket(contract, |bucket| {
+            .with_bucket(contract, |bucket| {
                 bucket.idle_used = bucket.idle_start(clock);
                 bucket.idle_used
             })
@@ -854,10 +863,10 @@ impl BroadcastBudget {
         })
     }
 
-    /// Run `f` on the bucket that stands for `contract` in the idle share:
-    /// its own, or the shared one while the table is full. `None` if it has
+    /// Run `f` on the bucket that stands for `contract`: its own, or the
+    /// shared one while the table is full. `None` if it has
     /// neither (its bucket was pruned).
-    fn with_idle_bucket<R>(
+    fn with_bucket<R>(
         &self,
         contract: &ContractInstanceId,
         f: impl FnOnce(&mut ContractBucket) -> R,
@@ -911,13 +920,17 @@ impl BroadcastBudget {
     }
 
     /// Whether a leg of `estimated_bytes` is held back by its contract's debt,
-    /// used by `QueueState::evict_oldest`. Same rule as [`Self::check_ready_at`],
-    /// but it records no deferral. A small leg that may take the fast path
-    /// (#6841), or is only waiting for another one to finish, is not deferred.
+    /// used by `QueueState::evict_oldest`. A small leg is not, if the contract's
+    /// small allowance (#6841) covers it as well as the `small_bytes_ahead` of
+    /// small legs queued before it, even if it has to wait for those to finish.
+    /// Unlike [`Self::check_ready_at`] it records no deferral, and it always
+    /// asks the overflow bucket about an untracked contract while the table is
+    /// full.
     pub(crate) fn is_deferred_at(
         &self,
         contract: &ContractInstanceId,
         estimated_bytes: usize,
+        small_bytes_ahead: usize,
         now: Instant,
         rate: f64,
         burst: f64,
@@ -926,10 +939,11 @@ impl BroadcastBudget {
         if self.disabled.load(Ordering::Relaxed) {
             return false;
         }
-        matches!(
-            self.idle_candidacy(contract, estimated_bytes, now, rate, burst),
-            IdleCandidacy::InDebt { .. }
-        )
+        self.with_bucket(contract, |bucket| {
+            bucket.refill(now, rate, burst);
+            bucket.debt_defers(estimated_bytes, small_bytes_ahead)
+        })
+        .unwrap_or(false)
     }
 
     /// Whether `contract`'s main bucket is in debt, which defers every leg too
@@ -937,7 +951,7 @@ impl BroadcastBudget {
     #[cfg(test)]
     pub(crate) fn is_deferred(&self, contract: &ContractInstanceId) -> bool {
         let (now, rate, burst) = self.snapshot();
-        self.is_deferred_at(contract, SMALL_LEG_BYTES + 1, now, rate, burst)
+        self.is_deferred_at(contract, SMALL_LEG_BYTES + 1, 0, now, rate, burst)
     }
 
     /// Non-acquiring readiness check called inside `BroadcastQueue::pop_ready`.
@@ -1122,7 +1136,7 @@ impl BroadcastBudget {
                     // One leg at a time, admitted when nothing is owed, is
                     // all the bound this debt needs.
                     idle.lock().tokens -= bytes as f64;
-                    self.with_idle_bucket(&contract, |bucket| {
+                    self.with_bucket(&contract, |bucket| {
                         bucket.idle_used = bucket.idle_used.saturating_add(bytes as u64);
                     });
                 }

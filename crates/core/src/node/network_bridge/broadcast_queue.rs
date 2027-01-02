@@ -1531,8 +1531,9 @@ mod queue {
         /// Eviction priority:
         /// 1. Oldest entry held back by its contract's #5057 byte budget (not
         ///    in flight), so a runaway contract's deferred backlog is shed
-        ///    before crowding out healthy contracts. A small entry that may go
-        ///    despite the debt (#6841) is not held back.
+        ///    before crowding out healthy contracts. Small entries that may go
+        ///    despite the debt (#6841) are not held back, up to what the
+        ///    contract's small allowance covers in total.
         /// 2. Oldest unheld entry (neither in flight nor held by #5842
         ///    spacing), so 150ms spacing does not turn a receiver-side drop
         ///    into a sender-side one.
@@ -1546,19 +1547,33 @@ mod queue {
         ) -> Option<BroadcastEntry> {
             let (budget_now, budget_rate, budget_burst) = budget.snapshot();
             let mut budget_paced: Option<(u64, QueuedPayloadClass)> = None;
+            // Bytes of each contract's small legs seen so far. Without this, a
+            // contract with allowance for one leg would protect its whole
+            // fan-out. Legs this small always queue in the Small lane, so the
+            // scan meets them oldest first.
+            let mut small_bytes_ahead: HashMap<ContractInstanceId, usize> = HashMap::new();
             for (lane, order) in [
                 (QueuedPayloadClass::Small, &self.small_order),
                 (QueuedPayloadClass::Large, &self.large_order),
             ] {
                 let first_paced = order.iter().find(|(_, key)| {
-                    !self.active.contains_key(key)
-                        && budget.is_deferred_at(
-                            key.0.id(),
-                            self.entries.get(key).map_or(0, |e| e.state_size),
-                            budget_now,
-                            budget_rate,
-                            budget_burst,
-                        )
+                    if self.active.contains_key(key) {
+                        return false;
+                    }
+                    let estimated_bytes = self.entries.get(key).map_or(0, |e| e.state_size);
+                    let ahead = small_bytes_ahead.entry(*key.0.id()).or_default();
+                    let deferred = budget.is_deferred_at(
+                        key.0.id(),
+                        estimated_bytes,
+                        *ahead,
+                        budget_now,
+                        budget_rate,
+                        budget_burst,
+                    );
+                    if estimated_bytes <= SMALL_LEG_BYTES {
+                        *ahead += estimated_bytes;
+                    }
+                    deferred
                 });
                 if let Some((seq, _)) = first_paced
                     && budget_paced.is_none_or(|(best, _)| *seq < best)
@@ -5202,15 +5217,16 @@ mod queue {
                     seq: 1,
                 },
             );
-            // seq 2: paced contract, marked ACTIVE (in-flight -> must be skipped by tier 1!)
+            // seq 2: paced contract, marked ACTIVE (in-flight -> must be skipped by tier 1!).
+            // Too big for the small-leg fast path, so only being active protects it.
             q.push_new(
                 (paced, p_paced_active.clone()),
                 BroadcastEntry {
                     key: paced,
                     target: p_paced_active.clone(),
-                    new_state: state(1),
+                    new_state: state(SMALL_LEG_BYTES + 1),
                     fanout: super::super::no_fanout(),
-                    state_size: 1,
+                    state_size: SMALL_LEG_BYTES + 1,
                     lane: QueuedPayloadClass::Small,
                     seq: 2,
                 },
@@ -5254,8 +5270,7 @@ mod queue {
         }
 
         /// A contract in debt, and a queue holding one entry per `(contract,
-        /// size)` given, oldest first. Entries above `SMALL_LEG_BYTES` go in the
-        /// Large lane.
+        /// size)` given, oldest first, in the lane its size calls for.
         fn queue_with_contract_in_debt(
             in_debt: ContractKey,
             entries: &[(ContractKey, usize)],
@@ -5280,11 +5295,7 @@ mod queue {
                     crate::transport::TransportKeypair::new().public().clone(),
                     std::net::SocketAddr::from(([127, 0, 0, 1], 47520 + seq as u16)),
                 );
-                let lane = if state_size > SMALL_LEG_BYTES {
-                    QueuedPayloadClass::Large
-                } else {
-                    QueuedPayloadClass::Small
-                };
+                let lane = classify_payload_lane(state_size, false);
                 q.push_new(
                     (key, target.clone()),
                     BroadcastEntry {
@@ -5309,9 +5320,9 @@ mod queue {
         }
 
         /// A small leg of a contract in debt may be sent at once (#6841), so a
-        /// full queue must not treat it as paced: the contract's large leg goes
-        /// first, then the rest oldest first. Covers both sides of
-        /// `SMALL_LEG_BYTES`. Before the fix the tombstone was dropped first.
+        /// full queue must not treat it as paced: the contract's larger legs go
+        /// first, in either lane, then the rest oldest first. Covers both sides
+        /// of `SMALL_LEG_BYTES`. Before the fix the tombstone was dropped first.
         #[test]
         fn capacity_eviction_keeps_small_leg_that_may_bypass_its_contracts_debt() {
             let (in_debt, healthy) = (contract(0xE1), contract(0xE2));
@@ -5322,12 +5333,20 @@ mod queue {
                     (in_debt, 8),
                     (in_debt, SMALL_LEG_BYTES),
                     (in_debt, SMALL_LEG_BYTES + 1),
+                    (
+                        in_debt,
+                        super::super::BROADCAST_QUEUE_PAYLOAD_SIZE_THRESHOLD,
+                    ),
                 ],
             );
             assert_eq!(
                 evict_all(&mut q, &budget),
                 [
                     (in_debt, SMALL_LEG_BYTES + 1),
+                    (
+                        in_debt,
+                        super::super::BROADCAST_QUEUE_PAYLOAD_SIZE_THRESHOLD
+                    ),
                     (healthy, 1),
                     (in_debt, 8),
                     (in_debt, SMALL_LEG_BYTES),
@@ -5350,6 +5369,27 @@ mod queue {
                 BudgetDecision::InFlightSerialized
             ));
             assert_eq!(evict_all(&mut q, &budget), [(healthy, 1), (in_debt, 8)]);
+        }
+
+        /// The small allowance protects only as many queued small legs as it can
+        /// pay for (64 KiB: 16 legs of 4 KiB). The rest of a wide fan-out is
+        /// paced, and is shed before an older healthy entry.
+        #[test]
+        fn capacity_eviction_sheds_small_legs_beyond_the_small_allowance() {
+            let (in_debt, healthy) = (contract(0xE7), contract(0xE8));
+            let mut entries = vec![(healthy, 1)];
+            entries.extend([(in_debt, SMALL_LEG_BYTES); 19]);
+            let (mut q, budget) = queue_with_contract_in_debt(in_debt, &entries);
+            let spacing = test_spacing();
+            let evicted: Vec<u64> = (0..5)
+                .map(|_| {
+                    q.evict_oldest(Instant::now(), &spacing, &budget)
+                        .expect("queue not empty")
+                        .seq
+                })
+                .collect();
+            // seq 0 is the healthy entry, 1 to 16 are the covered legs.
+            assert_eq!(evicted, [17, 18, 19, 0, 1]);
         }
 
         /// Once a contract in debt has used up its small-leg allowance too, its
