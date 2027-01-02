@@ -5025,6 +5025,86 @@ mod tests {
         }
     }
 
+    /// A loopback port that refuses connections and that the OS gives to nobody
+    /// who binds port 0 until this is dropped.
+    ///
+    /// Binding port 0 and dropping the listener also gives a port that refuses,
+    /// but the kernel may then hand that port to any test running in parallel,
+    /// and a probe meant to be refused reaches that test's listener instead.
+    struct ClosedPort {
+        addr: std::net::SocketAddr,
+        _holder: socket2::Socket,
+        _peer: std::net::TcpListener,
+    }
+
+    /// Reserve `addr` (port 0 picks a free port) as a [`ClosedPort`].
+    ///
+    /// The holder is bound to `addr` and connected to a listener elsewhere, so
+    /// the port is in use but nobody listens on it. Being bound is not enough
+    /// on every OS: BSD-derived stacks may drop a SYN to a bound, unconnected
+    /// socket, and the probe then times out instead of being refused.
+    ///
+    /// This does not stop a bind to this exact port with `SO_REUSEADDR` on macOS
+    /// and the BSDs, which ignore connected sockets in that case. std's
+    /// `TcpListener` sets that option on Unix, but tests only bind port 0.
+    fn reserve_closed_port(addr: std::net::SocketAddr) -> std::io::Result<ClosedPort> {
+        let peer = std::net::TcpListener::bind((addr.ip(), 0))?;
+        let holder = socket2::Socket::new(
+            socket2::Domain::for_address(addr),
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )?;
+        holder.bind(&addr.into())?;
+        holder.connect(&peer.local_addr()?.into())?;
+        let addr = holder
+            .local_addr()?
+            .as_socket()
+            .expect("an IP socket has an IP address");
+        Ok(ClosedPort {
+            addr,
+            _holder: holder,
+            _peer: peer,
+        })
+    }
+
+    /// Generous limit for probes that must be refused. Linux and macOS refuse at
+    /// once, but Windows retries a refused loopback connect for about 2 s first.
+    const REFUSED_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// A [`ClosedPort`] must refuse the probe and, unlike a port whose listener
+    /// was dropped, must stay in use meanwhile.
+    #[test]
+    fn closed_port_refuses_probes_and_stays_in_use_while_held() {
+        use super::{HttpProbeResult, probe_http_occupant_with_timeout};
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
+
+        for ip in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ] {
+            if ip.is_ipv6() && TcpListener::bind((ip, 0)).is_err() {
+                eprintln!("skipping IPv6: no IPv6 loopback on this host");
+                continue;
+            }
+            let closed = reserve_closed_port(SocketAddr::from((ip, 0))).unwrap();
+            // Not std's `TcpListener`: see `reserve_closed_port` on `SO_REUSEADDR`.
+            let taken = socket2::Socket::new(
+                socket2::Domain::for_address(closed.addr),
+                socket2::Type::STREAM,
+                Some(socket2::Protocol::TCP),
+            )
+            .unwrap()
+            .bind(&closed.addr.into())
+            .expect_err("the reserved port must stay in use");
+            assert_eq!(taken.kind(), std::io::ErrorKind::AddrInUse, "{ip}");
+            assert_eq!(
+                probe_http_occupant_with_timeout(closed.addr, REFUSED_PROBE_TIMEOUT),
+                HttpProbeResult::ConnectionRefused,
+                "{ip}"
+            );
+        }
+    }
+
     /// Regression for #6842 (lane D audit F1): the startup preflight must
     /// ignore ANY listener on the dual-stack companion while the primary is
     /// free, whatever it classifies as (a silent socket -> Unknown, a foreign
@@ -5053,12 +5133,14 @@ mod tests {
                 ("foreign HTTP service", Some(NOT_FOUND)),
                 ("Freenet node", Some(FREENET)),
             ] {
-                let (listener, port) = (0..16)
+                // Keep the primary port reserved: if another test took it, the
+                // preflight would rightly report a conflict there.
+                let (listener, _primary, port) = (0..16)
                     .find_map(|_| {
                         let l = TcpListener::bind((holder_ip, 0)).ok()?;
                         let p = l.local_addr().ok()?.port();
-                        drop(TcpListener::bind((primary_ip, p)).ok()?);
-                        Some((l, p))
+                        let primary = reserve_closed_port((primary_ip, p).into()).ok()?;
+                        Some((l, primary, p))
                     })
                     .expect("should find a port free on the primary family");
                 let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -5831,11 +5913,9 @@ mod tests {
         );
 
         // 4. Closed port -> ConnectionRefused (so preflight knows occupant vanished)
-        let closed_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let closed_addr = closed_listener.local_addr().unwrap();
-        drop(closed_listener);
+        let closed = reserve_closed_port((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
         assert_eq!(
-            probe_http_occupant_with_timeout(closed_addr, Duration::from_millis(500)),
+            probe_http_occupant_with_timeout(closed.addr, REFUSED_PROBE_TIMEOUT),
             HttpProbeResult::ConnectionRefused
         );
     }
@@ -5887,25 +5967,34 @@ mod tests {
     #[tokio::test]
     async fn probe_http_occupant_recognizes_real_freenet_client_api_server() {
         use freenet::config::WebsocketApiConfig;
-        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener};
 
-        let probe = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
-
-        let cfg = WebsocketApiConfig {
-            address: IpAddr::V6(Ipv6Addr::LOCALHOST),
-            port,
-            ..Default::default()
-        };
-        let _server = freenet::server::serve_client_api_for_test(cfg)
-            .await
-            .expect("real client API server should start on ephemeral port");
-
-        for addr in [
-            SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
-            SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+        // One server per family, each on a listener bound here, so no port is
+        // released and bound again for a parallel test to take in between. Both
+        // keep the `[::1]` config, as on a dual-stack node, whose IPv4 socket
+        // shares the router (and Host allowlist) built for `[::1]`.
+        let mut servers = Vec::new();
+        let mut addrs = Vec::new();
+        for ip in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
         ] {
+            let listener = TcpListener::bind((ip, 0)).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let cfg = WebsocketApiConfig {
+                address: IpAddr::V6(Ipv6Addr::LOCALHOST),
+                port: addr.port(),
+                ..Default::default()
+            };
+            servers.push(
+                freenet::server::serve_client_api_with_listener(cfg, listener)
+                    .await
+                    .expect("real client API server should start on its listener"),
+            );
+            addrs.push(addr);
+        }
+
+        for addr in addrs.iter().copied() {
             let result = tokio::task::spawn_blocking(move || super::probe_http_occupant(addr))
                 .await
                 .unwrap();
@@ -5917,12 +6006,11 @@ mod tests {
         }
 
         // `freenet open` parses the real server's instance id on both sockets.
+        // The id belongs to the process, so both servers report the same one.
         use super::commands::open_link::{FreenetVersionMatch, probe_version_on};
+        let (v4_addr, v6_addr) = (addrs[0], addrs[1]);
         let [v4, v6] = tokio::task::spawn_blocking(move || {
-            [
-                probe_version_on(SocketAddr::from((Ipv4Addr::LOCALHOST, port))),
-                probe_version_on(SocketAddr::from((Ipv6Addr::LOCALHOST, port))),
-            ]
+            [probe_version_on(v4_addr), probe_version_on(v6_addr)]
         })
         .await
         .unwrap();
