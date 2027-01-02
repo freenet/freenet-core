@@ -964,8 +964,10 @@ drains before shutdown).
 same (contract, peer) pair: its update rides on the newer leg. It also counts
 a lazy offer whose async state hash finished after a newer write was handled
 for that peer. `skip_evicted` is a leg the full broadcast queue dropped to make room (`evict_oldest`),
-counted against its own contract. `skip_handler_busy` is a leg whose summary,
-delta or snapshot query the contract handler refused or did not answer in time, for a state
+counted against its own contract. While deltas are not suppressed
+for the contract, a peer found converged by its contract counts as
+`skip_empty_delta`, not `skip_probe_converged`. `skip_handler_busy` is a leg whose
+summary, delta, probe or snapshot query the contract handler refused or did not answer in time, for a state
 too large to send whole instead (`full_state_allowed_when_handler_busy`): the
 peer is still behind, and its cached summary still says so. `heal_target` counts a heal's leg apart
 from a fan-out's resolved targets.

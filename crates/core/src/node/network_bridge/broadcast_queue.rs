@@ -836,13 +836,15 @@ pub(super) enum FanoutDecision {
     /// Skip. The event names which check decided the peer is converged:
     /// byte-equal summaries, a cached empty delta, or the WASM probe.
     Skip(PropagationEvent),
+    /// Unknown: the contract handler was too busy to run the probe.
+    HandlerBusy,
 }
 
 /// Full semantic staleness decision for one (contract, peer) fan-out send:
 /// [`plan_fanout_send`] plus the bounded WASM `get_state_delta` probe on a
 /// cache miss. Returns [`FanoutDecision::Send`] when the peer needs our state,
-/// and [`FanoutDecision::Skip`] naming the deciding check when it is
-/// converged.
+/// [`FanoutDecision::Skip`] naming the deciding check when it is converged, and
+/// [`FanoutDecision::HandlerBusy`] when the probe got no answer in time.
 ///
 /// `probe` is whether to run that probe. Pass `false` when the caller goes on to
 /// `compute_delta`: it asks the contract the same question and reports an empty
@@ -895,6 +897,13 @@ pub(super) async fn fanout_send_needed(
                 .interest_manager
                 .peer_summary_has_pending_state(op_manager, key, theirs, ours)
                 .await;
+            if matches!(
+                verdict,
+                Err(crate::ring::interest::DeltaUnavailable::HandlerBusy(_))
+            ) {
+                return FanoutDecision::HandlerBusy;
+            }
+            let verdict = verdict.ok();
             if crate::ring::interest::summary_indicates_stale_peer(ours, theirs, verdict) {
                 FanoutDecision::Send
             } else {
@@ -7635,9 +7644,15 @@ pub(super) async fn broadcast_to_single_peer(
             .ring
             .delta_incompat
             .deltas_suppressed_peek(key.id());
-        if let FanoutDecision::Skip(skip) =
-            fanout_send_needed(op_manager, &key, SummaryPair { ours, theirs }, probe).await
+        let decision =
+            fanout_send_needed(op_manager, &key, SummaryPair { ours, theirs }, probe).await;
+        if decision == FanoutDecision::HandlerBusy
+            && !full_state_allowed_when_handler_busy(leg_state_size)
         {
+            skip_handler_busy();
+            return;
+        }
+        if let FanoutDecision::Skip(skip) = decision {
             record_propagation_event(op_manager, key.id(), skip);
             tracing::trace!(
                 contract = %key,
@@ -10246,8 +10261,8 @@ mod tests {
             .expect("skip_handler_busy not found");
         let busy = &body[busy..busy + body[busy..].find("\n    };").expect("closure end")];
         assert!(busy.contains(".refresh_peer_interest(&key, &peer_key)"));
-        // Summary, delta, snapshot, and the delta after an offer.
-        assert_eq!(body.matches("skip_handler_busy();").count(), 4);
+        // Summary, probe, delta, snapshot, and the delta after an offer.
+        assert_eq!(body.matches("skip_handler_busy();").count(), 5);
 
         // Bind each refresh to its own exit: the count alone would stay green
         // if both landed in the same arm.
@@ -11063,6 +11078,8 @@ mod tests {
         peer_summary: Option<&'static [u8]>,
         snapshot_ok: bool,
         forced: bool,
+        /// Whether deltas are suppressed for the contract.
+        suppressed: bool,
     }
 
     const LARGE_LEG: LoadCase = LoadCase {
@@ -11073,11 +11090,25 @@ mod tests {
         peer_summary: Some(DELTA_PEER),
         snapshot_ok: true,
         forced: false,
+        suppressed: false,
     };
     const SMALL_LEG: LoadCase = LoadCase {
         size: 4 * 1024,
         ..LARGE_LEG
     };
+
+    /// Suppress deltas for `key`, as repeated failures to apply them do.
+    fn suppress_deltas(
+        op_manager: &super::OpManager,
+        key: &ContractKey,
+        from: std::net::SocketAddr,
+    ) {
+        let memo = &op_manager.ring.delta_incompat;
+        for _ in 0..100 {
+            memo.note_delta_apply_failed(*key.id(), from);
+        }
+        assert!(memo.deltas_suppressed_peek(key.id()));
+    }
 
     /// Run `case`. Returns whether the leg put anything on the wire, how often
     /// it was counted as skipped for a busy handler, and how many queries the
@@ -11101,6 +11132,10 @@ mod tests {
                 StateSummary::from(summary.to_vec()),
                 crate::ring::interest::SummaryPopulationSource::Delivery,
             );
+        }
+        if case.suppressed {
+            let from = node.target.socket_addr().expect("peer addr");
+            suppress_deltas(&node.op_manager, &node.key, from);
         }
         if case.forced {
             node.op_manager.verify_soon.arm_forced_for_test(
@@ -11172,7 +11207,44 @@ mod tests {
             snapshot_ok: peer_summary.is_some(),
             ..leg
         };
+        let suppressed = |leg| LoadCase {
+            suppressed: true,
+            ..leg
+        };
         for (case, (sent, skipped), queries) in [
+            (
+                suppressed(to_peer("busy-probe", Some(BUSY_DELTA_PEER), LARGE_LEG)),
+                SKIPPED,
+                2,
+            ),
+            (
+                suppressed(to_peer(
+                    "overloaded-probe",
+                    Some(OVERLOADED_DELTA_PEER),
+                    LARGE_LEG,
+                )),
+                SKIPPED,
+                2,
+            ),
+            (
+                suppressed(to_peer("silent-probe", Some(SILENT_DELTA_PEER), LARGE_LEG)),
+                SKIPPED,
+                2,
+            ),
+            (
+                suppressed(to_peer(
+                    "busy-probe-small",
+                    Some(BUSY_DELTA_PEER),
+                    SMALL_LEG,
+                )),
+                SENT,
+                3,
+            ),
+            (
+                suppressed(to_peer("stale-probe", Some(DELTA_PEER), LARGE_LEG)),
+                SENT,
+                3,
+            ),
             (
                 summary("busy-summary", BUSY_SUMMARY_STATE, LARGE_LEG),
                 SKIPPED,
@@ -11991,18 +12063,7 @@ mod tests {
         assert_eq!(asked() - before, 2, "one summary query, one delta query");
 
         // Probe verdict: the same with deltas suppressed for the contract.
-        for _ in 0..100 {
-            op_manager
-                .ring
-                .delta_incompat
-                .note_delta_apply_failed(*key.id(), other_addr);
-        }
-        assert!(
-            op_manager
-                .ring
-                .delta_incompat
-                .deltas_suppressed_peek(key.id())
-        );
+        suppress_deltas(op_manager, &key, other_addr);
         let before = asked();
         let third_addr: std::net::SocketAddr = "127.0.0.1:47104".parse().unwrap();
         let third_pub = crate::transport::TransportPublicKey::from_bytes([10u8; 32]);

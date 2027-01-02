@@ -5956,12 +5956,12 @@ impl<T: TimeSource + Sync> InterestManager<T> {
     /// lacks — the semantic form of "is this peer stale?" used by the
     /// InterestSync heartbeat in place of a raw summary byte comparison.
     ///
-    /// Returns `Some(true)` when the contract's `get_state_delta` yields a
-    /// non-empty delta (genuine divergence), `Some(false)` when it is empty
+    /// Returns `Ok(true)` when the contract's `get_state_delta` yields a
+    /// non-empty delta (genuine divergence), `Ok(false)` when it is empty
     /// (converged despite differing summary bytes — the non-deterministic
-    /// serialization case that drove the #4857 summarize storm), or `None`
-    /// when the delta could not be computed (caller falls back to the byte
-    /// comparison via [`summary_indicates_stale_peer`]).
+    /// serialization case that drove the #4857 summarize storm), or an error
+    /// when the delta could not be computed (the heartbeat then falls back to
+    /// the byte comparison via [`summary_indicates_stale_peer`]).
     ///
     /// Unlike [`compute_delta`](Self::compute_delta) this deliberately does NOT
     /// apply the post-compute wire-efficiency gate: staleness detection wants
@@ -5989,7 +5989,7 @@ impl<T: TimeSource + Sync> InterestManager<T> {
     /// cold-cache worst case. Net: a converged pair costs at most one WASM
     /// `get_state_delta` per state change, not one per heartbeat.
     ///
-    /// Convergence caveat: the `Some(false)` "converged" verdict is only as
+    /// Convergence caveat: the `Ok(false)` "converged" verdict is only as
     /// correct as the contract's `get_state_delta` being a correct semilattice
     /// diff (empty delta iff our state adds nothing over their summary). A
     /// contract with a buggy diff could under-report divergence here exactly as
@@ -6001,7 +6001,7 @@ impl<T: TimeSource + Sync> InterestManager<T> {
         key: &ContractKey,
         their_summary: &StateSummary<'static>,
         our_summary: &StateSummary<'static>,
-    ) -> Option<bool> {
+    ) -> Result<bool, DeltaUnavailable> {
         use crate::contract::ContractHandlerEvent;
 
         let their_bytes = their_summary.as_ref();
@@ -6009,7 +6009,7 @@ impl<T: TimeSource + Sync> InterestManager<T> {
 
         // Fast path: shared in-memory delta cache, no contract round-trip.
         if let Some(verdict) = self.cached_staleness_verdict(key, their_bytes, our_bytes) {
-            return Some(verdict);
+            return Ok(verdict);
         }
 
         // Slow path: ask the contract for the delta of our state against their
@@ -6039,15 +6039,19 @@ impl<T: TimeSource + Sync> InterestManager<T> {
             Ok(ContractHandlerEvent::GetDeltaResponse { delta: Ok(d), .. }) => {
                 let has_change = !d.as_ref().is_empty();
                 self.cache_delta(key, their_bytes, our_bytes, d);
-                Some(has_change)
+                Ok(has_change)
             }
             Ok(ContractHandlerEvent::GetDeltaResponse { delta: Err(e), .. }) => {
                 tracing::debug!(
                     contract = %key,
                     error = %e,
-                    "Staleness delta probe failed — falling back to summary byte comparison"
+                    "Staleness delta probe failed"
                 );
-                None
+                Err(if e.is_handler_busy() {
+                    DeltaUnavailable::HandlerBusy(e.to_string())
+                } else {
+                    DeltaUnavailable::ComputeFailed(e.to_string())
+                })
             }
             Ok(other) => {
                 tracing::warn!(
@@ -6055,15 +6059,15 @@ impl<T: TimeSource + Sync> InterestManager<T> {
                     response = %other,
                     "Unexpected response to GetDeltaQuery (staleness probe)"
                 );
-                None
+                Err(DeltaUnavailable::ComputeFailed(other.to_string()))
             }
             Err(e) => {
                 tracing::debug!(
                     contract = %key,
                     error = %e,
-                    "Error computing staleness delta probe — falling back to byte comparison"
+                    "Error computing staleness delta probe"
                 );
-                None
+                Err(DeltaUnavailable::HandlerBusy(e.to_string()))
             }
         }
     }

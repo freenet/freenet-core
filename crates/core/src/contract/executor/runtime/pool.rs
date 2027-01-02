@@ -3917,9 +3917,11 @@ mod tests {
 
     /// #1745: a commit that will be fanned out leaves the new state's summary in
     /// the shared cache, computed once, so no broadcast leg asks for it. With no
-    /// neighbour hosting the contract there is no fan-out and no WASM call.
+    /// neighbour hosting the contract, or when this node neither hosts nor uses
+    /// it, no leg would send and there is no WASM call.
     ///
-    /// FALSIFY: drop the `warm_summary_for_fan_out` call, or its early return.
+    /// FALSIFY: drop the `warm_summary_for_fan_out` call, or either condition of
+    /// its early return.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_fanned_out_commit_caches_its_summary_once() {
         use crate::contract::executor::ContractExecutor;
@@ -3927,16 +3929,27 @@ mod tests {
 
         let (mut pool, op_manager, _notification_rx, _keep_alive) =
             pool_with_notifications("pool-1745-warm-summary").await;
-        let contract = tokio::task::spawn_blocking(|| {
-            crate::test_utils::load_contract(
-                "test-contract-update-validates-off",
-                Parameters::from(vec![45u8]),
+        let load = |tag: u8| async move {
+            tokio::task::spawn_blocking(move || {
+                crate::test_utils::load_contract(
+                    "test-contract-update-validates-off",
+                    Parameters::from(vec![tag]),
+                )
+            })
+            .await
+            .expect("join contract load")
+            .expect("load fixture contract")
+        };
+        let announce = |key: &ContractKey| {
+            op_manager.neighbor_hosting.handle_message(
+                &crate::transport::TransportPublicKey::from_bytes([7u8; 32]),
+                crate::message::NeighborHostingMessage::HostingAnnounce {
+                    added: vec![*key.id()],
+                    removed: vec![],
+                    is_response: true,
+                },
             )
-        })
-        .await
-        .expect("join contract load")
-        .expect("load fixture contract");
-        let key = contract.key();
+        };
         let wasm_calls = || {
             op_manager
                 .ring
@@ -3945,6 +3958,21 @@ mod tests {
                 .summarize_wasm_calls
         };
 
+        // A neighbour hosts it, but this node neither hosts nor uses it.
+        let contract = load(46).await;
+        announce(&contract.key());
+        pool.upsert_contract_state(
+            contract.key(),
+            Either::Left(WrappedState::new(vec![1u8; 4])),
+            RelatedContracts::default(),
+            Some(contract),
+        )
+        .await
+        .expect("install");
+        assert_eq!(wasm_calls(), 0);
+
+        let contract = load(45).await;
+        let key = contract.key();
         let _ = op_manager.ring.host_contract(
             key,
             4,
@@ -3964,14 +3992,7 @@ mod tests {
         assert_eq!(wasm_calls(), 0);
         assert_eq!(op_manager.cached_stored_summary(&key), None);
 
-        op_manager.neighbor_hosting.handle_message(
-            &crate::transport::TransportPublicKey::from_bytes([7u8; 32]),
-            crate::message::NeighborHostingMessage::HostingAnnounce {
-                added: vec![*key.id()],
-                removed: vec![],
-                is_response: true,
-            },
-        );
+        announce(&key);
         for (commits, tag) in [(1, 2u8), (2, 3u8)] {
             let state = WrappedState::new(vec![tag; 4]);
             pool.upsert_contract_state(
