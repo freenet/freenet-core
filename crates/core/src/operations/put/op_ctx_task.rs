@@ -70,6 +70,9 @@ pub(crate) async fn start_client_put(
     htl: usize,
     subscribe: bool,
     blocking_subscribe: bool,
+    // The client's claim on the listener it registered for `subscribe`, settled
+    // with the PUT's outcome. Dropped, so removed, if the PUT is not started.
+    subscribe_attempt: Option<crate::client_events::subscribe_attempt::ClientSubscribeAttempt>,
     client_put_permit: Option<crate::client_events::client_put_admission::ClientPutPermit>,
 ) -> Result<Transaction, OpError> {
     // Phase 7 egress self-block (#4300): refuse to originate a PUT for
@@ -146,6 +149,7 @@ pub(crate) async fn start_client_put(
                 htl,
                 subscribe,
                 blocking_subscribe,
+                subscribe_attempt,
                 Some(inflight_put_guard),
             ),
         )
@@ -165,6 +169,7 @@ async fn run_client_put(
     htl: usize,
     subscribe: bool,
     blocking_subscribe: bool,
+    subscribe_attempt: Option<crate::client_events::subscribe_attempt::ClientSubscribeAttempt>,
     inflight_put_guard: Option<crate::node::InflightPutGuard>,
 ) {
     #[cfg(any(test, feature = "testing"))]
@@ -184,6 +189,11 @@ async fn run_client_put(
     .await;
     #[cfg(any(test, feature = "testing"))]
     client_results::record(*key.id(), classify_put_outcome_for_op_stats(&outcome));
+    if let Some(attempt) = subscribe_attempt {
+        attempt
+            .settle(classify_put_outcome_for_op_stats(&outcome))
+            .await;
+    }
     deliver_outcome(&op_manager, client_tx, outcome);
 }
 
@@ -20843,6 +20853,7 @@ mod relay_probe_admission_tests {
             3,
             false,
             false,
+            None,
             Some(permit),
         )
         .await
@@ -20980,6 +20991,7 @@ mod relay_probe_admission_tests {
             5,
             false,
             false,
+            None,
             None,
         )
         .await

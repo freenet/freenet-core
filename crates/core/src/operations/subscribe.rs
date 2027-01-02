@@ -1030,9 +1030,9 @@ pub(crate) enum InterestOwner {
 /// neighbours when the node newly became interested.
 ///
 /// The clients' take is idempotent, so it runs on renewals too: a client
-/// whose own subscribe failed and whose upstream a renewal re-established, or
-/// one registered by a GET that started no op, gets the refcount from the
-/// next completion. A delegate's `add_local_client` is not idempotent
+/// whose GET or PUT succeeded but whose subscribe child failed, and whose
+/// upstream a renewal then established, gets the refcount from the next
+/// completion. A delegate's `add_local_client` is not idempotent
 /// (`ring::interest::Contract::add_client` counts every call), so renewals
 /// skip it: on every ~2-minute renewal it would leak the gauge unboundedly.
 ///
