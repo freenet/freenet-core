@@ -105,7 +105,7 @@ pub(crate) use disk_usage::{
 };
 use freenet_stdlib::prelude::{CodeHash, ContractInstanceId, ContractKey};
 use parking_lot::RwLock;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -734,7 +734,17 @@ impl HostingReasonStats {
 pub struct AddClientSubscriptionResult {
     /// Whether this was the first client for this contract.
     pub is_first_client: bool,
+    /// The registering request's claim on the subscription, or `None` when an
+    /// earlier request already established it, so this one has nothing to undo
+    /// if it fails. See [`LocalSubscribers::tentative`].
+    pub(crate) attempt: Option<SubscribeAttemptId>,
 }
+
+/// One client request trying to establish a subscription. Never reused, so a
+/// request that ends after its client unsubscribed and subscribed again cannot
+/// undo the newer subscription.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SubscribeAttemptId(u64);
 
 /// Outcome of an `add_downstream_subscriber` call. The variant
 /// distinguishes "the peer was newly added" from "the peer was already
@@ -962,6 +972,14 @@ pub(crate) struct LocalSubscribers {
     /// release one it never took (another holder's). Delegate subscriptions
     /// take their own refcounts and are not covered here.
     client_interest: Option<ContractKey>,
+    /// Clients in `clients` whose subscription no request has established yet,
+    /// each with its requests still trying. The listener is registered before
+    /// the request runs, so a client is here from its first registration until
+    /// one request succeeds (the entry goes, and the subscription stays until
+    /// the client ends it) or the last one fails (the subscription is removed,
+    /// which frees its slots). An entry goes with its client, and holds one id
+    /// per request in flight, so it needs no cap of its own.
+    tentative: HashMap<crate::client_events::ClientId, Vec<SubscribeAttemptId>>,
 }
 
 impl LocalSubscribers {
@@ -1100,6 +1118,9 @@ pub(crate) struct HostingManager {
     /// have to be mirrored into each reader, and the next reader added would
     /// silently miss it.
     client_subscriptions: DashMap<ContractInstanceId, LocalSubscribers>,
+
+    /// Source of [`SubscribeAttemptId`]s.
+    next_subscribe_attempt: AtomicU64,
 
     /// Clients whose `Disconnect` has already been swept. A request from such a
     /// client can still be in flight (client requests run as independent
@@ -1395,6 +1416,7 @@ impl HostingManager {
                 crate::util::HOT_DASHMAP_SHARDS,
             ),
             client_subscriptions: crate::util::compact_dashmap(),
+            next_subscribe_attempt: AtomicU64::new(0),
             disconnected_clients: Default::default(),
             hosting_cache: RwLock::new(HostingCache::new(budget_bytes, time_source.clone())),
             local_get_serves: AtomicU64::new(0),
@@ -3017,7 +3039,7 @@ impl HostingManager {
         // `clear_abandonment_by_instance_id` (canonical lock order:
         // `hosting_cache` -> `client_subscriptions`) so concurrent
         // unsubscribes cannot leave `tier0_was_subscribed` stale.
-        let (is_first_client, is_new_for_client) = {
+        let (is_first_client, is_new_for_client, attempt) = {
             let mut cache = self.hosting_cache.write();
             let mut entry = self.client_subscriptions.entry(*instance_id).or_default();
             // "First" WebSocket client: `hosting_started` telemetry keys on this,
@@ -3029,11 +3051,19 @@ impl HostingManager {
             // live snapshot of this client set's size, so a duplicate insert
             // into the set is a no-op and cannot inflate the count.
             let is_new_for_client = entry.clients.insert(client_id);
+            let attempt = if is_new_for_client || entry.tentative.contains_key(&client_id) {
+                let id =
+                    SubscribeAttemptId(self.next_subscribe_attempt.fetch_add(1, Ordering::Relaxed));
+                entry.tentative.entry(client_id).or_default().push(id);
+                Some(id)
+            } else {
+                None
+            };
             drop(entry);
             if is_new_for_client {
                 cache.clear_abandonment_by_instance_id(instance_id);
             }
-            (is_first_client, is_new_for_client)
+            (is_first_client, is_new_for_client, attempt)
         };
         debug!(
             contract = %instance_id,
@@ -3042,7 +3072,52 @@ impl HostingManager {
             is_new_for_client,
             "add_client_subscription: registered"
         );
-        AddClientSubscriptionResult { is_first_client }
+        AddClientSubscriptionResult {
+            is_first_client,
+            attempt,
+        }
+    }
+
+    /// A request succeeded: its client's subscription now stays until the
+    /// client ends it, whatever becomes of the client's other requests. A no-op
+    /// if the client has left since.
+    pub(crate) fn establish_client_subscription(
+        &self,
+        instance_id: &ContractInstanceId,
+        client_id: crate::client_events::ClientId,
+        attempt: SubscribeAttemptId,
+    ) {
+        if let Some(mut entry) = self.client_subscriptions.get_mut(instance_id) {
+            if entry
+                .tentative
+                .get(&client_id)
+                .is_some_and(|attempts| attempts.contains(&attempt))
+            {
+                entry.tentative.remove(&client_id);
+            }
+        }
+    }
+
+    /// A request failed. Returns whether its client's subscription must now be
+    /// removed: no request established it and none is still trying.
+    ///
+    /// The caller removes it under the client's subscription-change lock, which
+    /// it must already hold here, so a new registration cannot land in between.
+    /// Repeating the call repeats the answer.
+    pub(crate) fn abandon_subscribe_attempt(
+        &self,
+        instance_id: &ContractInstanceId,
+        client_id: crate::client_events::ClientId,
+        attempt: SubscribeAttemptId,
+    ) -> bool {
+        let Some(mut entry) = self.client_subscriptions.get_mut(instance_id) else {
+            return false;
+        };
+        let Some(attempts) = entry.tentative.get_mut(&client_id) else {
+            return false;
+        };
+        attempts.retain(|id| *id != attempt);
+        attempts.is_empty()
     }
 
     /// Take the clients' interest refcount for `key` if a WebSocket client is
@@ -3100,6 +3175,7 @@ impl HostingManager {
 
         if let Some(mut clients) = self.client_subscriptions.get_mut(instance_id) {
             clients.clients.remove(&client_id);
+            clients.tentative.remove(&client_id);
             if clients.clients.is_empty() {
                 released_interest = clients.client_interest.take();
             }
@@ -3126,6 +3202,29 @@ impl HostingManager {
         );
 
         (no_more_subscriptions, released_interest)
+    }
+
+    /// Whether `client_id` is registered for the contract.
+    pub(crate) fn is_client_subscribed(
+        &self,
+        instance_id: &ContractInstanceId,
+        client_id: crate::client_events::ClientId,
+    ) -> bool {
+        self.client_subscriptions
+            .get(instance_id)
+            .is_some_and(|entry| entry.clients.contains(&client_id))
+    }
+
+    /// Whether no request has established `client_id`'s subscription yet.
+    #[cfg(test)]
+    pub(crate) fn is_client_subscription_tentative(
+        &self,
+        instance_id: &ContractInstanceId,
+        client_id: crate::client_events::ClientId,
+    ) -> bool {
+        self.client_subscriptions
+            .get(instance_id)
+            .is_some_and(|entry| entry.tentative.contains_key(&client_id))
     }
 
     /// Check if there are any local subscriptions for a contract: a WebSocket
@@ -3820,6 +3919,7 @@ impl HostingManager {
             match self.client_subscriptions.get_mut(key.id()) {
                 Some(mut subscribers) => {
                     let clients = std::mem::take(&mut subscribers.clients).len();
+                    subscribers.tentative.clear();
                     let interest = usize::from(subscribers.client_interest.take().is_some());
                     (clients, interest, subscribers.delegates)
                 }
@@ -16189,6 +16289,34 @@ mod shrink_pacing_tests {
             "runtime batch drop must never shrink an existing higher startup hold when cache.len() > installed"
         );
     }
+    /// When a client leaves, by unsubscribing or by its contract's eviction,
+    /// its requests in flight lose their say: they neither establish nor remove
+    /// what it subscribes to next, even while another subscriber keeps the
+    /// contract's entry alive.
+    #[test]
+    fn requests_of_a_client_that_left_do_not_affect_its_next_subscription() {
+        for evicted in [false, true] {
+            let manager = HostingManager::new(10_000_000);
+            let key = key(778);
+            let id = key.id();
+            let client = crate::client_events::ClientId::next();
+            manager.add_delegate_subscription(&key);
+            let old = manager.add_client_subscription(id, client).attempt.unwrap();
+            if evicted {
+                manager.teardown_evicted_in_use_contract(&key);
+            } else {
+                manager.remove_client_from_contract(id, client);
+            }
+            assert!(!manager.is_client_subscription_tentative(id, client));
+
+            let new = manager.add_client_subscription(id, client).attempt.unwrap();
+            manager.establish_client_subscription(id, client, old);
+            assert!(manager.is_client_subscription_tentative(id, client));
+            assert!(!manager.abandon_subscribe_attempt(id, client, old));
+            assert!(manager.abandon_subscribe_attempt(id, client, new));
+        }
+    }
+
     #[test]
     fn concurrent_subscription_transitions_keep_tier0_was_subscribed_in_sync() {
         let manager = HostingManager::new(10_000_000);

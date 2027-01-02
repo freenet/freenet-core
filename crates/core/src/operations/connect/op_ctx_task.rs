@@ -1989,9 +1989,9 @@ async fn drive_relay_connect_with_env<'a, C: super::RelayContext + 'a>(
     // Acceptor answers this driver relayed upstream for the transaction; each
     // backs one failed-acceptor report naming that acceptor.
     let mut relayed_acceptors = super::RelayedAcceptors::default();
-    // The failed acceptor this driver last passed down to `forwarded_to` for
-    // re-routing. A report naming it from that hop is its answer that it could
-    // not re-route.
+    // The failed acceptor this driver last passed down for re-routing to
+    // `forwarded_to`, the hop that had answered with it. A report naming it from
+    // that hop is its answer that it could not re-route.
     let mut reroute_asked: Option<SocketAddr> = None;
 
     let initial_pre_budget = (state.request.ttl, state.request.uphill_budget);
@@ -2195,6 +2195,10 @@ async fn drive_relay_connect_with_env<'a, C: super::RelayContext + 'a>(
 
     // Drain re-entry replies (and any synthetic retry from an unsent or
     // disconnected forward) until terminal-or-TTL.
+    //
+    // The transaction's age alone does not bound this driver: it is read from
+    // the id, which the peer that made the transaction stamped with its own
+    // clock. The driver therefore also counts the time it has run itself.
     loop {
         if should_exit_for_ttl(&incoming_tx) || started.elapsed() >= crate::config::OPERATION_TTL {
             tracing::debug!(
@@ -2317,7 +2321,7 @@ async fn drive_relay_connect_with_env<'a, C: super::RelayContext + 'a>(
                 )
                 .await?;
                 state.response_forwarded = true;
-                relayed_acceptors.relayed(relayed_acceptor);
+                relayed_acceptors.relayed(relayed_acceptor, state.forwarded_to.clone());
                 pre_forward_budget = None;
                 active_connect_failed = None;
                 // Stay in the loop so a subsequent `ConnectFailed` can
@@ -2519,10 +2523,16 @@ async fn drive_relay_connect_with_env<'a, C: super::RelayContext + 'a>(
                 //       accept locally, or propagate ConnectFailed upstream).
                 let now = Instant::now();
                 active_connect_failed = Some(failed_acceptor_addr);
-                // Whether the joiner's side reports an acceptor whose answer
-                // this driver relayed. Any other report re-routes and scores at
-                // most the hop itself.
-                let backed = from_upstream && relayed_acceptors.take_backing(failed_acceptor_addr);
+                // The answer behind a report from the joiner's side of an
+                // acceptor whose answer this driver relayed. Any other report
+                // re-routes and scores at most the hop itself.
+                let backing = from_upstream
+                    .then(|| relayed_acceptors.take_backing(failed_acceptor_addr))
+                    .flatten();
+                let backed = backing.is_some();
+                let answered_by = backing.and_then(|answer| answer.hop);
+                let current_hop_answered =
+                    answered_by.is_some() && answered_by == state.forwarded_to;
                 let hop_gave_up = !from_upstream
                     && !is_synthetic_retry
                     && reroute_asked == Some(failed_acceptor_addr);
@@ -2531,6 +2541,16 @@ async fn drive_relay_connect_with_env<'a, C: super::RelayContext + 'a>(
                         failed_acceptor_addr,
                         false,
                         now,
+                    );
+                }
+                // A hop the relay has moved on from will not be asked to
+                // re-route, so its failed acceptor counts against it now. The
+                // current hop is charged below, unless it re-routes.
+                if let Some(earlier_hop) = answered_by.filter(|_| !current_hop_answered) {
+                    op_manager.connect_forward_estimator.write().record(
+                        &earlier_hop,
+                        desired_location,
+                        false,
                     );
                 }
                 if from_upstream
@@ -2559,7 +2579,8 @@ async fn drive_relay_connect_with_env<'a, C: super::RelayContext + 'a>(
                                 )
                                 .await?;
                                 state.response_forwarded = false;
-                                reroute_asked = backed.then_some(failed_acceptor_addr);
+                                reroute_asked =
+                                    current_hop_answered.then_some(failed_acceptor_addr);
                                 pre_forward_budget = None;
                                 continue;
                             }
@@ -2579,10 +2600,10 @@ async fn drive_relay_connect_with_env<'a, C: super::RelayContext + 'a>(
                 } else {
                     pre_forward_budget = None;
                 }
-                // The hop is charged when it was unreachable (a synthetic
-                // retry), when the acceptor it found failed, or when it
-                // answers that it could not re-route.
-                let hop_failed = is_synthetic_retry || backed || hop_gave_up;
+                // The current hop is charged when it was unreachable (a
+                // synthetic retry), when the acceptor it found failed, or when
+                // it answers that it could not replace that acceptor.
+                let hop_failed = is_synthetic_retry || current_hop_answered || hop_gave_up;
                 reroute_asked = None;
                 let failed_peer = state.forwarded_to.clone();
                 if let Some(ref fwd) = failed_peer {
@@ -3208,9 +3229,9 @@ mod tests {
     /// ConnectFailed arm ends at the `Request` arm); each call is required at
     /// statement position, so commenting one out fails the pin. The
     /// per-answer matching itself is unit-tested on `RelayedAcceptors`.
-    /// FALSIFY: delete `relayed_acceptors.relayed(relayed_acceptor);` in the
-    /// Response arm, replace the `take_backing` derivation of `backed`, or move
-    /// it after the `if state.response_forwarded {` re-route, and this fails.
+    /// FALSIFY: delete `relayed_acceptors.relayed(..);` in the Response arm,
+    /// replace the `take_backing` derivation of `backed`, or move it after the
+    /// `if state.response_forwarded {` re-route, and this fails.
     #[test]
     fn connect_failed_arm_scores_only_backed_reports_before_rerouting() {
         const SOURCE: &str = include_str!("op_ctx_task.rs");
@@ -3247,7 +3268,7 @@ mod tests {
         .expect("the relay Response arm no longer reads the relayed acceptor's address");
         let recorded = at_statement(
             response_region,
-            "relayed_acceptors.relayed(relayed_acceptor);",
+            "relayed_acceptors.relayed(relayed_acceptor, state.forwarded_to.clone());",
         )
         .expect(
             "the relay Response arm no longer records relayed acceptor answers; \
@@ -3264,11 +3285,19 @@ mod tests {
             .map(|o| cf_arm + o)
             .expect("relay Request arm not found after the ConnectFailed arm");
         let arm = &relay[cf_arm..cf_end];
-        let backed = at_statement(
-            arm,
-            "let backed = from_upstream && relayed_acceptors.take_backing(failed_acceptor_addr);",
-        )
-        .expect("ConnectFailed arm no longer derives `backed` from relayed answers");
+        let backing = at_statement(arm, "let backing = from_upstream")
+            .expect("ConnectFailed arm no longer looks up the relayed answer");
+        let backed = at_statement(arm, "let backed = backing.is_some();")
+            .expect("ConnectFailed arm no longer derives `backed` from relayed answers");
+        assert!(
+            backing < backed
+                && at_statement(
+                    &arm[backing..backed],
+                    ".then(|| relayed_acceptors.take_backing(failed_acceptor_addr))",
+                )
+                .is_some(),
+            "only a report from upstream may use up a relayed answer"
+        );
         let reroute = at_statement(arm, "if state.response_forwarded {")
             .expect("ConnectFailed arm re-route not found");
         assert!(
@@ -6106,6 +6135,9 @@ mod driver_timing_tests {
     /// A relay driver runs for `OPERATION_TTL` at most and gives its admission
     /// permit back. The clock behind the transaction's age stands still here, so
     /// the driver's own age is what ends it.
+    ///
+    /// FALSIFY: delete the `started.elapsed()` check in the driver's loop, and
+    /// this fails.
     #[tokio::test(start_paused = true)]
     async fn a_relay_driver_runs_for_the_operation_ttl_at_most() {
         let _clock = SimulationClock::set(1_700_000_000_000);
@@ -6211,6 +6243,7 @@ mod driver_timing_tests {
         _events: mpsc::Receiver<Either<NetMessage, NodeEvent>>,
         op_execution: mpsc::Receiver<(mpsc::Sender<WaiterReply>, NetMessage, Option<SocketAddr>)>,
         tx: Transaction,
+        desired: Location,
         upstream: SocketAddr,
         waiter: mpsc::Sender<WaiterReply>,
         hop: SocketAddr,
@@ -6236,6 +6269,7 @@ mod driver_timing_tests {
                 _events,
                 op_execution,
                 tx,
+                desired,
                 upstream,
                 waiter,
                 hop,
@@ -6269,6 +6303,18 @@ mod driver_timing_tests {
             (msg, target)
         }
 
+        async fn hop_rejects(&mut self) -> (NetMessage, SocketAddr) {
+            let rejected = WaiterReply::Reply(NetMessage::V1(NetMessageV1::Connect(
+                ConnectMsg::Rejected {
+                    id: self.tx,
+                    desired_location: self.desired,
+                },
+            )));
+            self.waiter.send(rejected).await.unwrap();
+            let (_, msg, target) = next_sent(&mut self.op_execution).await;
+            (msg, target)
+        }
+
         fn score(&self, p: &PeerKeyLocation) -> f64 {
             self.op_manager
                 .ring
@@ -6288,6 +6334,18 @@ mod driver_timing_tests {
                 .read()
                 .snapshot()
                 .2
+        }
+
+        /// How often the forward estimator recorded `hop` as having succeeded
+        /// and as having failed.
+        fn outcomes_of(&self, hop: SocketAddr) -> (usize, usize) {
+            let results = self
+                .op_manager
+                .connect_forward_estimator
+                .read()
+                .results_for(hop);
+            let succeeded = results.iter().filter(|r| **r == 1.0).count();
+            (succeeded, results.len() - succeeded)
         }
     }
 
@@ -6367,6 +6425,88 @@ mod driver_timing_tests {
             "re-routed: {msg:?}"
         );
         assert_eq!(relay.score(&acceptor), relay.unknown());
+    }
+
+    /// A relay whose first hop answered with two acceptors, was charged for the
+    /// first one and gave way to a second hop, which is returned too.
+    async fn moved_on_after_two_answers(
+        id: &str,
+        first: &PeerKeyLocation,
+        second: &PeerKeyLocation,
+    ) -> (ScoredRelay, SocketAddr) {
+        let mut relay = ScoredRelay::start(id, 3).await;
+        relay.hop_answers(first).await;
+        relay.hop_answers(second).await;
+        assert_eq!(relay.upstream_reports(first).await.1, relay.hop);
+        let (msg, second_hop) = relay.hop_reports(first).await;
+        assert!(is_request(&msg) && second_hop != relay.hop);
+        assert_eq!(relay.outcomes_of(relay.hop), (2, 1));
+        (relay, second_hop)
+    }
+
+    /// A failed acceptor counts against the hop that answered with it, also when
+    /// the relay has since moved on to another hop that has not answered yet.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_acceptor_is_charged_to_the_hop_that_answered_with_it() {
+        let (first, second) = (peer(25991), peer(25990));
+        let (mut relay, second_hop) =
+            moved_on_after_two_answers("relay-cf-earlier-hop", &first, &second).await;
+
+        let (msg, third_hop) = relay.upstream_reports(&second).await;
+        assert!(is_request(&msg), "re-routed: {msg:?}");
+        assert!(third_hop != relay.hop && third_hop != second_hop);
+        assert!(relay.score(&second) < relay.unknown());
+        assert_eq!(relay.outcomes_of(relay.hop), (2, 2), "its second failure");
+        assert_eq!(relay.outcomes_of(second_hop), (0, 0), "it found neither");
+    }
+
+    /// The same when the second hop has answered: it is asked to re-route, and
+    /// is not charged for an acceptor it never found if it cannot.
+    #[tokio::test(start_paused = true)]
+    async fn a_hop_asked_to_replace_another_hops_acceptor_is_not_charged_for_it() {
+        let (first, second, third) = (peer(25991), peer(25990), peer(25989));
+        let (mut relay, second_hop) =
+            moved_on_after_two_answers("relay-cf-earlier-hop-answered", &first, &second).await;
+        relay.hop_answers(&third).await;
+
+        let (_, target) = relay.upstream_reports(&second).await;
+        assert_eq!(target, second_hop, "passed down for re-routing");
+        assert_eq!(relay.outcomes_of(relay.hop), (2, 2), "its second failure");
+
+        let (msg, third_hop) = relay.hop_reports(&second).await;
+        assert!(is_request(&msg) && third_hop != second_hop);
+        assert_eq!(relay.outcomes_of(relay.hop), (2, 2), "charged once");
+        assert_eq!(relay.outcomes_of(second_hop), (1, 0));
+    }
+
+    /// What one hop was asked to re-route is not held against the next: once the
+    /// relay has moved on, after a rejection or by re-routing itself, a report of
+    /// the same acceptor from the new hop is not that hop giving up.
+    ///
+    /// FALSIFY: delete `reroute_asked = None;` in the Rejected arm (first case)
+    /// or in the ConnectFailed arm (second case), and this fails.
+    #[tokio::test(start_paused = true)]
+    async fn a_new_hop_is_not_charged_for_what_the_previous_one_was_asked() {
+        let (acceptor, stranger) = (peer(25991), peer(25990));
+        for (id, rejected) in [
+            ("relay-cf-reset-rejected", true),
+            ("relay-cf-reset-reroute", false),
+        ] {
+            let mut relay = ScoredRelay::start(id, 3).await;
+            relay.hop_answers(&acceptor).await;
+            assert_eq!(relay.upstream_reports(&acceptor).await.1, relay.hop);
+
+            let (msg, second_hop) = if rejected {
+                relay.hop_rejects().await
+            } else {
+                relay.upstream_reports(&stranger).await
+            };
+            assert!(is_request(&msg) && second_hop != relay.hop, "{id}: {msg:?}");
+
+            let (msg, third_hop) = relay.hop_reports(&acceptor).await;
+            assert!(is_request(&msg) && third_hop != second_hop, "{id}: {msg:?}");
+            assert_eq!(relay.outcomes_of(second_hop), (0, 0), "{id}");
+        }
     }
 
     /// A hop that disconnects while it was asked to replace a failed acceptor

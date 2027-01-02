@@ -267,7 +267,7 @@ fn parse_log_dir_max_bytes(raw: Option<&str>) -> u64 {
         Some(raw) => match raw.parse::<u64>() {
             Ok(bytes) if bytes >= MIN_LOG_DIR_MAX_BYTES => bytes,
             Ok(bytes) => {
-                eprintln!(
+                crate::stderr_line!(
                     "Warning: FREENET_LOG_DIR_MAX_BYTES={bytes} is below the minimum of \
                      {MIN_LOG_DIR_MAX_BYTES} bytes; using the default of {LOG_DIR_MAX_BYTES} \
                      bytes instead. A budget this small can be filled entirely by the current \
@@ -277,7 +277,7 @@ fn parse_log_dir_max_bytes(raw: Option<&str>) -> u64 {
                 LOG_DIR_MAX_BYTES
             }
             Err(_) => {
-                eprintln!(
+                crate::stderr_line!(
                     "Warning: FREENET_LOG_DIR_MAX_BYTES={raw:?} is not a valid byte count; \
                      using the default of {LOG_DIR_MAX_BYTES} bytes instead."
                 );
@@ -472,7 +472,7 @@ fn prune_log_files(mut files: Vec<LogFile>, cutoff: Option<std::time::SystemTime
     for (idx, file) in files.iter().enumerate() {
         if !live.contains(&idx) && cutoff.is_some_and(|c| file.modified < c) {
             if let Err(e) = std::fs::remove_file(&file.path) {
-                eprintln!(
+                crate::stderr_line!(
                     "Failed to remove old log file {}: {}",
                     file.path.display(),
                     e
@@ -496,7 +496,7 @@ fn prune_log_files(mut files: Vec<LogFile>, cutoff: Option<std::time::SystemTime
         let file = &files[idx];
         match std::fs::remove_file(&file.path) {
             Ok(()) => retained_bytes = retained_bytes.saturating_sub(file.size),
-            Err(e) => eprintln!(
+            Err(e) => crate::stderr_line!(
                 "Failed to enforce log dir size cap on {}: {}",
                 file.path.display(),
                 e
@@ -1068,7 +1068,7 @@ pub fn init_tracer(
         if let Some(log_dir) = log_dir {
             // Create log directory if it doesn't exist
             if let Err(e) = std::fs::create_dir_all(log_dir) {
-                eprintln!("Warning: Failed to create log directory: {e}");
+                crate::stderr_line!("Warning: Failed to create log directory: {e}");
                 // Fall back to stdout logging
                 return init_stdout_tracer(
                     default_filter,

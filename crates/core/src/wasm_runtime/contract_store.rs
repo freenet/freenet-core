@@ -258,14 +258,74 @@ impl ContractStore {
         }
     }
 
-    /// Whether the blob at `path` is as long as a complete blob of `code`. A
-    /// write that a crash or a full disk cut short leaves a shorter one. (A
-    /// blob of the right length can still hold wrong bytes: loading it checks
-    /// the hash.)
+    /// Whether the blob at `path` has a readable version and is as long as a
+    /// complete blob of `code`. A write that a crash or a full disk cut short
+    /// leaves a shorter one.
+    ///
+    /// This does not read the code itself, which would cost what the cache
+    /// saves. Wrong code bytes are found by the first lookup that loads the
+    /// blob, which empties it ([`Self::empty_damaged_blob`]), so that it fails
+    /// this check from then on.
     fn blob_is_whole(path: &std::path::Path, code: &ContractCode<'_>) -> bool {
-        // `to_bytes_versioned` puts an 8-byte version and the code hash first.
+        // `to_bytes_versioned` puts the version and the code hash first. The
+        // only version so far is written as zero.
+        const VERSION: [u8; 8] = [0; 8];
         const HEADER_LEN: u64 = 8 + 32;
-        std::fs::metadata(path).is_ok_and(|m| m.len() == HEADER_LEN + code.data().len() as u64)
+        let read_start = || -> std::io::Result<(u64, [u8; 8])> {
+            let mut file = std::fs::File::open(path)?;
+            let mut version = [0xFF; 8];
+            std::io::Read::read_exact(&mut file, &mut version)?;
+            Ok((file.metadata()?.len(), version))
+        };
+        read_start().is_ok_and(|(len, version)| {
+            version == VERSION && len == HEADER_LEN + code.data().len() as u64
+        })
+    }
+
+    /// Empty the blob at `path` if the code in it does not hash to `code_hash`.
+    ///
+    /// The next GET caches the code it fetched before it asks whether this node
+    /// holds the code, and [`Self::blob_is_whole`] would accept the damaged
+    /// blob. Emptied, it is treated like one that a crash cut short, and
+    /// storing the code replaces it.
+    ///
+    /// This needs no `contract_blob_lock`, which not every caller can reach.
+    /// `store_contract` never writes into an existing blob but renames a new
+    /// file over it, so the file opened here is either the damaged one, even if
+    /// it is replaced meanwhile, or the new one, whose hash is right. Deleting
+    /// by path could delete the replacement.
+    ///
+    /// A blob whose version is unknown is not emptied, because a later release
+    /// may have written it. `blob_is_whole` refuses it, so storing the code
+    /// still replaces it.
+    fn empty_damaged_blob(path: &std::path::Path, code_hash: &CodeHash) {
+        let empty = || -> std::io::Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)?;
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut file, &mut bytes)?;
+            if bytes.is_empty() {
+                // Another lookup emptied it first.
+                return Ok(());
+            }
+            let (code, _ver) = ContractCode::load_versioned_from_bytes(bytes)?;
+            if code.hash() != code_hash {
+                file.set_len(0)?;
+            }
+            Ok(())
+        };
+        // A blob that is gone was removed meanwhile, which is as good.
+        if let Err(error) = empty()
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "Could not empty a damaged contract .wasm blob"
+            );
+        }
     }
 
     /// Install the test-only post-blob-write hook (issue #4216 regression test).
@@ -340,7 +400,8 @@ impl ContractStore {
         // Loading hashes the bytes but does not compare the result with
         // anything, so a damaged blob loads without error. Caching it would
         // hand the damaged bytes to every executor. `None` sends a GET to the
-        // network, and storing the code it brings back replaces the blob.
+        // network, and storing the code it brings back replaces the blob, which
+        // is emptied here because that code is cached before it is stored.
         if code.hash() != &code_hash {
             tracing::warn!(
                 contract = %key,
@@ -349,6 +410,7 @@ impl ContractStore {
                 path = %key_path.display(),
                 "Contract .wasm blob on disk is damaged; not serving it"
             );
+            Self::empty_damaged_blob(&key_path, &code_hash);
             return None;
         }
         let params = params.clone().into_owned();
@@ -365,8 +427,9 @@ impl ContractStore {
     ///
     /// Verifies `CodeHash::from_code(code.data()) == *code_hash` before
     /// returning or caching. If an on-disk `.wasm` blob is corrupted, logs a
-    /// warning, invalidates the cache entry, and returns `None` so callers fall
-    /// back to fetching fresh WASM over the wire.
+    /// warning, invalidates the cache entry, empties the blob so that storing
+    /// the code replaces it, and returns `None` so callers fall back to fetching
+    /// fresh WASM over the wire.
     pub fn fetch_code_by_hash_from(
         contract_cache: &SharedCodeCache,
         contracts_dir: &std::path::Path,
@@ -431,6 +494,7 @@ impl ContractStore {
                 "Corrupted contract .wasm blob on disk failed BLAKE3 integrity check"
             );
             contract_cache.invalidate(code_hash);
+            Self::empty_damaged_blob(&key_path, code_hash);
             return None;
         }
 
@@ -767,7 +831,10 @@ impl ContractStore {
     ///
     /// A blob kept for a corrupted row is deleted at the first startup that
     /// finds no row using it ([`Self::delete_unused_blobs`]).
-    pub fn remove_contract(&mut self, key: &ContractKey) -> RuntimeResult<()> {
+    ///
+    /// Returns the code hash whose blob is now gone, or `None` if the blob was
+    /// kept, so the caller can drop what it derived from that code.
+    pub fn remove_contract(&mut self, key: &ContractKey) -> RuntimeResult<Option<CodeHash>> {
         // Serialize against concurrent `store_contract` on the SAME shared code
         // hash across sibling-executor `ContractStore`s (issue #4216). Holding
         // the shared lock from the index read through the blob delete and the
@@ -918,7 +985,7 @@ impl ContractStore {
         );
         super::delegate_interest::release_contract(key.id());
 
-        Ok(())
+        Ok((!code_still_referenced).then_some(contract_hash))
     }
 
     /// Returns true if the WASM code blob for `code_hash` is already present on
@@ -946,8 +1013,11 @@ impl ContractStore {
     /// blob-rewrite safety in `store_contract`. Disk is authoritative for "are
     /// the bytes on disk right now".
     ///
-    /// A damaged blob counts as stored. `store_contract` still replaces it, and
-    /// the next `refresh_wasm` picks up the difference in size.
+    /// A damaged blob counts as stored. `store_contract` still replaces it,
+    /// unless its code is cached and no lookup has read the damaged blob yet (it
+    /// has the right length, see `blob_is_whole`); the first lookup that reads
+    /// it makes the next store replace it. The next `refresh_wasm` picks up the
+    /// difference in size.
     pub fn code_blob_stored(&self, code_hash: &CodeHash) -> bool {
         self.contracts_dir
             .join(code_hash.encode())
@@ -1874,8 +1944,9 @@ mod test {
                     contract,
                 )))?;
                 assert!(blob.exists());
-                store.remove_contract(&key)?;
+                let gone = store.remove_contract(&key)?;
                 assert_eq!(blob.exists(), kept, "{case}, {key}");
+                assert_eq!(gone, (!kept).then_some(*key.code_hash()), "{case}");
             }
             // A row that names neither an instance nor a code keeps nothing.
             store.db.remove_contract_index(&sibling)?;
@@ -3440,6 +3511,76 @@ mod test {
             );
         }
         Ok(())
+    }
+
+    /// A blob of the right length with wrong bytes is replaced too, whichever
+    /// lookup reads it first after a restart, and although the code is cached by
+    /// the time the store is asked whether it holds it.
+    #[tokio::test]
+    async fn cached_code_does_not_hide_a_blob_with_wrong_bytes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // The first and last byte of the version, and of the code.
+        for damaged_byte in [0, 7, 40, 103] {
+            for by_hash in [true, false] {
+                let case = format!("damaged_byte = {damaged_byte}, by_hash = {by_hash}");
+                let contract_dir = crate::util::tests::get_temp_dir();
+                let db = create_test_db(contract_dir.path()).await;
+                let (contract, container, blob, path) = blob_fixture(contract_dir.path());
+                let code_hash = *contract.key().code_hash();
+                ContractStore::new(contract_dir.path().into(), 10_000, db.clone())?
+                    .store_contract(container.clone())?;
+                let mut damaged = blob.clone();
+                damaged[damaged_byte] ^= 0xFF;
+                std::fs::write(&path, &damaged)?;
+
+                // After a restart.
+                let mut store = ContractStore::new(contract_dir.path().into(), 10_000, db)?;
+                let held = |store: &ContractStore| {
+                    store
+                        .fetch_contract(contract.key(), contract.params())
+                        .is_some()
+                };
+                if by_hash {
+                    assert!(store.fetch_code_by_hash(&code_hash).is_none(), "{case}");
+                } else {
+                    assert!(!held(&store), "{case}");
+                }
+                store
+                    .contract_cache
+                    .insert(code_hash, contract.code().clone());
+                assert!(!held(&store), "{case}");
+
+                store.store_contract(container)?;
+                assert_eq!(std::fs::read(&path)?, blob, "{case}");
+                // From disk, as after the next restart.
+                store.contract_cache.invalidate(&code_hash);
+                assert!(held(&store), "{case}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Another executor may replace a damaged blob between the lookup that found
+    /// the damage and the emptying, which must then leave the new blob alone. It
+    /// also leaves a blob of an unknown version, which a later release may have
+    /// written.
+    #[test]
+    fn only_a_damaged_blob_is_emptied() {
+        let dir = tempfile::tempdir().unwrap();
+        let (contract, _, blob, path) = blob_fixture(dir.path());
+        let mut unknown_version = blob.clone();
+        unknown_version[7] = 1;
+        let mut damaged = blob.clone();
+        damaged[103] ^= 0xFF;
+        for (before, after) in [
+            (&blob, &blob),
+            (&unknown_version, &unknown_version),
+            (&damaged, &Vec::new()),
+        ] {
+            std::fs::write(&path, before).unwrap();
+            ContractStore::empty_damaged_blob(&path, contract.key().code_hash());
+            assert_eq!(&std::fs::read(&path).unwrap(), after);
+        }
     }
 
     fn temporary_blobs(dir: &std::path::Path) -> Vec<std::ffi::OsString> {

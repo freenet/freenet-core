@@ -1382,12 +1382,7 @@ async fn run_network_node_with_signals(
                             || "the Freenet state directory".to_string(),
                             |d| d.display().to_string(),
                         );
-                        // Not `eprintln!`, which panics when stderr cannot be
-                        // written (a full disk under the supervisor's log).
-                        use std::io::Write as _;
-                        #[allow(clippy::let_underscore_must_use)]
-                        let _ = writeln!(
-                            std::io::stderr(),
+                        freenet::stderr_line!(
                             "Freenet: auto-update is LOCKED OUT on this node (repeated failed \
                          installs, #3934, or an unreadable failure counter). After failed installs it \
                          retries at most once a day; an unreadable counter stays locked until it can be read. Run `freenet \
@@ -3278,7 +3273,9 @@ fn main() {
                              the service supervisor to apply it and restart.",
                             update.new_version,
                         );
-                        eprintln!("Update needed, exiting for service wrapper to handle update...");
+                        freenet::stderr_line!(
+                            "Update needed, exiting for service wrapper to handle update..."
+                        );
                     }
                     SupervisorStatus::SupervisedUnverified => {
                         // Under systemd but without our authoritative marker: the
@@ -3296,7 +3293,7 @@ fn main() {
                              ExecStopPost that runs `freenet update` on exit 42).",
                             update.new_version,
                         );
-                        eprintln!(
+                        freenet::stderr_line!(
                             "Update {} detected, exiting with code {EXIT_CODE_UPDATE_NEEDED} for a \
                              service supervisor to apply it. If updates do not apply, reinstall \
                              with `freenet service install`.",
@@ -3316,7 +3313,7 @@ fn main() {
                              a service so future updates apply automatically.",
                             update.new_version,
                         );
-                        eprintln!(
+                        freenet::stderr_line!(
                             "WARNING: update {} detected but no service supervisor was found. \
                              Exiting with code {EXIT_CODE_UPDATE_NEEDED} WITHOUT applying the \
                              update. Run `freenet update` and relaunch, or install Freenet as a \
@@ -3330,14 +3327,14 @@ fn main() {
             // Another instance is already running — exit cleanly so systemd
             // does not enter a restart loop.
             if e.downcast_ref::<AlreadyRunningError>().is_some() {
-                eprintln!(
+                freenet::stderr_line!(
                     "Another freenet instance is already running. \
                      Exiting without error to avoid restart loop."
                 );
                 std::process::exit(EXIT_CODE_ALREADY_RUNNING);
             }
             if e.downcast_ref::<PortInUseError>().is_some() {
-                eprintln!("Error: {e}");
+                freenet::stderr_line!("Error: {e}");
                 std::process::exit(commands::auto_update::EXIT_CODE_PORT_IN_USE);
             }
             if let Some(conflict) = ClientApiPortInUse::find_in_chain(&e) {
@@ -3358,20 +3355,20 @@ fn main() {
                     probe_reaches_conflict,
                 );
                 let (code, msg) = classify_bind_conflict_exit(occupant, conflict_addr, pid, &e);
-                eprintln!("{msg}");
+                freenet::stderr_line!("{msg}");
                 std::process::exit(code);
             }
             // The update-check task died (#5974): a code of its own, so that
             // supervisors restart the node while the post-update rollback does
             // not count it as a crash (see EXIT_CODE_UPDATE_TASK_ENDED).
             if e.downcast_ref::<UpdateTaskEndedError>().is_some() {
-                eprintln!(
+                freenet::stderr_line!(
                     "Error: {e}. Exiting with code {EXIT_CODE_UPDATE_TASK_ENDED} for the service \
                      supervisor to restart the node."
                 );
                 std::process::exit(EXIT_CODE_UPDATE_TASK_ENDED);
             }
-            eprintln!("Error: {e:?}");
+            freenet::stderr_line!("Error: {e:?}");
             std::process::exit(1);
         }
     }

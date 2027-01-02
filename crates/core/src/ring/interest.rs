@@ -4007,6 +4007,14 @@ impl<T: TimeSource + Sync> InterestManager<T> {
         !was_interested
     }
 
+    /// Whether this node is registered as hosting `contract`
+    /// ([`Self::register_local_hosting`]), whatever else it is interested for.
+    pub(crate) fn is_registered_host(&self, contract: &ContractKey) -> bool {
+        self.local_interests
+            .get(contract)
+            .is_some_and(|entry| entry.hosting)
+    }
+
     /// Unregister that we're hosting a contract locally.
     /// Returns true if this caused us to lose interest (no other reasons remain).
     pub fn unregister_local_hosting(&self, contract: &ContractKey) -> bool {
@@ -4519,11 +4527,7 @@ impl<T: TimeSource + Sync> InterestManager<T> {
                 // the first pass after that.
                 continue;
             }
-            let flagged = self
-                .local_interests
-                .get(&key)
-                .is_some_and(|entry| entry.hosting);
-            if flagged && !is_hosted(&key) {
+            if self.is_registered_host(&key) && !is_hosted(&key) {
                 let lost = self.clear_local_hosting_flag(&key);
                 if is_hosted(&key) {
                     // Re-hosted between the check and the clear: put the flag

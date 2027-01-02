@@ -1918,6 +1918,30 @@ impl Runtime {
     }
 }
 
+impl Runtime {
+    /// Remove an evicted contract from the contract store and, if no stored
+    /// contract runs its code any more, drop the compiled module too.
+    ///
+    /// The rollback of a rejected new contract uses
+    /// `ContractStoreBridge::remove_contract` instead, which keeps the module:
+    /// `code_compiled` must go on reporting that the compile cache on disk
+    /// already holds it, or each retry is charged for it again.
+    pub(crate) fn remove_evicted_contract(&mut self, key: &ContractKey) -> RuntimeResult<()> {
+        if let Some(code_hash) = self.contract_store.remove_contract(key)? {
+            // Unmap the code after the cache lock is released. A compile still
+            // running elsewhere can insert the module again afterwards; idle
+            // eviction drops that one.
+            let module = self
+                .contract_modules
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&code_hash);
+            drop(module);
+        }
+        Ok(())
+    }
+}
+
 impl super::contract::ContractStoreBridge for Runtime {
     fn code_hash_from_id(&self, id: &ContractInstanceId) -> Option<CodeHash> {
         self.contract_store.code_hash_from_id(id)
