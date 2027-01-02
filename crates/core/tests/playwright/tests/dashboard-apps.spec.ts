@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Page } from "./fixtures";
 
 // The app list on the Apps tab, and finding a known app by name in a contract
 // table (`home_page/known_apps.rs`, `style.css`, `dashboard.js`).

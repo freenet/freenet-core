@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Page } from "./fixtures";
 
 // The dashboard's /routing page and the per-peer page's browser behaviour
 // (#5794).

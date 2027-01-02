@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Page } from "./fixtures";
 
 // Browser tests for the top-level Apps / Diagnostics tabs on `/`
 // (`home_page/assets/home.html`, `style.css`, `dashboard.js`).

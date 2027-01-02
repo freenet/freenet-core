@@ -37,6 +37,30 @@ export default defineConfig({
   reporter: process.env.CI ? [["github"], ["list"]] : "list",
   use: {
     baseURL: shellUrl,
+    // The home page asks api.github.com for the latest release when localStorage
+    // has no answer from the last 12 hours, and every test starts with an empty
+    // profile. GitHub allows 60 such calls an hour per address, so start each
+    // test with an answer stored. v0.0.0 is never newer than the node, so no
+    // update badge appears. tests/fixtures.ts fails a test that still calls.
+    storageState: {
+      cookies: [],
+      origins: shellUrl
+        ? [
+            {
+              origin: new URL(shellUrl).origin,
+              localStorage: [
+                {
+                  name: "freenet-update-check",
+                  value: JSON.stringify({
+                    tag: "v0.0.0",
+                    checkedAt: Date.now(),
+                  }),
+                },
+              ],
+            },
+          ]
+        : [],
+    },
     headless: true,
     trace: "retain-on-failure",
     // Capture console + page errors for the CSP-violation assertions.

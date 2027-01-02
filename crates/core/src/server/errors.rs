@@ -41,6 +41,21 @@ pub(super) enum WebSocketApiError {
     ContractNotFound {
         instance_id: ContractInstanceId,
     },
+    /// A peer offered the contract, but its download broke off and no retry
+    /// delivered it. `cause` is the node's own error text, for the log only.
+    ///
+    /// The node reports this as `ErrorKind::OperationError`, the same kind as a
+    /// terminal failure, so the gateway recognises it by the fetch's progress
+    /// cell (`util::get_progress`), not by the kind or the text.
+    ///
+    /// It gets the auto-refreshing retry page, like a fetch that stalled, and
+    /// at the same cost: a tab open on a contract that never finishes
+    /// downloading tries again every `RETRY_REFRESH_SECS`. The objection to
+    /// that page on `ContractNotFound` does not apply: a mistyped key has no
+    /// peer that offers it.
+    DownloadInterrupted {
+        cause: String,
+    },
 }
 
 impl WebSocketApiError {
@@ -65,6 +80,9 @@ impl WebSocketApiError {
                     "Contract not found on the network yet: {}",
                     instance_id.encode()
                 )
+            }
+            WebSocketApiError::DownloadInterrupted { cause } => {
+                format!("Contract download interrupted: {cause}")
             }
         }
     }
@@ -117,8 +135,9 @@ impl IntoResponse for WebSocketApiError {
         // timeouts AND the node emits it for terminal failures (e.g. a locally
         // banned contract, exhausted GET). Treating it as transient would
         // serve an infinite auto-refresh page for those terminal errors. The
-        // transient GET cases now use RequestError(Timeout) / ChannelClosed
-        // (see handle_get_response in path_handlers.rs), which are caught below.
+        // transient GET cases now use RequestError(Timeout) / ChannelClosed /
+        // DownloadInterrupted (see handle_get_response and run_contract_fetch
+        // in path_handlers.rs), which are caught below.
         let is_transient = matches!(
             &self,
             WebSocketApiError::AxumError {
@@ -134,7 +153,7 @@ impl IntoResponse for WebSocketApiError {
                     // The GET fetch stalled or hit its ceiling — the canonical #3472
                     // transient case. Synthesized by handle_get_response.
                     | ErrorKind::RequestError(RequestError::Timeout)
-            }
+            } | WebSocketApiError::DownloadInterrupted { .. }
         );
 
         // `true` when the body below is node-authored MARKUP (the retry page)
@@ -153,9 +172,7 @@ impl IntoResponse for WebSocketApiError {
             // Log the cause so operators can distinguish a fast op error
             // from a slow-loading contract without changing the user-facing
             // retry page.
-            if let WebSocketApiError::AxumError { error } = &self {
-                tracing::info!(%error, "serving retry page for transient contract-fetch error");
-            }
+            tracing::info!(error = %self, "serving retry page for transient contract-fetch error");
             body_is_trusted_markup = true;
             (StatusCode::SERVICE_UNAVAILABLE, retry_loading_page())
         } else {
@@ -174,10 +191,11 @@ impl IntoResponse for WebSocketApiError {
                 err @ WebSocketApiError::MissingContract { .. } => {
                     (StatusCode::NOT_FOUND, err.error_message())
                 }
-                // Handled by the `is_not_found_yet` branch above; this arm only
-                // keeps the match exhaustive. If it ever renders, that branch was
-                // edited out and the explanatory page went with it.
-                err @ WebSocketApiError::ContractNotFound { .. } => {
+                // Handled by the `is_not_found_yet` and `is_transient` branches
+                // above; this arm only keeps the match exhaustive. If it ever
+                // renders, that branch was edited out and its page went with it.
+                err @ (WebSocketApiError::ContractNotFound { .. }
+                | WebSocketApiError::DownloadInterrupted { .. }) => {
                     (StatusCode::SERVICE_UNAVAILABLE, err.error_message())
                 }
                 WebSocketApiError::AxumError { error } => {
@@ -232,8 +250,27 @@ fn set_retry_headers(response: &mut Response) {
 /// framed page, or one at a custom domain's clean URL (where `/` is the app itself),
 /// asks the user to reload the tab instead. The 503 status code (set by the caller)
 /// tells programmatic clients the node is not yet ready.
+///
+/// The logo is put into the page itself. At a custom domain the path the asset
+/// refers to belongs to the app, so a request for it would not reach the node's
+/// logo.
 fn connecting_page() -> String {
-    include_str!("errors/assets/connecting.html").to_string()
+    let mut logo = include_str!("home_page/assets/static/freenet-logo.svg").to_string();
+    // `%` first, so the escapes themselves are not escaped again.
+    for (raw, escaped) in [
+        ("%", "%25"),
+        ("#", "%23"),
+        ("\"", "%22"),
+        ("<", "%3C"),
+        (">", "%3E"),
+        ("\n", "%0A"),
+    ] {
+        logo = logo.replace(raw, escaped);
+    }
+    include_str!("errors/assets/connecting.html").replace(
+        "/dashboard-assets/freenet-logo.svg",
+        &format!("data:image/svg+xml,{logo}"),
+    )
 }
 
 /// How often the retry page reloads (seconds).  Long enough for a
@@ -396,6 +433,45 @@ mod tests {
             axum::http::header::RETRY_AFTER,
         ] {
             assert!(response.headers().contains_key(&header), "{header}");
+        }
+    }
+
+    /// On a custom domain every path but a few reserved ones is the app's, so
+    /// `/dashboard-assets/freenet-logo.svg` is looked up in the app there and
+    /// the page showed a broken image. The page must bring its logo with it.
+    #[tokio::test]
+    async fn connecting_page_carries_its_logo_inline() {
+        let response = WebSocketApiError::AxumError {
+            error: ErrorKind::EmptyRing,
+        }
+        .into_response();
+        let raw = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let page = String::from_utf8(raw.to_vec()).unwrap();
+        assert!(
+            !page.contains("/dashboard-assets/"),
+            "the connecting page must not load anything from the node's own paths"
+        );
+
+        let uris: Vec<&str> = page
+            .split('"')
+            .filter_map(|attr| attr.strip_prefix("data:image/svg+xml,"))
+            .collect();
+        assert_eq!(uris.len(), 2, "the icon and the logo image");
+        for uri in uris {
+            // A URL ends at `#`, and browsers drop raw newlines from it.
+            assert!(!uri.contains(['#', '<', '>', '\n']), "{uri}");
+            let mut pieces = uri.split('%');
+            let mut svg = pieces.next().unwrap().to_string();
+            for piece in pieces {
+                svg.push(char::from(u8::from_str_radix(&piece[..2], 16).unwrap()));
+                svg.push_str(&piece[2..]);
+            }
+            assert_eq!(
+                svg,
+                include_str!("home_page/assets/static/freenet-logo.svg")
+            );
         }
     }
 

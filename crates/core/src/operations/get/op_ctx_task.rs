@@ -765,6 +765,16 @@ async fn drive_client_get_inner(
                 }
             };
 
+            // `abort_cause` is set only if the GET is about to fail for it: a later
+            // attempt that delivered clears it. Clients get the same error
+            // either way; a web gateway fetch learns here that trying again
+            // can help. The last failed attempt decides.
+            if streaming_assembly
+                .abort_cause
+                .is_some_and(stream_abort_cause_is_reaskable)
+            {
+                crate::util::get_progress::note_download_interrupted();
+            }
             let host_result = build_host_response(
                 op_manager,
                 &instance_id,
@@ -16305,6 +16315,130 @@ mod route_attempt_driver_tests {
             runs.push(attempts);
         }
         assert_eq!(runs[0], runs[1], "both failures get the same retries");
+    }
+
+    /// A web gateway fetch learns from its progress cell whether its GET failed
+    /// because the download was interrupted, which trying again can fix. Every
+    /// client still gets the `OperationError` that names the contract.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn only_an_interrupted_download_is_noted_for_the_gateway() {
+        use crate::operations::orphan_streams::OrphanStreamError as Claim;
+        use crate::util::get_progress::{NodeKey, ProgressRegistration, with_progress_scope};
+        #[derive(Clone, Copy)]
+        enum Then {
+            StreamAgain,
+            NotFound,
+            InlineWithoutCode,
+        }
+        let invalid = StreamError::InvalidFragment {
+            message: "bad".into(),
+        };
+        for (label, seed, failure, then, interrupted) in [
+            (
+                "get-note-every-claim-times-out",
+                201u8,
+                StreamFailure::Claim(Claim::Timeout),
+                Then::StreamAgain,
+                true,
+            ),
+            (
+                "get-note-every-stream-stalls",
+                202u8,
+                StreamFailure::Assembly(StreamError::InactivityTimeout),
+                Then::StreamAgain,
+                true,
+            ),
+            (
+                "get-note-retries-find-nothing",
+                203u8,
+                StreamFailure::Assembly(StreamError::Cancelled),
+                Then::NotFound,
+                true,
+            ),
+            (
+                "get-note-corrupt-payload",
+                204u8,
+                StreamFailure::Assembly(invalid),
+                Then::StreamAgain,
+                false,
+            ),
+            // The retry delivered, and the GET failed for another reason: the
+            // contract's code is missing.
+            (
+                "get-note-later-failure-is-not-the-stream",
+                205u8,
+                StreamFailure::Claim(Claim::Timeout),
+                Then::InlineWithoutCode,
+                false,
+            ),
+        ] {
+            let (op_manager, rx, peers, _guards, _store) =
+                op_manager_with_peers_and_store(label, 3).await;
+            let instance_id = ContractInstanceId::new([seed; 32]);
+            let failures = match then {
+                Then::StreamAgain => 1000,
+                Then::NotFound | Then::InlineWithoutCode => 1,
+            };
+            assembly_fault_injection::inject_stream_failures(
+                key_for(instance_id),
+                failures,
+                failure,
+            );
+            serve_attempts(
+                op_manager.clone(),
+                rx,
+                crate::message::TransactionType::Get,
+                move |i, msg, _| {
+                    if !is_request(msg) {
+                        return Step {
+                            hop: None,
+                            answer: Answer::DropWaiter,
+                        };
+                    }
+                    let reply = match then {
+                        Then::NotFound if i > 0 => not_found(msg, instance_id),
+                        Then::InlineWithoutCode if i > 0 => found(msg, instance_id),
+                        Then::StreamAgain | Then::NotFound | Then::InlineWithoutCode => {
+                            streaming_header(msg, instance_id, StreamId::next(), 64)
+                        }
+                    };
+                    Step {
+                        hop: Some(peers[i % peers.len()].clone()),
+                        answer: Answer::Reply(reply),
+                    }
+                },
+            );
+            let client = crate::client_events::ClientId::next();
+            let node = NodeKey::of(&op_manager);
+            let registration = ProgressRegistration::register(node, client).unwrap();
+            let outcome = with_progress_scope(
+                node,
+                client,
+                drive_client_get_inner(
+                    &op_manager,
+                    Transaction::new::<GetMsg>(),
+                    instance_id,
+                    true,
+                    false,
+                    false,
+                ),
+            )
+            .await
+            .expect("driver returns an outcome");
+            let DriverOutcome::Publish(Err(error)) = outcome else {
+                panic!("{label}: expected a published error, got {outcome:?}");
+            };
+            assert!(
+                matches!(error.kind(), ErrorKind::OperationError { cause }
+                    if cause.contains(&instance_id.to_string())),
+                "{label}: {error:?}"
+            );
+            assert_eq!(
+                registration.cell().download_interrupted(),
+                interrupted,
+                "{label}: {error}"
+            );
+        }
     }
 
     /// End to end through a real stream handle: a stream the transport

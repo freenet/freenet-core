@@ -1,4 +1,4 @@
-import { test, expect, type Locator, type Page } from "@playwright/test";
+import { test, expect, type Locator, type Page } from "./fixtures";
 
 // Browser tests for reading and operating the dashboard while it refreshes
 // (`home_page/assets/dashboard.js`): the refresh replaces everything inside

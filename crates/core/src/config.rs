@@ -640,10 +640,11 @@ fn redundant_key_spellings(
 ///
 /// Getting this wrong here is worse than in `config.toml`, because the failure
 /// is INTERMITTENT: the local-cache read on the remote-index-success path
-/// swallows parse errors, while the fallback path propagates them. A node would
-/// run happily for months and then refuse to start the first time freenet.org
-/// was unreachable — the exact outage in which the cache is supposed to save
-/// it, and long after the edit that caused it.
+/// swallows parse errors. A node would run happily for months and then lose its
+/// cached gateways the first time freenet.org was unreachable — the exact outage
+/// in which the cache is supposed to save it, and long after the edit that
+/// caused it. (It then starts on the compiled-in gateways alone; under
+/// `--skip-load-from-network` it refuses to start.)
 fn parse_gateways_toml(content: &str, source: &str) -> Result<Gateways, toml::de::Error> {
     let mut table = toml::from_str::<toml::Table>(content)?;
     let mut normalized = false;
@@ -1628,6 +1629,8 @@ impl ConfigArgs {
 
         // Recorded for `Config::log_gateway_index_error`, for the same reason.
         let mut gateway_index_error = None;
+        // Recorded for `Config::log_gateways_file_problems`, likewise.
+        let mut gateways_file_problems = Vec::new();
 
         // In Local mode, skip all gateway loading since we don't connect to external peers
         let remotely_loaded_gateways = if mode == OperationMode::Local {
@@ -1808,15 +1811,47 @@ impl ConfigArgs {
                 Gateways::default()
             };
 
+            let unreadable = |e: &dyn std::fmt::Display| {
+                format!(
+                    "it could not be read, so this node starts with the gateways \
+                     built into this release and tries to replace the file: {e}"
+                )
+            };
             let mut gateways = match File::open(&*gateways_file) {
                 Ok(mut file) => {
                     let mut content = String::new();
-                    file.read_to_string(&mut content)?;
-                    parse_gateways_toml(&content, "gateways.toml").map_err(|e| {
-                        std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
-                    })?
+                    let parsed = file
+                        .read_to_string(&mut content)
+                        .map_err(anyhow::Error::from)
+                        .and_then(|_| Ok(parse_gateways_toml(&content, "gateways.toml")?));
+                    match parsed {
+                        Ok(cached) => cached,
+                        // The file is only a cache here, and the compiled-in
+                        // gateways can stand in for it, so a damaged one (e.g.
+                        // cut short by a power loss in a release that wrote it
+                        // in place) must not stop the node. The save at the end
+                        // of `build()` replaces it.
+                        Err(e) if !fallback.gateways.is_empty() => {
+                            gateways_file_problems.push(unreadable(&e));
+                            Gateways::default()
+                        }
+                        // Under --skip-load-from-network the operator wrote this
+                        // file, and nothing else says which network to join
+                        // (`fallback` is empty), so refuse to guess. Also reached
+                        // without the flag if no compiled-in gateway could be used.
+                        Err(e) => {
+                            return Err(anyhow::anyhow!(
+                                "could not read the gateway list in {}: {e}",
+                                gateways_file.display()
+                            ));
+                        }
+                    }
                 }
                 Err(err) => {
+                    // The file exists but cannot be opened (e.g. its permissions).
+                    if err.kind() != std::io::ErrorKind::NotFound && !fallback.gateways.is_empty() {
+                        gateways_file_problems.push(unreadable(&err));
+                    }
                     // A gateway is allowed to start with an empty bootstrap
                     // list (an isolated gateway is a valid configuration), so
                     // exempt `is_gateway` nodes from this guard. A gateway
@@ -2085,6 +2120,7 @@ impl ConfigArgs {
                 dropped_persisted_loopback: dropped_persisted_network_loopback,
                 ignored_empty_gateways_file,
                 gateway_index_error,
+                gateways_file_problems,
             },
             ws_api: WebsocketApiConfig {
                 address: ws_api_address,
@@ -2315,11 +2351,17 @@ impl ConfigArgs {
         // file on disk is therefore normally operator-made, though an older
         // `freenet local` may have written one. Nothing reads the file
         // expecting it to exist: a missing file already loads as an empty list.
+        //
+        // The file is only a cache, so failing to write it is no reason to
+        // refuse to start (as for a config.toml rewrite below).
         if config_dir_ready.is_ok()
             && !self.network_api.skip_load_from_network
             && !gateways.gateways.is_empty()
+            && let Err(e) = gateways.save_to_file(&gateways_file)
         {
-            gateways.save_to_file(&gateways_file)?;
+            this.network_api.gateways_file_problems.push(format!(
+                "the current gateway list could not be saved to it: {e}"
+            ));
         }
 
         // Persist on first run (no file yet) or when the effective config
@@ -4137,6 +4179,19 @@ impl Config {
         }
     }
 
+    /// Warn that `gateways.toml` could not be read or written on this boot. The
+    /// node starts without it, and a damaged file is replaced by the same boot,
+    /// so this is the operator's only notice.
+    ///
+    /// **Call this AFTER [`set_logger`]**, for the same reason as
+    /// [`Config::log_client_api_exposure`].
+    pub fn log_gateways_file_problems(&self) {
+        let file = self.config_file_dir().join("gateways.toml");
+        for problem in &self.network_api.gateways_file_problems {
+            tracing::warn!(file = %file.display(), "Problem with gateways.toml: {problem}");
+        }
+    }
+
     /// Report what `build()` decided about config.toml on this boot: a
     /// format-1 `compile-isolation = "off"` read as the old default, and a
     /// rewrite of the file that failed.
@@ -5152,6 +5207,12 @@ pub struct NetworkApiConfig {
     /// [`Config::log_gateway_index_error`], like the field above.
     #[serde(skip)]
     pub gateway_index_error: Option<String>,
+
+    /// What went wrong reading or writing `gateways.toml` on this boot, if
+    /// anything. Recorded, NOT logged, for
+    /// [`Config::log_gateways_file_problems`], like the field above.
+    #[serde(skip)]
+    pub gateways_file_problems: Vec<String>,
 }
 
 impl NetworkApiConfig {
@@ -7695,13 +7756,17 @@ impl Gateways {
         self.gateways = merged;
     }
 
+    /// Replaces the file atomically, so being killed or losing power here leaves
+    /// the old or the new list, never an empty or cut-short one. Does nothing if
+    /// the file already holds this list, which is the case on most starts.
     pub fn save_to_file(&self, path: &Path) -> anyhow::Result<()> {
-        // Ensure parent directory exists (fixes Windows first-run where config dir may not exist)
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let content = toml::to_string(self)?;
-        fs::write(path, content)?;
+        if fs::read_to_string(path).is_ok_and(|current| current == content) {
+            return Ok(());
+        }
+        // The rename would replace a symlink; write through it instead.
+        let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        write_toml_atomically(&target, &content)?;
         Ok(())
     }
 }
@@ -15546,6 +15611,7 @@ shutdown-drain-secs = 42
                 dropped_persisted_loopback: None,
                 ignored_empty_gateways_file: None,
                 gateway_index_error: None,
+                gateways_file_problems: Vec::new(),
             },
             ws_api: WebsocketApiConfig {
                 // Deliberately NOT an auto-derivable address: this guard is
@@ -15915,6 +15981,7 @@ shutdown-drain-secs = 42
             dropped_persisted_loopback: _, // serde-skip: per-boot migration record
             ignored_empty_gateways_file: _, // serde-skip: per-boot warning record
             gateway_index_error: _,        // serde-skip: per-boot warning record
+            gateways_file_problems: _,     // serde-skip: per-boot warning record
         } = network_api;
         assert_eq!(address, seed.network_api.address, "network_api.address");
         assert_eq!(port, seed.network_api.port, "network_api.port");
@@ -17009,8 +17076,11 @@ shutdown-drain-secs = 42
         assert!(out.gateways.is_empty());
     }
 
-    /// A corrupt LOCAL `gateways.toml` still fails startup loudly (the decision
-    /// in #6146); only per-entry problems from the index are tolerated.
+    /// Under `--skip-load-from-network` a corrupt `gateways.toml` still fails
+    /// startup loudly (the decision in #6146): the operator wrote that file, and
+    /// the compiled-in gateways must not leak into an isolated network. Without
+    /// the flag the file is only a cache, see
+    /// `index_down_with_damaged_cache_starts_on_compiled_fallback`.
     #[tokio::test]
     async fn a_corrupt_local_gateways_toml_still_fails_build() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -17029,9 +17099,25 @@ shutdown-drain-secs = 42
             },
             ..Default::default()
         };
-        args.build()
+        let key = random_key_hex();
+        let err = args
+            .build_with_gateway_sources(
+                "http://127.0.0.1:9/unused",
+                &gateway_index::test_signing::TEST_KEYSET,
+                &one_fallback(&key),
+            )
             .await
             .expect_err("a corrupt local gateways.toml must fail startup");
+        let file = config_dir.join("gateways.toml");
+        assert!(
+            err.to_string().contains(&file.display().to_string()),
+            "the error must name the file to fix: {err}"
+        );
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "this is [not toml",
+            "the operator's file must be left as it is"
+        );
     }
 
     #[test]
@@ -18322,6 +18408,7 @@ shutdown-drain-secs = 42
         let logger = at_statement("freenet::config::set_logger(");
         let index_error = at_statement("config.log_gateway_index_error();");
         let report = at_statement("config.log_ignored_empty_gateways_file();");
+        let file_problems = at_statement("config.log_gateways_file_problems();");
         let node = at_statement("run(config).await");
         assert!(
             logger < report && report < node,
@@ -18331,6 +18418,10 @@ shutdown-drain-secs = 42
         assert!(
             logger < index_error && index_error < node,
             "log_gateway_index_error must run after set_logger, for the same reason"
+        );
+        assert!(
+            logger < file_problems && file_problems < node,
+            "log_gateways_file_problems must run after set_logger, for the same reason"
         );
     }
 
@@ -18484,6 +18575,220 @@ shutdown-drain-secs = 42
                 .collect::<Vec<_>>(),
             cfg.gateways.iter().map(|g| &g.address).collect::<Vec<_>>()
         );
+    }
+
+    fn replay_gateways_file_problems(cfg: &Config) -> Vec<String> {
+        let (logs, guard) = crate::util::test_log_capture::install();
+        cfg.log_gateways_file_problems();
+        drop(guard);
+        logs.lock().unwrap().clone()
+    }
+
+    /// A `gateways.toml` left empty or cut short (a power loss while an older
+    /// release wrote it in place) used to end every start until freenet.org was
+    /// reachable again, although the compiled-in gateways were at hand.
+    #[tokio::test]
+    async fn index_down_with_damaged_cache_starts_on_compiled_fallback() {
+        for (label, damaged) in [
+            ("empty", &b""[..]),
+            ("cut short", b"[[gateways]]\npublic_key = \"/keys/a.pu"),
+            ("missing fields", b"[[gateways]]\n"),
+            ("not UTF-8", b"\xff\xfe\x00"),
+        ] {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let dir = temp_dir.path();
+            let file = dir.join("gateways.toml");
+            fs::write(&file, damaged).unwrap();
+            let (_server, index_url) = failing_gateways_index_server();
+            let key = random_key_hex();
+            let fallback = one_fallback(&key);
+            let boot = || {
+                plain_peer_args(dir).build_with_gateway_sources(
+                    &index_url,
+                    &gateway_index::test_signing::TEST_KEYSET,
+                    &fallback,
+                )
+            };
+
+            let cfg = boot()
+                .await
+                .unwrap_or_else(|e| panic!("{label}: the node must start: {e}"));
+
+            let expected = vec![Address::Hostname("gw-b.example:31338".to_string())];
+            let addresses = |gateways: &[GatewayConfig]| {
+                gateways
+                    .iter()
+                    .map(|g| g.address.clone())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(addresses(&cfg.gateways), expected, "{label}");
+            let replay = replay_gateways_file_problems(&cfg);
+            assert!(
+                replay.len() == 1
+                    && replay[0].starts_with("WARN")
+                    && replay[0].contains("could not be read")
+                    && replay[0].contains(&file.display().to_string()),
+                "{label}: {replay:?}"
+            );
+            // The same boot repairs the file, so the next one has no problem.
+            let repaired = parse_gateways_toml(&fs::read_to_string(&file).unwrap(), "t").unwrap();
+            assert_eq!(addresses(&repaired.gateways), expected, "{label}");
+            let next = boot().await.unwrap();
+            assert!(replay_gateways_file_problems(&next).is_empty(), "{label}");
+        }
+    }
+
+    /// A cache that exists but may not be opened is reported too: the save then
+    /// replaces it, so the warning is the only notice.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn index_down_with_unopenable_cache_warns_and_starts() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file = temp_dir.path().join("gateways.toml");
+        fs::write(&file, "gateways = []\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        if File::open(&file).is_ok() {
+            return; // root ignores permissions
+        }
+        let (_server, index_url) = failing_gateways_index_server();
+        let key = random_key_hex();
+
+        let cfg = plain_peer_args(temp_dir.path())
+            .build_with_gateway_sources(
+                &index_url,
+                &gateway_index::test_signing::TEST_KEYSET,
+                &one_fallback(&key),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(cfg.gateways.len(), 1);
+        let replay = replay_gateways_file_problems(&cfg);
+        assert!(
+            replay.len() == 1 && replay[0].contains("could not be read"),
+            "{replay:?}"
+        );
+    }
+
+    /// With no compiled-in gateway to stand in for it, a damaged cache is still
+    /// an error.
+    #[tokio::test]
+    async fn index_down_with_damaged_cache_and_no_fallback_fails_build() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file = temp_dir.path().join("gateways.toml");
+        fs::write(&file, "").unwrap();
+        let (_server, index_url) = failing_gateways_index_server();
+
+        let err = plain_peer_args(temp_dir.path())
+            .build_with_gateway_sources(&index_url, &gateway_index::test_signing::TEST_KEYSET, &[])
+            .await
+            .expect_err("nothing to bootstrap from");
+        assert!(
+            err.to_string().contains(&file.display().to_string()),
+            "{err}"
+        );
+    }
+
+    /// `gateways.toml` is a cache: a node that cannot write it starts anyway and
+    /// says so. A directory in its place makes the write fail on every platform
+    /// and for every user.
+    #[tokio::test]
+    async fn unwritable_gateways_file_does_not_stop_the_node() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path();
+        fs::create_dir_all(dir.join("gateways.toml").join("in-the-way")).unwrap();
+        let server = Server::run();
+        expect_signed_index(
+            &server,
+            "/gateways.toml",
+            &index_entry("gw-c.example:31337", "gw-c.pub", &random_key_hex()),
+        );
+
+        let cfg = plain_peer_args(dir)
+            .build_with_gateway_sources(
+                &server.url_str("/gateways.toml"),
+                &gateway_index::test_signing::TEST_KEYSET,
+                &[],
+            )
+            .await
+            .expect("a cache that cannot be written must not stop the node");
+
+        assert_eq!(cfg.gateways.len(), 1);
+        let replay = replay_gateways_file_problems(&cfg);
+        assert!(
+            replay.len() == 1 && replay[0].contains("could not be saved"),
+            "{replay:?}"
+        );
+    }
+
+    fn one_gateway(hostname: &str) -> Gateways {
+        Gateways {
+            gateways: vec![GatewayConfig {
+                address: Address::Hostname(hostname.to_string()),
+                public_key_path: PathBuf::from("/keys/gw.pub"),
+                location: None,
+                native: false,
+                ipv6: None,
+            }],
+        }
+    }
+
+    /// The list is renamed into place, never written over the old one: a second
+    /// hard link to the old file still holds the whole old list. Writing in
+    /// place is what left an empty or cut-short file after a power loss.
+    #[test]
+    fn saving_gateways_replaces_the_file_instead_of_writing_over_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gateways.toml");
+        one_gateway("old.example:1").save_to_file(&file).unwrap();
+        let old = fs::read_to_string(&file).unwrap();
+        let old_link = dir.path().join("old-link");
+        fs::hard_link(&file, &old_link).unwrap();
+
+        one_gateway("new.example:1").save_to_file(&file).unwrap();
+
+        assert!(fs::read_to_string(&file).unwrap().contains("new.example:1"));
+        assert_eq!(fs::read_to_string(&old_link).unwrap(), old);
+        let mut names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["gateways.toml", "old-link"], "no temp file is left");
+    }
+
+    #[test]
+    fn saving_an_unchanged_gateway_list_leaves_the_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gateways.toml");
+        one_gateway("gw.example:1").save_to_file(&file).unwrap();
+        let long_ago = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+
+        one_gateway("gw.example:1").save_to_file(&file).unwrap();
+
+        assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), long_ago);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_gateways_writes_through_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.toml");
+        fs::write(&real, "gateways = []\n").unwrap();
+        let link = dir.path().join("gateways.toml");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        one_gateway("gw.example:1").save_to_file(&link).unwrap();
+
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert!(fs::read_to_string(&real).unwrap().contains("gw.example:1"));
     }
 
     /// A secrets dir the key cannot be written to skips the fallback instead

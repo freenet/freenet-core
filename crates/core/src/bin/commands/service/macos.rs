@@ -998,22 +998,22 @@ pub(super) fn uninstall_service(system: bool, purge: bool, keep_data: bool) -> R
 pub(super) fn service_status(system: bool) -> Result<()> {
     check_no_system_flag(system)?;
 
-    let output = std::process::Command::new("launchctl")
-        .args(["list", "org.freenet.node"])
-        .output()
-        .context("Failed to check service status")?;
-    let legacy_loaded = output.status.success()
-        || with_mac_ops(|ops, _, _| {
-            mac_service::MacServiceOps::agent_loaded(ops, mac_service::AGENT_LABELS[0])
-        });
+    let legacy = with_mac_ops(|ops, _, _| mac_service::legacy_agent(ops));
     let processes = with_mac_ops(|ops, uid, pid| mac_service::running_processes(ops, uid, pid))?;
-    let report = mac_service::status_report(legacy_loaded, &processes);
+    let report = mac_service::status_report(legacy, &processes);
 
     for line in &report.lines {
         println!("{line}");
     }
-    if legacy_loaded && !output.stdout.is_empty() {
-        println!("{}", String::from_utf8_lossy(&output.stdout));
+    if legacy != mac_service::LegacyAgent::NotLoaded {
+        // Details only: this also succeeds for an agent that is stopped.
+        let output = std::process::Command::new("launchctl")
+            .args(["list", "org.freenet.node"])
+            .output()
+            .context("Failed to check service status")?;
+        if !output.stdout.is_empty() {
+            println!("{}", String::from_utf8_lossy(&output.stdout));
+        }
     }
     if !report.running {
         std::process::exit(3); // Standard exit code for "not running"
@@ -1133,6 +1133,22 @@ pub(super) fn running_agent_pid(print_output: &str) -> Option<u32> {
         .find_map(|line| line.trim().strip_prefix("pid = ")?.trim().parse().ok())
 }
 
+/// How long a loaded agent must keep its process before `start` believes that it
+/// is running rather than shutting down.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+const AGENT_SETTLE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Whether `launchctl print` names a state other than `running` for the agent,
+/// as it can while the agent's process starts or stops.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn agent_in_transition(print_output: &str) -> bool {
+    // Nested entries have a state too; the agent's own comes first.
+    print_output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("state = "))
+        .is_some_and(|state| state.trim() != "running")
+}
+
 /// Load the agent in `plist_path` into `domain` (such as `gui/501`) and make
 /// sure that it runs.
 ///
@@ -1140,14 +1156,21 @@ pub(super) fn running_agent_pid(print_output: &str) -> Option<u32> {
 /// without touching one that was. Such an agent can be stopped: launchd does not
 /// restart it after a clean exit (`KeepAlive.SuccessfulExit=false`), as after
 /// `launchctl stop` or when the wrapper script gives up on a failing node. So a
-/// loaded agent also gets a `kickstart`, without `-k`, which would restart a
-/// running node.
+/// loaded agent without a process gets a `kickstart`.
+///
+/// An agent that was just told to stop keeps its process until its node has shut
+/// down, and launchd then leaves it stopped. So a process only counts once it has
+/// stayed for [`AGENT_SETTLE_WAIT`]; if it ends, the agent is kickstarted.
 #[cfg(any(target_os = "macos", all(test, unix)))]
 pub(super) fn start_agent(
     launchctl: &std::ffi::OsStr,
     domain: &str,
     plist_path: &Path,
+    sleep: impl Fn(std::time::Duration),
 ) -> Result<()> {
+    use super::purge::ORPHAN_REAP_POLL_INTERVAL as POLL;
+    use std::time::Duration;
+
     let run = |args: &[&std::ffi::OsStr]| {
         std::process::Command::new(launchctl)
             .args(args)
@@ -1164,25 +1187,62 @@ pub(super) fn start_agent(
     // `launchctl print` exits 0 when the service exists in the domain and
     // non-zero when it does not. This is the ground truth that disambiguates
     // launchd's opaque errno 5: see `reconcile_launchctl_failure`.
-    let print = || run(&["print".as_ref(), service.as_ref()]);
+    let print = || {
+        run(&["print".as_ref(), service.as_ref()])
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+    };
 
     // `bootstrap`, not the deprecated `load`: against a live agent, `load` and
     // `unload` print an error while still exiting 0 (#4900).
-    let bootstrap = run(&["bootstrap".as_ref(), domain.as_ref(), plist_path.as_ref()])?;
-    // Only a clean exit is trusted outright; anything else is checked against
-    // reality before being reported to the operator as an error.
-    let LaunchctlOutcome::Failed(reason) = classify(&bootstrap) else {
-        return Ok(());
-    };
-    let loaded = print().is_ok_and(|output| output.status.success());
-    if let LaunchctlOutcome::Failed(_) = reconcile_launchctl_failure(true, loaded) {
-        // Keep launchd's own message, which is more specific than our
-        // end-state summary.
-        anyhow::bail!(
+    let bootstrap = || run(&["bootstrap".as_ref(), domain.as_ref(), plist_path.as_ref()]);
+    let not_loaded = |reason: String| {
+        anyhow::anyhow!(
             "Failed to start service: {reason}\n\
              Try `launchctl bootstrap gui/$(id -u) {}` for richer errors.",
             plist_path.display()
+        )
+    };
+    // Only a clean exit is trusted outright; anything else is checked against
+    // reality before being reported to the operator as an error.
+    let LaunchctlOutcome::Failed(reason) = classify(&bootstrap()?) else {
+        return Ok(());
+    };
+    let mut agent = print();
+    if let LaunchctlOutcome::Failed(_) = reconcile_launchctl_failure(true, agent.is_some()) {
+        // Keep launchd's own message, which is more specific than our
+        // end-state summary.
+        return Err(not_loaded(reason));
+    }
+
+    let (mut waited, mut steady) = (Duration::ZERO, Duration::ZERO);
+    while let Some(output) = agent
+        .as_deref()
+        .filter(|output| running_agent_pid(output).is_some())
+    {
+        if agent_in_transition(output) {
+            steady = Duration::ZERO;
+        } else if steady >= AGENT_SETTLE_WAIT {
+            return Ok(());
+        } else {
+            steady += POLL;
+        }
+        anyhow::ensure!(
+            waited < super::mac_service::AGENT_STOP_WAIT,
+            "Failed to start service: it is still shutting down. Try again in a minute, or run \
+             `freenet service restart`."
         );
+        sleep(POLL);
+        waited += POLL;
+        agent = print();
+    }
+    if agent.is_none() {
+        // It was not only stopping: something unloaded it, such as `service stop`.
+        return match classify(&bootstrap()?) {
+            LaunchctlOutcome::Failed(reason) => Err(not_loaded(reason)),
+            LaunchctlOutcome::Ok | LaunchctlOutcome::AlreadyInState => Ok(()),
+        };
     }
 
     let LaunchctlOutcome::Failed(reason) =
@@ -1191,10 +1251,7 @@ pub(super) fn start_agent(
         return Ok(());
     };
     // Being loaded does not excuse this failure, but a running process does.
-    let running = print().is_ok_and(|output| {
-        output.status.success()
-            && running_agent_pid(&String::from_utf8_lossy(&output.stdout)).is_some()
-    });
+    let running = print().is_some_and(|output| running_agent_pid(&output).is_some());
     anyhow::ensure!(
         running,
         "Failed to start service: it is loaded but stopped, and launchd did not start it: \
@@ -1278,7 +1335,26 @@ fn start_legacy_agent() -> Result<()> {
         std::ffi::OsStr::new("launchctl"),
         &gui_domain_target(),
         &legacy_plist_path()?,
+        std::thread::sleep,
     )
+}
+
+/// Whether launchd has the `install.sh` agent loaded, running or not.
+#[cfg(target_os = "macos")]
+pub(crate) fn legacy_agent_loaded() -> bool {
+    with_mac_ops(|ops, _, _| {
+        mac_service::MacServiceOps::agent_loaded(ops, mac_service::AGENT_LABELS[0])
+    })
+}
+
+/// Restart the loaded `install.sh` agent, so that it runs the program
+/// `freenet update` just installed.
+#[cfg(target_os = "macos")]
+pub(crate) fn restart_legacy_agent() -> Result<()> {
+    let plist_exists = legacy_plist_path()?.exists();
+    with_mac_ops(|ops, _, _| {
+        mac_service::restart_legacy_agent(ops, plist_exists, start_legacy_agent)
+    })
 }
 
 #[cfg(target_os = "macos")]

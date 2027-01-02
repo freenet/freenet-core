@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test";
+import { test, expect } from "./fixtures";
 
 // Regression tests for the local dashboard's responsive layout
 // (`home_page/assets/style.css`).

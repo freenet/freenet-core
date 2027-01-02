@@ -67,6 +67,8 @@ REPO="$(cd "$(dirname "$0")/.." && pwd)"
 RIVER="raAqMhMG7KUpXBU2SxgCQ3Vh4PYjttxdSWd9ftV7RLv"
 LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 LOG_DIR="$HOME/Library/Logs/freenet"
+# shellcheck source=scripts/hdiutil_retry.sh
+source "$REPO/scripts/hdiutil_retry.sh"
 
 fail() {
     echo "FAIL: $*" >&2
@@ -739,6 +741,8 @@ launchctl stop "$OLD_AGENT" || fail "launchctl stop failed on the install.sh age
 agent_stopped() { ! pgrep -f "$BIN network|freenet-service-wrapper\.sh" >/dev/null; }
 wait_for 60 agent_stopped || fail "the install.sh agent did not stop"
 launchctl print "gui/$(id -u)/$OLD_AGENT" >/dev/null 2>&1 || fail "launchctl stop unloaded the install.sh agent"
+if cli_bin service status; then fail "status says a loaded but stopped agent is running"; fi
+said 'loaded but stopped' || fail "status does not say that the agent is loaded but stopped"
 cli_bin service start || fail "service start failed on a loaded but stopped agent"
 wait_for 120 node_answers || fail "service start did not start a loaded but stopped agent"
 # It leaves a running node alone.
@@ -749,6 +753,18 @@ sleep 5
 [[ "$(pgrep -f "$BIN network" | xargs || true)" == "$old_node" ]] \
     || fail "service start replaced the running node ($old_node)"
 echo "ok - service start runs a loaded but stopped agent and leaves a running one alone"
+# Right after a stop the agent still has its old process, which must not pass for
+# a running node.
+launchctl stop "$OLD_AGENT" || fail "launchctl stop failed on the restarted install.sh agent"
+launchctl print "gui/$(id -u)/$OLD_AGENT" | grep -E '^[[:space:]]*(state|pid) = ' || true
+cli_bin service start || fail "service start failed while the agent was shutting down"
+new_node_answers() {
+    local node
+    node="$(pgrep -f "$BIN network" | xargs)"
+    [[ -n "$node" && "$node" != "$old_node" ]] && node_answers
+}
+wait_for 120 new_node_answers || fail "service start did not start an agent that was shutting down"
+echo "ok - service start waits for an agent that is shutting down"
 # Running install.sh again restarts the loaded agent, so its node is a new process.
 old_node="$(pgrep -f "$BIN network" | xargs)"
 FREENET_INSTALL_SH_LIB=1 sh -c '. "$1"; os=macos; restart_loaded_macos_agent "$2"' \
@@ -815,20 +831,22 @@ launchctl bootout "$AGENT" >/dev/null 2>&1 || true
 rm -f "$PLIST" "$STATE/.first-run-complete" "$STATE/.cli-symlinks-setup-attempted" "$UPDATER_LOG"
 mkdir -p "$OUT/dmg"
 ditto "$OUT/Freenet.app" "$OUT/dmg/Freenet.app"
-# hdiutil now and then fails with "Resource busy" on hosted runners, so retry it.
-wait_for 10 hdiutil create -ov -volname Freenet -srcfolder "$OUT/dmg" -format UDZO "$OUT/Freenet.dmg" \
+hdiutil_retry "$OUT" create -ov -volname Freenet -srcfolder "$OUT/dmg" -format UDZO "$OUT/Freenet.dmg" \
     || fail "could not create a disk image"
 start_from_disk_image() {
     mkdir -p "$OUT/mnt"
-    wait_for 10 hdiutil attach -nobrowse -readonly -mountpoint "$OUT/mnt" "$OUT/Freenet.dmg" \
+    hdiutil_retry "$OUT" attach -nobrowse -readonly -mountpoint "$OUT/mnt" "$OUT/Freenet.dmg" \
         || fail "could not mount the disk image"
+    # Otherwise hdiutil_retry could not clean up after a failed try.
+    [[ -n "$(disks_attached_from "$OUT")" ]] \
+        || fail "the mounted disk image was not found in: $(hdiutil info)"
     DATA_DIR="$OUT/data" CONFIG_DIR="$OUT/config" FREENET_TELEMETRY_ENABLED=false \
         "$OUT/mnt/Freenet.app/Contents/MacOS/freenet-bin" > "$OUT/from-dmg.log" 2>&1 &
     wait_for 120 node_answers || fail "the app on the disk image did not start its node"
 }
 stop_and_eject() {
     stop_app
-    wait_for 10 hdiutil detach -force "$OUT/mnt" || fail "could not eject the disk image"
+    hdiutil_retry "$OUT" detach -force "$OUT/mnt" || fail "could not eject the disk image"
 }
 start_from_disk_image
 wait_for 60 wrapper_logged 'Launch at Login left unchanged' \

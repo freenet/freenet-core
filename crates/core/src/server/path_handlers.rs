@@ -2335,7 +2335,20 @@ async fn run_contract_fetch(
 
     let recv_result =
         recv_following_progress(registration.as_ref().map(|r| r.cell()), &mut response_recv).await;
-    let outcome = handle_get_response(instance_id, recv_result, cache).await;
+    let mut outcome = handle_get_response(instance_id, recv_result, cache).await;
+    // The reply's error kind does not say whether trying again can help; the
+    // GET driver recorded that in this fetch's cell before it answered.
+    if let Err(WebSocketApiError::AxumError {
+        error: ErrorKind::OperationError { cause },
+    }) = &outcome
+        && registration
+            .as_ref()
+            .is_some_and(|r| r.cell().download_interrupted())
+    {
+        outcome = Err(WebSocketApiError::DownloadInterrupted {
+            cause: cause.to_string(),
+        });
+    }
     drop(registration);
     run(outcome)
 }
@@ -13043,6 +13056,82 @@ mod shared_fetch_tests {
                 error: ErrorKind::RequestError(RequestError::Timeout)
             })
         )
+    }
+
+    /// Requests an app whose older copy is unpacked on disk and due for a
+    /// refresh. Its GET fails with an `OperationError`, after the driver noted
+    /// an interrupted download if `interrupted`. Returns the page served.
+    async fn page_for_a_failed_get(n: u8, interrupted: bool) -> axum::response::Response {
+        let (cache, _dir) = fresh_cache();
+        let id = contract_id(n);
+        let (sender, mut rx) = request_channel();
+        std::fs::create_dir_all(cache.entry_dir(&id)).unwrap();
+        std::fs::write(cache.entry_dir(&id).join("index.html"), "older copy").unwrap();
+        std::fs::write(cache.hash_path(&id), 0u64.to_be_bytes()).unwrap();
+        let request = {
+            let cache = cache.clone();
+            tokio::spawn(async move {
+                serve_sandbox_content(id.to_string(), ApiVersion::V1, None, sender, &cache)
+                    .await
+                    .map(IntoResponse::into_response)
+                    .unwrap_or_else(IntoResponse::into_response)
+            })
+        };
+        let fetch = accept_get(&mut rx).await;
+        if interrupted {
+            let node = *cache.node_key.get().unwrap();
+            with_progress_scope(node, fetch.client, async {
+                crate::util::get_progress::note_download_interrupted();
+            })
+            .await;
+        }
+        fetch
+            .callbacks
+            .try_send(HostCallbackResult::Result {
+                id: fetch.client,
+                result: Err(ErrorKind::OperationError {
+                    cause: "the same text either way".into(),
+                }
+                .into()),
+                delegate_origin: None,
+            })
+            .expect("callback receiver live");
+        request.await.unwrap()
+    }
+
+    /// An interrupted download used to be a plain 500. Nor is the older copy
+    /// served as if it were current.
+    #[tokio::test(start_paused = true)]
+    async fn an_interrupted_download_serves_the_retry_page() {
+        let response = page_for_a_failed_get(0xD1, true).await;
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        let headers = response.headers();
+        assert!(headers.contains_key(axum::http::header::RETRY_AFTER));
+        assert_eq!(headers[axum::http::header::CACHE_CONTROL], "no-store");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains(r#"<meta http-equiv="refresh""#), "{body}");
+    }
+
+    /// The same error without the driver's note (a banned contract, a corrupt
+    /// payload) must not reload forever.
+    #[tokio::test(start_paused = true)]
+    async fn a_terminal_get_failure_does_not_serve_the_retry_page() {
+        let response = page_for_a_failed_get(0xD2, false).await;
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert!(
+            !response
+                .headers()
+                .contains_key(axum::http::header::RETRY_AFTER)
+        );
     }
 
     fn spawn_request(

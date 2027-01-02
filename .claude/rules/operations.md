@@ -215,6 +215,19 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
   → NOT YET MIGRATED: PUT relay's downstream forwarding still labels its own
     send/timeout failures with `record_relay_route_event` (router-only too),
     outside the recorder. Those failures are not in the per-cause counters.
+  → PUT relay whose next hop does not answer (#5446): for a payload that
+    streams, each hop's wait (`relay_put_reply_wait`) is
+    `RELAY_PUT_HOP_STAGGER` shorter than the one before, so a hop gives up on
+    a silent one before its own upstream gives up on it, as long as its store
+    and its answer fit in that step and a merge has not made its payload much
+    larger. Never extend such a
+    wait for a slow transfer: the hops before cannot see it. Instead
+    `await_streamed_put_reply` leaves the hop unlabelled if the payload was
+    still leaving more than `RELAY_PUT_LAG_ALLOWANCE` into the wait; this also
+    spares a hop that is really silent behind a slow link. Payloads that do
+    not stream wait `OPERATION_TTL` at every hop, without this order. The
+    relay then answers success if it holds the contract: a PUT `Response` says
+    that a node holds it, not that the whole path confirmed it.
   → Kill switch: `FREENET_ROUTING_LEGACY_LABELS=1` restores the pre-#5657
     labels exactly (`route_attempt::label_mode()`). Any label site outside
     the recorder must branch on `recorder.mode()`.
@@ -426,20 +439,21 @@ connection up, and on a one-peer node that hop is the only retry. A dispatch
 failure clears the hop, so it is never re-asked.
 A code-hash forward (#5707) waits on a transaction of its own, so once the
 loopback relay's wait for it (`relay_put_reply_wait`: grows with the payload,
-capped a minute below the originator's stall watchdog) elapses nothing can answer the
+capped a minute below the originator's stall watchdog, shorter at later hops) elapses nothing can answer the
 attempt: the relay reports `PUT_HOP_TIMED_OUT_CAUSE` and the driver treats it
 as an ambiguous timeout (#3465). A relay path that stops listening for an
 attempt's reply should likewise end the attempt, not leave it to the stall
 watchdog. Not yet done for a code-hash waiter that closes without a reply (a
 local callback drop): that arm still defers to the originator's own timeout.
-Each undelivered attempt raises the advancement cap by one, up to
+Each undelivered or refused attempt (a cause `is_retryable_put_cause` matches)
+raises the advancement cap by one, up to
 `MAX_PEER_ADVANCEMENTS_NON_STREAMING`, and a streaming PUT's retries share one
 `STREAMING_ATTEMPT_TIMEOUT_CAP` wall-clock budget. A timeout alone stays
 ambiguous and never raises the cap (#5458). A `Stored { hop_count: 0 }` or
-`LocalCompletion` after an undelivered attempt means no peer was left, and
+`LocalCompletion` after an undelivered or refused attempt means no peer was left, and
 fails the PUT. When the attempts run out, a non-streaming PUT gets an error; a
 client's streaming PUT ends as `exhausted_attempt_is_local_success` decides,
-which is never a success when the last attempt was undelivered. A delegate's
+which is never a success when the last attempt was undelivered or refused. A delegate's
 (`PutCaller::Delegate`, #6409) ends as a failure, which `delegate_put` retries. A relay further along
 that stored and then hears the cause from its next hop reports success
 upstream (it holds a copy), and an overload reply labels no route failure.
@@ -459,8 +473,10 @@ with `OpError::HostingFull`, answered as `PUT_RELAY_OVERLOADED_CAUSE`.
 A relay that refuses a streaming PUT's announcement, or evicts the driver
 waiting for its stream (`put::stream_admission`), answers
 `STREAM_ADMISSION_REFUSED_CAUSE`, which `is_retryable_put_cause` also matches.
-That does not raise the advancement cap, so a PUT the originator itself counts
-as streaming still gets one attempt.
+A refusal does not stop the payload, which its sender has already begun to send:
+until that ends, its fragments also count as progress for the PUT's next attempt
+(one `StreamProgress` per PUT), so a stall there can be noticed late, though
+never past the shared budget.
 A new "this peer cannot take it now" cause belongs in that predicate too.
 The node's own PUT whose client-lane store is refused fails at once with
 `ContractQueueFull`. No path reports success without a stored copy.

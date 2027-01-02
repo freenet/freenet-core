@@ -70,6 +70,18 @@ To iterate on the specs alone against an already-running node, point
 > test isolation. The full `127.0.0.0/8` range is loopback on Linux but not on
 > macOS, where only `127.0.0.1` is reachable by default.
 
+## Specs that open the node's home page
+
+Import `test` from `./fixtures`, not from `@playwright/test`. The home page asks
+`api.github.com` for the latest release, and GitHub allows 60 such calls an hour
+per address. `playwright.config.ts` stores an answer in every new browser
+profile, so the page does not ask, and the `test` from `fixtures.ts` fails a test
+whose page asks anyway.
+
+A test that turns JavaScript off must also set
+`storageState: { cookies: [], origins: [] }`: Firefox otherwise hangs while
+storing that answer (see `connecting-recovery.spec.ts`).
+
 ## Why the fixture's external link targets `example.com`, not localhost
 
 The shell's `open_url` bridge deliberately **refuses** to open `localhost`,
