@@ -2115,6 +2115,19 @@ impl ReDb {
         Self::commit_guarded(txn)
     }
 
+    /// The stored parameters of the contract `instance_id`.
+    pub(crate) fn contract_params(
+        &self,
+        instance_id: &ContractInstanceId,
+    ) -> Result<Option<Parameters<'static>>, redb::Error> {
+        self.read_guarded(|txn| {
+            let tbl = txn.open_table(CONTRACT_PARAMS_TABLE)?;
+            Ok(tbl
+                .get(instance_id.as_ref())?
+                .map(|v| Parameters::from(v.value().to_vec())))
+        })
+    }
+
     /// Remove a contract index entry
     pub fn remove_contract_index(
         &self,
@@ -3746,12 +3759,7 @@ impl StateStorage for ReDb {
         &'a self,
         key: &'a ContractKey,
     ) -> Result<Option<Parameters<'static>>, Self::Error> {
-        self.read_guarded(|txn| {
-            let tbl = txn.open_table(CONTRACT_PARAMS_TABLE)?;
-            Ok(tbl
-                .get(key.as_bytes())?
-                .map(|v| Parameters::from(v.value().to_vec())))
-        })
+        self.contract_params(key.id())
     }
 
     async fn remove(&self, key: &ContractKey) -> Result<(), Self::Error> {

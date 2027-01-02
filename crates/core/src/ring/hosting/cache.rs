@@ -4484,6 +4484,41 @@ mod tests {
         assert!(cache.codes_to_survey().is_empty());
     }
 
+    /// The state of a contract being admitted that this node's client already
+    /// subscribes to counts once in what the ceiling leaves own clients.
+    #[test]
+    fn an_admitted_own_contract_counts_once() {
+        let (mut cache, time) = make_cache(1 << 30);
+        let (own, new) = (make_key(1), make_key(2));
+        cache.set_disk_ceilings(1_000, u64::MAX);
+        cache.note_code_size(*own.code_hash(), 2_000);
+        for (key, state) in [(own, 30), (new, 7)] {
+            cache.record_access_with_policy(
+                key,
+                state,
+                AccessType::Get,
+                0,
+                HostingCause::TransitGet,
+                DemandOrigin::TransitGet,
+                AdmissionPolicy::Unconditional,
+                None,
+                |_| (1, 0),
+            );
+        }
+        assert_eq!(cache.len(), 2);
+        for (new_subscribers, admitted, capacity) in [
+            (0, None, 30.0),
+            (0, Some(&new), 37.0),
+            (1, Some(&new), 37.0),
+            (1, Some(&own), 37.0),
+        ] {
+            let counts = |key: &ContractKey| (if *key == new { new_subscribers } else { 1 }, 0);
+            let (mut items, _) =
+                cache.build_decision_items(time.now(), None, &counts, admitted, false);
+            assert_eq!(cache.charge_code_to(&mut items, admitted), capacity);
+        }
+    }
+
     /// A peer's contract needs room for its code beside the subscribed ones,
     /// unless one of those uses the same.
     #[test]
