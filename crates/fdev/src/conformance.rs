@@ -2517,7 +2517,7 @@ mod stdout_purity_pin {
                 // the `_` arm, its quote was pushed, and the NEXT iteration read
                 // that quote as a string opener and blanked everything to the
                 // following `"` in the file. Measured on `'"'` inserted into
-                // `prepare_contract_call_inner`: the scraped region grew from
+                // `contract_module_inner`: the scraped region grew from
                 // 5,389 to 21,441 bytes, swallowing three later functions, with
                 // every assertion still green.
                 //
@@ -2580,7 +2580,7 @@ mod stdout_purity_pin {
     /// The arm used to match only `'{'` and `'}'`; `'"'` fell through to `_`,
     /// its quote was pushed, and the next iteration read that quote as a string
     /// opener and blanked everything to the following `"` in the file. Measured
-    /// before the fix: inserting `let _q = '"';` into `prepare_contract_call_inner`
+    /// before the fix: inserting `let _q = '"';` into `contract_module_inner`
     /// grew its scraped region from 5,389 to 21,441 bytes — three whole functions
     /// — with all 26 tests still green. Precisely the silent widening this
     /// function exists to prevent.
