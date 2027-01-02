@@ -920,7 +920,7 @@ impl ReDb {
     fn load_state_sizes(&self) -> Option<Arc<StateSizeIndex>> {
         let sizes = self.read_guarded(|txn| {
             let tbl = txn.open_table(STATE_TABLE)?;
-            let sizes = DashMap::new();
+            let sizes = crate::util::compact_dashmap();
             for entry in tbl.iter()? {
                 let (key, value) = entry?;
                 sizes.insert(key.value().to_vec(), value.value().len() as u64);
