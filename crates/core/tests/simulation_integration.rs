@@ -30477,6 +30477,18 @@ fn test_heal_of_a_streamed_state_does_not_block_the_event_loop() {
                 data: updated.clone(),
             },
         ),
+        // Keeps the subscriber down for one more interval. The check that follows
+        // the update sends the whole state about 10 s after it to a target that
+        // did not confirm it (`verify_soon`'s held-back request). That must be
+        // lost too, or it heals the copy and leaves anti-entropy nothing to do.
+        ScheduledOperation::new(
+            gateway.clone(),
+            SimOperation::Get {
+                contract_id: *key.id(),
+                return_contract_code: false,
+                subscribe: false,
+            },
+        ),
         ScheduledOperation::new(stale.clone(), SimOperation::RecoverNode),
     ];
     // Long enough for anti-entropy (about 5 minutes) to find and heal the
