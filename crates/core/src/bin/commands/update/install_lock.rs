@@ -10,8 +10,9 @@
 //! the install scripts and package managers do not, so the updater also checks
 //! [`replaced_by_other`] right before it installs.
 
+use freenet::stderr_line;
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{self, Write as _};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};

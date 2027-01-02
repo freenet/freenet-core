@@ -1126,7 +1126,7 @@ pub(super) fn run_wrapper(version: &str) -> Result<()> {
             .unwrap_or_else(|| std::path::PathBuf::from("."))
             .join("freenet")
             .join("logs");
-        eprintln!(
+        freenet::stderr_line!(
             "Warning: could not determine log directory, using {}",
             fallback.display()
         );
@@ -2693,7 +2693,7 @@ pub(super) fn log_wrapper_event(log_dir: &Path, message: &str) {
         drop(writeln!(file, "{timestamp}: {message}"));
     }
     // Also print to stderr for debugging when run manually
-    eprintln!("{message}");
+    freenet::stderr_line!("{message}");
 
     // Clean up old log files (best-effort, don't let cleanup failure block anything)
     cleanup_old_wrapper_logs(log_dir);
@@ -2783,10 +2783,10 @@ pub(super) fn write_stuck_status_file(log_dir: &Path, status: &StuckWrapperStatu
     match serde_json::to_string_pretty(status) {
         Ok(json) => {
             if let Err(e) = std::fs::write(&path, json) {
-                eprintln!("Failed to write stuck-status file {}: {e}", path.display());
+                freenet::stderr_line!("Failed to write stuck-status file {}: {e}", path.display());
             }
         }
-        Err(e) => eprintln!("Failed to serialize stuck-status: {e}"),
+        Err(e) => freenet::stderr_line!("Failed to serialize stuck-status: {e}"),
     }
 }
 
@@ -2882,10 +2882,10 @@ pub(super) fn write_stuck_streak_file(log_dir: &Path, record: &PersistentStuckSt
     match serde_json::to_string_pretty(record) {
         Ok(json) => {
             if let Err(e) = std::fs::write(&path, json) {
-                eprintln!("Failed to write stuck-streak file {}: {e}", path.display());
+                freenet::stderr_line!("Failed to write stuck-streak file {}: {e}", path.display());
             }
         }
-        Err(e) => eprintln!("Failed to serialize stuck-streak: {e}"),
+        Err(e) => freenet::stderr_line!("Failed to serialize stuck-streak: {e}"),
     }
 }
 
@@ -2953,7 +2953,7 @@ fn notify_stuck_wrapper(status: &StuckWrapperStatus) {
             .stderr(std::process::Stdio::null())
             .spawn()
         {
-            eprintln!("Failed to post stuck-wrapper notification: {e}");
+            freenet::stderr_line!("Failed to post stuck-wrapper notification: {e}");
         }
     }
     #[cfg(not(target_os = "macos"))]

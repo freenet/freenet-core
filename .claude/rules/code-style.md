@@ -33,6 +33,9 @@ paths:
   such cases, and an unexplained `.unwrap()` is indistinguishable from an oversight.
 - **Test code: `.unwrap()` and `.expect("reason")` are fine.**
 - Use `thiserror` for custom error types.
+- **Code that runs in the node, its run-wrapper or the updater writes to stderr with
+  `stderr_line!`, never `eprintln!`.** `eprintln!` panics when the write fails (full
+  disk, closed pipe), which replaces the exit code the supervisor acts on with 101.
 
 ### WHEN writing async code
 

@@ -873,7 +873,7 @@ mod platform {
         let state = match TrayState::new(version.to_string()) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("{e}. Running without tray.");
+                freenet::stderr_line!("{e}. Running without tray.");
                 return;
             }
         };
@@ -960,7 +960,7 @@ pub fn open_log_file() {
     use freenet::tracing::tracer::get_log_dir;
 
     let Some(log_dir) = get_log_dir() else {
-        eprintln!("Could not determine log directory");
+        freenet::stderr_line!("Could not determine log directory");
         return;
     };
 
@@ -989,7 +989,7 @@ pub fn open_log_file() {
             drop(cmd.spawn());
         }
         None => {
-            eprintln!("No log files found in {}", log_dir.display());
+            freenet::stderr_line!("No log files found in {}", log_dir.display());
         }
     }
 }

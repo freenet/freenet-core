@@ -2969,7 +2969,7 @@ impl P2pConnManager {
                                     let active_conns = ctx.connections.len();
                                     // Write to stderr directly to ensure this survives process exit
                                     // (tracing output may be buffered and lost during shutdown)
-                                    eprintln!(
+                                    crate::stderr_line!(
                                         "CRITICAL: Channel closed reason={reason:?} is_gateway={is_gateway} active_connections={active_conns} - shutting down"
                                     );
                                     tracing::error!(
