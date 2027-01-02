@@ -26,6 +26,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use anyhow::Context;
+
 const MARKER_FILE: &str = "quic-crash-breaker.json";
 /// Logged right after the node decides whether to build the QUIC endpoint.
 const TRANSPORT_BOUND: &str = "UDP socket bound successfully";
@@ -50,16 +52,22 @@ const QUIC_ON: &[&str] = &["--transport-quic", "prefer"];
 /// on, and `--is-gateway` is left out. A peer also needs `--gateway`.
 const AS_PEER: &str = "<as-peer>";
 
-/// A free TCP port, also free for UDP right now.
-fn free_port() -> anyhow::Result<u16> {
-    for _ in 0..100 {
-        let tcp = std::net::TcpListener::bind(("127.0.0.1", 0))?;
-        let port = tcp.local_addr()?.port();
-        if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
-            return Ok(port);
-        }
-    }
-    anyhow::bail!("no port free for both TCP and UDP")
+/// A TCP port that is free right now, for the WebSocket API.
+///
+/// The node uses this port for TCP only and its network port for UDP only, so
+/// each is asked for in its own protocol. Do not ask for one port free in both:
+/// Windows can reserve a range of ports for one protocol and keep offering ports
+/// from that range for the other.
+fn free_tcp_port() -> anyhow::Result<u16> {
+    let socket = std::net::TcpListener::bind(("127.0.0.1", 0)).context("no free TCP port")?;
+    Ok(socket.local_addr()?.port())
+}
+
+/// A UDP port that is free right now, for the node's network port. See
+/// [`free_tcp_port`].
+fn free_udp_port() -> anyhow::Result<u16> {
+    let socket = std::net::UdpSocket::bind(("127.0.0.1", 0)).context("no free UDP port")?;
+    Ok(socket.local_addr()?.port())
 }
 
 /// A `freenet network` process, killed on drop.
@@ -93,8 +101,8 @@ impl Node {
     ) -> anyhow::Result<Self> {
         std::fs::create_dir_all(&log_dir)?;
         let deadline = Instant::now() + START_LIMIT;
-        let ws_port = free_port()?.to_string();
-        let network_port = free_port()?.to_string();
+        let ws_port = free_tcp_port()?.to_string();
+        let network_port = free_udp_port()?.to_string();
         let child = Command::new(env!("CARGO_BIN_EXE_freenet"))
             .arg("network")
             // As in `graceful_shutdown_exit_code.rs`: no telemetry from a test,
