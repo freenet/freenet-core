@@ -854,7 +854,8 @@ CONNECT driver also takes a `ConnectFailed` from the peer that sent it the
 request, as `WaiterReply::UpstreamConnectFailed`. Only that one may count
 against an acceptor; the same message from a downstream hop is that hop's own
 failure to re-route. A failed acceptor counts against the hop that answered with
-it (`RelayedAcceptors`), which need not be the hop the relay is on now. The
+it (`RelayedAcceptors`), which need not be the hop the relay is on now; if it
+is, that hop is first asked to re-route, and is not charged if it does. The
 peers are recorded in the `OutboundMessageWithTarget` arm, which every
 outbound message passes, and kept per transaction rather than per waiter, so a
 retry that reuses the transaction for another peer still accepts a late reply
