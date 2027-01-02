@@ -1639,42 +1639,70 @@ where
         summary: Option<StateSummary<'_>>,
         user: Option<crate::wasm_runtime::UserId>,
     ) -> Result<(), Box<RequestError>> {
-        // Check if already registered (immutable borrow)
-        let already_registered = self
+        let existing = self.check_subscription_capacity(instance_id, cli_id, user, || {
+            self.bridged_lookup_key(&instance_id)
+                .unwrap_or_else(|| synthetic_key(instance_id))
+        })?;
+        if let Some(idx) = existing {
+            // We hold &mut self with no await between the lookup and get_mut,
+            // so this index stays valid. RuntimePool must keep one guard across
+            // both steps because other tasks can change its shared map.
+            // Keep the original owner when the channel changes.
+            if let Some(channels) = self.update_notifications.get_mut(&instance_id)
+                && !channels[idx].sender.same_channel(&notification_ch)
+            {
+                tracing::info!(
+                    contract = %instance_id,
+                    client = %cli_id,
+                    "Client already subscribed, updating notification channel"
+                );
+                channels[idx].sender = notification_ch;
+            }
+        } else {
+            // Insert in sorted order for efficient lookup (matches pool path)
+            let channels = self.update_notifications.entry(instance_id).or_default();
+            let insert_pos = channels.partition_point(|entry| entry.client_id < cli_id);
+            channels.insert(
+                insert_pos,
+                super::SubscriberEntry::new(cli_id, notification_ch, user),
+            );
+            *self.client_subscription_counts.entry(cli_id).or_insert(0) += 1;
+        }
+
+        if self
+            .subscriber_summaries
+            .entry(instance_id)
+            .or_default()
+            .insert(cli_id, summary.map(StateSummary::into_owned))
+            .is_some()
+        {
+            tracing::debug!(
+                contract = %instance_id,
+                client = %cli_id,
+                "Contract already registered for client, replaced summary"
+            );
+        }
+        Ok(())
+    }
+
+    /// Return the current listener index or check the limits for a new listener.
+    /// A fresh PUT supplies its key before the store can resolve it.
+    pub(super) fn check_subscription_capacity(
+        &self,
+        instance_id: ContractInstanceId,
+        cli_id: ClientId,
+        user: Option<crate::wasm_runtime::UserId>,
+        key: impl FnOnce() -> ContractKey,
+    ) -> Result<Option<usize>, Box<RequestError>> {
+        let existing = self
             .update_notifications
             .get(&instance_id)
             .and_then(|channels| {
                 channels
                     .binary_search_by_key(&cli_id, |entry| entry.client_id)
                     .ok()
-                    .map(|i| (i, channels[i].sender.same_channel(&notification_ch)))
             });
-
-        if let Some((idx, same_channel)) = already_registered {
-            if !same_channel {
-                tracing::info!(
-                    contract = %instance_id,
-                    client = %cli_id,
-                    "Client already subscribed, updating notification channel"
-                );
-                // Safety: `already_registered` was derived from `self.update_notifications.get(&instance_id)`
-                // succeeding, so the entry is guaranteed to exist.
-                //
-                // This keeps the read-index / re-acquire / write shape that the
-                // `RuntimePool` twin deliberately collapsed (#5040). It is
-                // exempt, not overlooked: this map is a plain `HashMap` behind
-                // `&mut self` with no `.await` between the two lookups, so no
-                // other code can run in the window and the entry cannot vanish.
-                // The pool twin works through `Arc<DashMap>`, where that
-                // guarantee does not hold. Do NOT copy this shape there.
-                if let Some(channels) = self.update_notifications.get_mut(&instance_id) {
-                    // Preserve original `user` ownership so channel refresh cannot
-                    // move an existing subscription to another user or evade the
-                    // per-user cap.
-                    channels[idx].sender = notification_ch;
-                }
-            }
-        } else {
+        if existing.is_none() {
             // New subscriber: enforce per-contract limit. Hosted registrations
             // (which carry a per-user token) share a higher ceiling so popular
             // hosted contracts can serve concurrent visitors; non-hosted
@@ -1702,11 +1730,8 @@ where
                         "Subscriber limit reached for contract, rejecting registration (logged at most once a minute)"
                     );
                 }
-                let key = self
-                    .bridged_lookup_key(&instance_id)
-                    .unwrap_or_else(|| synthetic_key(instance_id));
                 return Err(subscriber_limit_error(
-                    key,
+                    key(),
                     &format!("subscriber limit ({contract_limit}) reached for contract"),
                 ));
             }
@@ -1724,11 +1749,8 @@ where
                         "Per-user subscriber limit reached for contract, rejecting registration (logged at most once a minute)"
                     );
                 }
-                let key = self
-                    .bridged_lookup_key(&instance_id)
-                    .unwrap_or_else(|| synthetic_key(instance_id));
                 return Err(subscriber_limit_error(
-                    key,
+                    key(),
                     &format!(
                         "per-user subscriber limit ({}) reached for contract",
                         super::MAX_SUBSCRIBERS_PER_CONTRACT
@@ -1753,42 +1775,16 @@ where
                         "Per-client subscription limit reached, rejecting registration (logged at most once a minute)"
                     );
                 }
-                let key = self
-                    .bridged_lookup_key(&instance_id)
-                    .unwrap_or_else(|| synthetic_key(instance_id));
                 return Err(subscriber_limit_error(
-                    key,
+                    key(),
                     &format!(
                         "per-client subscription limit ({}) reached",
                         super::MAX_SUBSCRIPTIONS_PER_CLIENT
                     ),
                 ));
             }
-
-            // Insert in sorted order for efficient lookup (matches pool path)
-            let channels = self.update_notifications.entry(instance_id).or_default();
-            let insert_pos = channels.partition_point(|entry| entry.client_id < cli_id);
-            channels.insert(
-                insert_pos,
-                super::SubscriberEntry::new(cli_id, notification_ch, user),
-            );
-            *self.client_subscription_counts.entry(cli_id).or_insert(0) += 1;
         }
-
-        if self
-            .subscriber_summaries
-            .entry(instance_id)
-            .or_default()
-            .insert(cli_id, summary.map(StateSummary::into_owned))
-            .is_some()
-        {
-            tracing::debug!(
-                contract = %instance_id,
-                client = %cli_id,
-                "Contract already registered for client, replaced summary"
-            );
-        }
-        Ok(())
+        Ok(existing)
     }
 
     /// Standalone twin of `RuntimePool::remove_client`.
