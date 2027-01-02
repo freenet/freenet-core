@@ -889,7 +889,8 @@ impl ReDb {
     ///
     /// Every write to [`STATE_TABLE`] MUST commit through here, or
     /// [`ReDb::get_state_size`] goes stale. If the commit fails the index keeps
-    /// the previous size, as redb keeps serving the previous snapshot.
+    /// the previous size: redb serves the previous snapshot unless it failed
+    /// after publishing the new one, which takes a broken store.
     fn commit_state_write(
         &self,
         txn: WriteTransaction,
@@ -6244,10 +6245,11 @@ mod tests {
             assert_eq!(db.get_state_size(key).unwrap(), Some(STATE_LEN as u64));
         }
         assert_eq!(db.get_state_size(&size_test_key(9)).unwrap(), None);
+        assert_eq!(db.iter_all_state_keys().unwrap().len(), keys.len());
         assert_eq!(
             backend.bytes_read() - before,
             0,
-            "a state size lookup must not read from the database file"
+            "looking up state sizes or keys must not read from the database file"
         );
     }
 
@@ -6313,35 +6315,57 @@ mod tests {
     /// committed to redb, not yet in the index.
     #[tokio::test]
     async fn state_writer_excludes_others_until_the_index_has_its_commit() {
-        let db = open_redb_with_backend(CountingBackend::default());
-        let key = size_test_key(1);
-        db.store(key, WrappedState::new(vec![1; 10])).await.unwrap();
+        type Write = fn(&ReDb, ContractKey) -> Result<(), redb::Error>;
+        let writes: [(&str, Write, Option<u64>); 3] = [
+            (
+                "store",
+                |db, key| {
+                    futures::executor::block_on(db.store(key, WrappedState::new(vec![1; 20])))
+                },
+                Some(20),
+            ),
+            (
+                "remove",
+                |db, key| futures::executor::block_on(db.remove(&key)),
+                None,
+            ),
+            (
+                "store_state_sync",
+                |db, key| db.store_state_sync(&key, WrappedState::new(vec![1; 30])),
+                Some(30),
+            ),
+        ];
+        for (name, write, new_size) in writes {
+            let db = open_redb_with_backend(CountingBackend::default());
+            let key = size_test_key(1);
+            db.store(key, WrappedState::new(vec![1; 10])).await.unwrap();
 
-        let index = db.state_sizes.clone().unwrap();
-        let entry = index.sizes.get(key.as_bytes()).unwrap();
-        std::thread::scope(|scope| {
-            let writer = scope.spawn(|| db.store_state_sync(&key, WrappedState::new(vec![1; 20])));
-            // Bounded (10 s), so a writer that updates the index before it
-            // commits, and so waits for `entry` uncommitted, fails the test
-            // instead of hanging it.
-            let mut polls = 0;
-            while size_in_redb(&db, &key) != Some(20) && polls < 10_000 {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-                polls += 1;
-            }
-            let committed = size_in_redb(&db, &key) == Some(20);
-            let excluded = index.write_order.is_locked();
-            // Release the writer before asserting, or a failure would hang.
-            drop(entry);
-            writer.join().unwrap().unwrap();
-            assert!(committed, "the index was updated before the commit");
-            assert!(
-                excluded,
-                "another writer could commit before the index update"
-            );
-        });
-        assert!(!index.write_order.is_locked());
-        assert_eq!(db.get_state_size(&key).unwrap(), Some(20));
+            let index = db.state_sizes.clone().unwrap();
+            let entry = index.sizes.get(key.as_bytes()).unwrap();
+            std::thread::scope(|scope| {
+                let writer = scope.spawn(|| write(&db, key));
+                // Bounded (10 s), so a writer that updates the index before it
+                // commits, and so waits for `entry` uncommitted, fails the test
+                // instead of hanging it.
+                let mut polls = 0;
+                while size_in_redb(&db, &key) != new_size && polls < 10_000 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    polls += 1;
+                }
+                let committed = size_in_redb(&db, &key) == new_size;
+                let excluded = index.write_order.is_locked();
+                // Release the writer before asserting, or a failure would hang.
+                drop(entry);
+                writer.join().unwrap().unwrap();
+                assert!(committed, "{name}: the index was updated before the commit");
+                assert!(
+                    excluded,
+                    "{name}: another writer could commit before the index update"
+                );
+            });
+            assert!(!index.write_order.is_locked());
+            assert_eq!(db.get_state_size(&key).unwrap(), new_size);
+        }
     }
 
     /// A write that fails must not be recorded: redb keeps serving the previous
@@ -6349,21 +6373,28 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(redb_poison_recovery)]
     async fn failed_state_write_leaves_the_indexed_size_unchanged() {
-        let backend = FailingBackend::new();
-        let db = open_redb_with_backend(backend.clone());
         let (held, absent) = (size_test_key(1), size_test_key(2));
-        db.store(held, WrappedState::new(vec![1; 10]))
-            .await
-            .unwrap();
+        // A new store for each write: the first failure poisons redb, and later
+        // writes then fail before they reach the commit.
+        for failing_write in 0..3 {
+            let backend = FailingBackend::new();
+            let db = open_redb_with_backend(backend.clone());
+            db.store(held, WrappedState::new(vec![1; 10]))
+                .await
+                .unwrap();
 
-        backend.start_failing();
-        let bigger = WrappedState::new(vec![1; 20]);
-        db.store(held, bigger.clone()).await.unwrap_err();
-        db.store(absent, bigger).await.unwrap_err();
-        db.remove(&held).await.unwrap_err();
+            backend.start_failing();
+            let bigger = WrappedState::new(vec![1; 20]);
+            match failing_write {
+                0 => db.store(held, bigger).await,
+                1 => db.store(absent, bigger).await,
+                _ => db.remove(&held).await,
+            }
+            .unwrap_err();
 
-        assert_eq!(db.get_state_size(&held).unwrap(), Some(10));
-        assert_eq!(db.get_state_size(&absent).unwrap(), None);
+            assert_eq!(db.get_state_size(&held).unwrap(), Some(10));
+            assert_eq!(db.get_state_size(&absent).unwrap(), None);
+        }
     }
 
     /// If the opening scan cannot read the table the store must still work, with

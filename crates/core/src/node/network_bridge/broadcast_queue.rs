@@ -624,8 +624,8 @@ impl BroadcastStreamMetrics {
 /// predicate `Ring::should_summarize_or_broadcast` —
 /// `(is_hosting_contract || contract_in_use) && contract_state_present` — which
 /// is shared with `node.rs::summary_if_hosted_or_in_use` so the two paths cannot
-/// drift. The `contract_state_present` term reads the on-disk STATE store (NOT
-/// the in-memory hosting cache), so a phantom with no stored state is skipped
+/// drift. The `contract_state_present` term asks the STATE store (on redb its
+/// in-memory index, NOT the hosting cache), so a phantom with no stored state is skipped
 /// while an evicted-but-in-use contract whose state is still on disk keeps
 /// broadcasting. See `HostingManager::should_summarize_or_broadcast`.
 ///

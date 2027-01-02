@@ -7001,7 +7001,7 @@ async fn summary_if_hosted_or_in_use(
 /// `&&` short-circuits, so a contract that is neither hosted nor in use never
 /// reaches the state-store lookup at all. It costs two map reads.
 ///
-/// The one declining class that DOES pay a state-store point lookup is the
+/// The one declining class that DOES pay a state-store lookup (in memory on redb) is the
 /// hosted-or-in-use contract with no stored state (the #4610 phantom), which is
 /// a small population by construction and still makes no contract-handler round
 /// trip and runs no WASM, which is the cost the budget is sized against.

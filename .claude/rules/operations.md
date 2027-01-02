@@ -903,8 +903,8 @@ WHEN adding a way for a broadcast leg, fan-out or heal to end:
     message names, before any hosting check, so they go through
     `record_received_event`, which creates an entry only for a hosted
     contract (`is_hosting_contract`, not the send side's
-    `should_broadcast_contract`, which reads the state store and is too
-    costly per inbound broadcast).
+    `should_broadcast_contract`, which also asks the state store whether we
+    hold the contract).
   → A new event needs a variant, a label (a stable log/telemetry field name)
     and a production recording site. The pin test
     `every_propagation_event_has_a_production_recording_site` fails on a
