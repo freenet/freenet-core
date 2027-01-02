@@ -9026,11 +9026,11 @@ mod tests {
     }
 
     /// The candidates, their order and the number of GlobalRng draws must stay
-    /// those of the original gather (sorted keys, one sorted clone per
-    /// location, one draw per location), or every seeded simulation changes.
+    /// those of a plain gather that sorts cloned keys and connections and
+    /// starts every location with empty lists, or seeded simulations change.
     #[test]
     fn routing_candidates_keeps_its_order_and_rng_draws() {
-        let cm = make_connection_manager(Some(make_addr(8000)), 1, 100, false);
+        let cm = make_connection_manager_with_readiness(Some(make_addr(8000)), 1, 100, false, 1);
         // Locations out of order, and peers at one location added in
         // descending address order.
         for (loc, ports) in [
@@ -9044,29 +9044,62 @@ mod tests {
                 assert!(cm.add_connection(Location::new(loc), make_addr(port), key, false));
             }
         }
-        let skip: HashSet<SocketAddr> = HashSet::new();
-        let mut picked = HashSet::new();
-        for seed in 0..32 {
-            let (expected, expected_next) = {
-                let _guard = GlobalRng::seed_guard(seed);
-                let connections = cm.get_connections_by_location();
-                let mut keys: Vec<_> = connections.keys().collect();
-                keys.sort();
-                let mut expected = Vec::new();
-                for key in keys {
-                    let mut conns = connections[key].clone();
-                    conns.sort_by_key(|c| c.location.clone());
-                    expected.push(GlobalRng::choose(&conns).unwrap().location.clone());
+        let gather = |skip: &HashSet<SocketAddr>, ready: Option<&HashSet<SocketAddr>>| {
+            let connections = cm.get_connections_by_location();
+            let mut keys: Vec<_> = connections.keys().collect();
+            keys.sort();
+            let mut gathered = Vec::new();
+            for key in keys {
+                let mut peers: Vec<PeerKeyLocation> = connections[key]
+                    .iter()
+                    .map(|conn| conn.location.clone())
+                    .collect();
+                peers.sort();
+                let first = GlobalRng::choose(&peers).cloned().unwrap();
+                peers.retain(|peer| !skip.contains(&peer.socket_addr().unwrap()));
+                let (is_ready, not_ready): (Vec<_>, Vec<_>) = peers.into_iter().partition(|peer| {
+                    ready.is_none_or(|r| r.contains(&peer.socket_addr().unwrap()))
+                });
+                let has_ready = !is_ready.is_empty();
+                let pool = if has_ready { is_ready } else { not_ready };
+                let pick = if pool.contains(&first) {
+                    Some(first)
+                } else {
+                    GlobalRng::choose(&pool).cloned()
+                };
+                if has_ready {
+                    gathered.extend(pick);
                 }
-                (expected, GlobalRng::random_u64())
-            };
-            let _guard = GlobalRng::seed_guard(seed);
-            let actual = cm.routing_candidates(Location::new(0.5), None, &skip, false);
-            assert_eq!(actual, expected, "seed {seed}");
-            assert_eq!(GlobalRng::random_u64(), expected_next, "seed {seed}");
-            picked.extend(actual.iter().filter_map(|p| p.socket_addr()));
+            }
+            gathered
+        };
+        let addrs = |ports: &[u16]| ports.iter().copied().map(make_addr).collect::<HashSet<_>>();
+        let all = addrs(&[8001, 8002, 8003, 8004, 8005, 8008, 8009]);
+        // At 0.2 no peer is ready and at 0.7 none is eligible, so a list left
+        // over from the location before would show.
+        let ready = addrs(&[8003, 8008]);
+        for addr in &ready {
+            cm.mark_peer_ready(*addr);
         }
-        assert_eq!(picked.len(), 7, "every peer must be pickable: {picked:?}");
+        for (skip, ready, pickable) in [
+            (addrs(&[]), None, &all),
+            (addrs(&[8001, 8005]), Some(&ready), &ready),
+        ] {
+            let mut picked = HashSet::new();
+            for seed in 0..32 {
+                let (expected, expected_next) = {
+                    let _guard = GlobalRng::seed_guard(seed);
+                    (gather(&skip, ready), GlobalRng::random_u64())
+                };
+                let _guard = GlobalRng::seed_guard(seed);
+                let actual =
+                    cm.routing_candidates(Location::new(0.5), None, &skip, ready.is_some());
+                assert_eq!(actual, expected, "seed {seed}");
+                assert_eq!(GlobalRng::random_u64(), expected_next, "seed {seed}");
+                picked.extend(actual.iter().filter_map(|p| p.socket_addr()));
+            }
+            assert_eq!(&picked, pickable);
+        }
     }
 
     /// Test that should_accept rejects self-connection with IPv6 addresses

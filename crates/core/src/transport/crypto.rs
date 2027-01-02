@@ -152,50 +152,42 @@ impl TransportKeypair {
 #[derive(Clone)]
 pub struct TransportPublicKey(PublicKey);
 
-/// Whether `bytes` is the one reduced encoding of its X25519 u-coordinate:
-/// little-endian, top bit clear, and below the field prime `2^255 - 19`.
-///
-/// Every key derived from a secret is. Only bytes a peer made up can fail
-/// this, because `from_bytes` and deserialization accept any 32 bytes.
-fn is_canonical_u_coordinate(bytes: &[u8; 32]) -> bool {
-    match bytes[31].cmp(&0x7f) {
-        std::cmp::Ordering::Less => true,
-        std::cmp::Ordering::Greater => false,
-        std::cmp::Ordering::Equal => bytes[0] < 0xed || bytes[1..31].iter().any(|b| *b != 0xff),
+impl TransportPublicKey {
+    /// The one reduced encoding of this key's X25519 u-coordinate:
+    /// little-endian, top bit clear, below the field prime `2^255 - 19`.
+    ///
+    /// Every key derived from a secret is already that. Only bytes a peer made
+    /// up can differ, because `from_bytes` and deserialization accept any 32.
+    fn canonical_bytes(&self) -> [u8; 32] {
+        let mut bytes = *self.0.as_bytes();
+        // X25519 ignores the top bit.
+        bytes[31] &= 0x7f;
+        // At least the prime, whose bytes are ed ff .. ff 7f: subtract it.
+        if bytes[31] == 0x7f && bytes[0] >= 0xed && bytes[1..31].iter().all(|b| *b == 0xff) {
+            let reduced = bytes[0] - 0xed;
+            bytes = [0; 32];
+            bytes[0] = reduced;
+        }
+        bytes
     }
 }
 
-/// Gives the same answer as `x25519_dalek::PublicKey`, which compares field
-/// elements: two encodings of one u-coordinate are the same key. That
-/// comparison does Curve25519 field arithmetic on every call, and peer scans
-/// call this once per connection, so it is kept for the only case that needs
-/// it. Two distinct canonical encodings are always distinct keys. Public keys
-/// are not secret, so this need not run in constant time.
+/// Equality, hash and order all use the canonical encoding, so they agree with
+/// each other, and equality and hash with `x25519_dalek::PublicKey`. That
+/// type's own comparison does Curve25519 field arithmetic on every call, which
+/// showed up in gateway profiles because peer scans compare keys once per
+/// connection. Public keys are not secret, so this need not be constant time.
 impl PartialEq for TransportPublicKey {
     fn eq(&self, other: &Self) -> bool {
-        let (a, b) = (self.0.as_bytes(), other.0.as_bytes());
-        if a == b {
-            return true;
-        }
-        if is_canonical_u_coordinate(a) && is_canonical_u_coordinate(b) {
-            return false;
-        }
-        self.0 == other.0
+        self.canonical_bytes() == other.canonical_bytes()
     }
 }
 
 impl Eq for TransportPublicKey {}
 
-/// Equal keys must hash alike, so the hash is over the canonical encoding, as
-/// in `x25519_dalek::PublicKey`. A canonical key is already that encoding.
 impl std::hash::Hash for TransportPublicKey {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        let bytes = self.0.as_bytes();
-        if is_canonical_u_coordinate(bytes) {
-            bytes.hash(state);
-        } else {
-            self.0.hash(state);
-        }
+        self.canonical_bytes().hash(state);
     }
 }
 
@@ -207,7 +199,7 @@ impl PartialOrd for TransportPublicKey {
 
 impl Ord for TransportPublicKey {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.0.as_bytes().cmp(other.0.as_bytes())
+        self.canonical_bytes().cmp(&other.canonical_bytes())
     }
 }
 
@@ -1058,7 +1050,7 @@ mod public_key_equality_tests {
     use super::*;
     use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 
-    /// Encodings around every boundary of `is_canonical_u_coordinate`.
+    /// Encodings around every boundary of `canonical_bytes`.
     fn encodings() -> Vec<[u8; 32]> {
         let with = |first: u8, middle: u8, last: u8| {
             let mut bytes = [middle; 32];
@@ -1093,7 +1085,7 @@ mod public_key_equality_tests {
     }
 
     #[test]
-    fn equality_and_hash_match_the_field_element_comparison() {
+    fn equality_hash_and_order_match_the_field_element_comparison() {
         let hasher = BuildHasherDefault::<DefaultHasher>::default();
         let mut equal_but_differently_encoded = 0;
         for a in encodings() {
@@ -1106,6 +1098,11 @@ mod public_key_equality_tests {
             for b in encodings() {
                 let (key_b, dalek_b) = (TransportPublicKey::from_bytes(b), PublicKey::from(b));
                 assert_eq!(key_a == key_b, dalek_a == dalek_b, "{a:02x?} vs {b:02x?}");
+                assert_eq!(
+                    key_a.cmp(&key_b).is_eq(),
+                    key_a == key_b,
+                    "order of {a:02x?} vs {b:02x?}"
+                );
                 if key_a == key_b {
                     assert_eq!(hasher.hash_one(&key_a), hasher.hash_one(&key_b));
                     equal_but_differently_encoded += usize::from(a != b);
@@ -1113,32 +1110,5 @@ mod public_key_equality_tests {
             }
         }
         assert!(equal_but_differently_encoded > 0, "no aliased pair tested");
-    }
-
-    #[test]
-    fn canonical_check_agrees_with_field_reduction_at_the_boundaries() {
-        for bytes in encodings() {
-            // Canonical means below p as a 256-bit number, which also rules
-            // out a set top bit.
-            let mut big_endian = bytes;
-            big_endian.reverse();
-            let mut prime = [0xffu8; 32];
-            prime[0] = 0x7f;
-            prime[31] = 0xed;
-            assert_eq!(
-                is_canonical_u_coordinate(&bytes),
-                big_endian < prime,
-                "{bytes:02x?}"
-            );
-        }
-    }
-
-    #[test]
-    fn generated_keys_take_the_fast_path() {
-        for _ in 0..64 {
-            assert!(is_canonical_u_coordinate(
-                TransportKeypair::new().public().as_bytes()
-            ));
-        }
     }
 }

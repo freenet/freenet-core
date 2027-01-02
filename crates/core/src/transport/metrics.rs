@@ -1145,8 +1145,12 @@ pub struct TransportMetrics {
     // simulation determinism is unaffected.
     per_peer_tick: AtomicU64,
 
-    // Set once the per-peer table has overflowed, so that is logged once.
-    per_peer_overflowed: std::sync::atomic::AtomicBool,
+    // Held for one eviction pass over `per_peer_stats`, so that concurrent
+    // newcomers evict one batch between them. Taken after `peer_lifecycle`
+    // and before any `per_peer_stats` shard, and nowhere else.
+    per_peer_eviction: parking_lot::Mutex<()>,
+    // Eviction passes so far: how often the per-peer table has overflowed.
+    per_peer_eviction_passes: AtomicU64,
 
     // RTT tracking (in microseconds for precision)
     min_rtt_us: AtomicU64,
@@ -1829,12 +1833,15 @@ thread_local! {
 
 /// Maximum number of peers tracked for per-peer transfer stats.
 ///
-/// Above the peers a gateway has at its defaults: 200 ring connections plus
-/// the transient budget. At 256, a busy gateway had more active peers than
+/// Above the peers a gateway has at its defaults: its ring connections plus the
+/// transient budget, with room for leaves and pending handshakes. At 256, a busy gateway had more active peers than
 /// entries, so each packet from an untracked peer evicted another active one:
 /// a full-table scan per packet, and byte counts that kept restarting from 0.
 const MAX_TRACKED_PEERS: usize = 4096;
-const _: () = assert!(MAX_TRACKED_PEERS >= 200 + crate::config::DEFAULT_TRANSIENT_BUDGET);
+const _: () = assert!(
+    MAX_TRACKED_PEERS
+        >= crate::config::DEFAULT_GATEWAY_MAX_CONNECTIONS + crate::config::DEFAULT_TRANSIENT_BUDGET
+);
 
 /// Entries evicted at once when the table is full. Finding the oldest scans
 /// the whole table, so a node that still outgrows it must not pay that scan
@@ -2004,7 +2011,8 @@ impl TransportMetrics {
             ),
             peer_lifecycle: parking_lot::RwLock::new(PeerLifecycle::default()),
             per_peer_tick: AtomicU64::new(0),
-            per_peer_overflowed: std::sync::atomic::AtomicBool::new(false),
+            per_peer_eviction: parking_lot::Mutex::new(()),
+            per_peer_eviction_passes: AtomicU64::new(0),
             loss: LossCounters::default(),
             nat_detail: NatDetailCounters::default(),
             transfers_acked: AtomicU32::new(0),
@@ -3733,26 +3741,38 @@ impl TransportMetrics {
             entry.last_seen_tick.store(tick, Ordering::Relaxed);
             return;
         }
-        let tracked = self.per_peer_stats.len();
-        if tracked >= MAX_TRACKED_PEERS {
-            self.evict_oldest_peers(tracked - MAX_TRACKED_PEERS + PEER_EVICTION_BATCH);
+        if self.per_peer_stats.len() >= MAX_TRACKED_PEERS {
+            self.evict_oldest_peers();
         }
         let entry = self.per_peer_stats.entry(addr).or_default();
         field(&entry).fetch_add(bytes, Ordering::Relaxed);
         entry.last_seen_tick.store(tick, Ordering::Relaxed);
     }
 
-    /// Remove the `count` per-peer entries whose `last_seen_tick` is smallest.
+    /// Remove the [`PEER_EVICTION_BATCH`] per-peer entries whose
+    /// `last_seen_tick` is smallest, and any overshoot past
+    /// [`MAX_TRACKED_PEERS`]. Does nothing if another thread made room first.
     ///
     /// Copies `(tick, addr)` out first, so no shard guard is held while
     /// entries are removed. An entry updated since the copy is no longer among
     /// the oldest and is kept.
-    fn evict_oldest_peers(&self, count: usize) {
-        if !self.per_peer_overflowed.swap(true, Ordering::Relaxed) {
+    fn evict_oldest_peers(&self) {
+        let _evicting = self.per_peer_eviction.lock();
+        let Some(overshoot) = self.per_peer_stats.len().checked_sub(MAX_TRACKED_PEERS) else {
+            return;
+        };
+        let count = overshoot + PEER_EVICTION_BATCH;
+        let passes = self
+            .per_peer_eviction_passes
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        // At the 1st, 2nd, 4th, 8th... pass: visible, and never a flood.
+        if passes.is_power_of_two() {
             tracing::info!(
                 max_tracked_peers = MAX_TRACKED_PEERS,
+                passes,
                 "Per-peer transfer stats table is full; evicting the least recently active \
-                 peers, whose byte counts restart from zero (logged once)"
+                 peers, whose byte counts restart from zero"
             );
         }
         let mut entries: Vec<(u64, SocketAddr)> = self
@@ -6856,7 +6876,7 @@ mod tests {
         assert_eq!(metrics.per_peer_snapshot().len(), MAX_TRACKED_PEERS);
 
         // Beyond capacity: cumulative still counts AND the new peer is now
-        // tracked because LRU evicts the oldest entry — that's the #3999
+        // tracked because LRU evicts the oldest entries: that's the #3999
         // behavior change. Pre-fix the new peer would have been silently
         // dropped from the per-peer view.
         let extra: std::net::SocketAddr = "192.168.1.1:9999".parse().unwrap();
@@ -6871,7 +6891,7 @@ mod tests {
                 .per_peer_snapshot()
                 .iter()
                 .any(|(a, _, _)| *a == extra),
-            "new peer must be tracked after LRU evicts the oldest entry"
+            "new peer must be tracked after LRU evicts the oldest entries"
         );
 
         let total: u64 = (MAX_TRACKED_PEERS as u64 * 100) + 500;
@@ -6907,7 +6927,7 @@ mod tests {
         for i in 0..MAX_TRACKED_PEERS {
             metrics.record_packet_received(addr(i), 1);
         }
-        assert!(!metrics.per_peer_overflowed.load(Ordering::Relaxed));
+        assert_eq!(metrics.per_peer_eviction_passes.load(Ordering::Relaxed), 0);
         // The first newcomer evicts a batch; the rest only refill the table.
         for i in 0..PEER_EVICTION_BATCH {
             metrics.record_packet_received(addr(MAX_TRACKED_PEERS + i), 1);
@@ -6916,7 +6936,7 @@ mod tests {
                 MAX_TRACKED_PEERS - PEER_EVICTION_BATCH + 1 + i
             );
         }
-        assert!(metrics.per_peer_overflowed.load(Ordering::Relaxed));
+        assert_eq!(metrics.per_peer_eviction_passes.load(Ordering::Relaxed), 1);
         for i in 0..MAX_TRACKED_PEERS + PEER_EVICTION_BATCH {
             assert_eq!(
                 metrics.peer_bytes(addr(i)).is_some(),
@@ -6924,6 +6944,62 @@ mod tests {
                 "peer {i}"
             );
         }
+    }
+
+    /// Newcomers that find the table full at the same moment evict one batch
+    /// between them, not one batch each.
+    #[test]
+    fn test_per_peer_concurrent_overflow_evicts_one_batch() {
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 20;
+        let addr = |i: usize| {
+            std::net::SocketAddr::from(([10, 1, (i / 256) as u8, (i % 256) as u8], 5000))
+        };
+        let metrics = TransportMetrics::new();
+        let mut next = 0;
+        for round in 1..=ROUNDS {
+            while metrics.per_peer_stats.len() < MAX_TRACKED_PEERS {
+                metrics.record_packet_received(addr(next), 1);
+                next += 1;
+            }
+            let barrier = std::sync::Barrier::new(THREADS);
+            std::thread::scope(|scope| {
+                for i in next..next + THREADS {
+                    let (metrics, barrier) = (&metrics, &barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        metrics.record_packet_received(addr(i), 1);
+                    });
+                }
+            });
+            next += THREADS;
+            assert_eq!(
+                metrics.per_peer_stats.len(),
+                MAX_TRACKED_PEERS - PEER_EVICTION_BATCH + THREADS,
+                "round {round}"
+            );
+            assert_eq!(
+                metrics.per_peer_eviction_passes.load(Ordering::Relaxed),
+                round as u64
+            );
+        }
+    }
+
+    /// Entries past the cap, which concurrent inserts can leave, go with the
+    /// next batch.
+    #[test]
+    fn test_per_peer_overflow_drains_an_overshoot() {
+        let metrics = TransportMetrics::new();
+        for i in 0..MAX_TRACKED_PEERS + 10 {
+            let addr =
+                std::net::SocketAddr::from(([10, 1, (i / 256) as u8, (i % 256) as u8], 5000));
+            metrics.per_peer_stats.entry(addr).or_default();
+        }
+        metrics.record_packet_received("192.168.1.1:9999".parse().unwrap(), 1);
+        assert_eq!(
+            metrics.per_peer_stats.len(),
+            MAX_TRACKED_PEERS - PEER_EVICTION_BATCH + 1
+        );
     }
 
     #[test]

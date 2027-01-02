@@ -9751,13 +9751,19 @@ mod k_closest_source_tests {
             production_source(),
             "fn is_subscription_root(&self, contract_key: &ContractKey) -> bool {",
         );
+        let code: String = body
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(|line| line.chars())
+            .filter(|c| !c.is_whitespace())
+            .collect();
         assert!(
-            !body.contains("get_connections_by_location"),
-            "is_subscription_root must not clone the connection map"
+            code.contains("=self.connection_manager.read_connections_by_location();"),
+            "is_subscription_root must scan the connection map in place"
         );
         assert!(
-            body.contains(".read_connections_by_location("),
-            "is_subscription_root must scan the connection map in place"
+            !code.contains("get_connections_by_location") && !code.contains(".clone()"),
+            "is_subscription_root must not clone the connection map"
         );
     }
 
