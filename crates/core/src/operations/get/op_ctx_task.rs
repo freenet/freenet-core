@@ -4704,15 +4704,18 @@ pub(crate) fn start_targeted_sub_op_get(
 ///
 /// The subscribe driver waits only `CONTRACT_WAIT_TIMEOUT_MS` for the body, and
 /// the GET can run for minutes after that. It shares the driver's `permit`, so
-/// the request stays counted against its source until both have ended.
+/// the request stays counted against its source until both have ended. The
+/// returned receiver resolves (with an error, as nothing is sent) when the GET
+/// ends, whatever its outcome.
 pub(crate) fn start_relay_subscribe_get(
     op_manager: &OpManager,
     instance_id: ContractInstanceId,
     target: Option<PeerKeyLocation>,
     permit: Arc<crate::operations::relay_admission::RelayDriverPermit>,
-) -> Transaction {
+) -> (Transaction, tokio::sync::oneshot::Receiver<()>) {
     let op_manager = Arc::new(op_manager.clone());
     let tx = Transaction::new::<GetMsg>();
+    let (ended_tx, ended_rx) = tokio::sync::oneshot::channel();
 
     tracing::debug!(
         %tx,
@@ -4723,6 +4726,8 @@ pub(crate) fn start_relay_subscribe_get(
 
     GlobalExecutor::spawn(async move {
         let _permit = permit;
+        // Dropped when the GET ends, on a panic too.
+        let _ended = ended_tx;
         run_sub_op_get(
             op_manager,
             tx,
@@ -4736,7 +4741,7 @@ pub(crate) fn start_relay_subscribe_get(
         .await;
     });
 
-    tx
+    (tx, ended_rx)
 }
 
 /// [`start_targeted_sub_op_get`] for a caller that waits on the outcome: the

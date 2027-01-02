@@ -636,7 +636,10 @@ shared handle_peer_interests_hashes helper):
     peer forwarding a SUBSCRIBE (or a subscribe=true GET) now fetches the body
     FIRST (finalize_host_subscribe / cache-then-register) and registers the
     downstream ONLY once it holds state, becoming a real host. On fetch-fail it
-    registers NOTHING (no phantom) and the chain heals on the next renewal. The
+    registers NOTHING (no phantom) and the chain heals on the next renewal. A
+    body that is only late (over 2 s, up to 60 s) registers the requester of a
+    forwarded SUBSCRIBE when it arrives, if that requester is still a ring
+    neighbour (register_when_body_arrives, same fetch-admit-register order). The
     downstream map is still load-bearing for UPDATE forwarding through chain
     hops; the fix is fetch-then-register, not never-register and not
     repair-or-drop.
@@ -666,7 +669,8 @@ shared handle_peer_interests_hashes helper):
     Tier-0 limit does not evict it in the gap, when the requester of a forwarded
     SUBSCRIBE has already been told Subscribed. At most 512 contracts are
     protected at once, each for at most 5 s from the first of the overlapping
-    SUBSCRIBEs for it (later ones do not extend it); past the cap there is no
+    SUBSCRIBEs for it (later ones do not extend it); a body that arrives after
+    the driver stopped waiting gets a new hold; past the cap there is no
     hold and the contract can be evicted. A hold is not demand: it changes no
     subscriber count and never makes a contract contract_in_use. Inside the
     hosting cache, rank a contract with eviction_tier, never with
