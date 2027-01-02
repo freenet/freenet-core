@@ -1785,9 +1785,11 @@ impl Ring {
 
     /// Periodic maintenance loop sweeping bounded ring maps on a 60s cadence.
     ///
-    /// **Cancellation safety:** the loop's only `.await` points are the
-    /// shutdown-raced `tokio::time::sleep` / `interval.tick()` (via
-    /// [`sleep_or_shutdown`]).
+    /// **Cancellation safety:** the loop awaits the shutdown-raced
+    /// `tokio::time::sleep` / `interval.tick()` (via [`sleep_or_shutdown`]) and,
+    /// last in each pass, the sweep of idle compiled modules. That one is not
+    /// raced against shutdown, but it drops a bounded batch, and cancelling the
+    /// loop there loses nothing: a sweep already started runs to its end.
     async fn periodic_ring_cleanup_loop(ring: Arc<Self>) {
         // Initial delay derived from own ring location (not GlobalRng) so
         // deterministic simulation RNG streams are unaffected.
