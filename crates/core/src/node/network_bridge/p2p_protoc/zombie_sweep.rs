@@ -2028,6 +2028,7 @@ mod tests {
                 SocketAddr::from(([192, 0, 2, 1], port)),
                 ConnectionEntry {
                     sender,
+                    outbound_drops: 0,
                     identity: Default::default(),
                     receipt: None,
                     connection_id: 1,
@@ -2100,6 +2101,7 @@ mod tests {
         }
         ConnectionEntry {
             sender,
+            outbound_drops: 0,
             identity: Default::default(),
             receipt: None,
             connection_id: 1,
@@ -3127,6 +3129,7 @@ mod tests {
             remote,
             ConnectionEntry {
                 sender,
+                outbound_drops: 0,
                 identity: Default::default(),
                 receipt: None,
                 connection_id: 7,

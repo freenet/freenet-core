@@ -63,7 +63,12 @@ stalling the entire event loop. This has caused 6+ production deadlocks:
   releasing the broadcast queue's permit immediately instead of
   waiting out the stream completion wait (then a flat 120 s; since
   #6127 the permit is held for at most `STREAM_PERMIT_HOLD`, 120 s,
-  of a size-scaled wait). One emission site
+  of a size-scaled wait). The timeout in (b) was itself a stall: the one
+  event loop serves every peer, so each send to a peer with a full queue
+  held all other peers' traffic back for 500 ms. The loop now hands
+  everything over through `P2pConnManager::queue_for_peer`, which never
+  waits: a full queue (`PEER_OUTBOUND_CHANNEL_CAPACITY`) drops the send.
+  One emission site
   (`announce_contract_hosted`) intentionally kept the blocking variant
   because it carries a one-shot transition — see its inline
   `DELIBERATELY blocking` comment for the rationale.
@@ -111,13 +116,13 @@ deadlocks, but it does not remove the cycle.
 - **Listener <-> event loop queue cycle** (Dec 2026): two bounded channels
   whose end tasks each wait to send into the other's form a cycle.
   `peer_connection_listener` waited on `conn_events.send().await` and took
-  nothing off its outbound queue meanwhile; the event loop waits up to
-  500 ms for room in that queue on every send to the peer. With
+  nothing off its outbound queue meanwhile; the event loop then waited up
+  to 500 ms for room in that queue on every send to the peer. With
   `conn_events` full, each waited on the other, and each send to that peer
   then waited for the full timeout. Fix: a task that waits to
   send must keep servicing the queue it receives from while it waits
   (`hand_over_conn_event`: one pinned `reserve()` in a biased select with
-  `rx.recv()`).
+  `rx.recv()`). The event loop no longer waits on that queue at all.
 
 ## Exception: same-runtime internal consumers
 
@@ -145,7 +150,8 @@ fragment forwarding into `inbound_streams[stream_id]`.
 Is this inside an event loop, recv loop, or select! loop?
   → NEVER use .send().await
   → USE: try_send() and drop/log on Full
-  → OR: wrap in tokio::time::timeout()
+  → OR: wrap in tokio::time::timeout(), but only in a loop that serves one
+    peer. In the node's event loop a timeout still stalls every other peer.
 
 Is this in a spawned task where blocking is acceptable?
   → .send().await is OK, but prefer timeout protection

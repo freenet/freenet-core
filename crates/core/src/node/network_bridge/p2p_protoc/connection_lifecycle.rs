@@ -102,8 +102,14 @@ pub(super) enum Promotion {
 /// Sized to absorb synchronous on-loop bursts directed at a single peer without
 /// dropping on `try_reserve()` (e.g. `MAX_GRAFTS_PER_DISCONNECT = 64`,
 /// `MAX_LAZY_OFFERS_PER_TICK = 64`, or 3 connection-establishment messages plus
-/// `MIGRATION_SCAN_CAP_PER_NEW_PEER = 32` `SubscribeHint`s) with headroom.
-const PEER_OUTBOUND_CHANNEL_CAPACITY: usize = 128;
+/// `MIGRATION_SCAN_CAP_PER_NEW_PEER = 32` `SubscribeHint`s) with headroom, and
+/// to hold a regular node's whole bridge queue
+/// (`DEFAULT_BRIDGE_CHANNEL_CAPACITY`) should all of it be for one peer. The
+/// event loop never waits for room here (`P2pConnManager::queue_for_peer`), so
+/// this is all the slack a peer that is briefly behind gets before its sends are
+/// dropped. The channel allocates in small blocks as it fills, so an idle peer
+/// pays nothing for the size.
+const PEER_OUTBOUND_CHANNEL_CAPACITY: usize = 512;
 
 impl P2pConnManager {
     /// Report how this end's native setup ended, once per setup (gate 22).
@@ -764,9 +770,9 @@ impl P2pConnManager {
     /// DropConnection commands while the handshake driver blocks sending
     /// InboundConnection events back to the event loop (#3519).
     ///
-    /// Unlike `drop_connection_by_addr`, this method:
-    /// - Uses `try_send` for the handshake command (skips if channel full)
-    /// - Uses a shorter timeout for the per-connection drop notification
+    /// It runs on the event loop, so nothing here waits for room in a queue: the
+    /// handshake command is skipped when its channel is full, and the notice to
+    /// the connection's own task goes through `notify_connection_dropped`.
     pub(super) async fn drop_zombie_connection(
         &mut self,
         peer_addr: SocketAddr,
@@ -820,22 +826,11 @@ impl P2pConnManager {
             self.release_identity(peer_addr, pub_key, true, state).await;
         }
         if let Some(conn) = removed {
-            // Short timeout — zombie connections may already be dead
-            match timeout(
-                Duration::from_millis(100),
-                conn.sender
-                    .send(Right(ConnEvent::NodeAction(NodeEvent::DropConnection(
-                        peer_addr,
-                        crate::tracing::DisconnectReason::Explicit("unpromoted_transport".into()),
-                    )))),
-            )
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) | Err(_) => {
-                    // Expected for zombie connections — the peer task may already be gone
-                }
-            }
+            notify_connection_dropped(
+                conn.sender,
+                peer_addr,
+                crate::tracing::DisconnectReason::Explicit("unpromoted_transport".into()),
+            );
         }
     }
 
@@ -3485,6 +3480,7 @@ impl P2pConnManager {
             peer_addr,
             ConnectionEntry {
                 sender: tx,
+                outbound_drops: 0,
                 // Bound below through `bind_identity`. An unexpected inbound
                 // connection stays unbound until a ConnectPeer or the peer's
                 // first ConnectRequest names it.
