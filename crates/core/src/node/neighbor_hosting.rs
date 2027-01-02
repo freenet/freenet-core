@@ -1010,8 +1010,7 @@ impl NeighborHostingManager {
         }
     }
 
-    /// Check if we are hosting a contract locally.
-    #[allow(dead_code)]
+    /// Whether we advertise hosting this contract (`my_contracts`).
     pub fn is_hosted_locally(&self, contract_key: &ContractKey) -> bool {
         self.my_contracts.contains_key(contract_key.id())
     }

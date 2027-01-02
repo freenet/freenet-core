@@ -364,7 +364,8 @@ pub(crate) struct AdmitHostedOutcome {
 ///    re-hosts from existing state, #5782) and still hosted, runs
 ///    [`complete_host_formation`]; otherwise broadcasts any `removed_contracts`.
 ///    A contract admitted while its code was missing forms no host then, so it
-///    forms one on the first later access that finds state and code on disk.
+///    forms one on the first later access that finds state and code on disk
+///    ([`host_is_formed`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn admit_hosted_contract(
     op_manager: &OpManager,
@@ -453,12 +454,9 @@ pub(crate) async fn admit_hosted_contract_deferred(
         reclaim_evicted_contract(op_manager, *evicted_key, *expected_generation);
     }
 
-    // Host formation ends by registering the host, so a hosted contract that is
-    // not registered still owes it: it was admitted while its code was missing.
-    let owes_formation =
-        access_result.is_new || !op_manager.interest_manager.is_registered_host(&key);
-    // Such a contract is known to have lacked code, so it is always read back,
-    // even after a store that says it persisted the state.
+    let owes_formation = access_result.is_new || !host_is_formed(op_manager, &key);
+    // A contract hosted already that owes formation may lack its code, so it is
+    // always read back, even after a store that says it persisted the state.
     let read_back = if access_result.is_new {
         verify_code_on_rehost && !state_persisted_now
     } else {
@@ -504,6 +502,17 @@ pub(crate) async fn admit_hosted_contract_deferred(
         },
         pending,
     )
+}
+
+/// Whether [`complete_host_formation`] has taken effect for `key`: it is both
+/// registered as hosted and advertised. A hosted contract that is not still
+/// owes formation. Usually it was admitted while its code was missing; it may
+/// also have a formation waiting on its announce (a second one is harmless,
+/// each half takes effect once), or have lost one half to an eviction that
+/// raced a re-host.
+pub(crate) fn host_is_formed(op_manager: &OpManager, key: &ContractKey) -> bool {
+    op_manager.interest_manager.is_registered_host(key)
+        && op_manager.neighbor_hosting.is_hosted_locally(key)
 }
 
 /// Side effects of a contract becoming hosted with its state held locally
@@ -3075,6 +3084,8 @@ mod admit_hosted_contract_tests {
         };
         let advertised = || op_manager.neighbor_hosting.is_hosted_locally(&key);
 
+        // A local client's interest must not pass for the hosting registration.
+        op_manager.interest_manager.add_local_client(&key);
         let first = access(crate::ring::AccessType::Get, false).await;
         assert!(first.is_new && !first.forms_host);
         let codeless = access(crate::ring::AccessType::Put, true).await;
@@ -3089,5 +3100,16 @@ mod admit_hosted_contract_tests {
 
         let refresh = access(crate::ring::AccessType::Get, false).await;
         assert!(refresh.admitted && !refresh.forms_host, "formed only once");
+
+        // An eviction and a re-host during a formation's announce can leave the
+        // registration without the advertisement: that is owed formation too.
+        assert!(
+            op_manager
+                .neighbor_hosting
+                .on_contract_unhosted(&key)
+                .is_some()
+        );
+        let healed = access(crate::ring::AccessType::Get, false).await;
+        assert!(healed.forms_host && advertised());
     }
 }

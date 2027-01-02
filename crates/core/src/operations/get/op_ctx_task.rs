@@ -8476,7 +8476,8 @@ where
                 // belongs to the upstream client-originating node, not a
                 // forwarder. The host-formation sequence (announce included)
                 // DOES run when this cache newly hosts the contract with its
-                // state held locally (`forms_host`), so first-time hosting at
+                // state held locally, or brings the code a hosted one lacked
+                // (`forms_host`), so first-time hosting at
                 // a relay is still broadcast (matches legacy `get.rs:2370`,
                 // which announces on any first-time relay cache).
                 let cached = if !originator_loopback {
@@ -10852,6 +10853,12 @@ mod tests {
             OPS,
             "pub(crate) async fn admit_hosted_contract_deferred(",
         ));
+        assert!(
+            body.contains(
+                "letowes_formation=access_result.is_new||!host_is_formed(op_manager,&key);"
+            ),
+            "a hosted contract that never formed a host must still owe formation"
+        );
         let gate = concat!(
             "letforms_host=owes_formation",
             "&&(stored_with_code||(access_result.is_new&&state_persisted_now))",
