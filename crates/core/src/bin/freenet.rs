@@ -2872,6 +2872,9 @@ fn run_node(config_args: ConfigArgs) -> anyhow::Result<()> {
         // Same reason: a gateway list that could not be fetched, or whose
         // signature is bad (#6565), is recorded by `build()`.
         config.log_gateway_index_error();
+        // Same reason: a gateways.toml that could not be read or written is
+        // recorded by `build()`.
+        config.log_gateways_file_problems();
         // Same reason: a legacy `compile-isolation = "off"` read as the default,
         // or a failed config.toml rewrite, is recorded by `build()`.
         config.log_config_file_notes();
