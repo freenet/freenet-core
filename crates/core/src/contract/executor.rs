@@ -1975,7 +1975,8 @@ pub(crate) type DeltaCache = ByteBoundedLruCache<(ContractKey, u64, u64), StateD
 /// is locked while it is held, so there is no ordering to violate. Most writes
 /// and reads come from the serialized contract loop; `OpManager::cached_summary_for_state`
 /// also takes a brief read-only `peek` + clone on the network loop for
-/// pre-enqueue convergence filtering, and off-loop work such as the hosted
+/// pre-enqueue convergence filtering, `OpManager::cached_stored_summary` does
+/// the same in each broadcast leg's task, and off-loop work such as the hosted
 /// secret export also holds an executor.
 pub(crate) type SharedSummaryCache = Arc<std::sync::Mutex<SummaryCache>>;
 

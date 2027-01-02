@@ -383,7 +383,9 @@ mod tests {
         );
         for (path, body) in [("production", &leg), ("simulation", &sim)] {
             assert!(
-                body.contains("get_contract_snapshot(op_manager, &key)"),
+                body.split_whitespace()
+                    .collect::<String>()
+                    .contains("get_contract_snapshot(op_manager,&key,&new_state"),
                 "the {path} full-state arm must send a state+summary snapshot"
             );
         }

@@ -641,16 +641,38 @@ pub(super) fn should_broadcast_contract(op_manager: &Arc<OpManager>, key: &Contr
     op_manager.ring.should_summarize_or_broadcast(key)
 }
 
-/// The stored state of `key` and its summary, read in one contract-handler
-/// turn so the summary describes exactly that state (#5842). `None` when the
-/// handler cannot produce both; the caller must then not record a summary for
-/// the state it sends.
+/// Whether a leg that got no answer from an overloaded contract handler
+/// (`SummaryUnavailable::HandlerBusy`, `DeltaUnavailable::HandlerBusy`) may
+/// send its `state_size`-byte full state instead of a delta.
+///
+/// Only a small one. A large full state costs far more bandwidth and merge work
+/// than the delta it replaces, and every leg takes this path at once when the
+/// handler falls behind, so the fallback would feed the overload that caused it.
+/// A leg refused here sends nothing. Its peer's cached summary is left alone, so
+/// the next delta to that peer carries this update too, and if there is none the
+/// verify-soon check (for this node's own updates) or the interest heartbeat
+/// finds the peer behind and heals it.
+pub(super) fn full_state_allowed_when_handler_busy(state_size: usize) -> bool {
+    state_size < crate::operations::update::stream_offer::OFFER_STATE_MIN_SIZE
+}
+
+/// The stored state of `key` and a summary that describes exactly that state
+/// (#5842). `None` when the handler cannot produce both; the caller must then
+/// not record a summary for the state it sends.
+///
+/// Answered without the contract handler when `queued`, the state this leg was
+/// queued with, is still the stored state and its summary is cached. Otherwise
+/// the handler reads both in one turn.
 pub(super) async fn get_contract_snapshot(
     op_manager: &OpManager,
     key: &ContractKey,
+    queued: &WrappedState,
 ) -> Option<(WrappedState, freenet_stdlib::prelude::StateSummary<'static>)> {
     use crate::contract::ContractHandlerEvent;
 
+    if let Some(summary) = op_manager.cached_summary_for_state(key, queued) {
+        return Some((queued.clone(), summary));
+    }
     match op_manager
         .notify_contract_handler_with_timeout(
             ContractHandlerEvent::GetStateAndSummaryQuery { key: *key },
@@ -7534,11 +7556,39 @@ pub(super) async fn broadcast_to_single_peer(
         );
     };
 
-    // Get our summary for delta computation
-    let mut our_summary = op_manager
+    // A leg that could not ask the contract handler sends nothing rather than a
+    // large full state (see `full_state_allowed_when_handler_busy`). The wait is
+    // not reported as contract CPU: the contract did not run. The peer is as
+    // interested as before, so its interest must not age out meanwhile.
+    let skip_handler_busy = || {
+        tracing::debug!(
+            contract = %key,
+            peer = %peer_addr,
+            state_size = new_state.size(),
+            "Skipping broadcast - contract handler too busy to compute a delta"
+        );
+        op_manager
+            .interest_manager
+            .refresh_peer_interest(&key, &peer_key);
+        record_propagation_event(op_manager, key.id(), PropagationEvent::SkipHandlerBusy);
+    };
+
+    // Get our summary for delta computation. Normally cached: the commit that
+    // queued this leg summarized the state before emitting the broadcast.
+    let mut our_summary = match op_manager
         .interest_manager
-        .get_contract_summary(op_manager, &key)
-        .await;
+        .try_get_contract_summary(op_manager, &key)
+        .await
+    {
+        Ok(summary) => Some(summary),
+        Err(crate::ring::interest::SummaryUnavailable::HandlerBusy)
+            if !forced_full && !full_state_allowed_when_handler_busy(new_state.size()) =>
+        {
+            skip_handler_busy();
+            return;
+        }
+        Err(_) => None,
+    };
 
     // Read and classify the peer-summary state in one interest-manager
     // critical section. The optional RAII guard below only records impact if
@@ -7778,6 +7828,12 @@ pub(super) async fn broadcast_to_single_peer(
                     );
                     return;
                 }
+                Err(crate::ring::interest::DeltaUnavailable::HandlerBusy(_))
+                    if !full_state_allowed_when_handler_busy(new_state.size()) =>
+                {
+                    skip_handler_busy();
+                    return;
+                }
                 Err(err) => {
                     tracing::debug!(
                         contract = %key,
@@ -7797,7 +7853,8 @@ pub(super) async fn broadcast_to_single_peer(
                             not_efficient_gate_inputs = Some((summary_size, state_size));
                             PayloadArm::FullNotEfficient
                         }
-                        crate::ring::interest::DeltaUnavailable::ComputeFailed(_) => {
+                        crate::ring::interest::DeltaUnavailable::ComputeFailed(_)
+                        | crate::ring::interest::DeltaUnavailable::HandlerBusy(_) => {
                             PayloadArm::FullComputeFailed
                         }
                     };
@@ -7809,9 +7866,9 @@ pub(super) async fn broadcast_to_single_peer(
         // missing decides the remedy, and until #3335's follow-up they were
         // indistinguishable in the rollup:
         //
-        //   * ours missing  -> `get_contract_summary` failed (contract-handler
-        //     timeout at BROADCAST_CH_TIMEOUT, WASM error, unexpected reply).
-        //     A LOAD problem. It also poisons the peer: `sender_summary_bytes`
+        //   * ours missing  -> the summary lookup failed: a WASM error or an
+        //     unexpected reply, or, for a small state only, a contract handler
+        //     too busy to answer. It also poisons the peer: `sender_summary_bytes`
         //     below is `unwrap_or_default()`, so the peer caches an EMPTY
         //     summary as ours with no way to tell it from a real one.
         //
@@ -7867,10 +7924,9 @@ pub(super) async fn broadcast_to_single_peer(
     let token_before = (matches!(&payload, LegPayload::FullState(_)) && our_summary.is_some())
         .then(|| op_manager.ring.state_hash_token(&key));
     let (payload, sent_summary, sent_state_size, snapshot_token) = match payload {
-        // `our_summary` is `None` when the summary query already failed,
-        // usually a handler timeout. Asking the same handler again would only
-        // hold this leg's permit for a second timeout; there is no summary to
-        // record either way.
+        // `our_summary` is `None` when the summary query already failed. Asking
+        // the same handler again could only hold this leg's permit for a
+        // timeout; there is no summary to record either way.
         //
         // A full-state arm holds the state as a `WrappedState`, a reference
         // count shared with every other leg of the fan-out, not a copy. Every
@@ -7881,7 +7937,7 @@ pub(super) async fn broadcast_to_single_peer(
             (LegPayload::FullState(queued), None, new_state.size(), None)
         }
         LegPayload::FullState(queued) => {
-            match get_contract_snapshot(op_manager, &key).await {
+            match get_contract_snapshot(op_manager, &key, &new_state).await {
                 Some((state, summary)) => {
                     drop(queued);
                     let size = state.size();
@@ -10154,9 +10210,10 @@ mod tests {
             .expect("end of broadcast_to_single_peer (start of tests module) not found");
         let body = &after[..fn_end];
 
-        // Two skip exits (summaries-equal + empty-delta), one refresh each. The
+        // Three refreshes: the summaries-equal and empty-delta exits, and the
+        // `skip_handler_busy` closure that both busy-handler exits call. The
         // delivered path refreshes via `record_delivery_to_interest`, not here,
-        // so a third occurrence would mean a skip refresh drifted onto the send
+        // so a fourth occurrence would mean a skip refresh drifted onto the send
         // path or the delivered path grew a duplicate.
         let refreshes = body
             .matches("refresh_peer_interest(&key,&peer_key)")
@@ -10165,11 +10222,18 @@ mod tests {
                 .matches("refresh_peer_interest(&key, &peer_key)")
                 .count();
         assert_eq!(
-            refreshes, 2,
+            refreshes, 3,
             "broadcast_to_single_peer must refresh the interest TTL at BOTH \
-             converged-skip exits (summaries-equal and empty-delta) — got \
-             {refreshes}. Skipping the payload must not expire the interest."
+             converged-skip exits (summaries-equal and empty-delta) and in \
+             `skip_handler_busy`, got {refreshes}. Skipping the payload must \
+             not expire the interest."
         );
+        let busy = body
+            .find("let skip_handler_busy = || {")
+            .expect("skip_handler_busy not found");
+        let busy = &body[busy..busy + body[busy..].find("\n    };").expect("closure end")];
+        assert!(busy.contains(".refresh_peer_interest(&key, &peer_key)"));
+        assert_eq!(body.matches("skip_handler_busy();").count(), 2);
 
         // Bind each refresh to its own exit: the count alone would stay green
         // if both landed in the same arm.
@@ -10349,6 +10413,15 @@ mod tests {
     /// `stored.size() / 2` (>= state/2 and < state, triggering the memory-bound
     /// fallback to `FullLargeDeltaStreamed` on >= 4 MiB states).
     const OVER_HALF_STATE_DELTA_PEER: &[u8] = &[0xF3];
+    /// A peer summary for which `one_peer_node`'s stand-in refuses every delta
+    /// query, as the contract handler does when its queue is full.
+    const BUSY_DELTA_PEER: &[u8] = &[0xF4];
+    /// First byte of a stored state whose summary query is refused the same way.
+    const BUSY_SUMMARY_STATE: u8 = 0x4E;
+    /// First byte of a stored state whose summary query is never answered.
+    const SILENT_SUMMARY_STATE: u8 = 0x4F;
+    /// First byte of a stored state that the contract fails to summarize.
+    const FAILED_SUMMARY_STATE: u8 = 0x50;
 
     struct OnePeerNode {
         op_manager: std::sync::Arc<crate::node::OpManager>,
@@ -10361,6 +10434,8 @@ mod tests {
         // `simulation_tests` feature compiles out.
         #[cfg_attr(feature = "simulation_tests", allow(dead_code))]
         queries: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        /// How many of them asked for a summary, alone or with the state.
+        summary_queries: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         /// Receivers and monitors whose drop would close a channel the node
         /// still writes to; held for the test's lifetime.
         _keep_alive: Box<dyn std::any::Any>,
@@ -10448,9 +10523,18 @@ mod tests {
         let probe_failed = std::sync::atomic::AtomicBool::new(false);
         let queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = queries.clone();
+        let summary_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let summaries_counted = summary_queries.clone();
         let handler = tokio::spawn(async move {
             while let Ok((id, ev, _priority)) = ch_channel.recv_from_sender().await {
                 counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if matches!(
+                    ev,
+                    ContractHandlerEvent::GetSummaryQuery { .. }
+                        | ContractHandlerEvent::GetStateAndSummaryQuery { .. }
+                ) {
+                    summaries_counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 #[allow(
                     clippy::wildcard_enum_match_arm,
                     reason = "stand-in executor serving only the queries a \
@@ -10458,10 +10542,17 @@ mod tests {
                 )]
                 let response = match ev {
                     ContractHandlerEvent::GetSummaryQuery { key } => {
-                        ContractHandlerEvent::GetSummaryResponse {
-                            key,
-                            summary: Ok(summary_of(stored.as_ref())),
-                        }
+                        let summary = match stored.as_ref()[0] {
+                            SILENT_SUMMARY_STATE => continue,
+                            BUSY_SUMMARY_STATE => Err(crate::contract::ExecutorError::other(
+                                crate::contract::ContractQueueFull,
+                            )),
+                            FAILED_SUMMARY_STATE => Err(crate::contract::ExecutorError::other(
+                                anyhow::anyhow!("summarize_state failed"),
+                            )),
+                            _ => Ok(summary_of(stored.as_ref())),
+                        };
+                        ContractHandlerEvent::GetSummaryResponse { key, summary }
                     }
                     ContractHandlerEvent::GetQuery { .. } => ContractHandlerEvent::GetResponse {
                         key: Some(key),
@@ -10495,8 +10586,9 @@ mod tests {
                                 stored.size()
                                     / 2
                             ]))
-                        } else if their_summary.as_ref() == PROBE_FAILS_ONCE
-                            && !probe_failed.swap(true, std::sync::atomic::Ordering::Relaxed)
+                        } else if their_summary.as_ref() == BUSY_DELTA_PEER
+                            || (their_summary.as_ref() == PROBE_FAILS_ONCE
+                                && !probe_failed.swap(true, std::sync::atomic::Ordering::Relaxed))
                         {
                             Err(crate::contract::ExecutorError::other(
                                 crate::contract::ContractQueueFull,
@@ -10533,6 +10625,7 @@ mod tests {
             peer_key,
             handler,
             queries,
+            summary_queries,
             _keep_alive: Box::new((
                 notifications,
                 result_router_rx,
@@ -10833,6 +10926,259 @@ mod tests {
             first => return StateSummary::from(vec![0xA0 | first]),
         };
         StateSummary::from(vec![0x5B; len])
+    }
+
+    /// #1745: once the committed state's summary is cached, no leg of its
+    /// fan-out asks the contract handler for it, whether it sends the full
+    /// state or a delta.
+    ///
+    /// FALSIFY: drop the cache read in `try_get_contract_summary` (both cases
+    /// fail) or in `get_contract_snapshot` (the full-state case fails).
+    #[tokio::test]
+    async fn every_fan_out_leg_reuses_the_cached_summary() {
+        use std::sync::atomic::Ordering;
+
+        use crate::message::{DeltaOrFullState, NetMessage, NetMessageV1};
+        use crate::node::network_bridge::p2p_protoc::{P2pBridge, P2pBridgeEvent};
+        use crate::operations::update::UpdateMsg;
+        use crate::ring::PeerKeyLocation;
+
+        for (id, peer_summary) in [
+            ("bq-1745-reuse-full", None),
+            ("bq-1745-reuse-delta", Some(DELTA_PEER)),
+        ] {
+            let stored = freenet_stdlib::prelude::WrappedState::new(vec![1u8; 4_096]);
+            let summary = summary_of(stored.as_ref());
+            let node = one_peer_node(id, stored.clone(), true).await;
+
+            let hash = crate::wasm_runtime::state_hash(&stored);
+            let cache = crate::contract::executor::new_summary_cache(1 << 20, 1 << 20, None);
+            crate::contract::executor::lock_fast_path_cache(&cache)
+                .put(node.key, (hash, summary.clone()));
+            node.op_manager.set_summary_cache(
+                cache,
+                crate::wasm_runtime::StoredStateHashes::for_test(node.key, hash),
+            );
+
+            let mut targets = vec![node.target.clone()];
+            for i in 1..4u8 {
+                let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 47_200 + u16::from(i)));
+                let public = crate::transport::TransportPublicKey::from_bytes([100 + i; 32]);
+                assert!(node.op_manager.ring.connection_manager.add_connection(
+                    crate::ring::Location::new(0.3 + f64::from(i) / 100.0),
+                    addr,
+                    public.clone(),
+                    false,
+                ));
+                targets.push(PeerKeyLocation::new(public, addr));
+            }
+            let fanout: super::FanoutTargets =
+                std::sync::Arc::new(targets.iter().map(|t| t.pub_key().clone()).collect());
+
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
+            let bridge = P2pBridge::new_for_test(tx, node.op_manager.clone());
+            for target in &targets {
+                if let Some(theirs) = peer_summary {
+                    node.op_manager.interest_manager.upsert_peer_summary_from(
+                        &node.key,
+                        &PeerKey::from(target.pub_key().clone()),
+                        StateSummary::from(theirs.to_vec()),
+                        crate::ring::interest::SummaryPopulationSource::Delivery,
+                    );
+                }
+                super::broadcast_to_single_peer(
+                    &bridge,
+                    &node.op_manager,
+                    node.key,
+                    stored.clone(),
+                    target.clone(),
+                    None,
+                    fanout.clone(),
+                )
+                .await;
+                let P2pBridgeEvent::Message(_, msg) = rx.try_recv().expect("one message sent")
+                else {
+                    panic!("expected an inline message");
+                };
+                let (NetMessage::V1(NetMessageV1::Update(UpdateMsg::BroadcastTo {
+                    payload,
+                    sender_summary_bytes,
+                    ..
+                }))
+                | NetMessage::V1(NetMessageV1::Update(UpdateMsg::BroadcastToV2 {
+                    payload,
+                    sender_summary_bytes,
+                    ..
+                }))) = *msg
+                else {
+                    panic!("expected an inline broadcast, got {msg:?}");
+                };
+                assert_eq!(
+                    matches!(payload, DeltaOrFullState::Delta(_)),
+                    peer_summary.is_some(),
+                    "{id}: wrong payload kind"
+                );
+                assert_eq!(sender_summary_bytes, summary.as_ref(), "{id}");
+            }
+            assert_eq!(
+                node.summary_queries.load(Ordering::Relaxed),
+                0,
+                "{id}: a leg asked the contract handler for the summary"
+            );
+            node.handler.abort();
+        }
+    }
+
+    /// One leg for a stored state of `size` bytes, all `first_byte`, to a peer
+    /// that reported `peer_summary`. Returns whether it put anything on the
+    /// wire, and how often it was counted as skipped for a busy handler.
+    async fn one_leg_under_load(
+        id: &str,
+        first_byte: u8,
+        size: usize,
+        peer_summary: &[u8],
+        forced: bool,
+    ) -> (bool, u64) {
+        use crate::node::network_bridge::p2p_protoc::{P2pBridge, P2pBridgeEvent};
+        use crate::operations::update::propagation_stats::PropagationEvent;
+
+        let stored = freenet_stdlib::prelude::WrappedState::new(vec![first_byte; size]);
+        let node = one_peer_node(id, stored.clone(), true).await;
+        node.op_manager.interest_manager.upsert_peer_summary_from(
+            &node.key,
+            &node.peer_key,
+            StateSummary::from(peer_summary.to_vec()),
+            crate::ring::interest::SummaryPopulationSource::Delivery,
+        );
+        if forced {
+            node.op_manager.verify_soon.arm_forced_for_test(
+                node.key,
+                node.peer_key.clone(),
+                node.op_manager.ring.time_source.now(),
+            );
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
+        let bridge = P2pBridge::new_for_test(tx, node.op_manager.clone());
+        // So that the lookup timeout passes at once.
+        tokio::time::pause();
+        let leg = super::broadcast_to_single_peer(
+            &bridge,
+            &node.op_manager,
+            node.key,
+            stored,
+            node.target.clone(),
+            None,
+            std::sync::Arc::new(vec![node.target.pub_key().clone()]),
+        );
+        // A large state waits for the peer's answer, which never comes: its
+        // first message is enough.
+        let sent = tokio::select! {
+            biased;
+            ev = rx.recv() => ev.is_some(),
+            () = leg => rx.try_recv().is_ok(),
+        };
+        tokio::time::resume();
+        let skipped = node
+            .op_manager
+            .payload_mix
+            .propagation_event_for_test(PropagationEvent::SkipHandlerBusy);
+        if !sent {
+            assert_eq!(
+                node.op_manager
+                    .interest_manager
+                    .get_peer_summary(&node.key, &node.peer_key)
+                    .as_ref()
+                    .map(|s| s.as_ref()),
+                Some(peer_summary),
+                "a skipped leg must not record the peer as up to date"
+            );
+        }
+        node.handler.abort();
+        (sent, skipped)
+    }
+
+    /// #1745: a contract handler too busy to summarize or diff must not turn a
+    /// fan-out into large full-state sends. A small state, a contract that
+    /// fails, and a forced verify-soon leg are still sent.
+    ///
+    /// FALSIFY: make `full_state_allowed_when_handler_busy` return true; the
+    /// first three cases send.
+    #[tokio::test]
+    async fn a_busy_handler_does_not_cause_large_full_state_sends() {
+        const LARGE: usize = 16 * 1024;
+        const SMALL: usize = 4 * 1024;
+        for (id, first_byte, size, peer, forced, expected) in [
+            (
+                "busy-summary",
+                BUSY_SUMMARY_STATE,
+                LARGE,
+                DELTA_PEER,
+                false,
+                (false, 1),
+            ),
+            (
+                "silent-summary",
+                SILENT_SUMMARY_STATE,
+                LARGE,
+                DELTA_PEER,
+                false,
+                (false, 1),
+            ),
+            ("busy-delta", 1, LARGE, BUSY_DELTA_PEER, false, (false, 1)),
+            (
+                "busy-summary-small",
+                BUSY_SUMMARY_STATE,
+                SMALL,
+                DELTA_PEER,
+                false,
+                (true, 0),
+            ),
+            (
+                "silent-summary-small",
+                SILENT_SUMMARY_STATE,
+                SMALL,
+                DELTA_PEER,
+                false,
+                (true, 0),
+            ),
+            (
+                "busy-delta-small",
+                1,
+                SMALL,
+                BUSY_DELTA_PEER,
+                false,
+                (true, 0),
+            ),
+            (
+                "failed-summary",
+                FAILED_SUMMARY_STATE,
+                LARGE,
+                DELTA_PEER,
+                false,
+                (true, 0),
+            ),
+            (
+                "busy-summary-forced",
+                BUSY_SUMMARY_STATE,
+                LARGE,
+                DELTA_PEER,
+                true,
+                (true, 0),
+            ),
+        ] {
+            assert_eq!(
+                one_leg_under_load(&format!("bq-1745-{id}"), first_byte, size, peer, forced).await,
+                expected,
+                "{id}: (sent, skipped as busy)"
+            );
+        }
+    }
+
+    /// The cut-off is where full states start to be offered before sending.
+    #[test]
+    fn a_busy_handler_allows_only_small_full_states() {
+        assert!(super::full_state_allowed_when_handler_busy(8 * 1024 - 1));
+        assert!(!super::full_state_allowed_when_handler_busy(8 * 1024));
     }
 
     /// #5842: a full-state send must never record a summary NEWER than the

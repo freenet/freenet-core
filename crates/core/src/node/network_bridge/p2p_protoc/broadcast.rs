@@ -1332,8 +1332,16 @@ impl P2pConnManager {
         // Get our summary once for all targets
         let our_summary = op_manager
             .interest_manager
-            .get_contract_summary(op_manager, &key)
+            .try_get_contract_summary(op_manager, &key)
             .await;
+        // Mirrors production: no large full state because the handler is busy.
+        let full_state_allowed_when_busy =
+            super::super::broadcast_queue::full_state_allowed_when_handler_busy(new_state.size());
+        let summary_busy = matches!(
+            our_summary,
+            Err(crate::ring::interest::SummaryUnavailable::HandlerBusy)
+        );
+        let our_summary = our_summary.ok();
 
         let update_tx = crate::message::Transaction::new::<crate::operations::update::UpdateMsg>();
 
@@ -1408,6 +1416,14 @@ impl P2pConnManager {
                     target.clone(),
                     _claim,
                 );
+                continue;
+            }
+
+            if summary_busy && !full_state_allowed_when_busy {
+                op_manager
+                    .interest_manager
+                    .refresh_peer_interest(&key, &peer_key);
+                count(PropagationEvent::SkipHandlerBusy);
                 continue;
             }
 
@@ -1527,6 +1543,15 @@ impl P2pConnManager {
                                 skipped_summary_match += 1;
                                 continue;
                             }
+                            Err(crate::ring::interest::DeltaUnavailable::HandlerBusy(_))
+                                if !full_state_allowed_when_busy =>
+                            {
+                                op_manager
+                                    .interest_manager
+                                    .refresh_peer_interest(&key, &peer_key);
+                                count(PropagationEvent::SkipHandlerBusy);
+                                continue;
+                            }
                             Err(err) => {
                                 tracing::debug!(
                                     contract = %key,
@@ -1559,8 +1584,10 @@ impl P2pConnManager {
                 crate::message::DeltaOrFullState::FullState(_) => {
                     if full_state_snapshot.is_none() {
                         full_state_snapshot = Some(
-                            super::super::broadcast_queue::get_contract_snapshot(op_manager, &key)
-                                .await,
+                            super::super::broadcast_queue::get_contract_snapshot(
+                                op_manager, &key, &new_state,
+                            )
+                            .await,
                         );
                     }
                     match full_state_snapshot.as_ref().and_then(Option::as_ref) {

@@ -2306,6 +2306,24 @@ impl OpManager {
         Some(summary.clone())
     }
 
+    /// The summary of the state now stored for `key`, if the executor's shared
+    /// cache holds it. Never waits for the contract loop or runs WASM.
+    ///
+    /// This is the contract loop's own fast path
+    /// (`bridged_summarize_contract_state`) read from outside it: the
+    /// stored-state hash is absent after a write until that state is
+    /// summarized, so a match proves the summary describes the stored state.
+    pub(crate) fn cached_stored_summary(
+        &self,
+        key: &ContractKey,
+    ) -> Option<freenet_stdlib::prelude::StateSummary<'static>> {
+        let (cache, stored) = self.summary_cache.get()?;
+        let stored_hash = stored.get(key)?;
+        let guard = crate::contract::executor::lock_fast_path_cache(cache);
+        let (cached_hash, summary) = guard.peek(key)?;
+        (*cached_hash == stored_hash).then(|| summary.clone())
+    }
+
     /// Record the on-disk `contracts/` directory owned by `RuntimePool` so
     /// `lookup_local_code` can offload cold `.wasm` reads + BLAKE3 verification
     /// to `tokio::task::spawn_blocking` instead of blocking `contract_handling`

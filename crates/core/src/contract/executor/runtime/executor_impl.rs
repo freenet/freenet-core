@@ -2883,6 +2883,9 @@ where
 
         // 4. The network.
         if broadcast {
+            // Summarize the new state once, here, so every fan-out leg finds the
+            // summary in the shared cache instead of queueing for this loop.
+            self.warm_summary_for_fan_out(key).await;
             self.broadcast_state_change(*key, new_state.clone()).await;
         } else if let Some(op_manager) = &self.op_manager {
             op_manager.broadcast_coverage.no_fan_out(key.id());
@@ -2890,6 +2893,30 @@ where
                 op_manager,
                 key.id(),
                 crate::operations::update::propagation_stats::PropagationEvent::SuppressedFreshInstallBroadcast,
+            );
+        }
+    }
+
+    /// Put the summary of the state just committed for `key` into the shared
+    /// summary cache, where the broadcast legs read it without a contract-loop
+    /// round-trip (`InterestManager::try_get_contract_summary`).
+    ///
+    /// Does nothing when no neighbour hosts `key`: the fan-out then has no
+    /// targets, and the summary would cost a WASM call for nobody. Best-effort:
+    /// a leg that misses the cache asks the contract loop, as before.
+    async fn warm_summary_for_fan_out(&mut self, key: &ContractKey) {
+        let has_targets = self
+            .op_manager
+            .as_ref()
+            .is_some_and(|om| !om.advertised_cohost_pub_keys(key).is_empty());
+        if !has_targets {
+            return;
+        }
+        if let Err(error) = self.bridged_summarize_contract_state(*key).await {
+            tracing::debug!(
+                contract = %key,
+                %error,
+                "Could not summarize the committed state before its fan-out"
             );
         }
     }

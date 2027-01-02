@@ -22,8 +22,9 @@
 //!    smaller than the delta it declined, and 41 % of all wire bytes in the
 //!    2026-07-24 measurement. Interpret pre-/post-#4923 telemetry for this
 //!    arm accordingly.
-//! 3. [`PayloadArm::FullComputeFailed`] — the contract's WASM failed, timed
-//!    out, or answered unexpectedly.
+//! 3. [`PayloadArm::FullComputeFailed`] — the contract's WASM failed or
+//!    answered unexpectedly or, for a small state only, the handler was too busy
+//!    (a large state is then not sent: `PropagationEvent::SkipHandlerBusy`).
 //! 4. [`PayloadArm::FullNoOurSummary`] — *our* summary is missing, so there
 //!    was nothing to diff from.
 //! 5. [`PayloadArm::FullNoTheirSummaryUntracked`] — the peer's summary is
@@ -355,9 +356,10 @@ pub(crate) enum PayloadArm {
     /// Full state: delta computation was attempted and failed.
     FullComputeFailed,
     /// Full state: **our own** summary is missing, so there was nothing to
-    /// diff *from*. `get_contract_summary` returned `None` — the contract
-    /// handler timed out (`BROADCAST_CH_TIMEOUT`, 10 s), errored, or answered
-    /// unexpectedly. A load/contract problem, not a peer-tracking one.
+    /// diff *from*. The contract handler failed to summarize it or answered
+    /// unexpectedly or, for a small state only, was too busy to answer within
+    /// `BROADCAST_CH_TIMEOUT` (10 s). A load/contract problem, not a
+    /// peer-tracking one.
     ///
     /// This arm still ships an EMPTY `sender_summary_bytes` on the wire (the
     /// field is `unwrap_or_default()` and cannot express "absent"), but that

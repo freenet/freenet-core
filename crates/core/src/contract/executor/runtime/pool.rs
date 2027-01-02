@@ -3738,14 +3738,19 @@ mod tests {
         drop(task_monitor);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn runtime_pool_forwards_upsert_broadcast_policy() {
-        use crate::contract::executor::{ContractExecutor, UpsertBroadcastPolicy};
-        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
-        use either::Either;
-
+    /// A real two-executor pool whose node-event notifications the test reads.
+    /// Hold the last field for the test's lifetime: dropping it closes channels
+    /// the node writes to.
+    async fn pool_with_notifications(
+        id: &str,
+    ) -> (
+        RuntimePool,
+        Arc<OpManager>,
+        crate::node::EventLoopNotificationsReceiver,
+        Box<dyn std::any::Any>,
+    ) {
         let config_args = ConfigArgs {
-            id: Some("pool-upsert-broadcast-policy".to_string()),
+            id: Some(id.to_string()),
             mode: Some(OperationMode::Local),
             ..Default::default()
         };
@@ -3754,11 +3759,11 @@ mod tests {
                 .await
                 .expect("build NodeConfig");
         let config = node_config.config.clone();
-        let (mut notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
-        let (ops_ch_channel, _ch_channel, _wait_for_event) =
+        let (notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, ch_channel, wait_for_event) =
             crate::contract::contract_handler_channel();
         let connection_manager = crate::ring::ConnectionManager::new(&node_config);
-        let (result_router_tx, _result_router_rx) = tokio::sync::mpsc::channel(100);
+        let (result_router_tx, result_router_rx) = tokio::sync::mpsc::channel(100);
         let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
         let op_manager = Arc::new(
             OpManager::new(
@@ -3772,13 +3777,29 @@ mod tests {
             )
             .expect("build OpManager"),
         );
-        let mut pool = RuntimePool::new(
+        let pool = RuntimePool::new(
             config,
             op_manager.clone(),
             NonZeroUsize::new(2).expect("nonzero pool size"),
         )
         .await
         .expect("build RuntimePool");
+        (
+            pool,
+            op_manager,
+            notification_rx,
+            Box::new((ch_channel, wait_for_event, result_router_rx, task_monitor)),
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn runtime_pool_forwards_upsert_broadcast_policy() {
+        use crate::contract::executor::{ContractExecutor, UpsertBroadcastPolicy};
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+        use either::Either;
+
+        let (mut pool, op_manager, mut notification_rx, _keep_alive) =
+            pool_with_notifications("pool-upsert-broadcast-policy").await;
 
         let load_with_param = |tag: u8| async move {
             tokio::task::spawn_blocking(move || {
@@ -3892,8 +3913,80 @@ mod tests {
                 .get(Ev::SuppressedFreshInstallBroadcast),
             0
         );
+    }
 
-        drop(task_monitor);
+    /// #1745: a commit that will be fanned out leaves the new state's summary in
+    /// the shared cache, computed once, so no broadcast leg asks for it. With no
+    /// neighbour hosting the contract there is no fan-out and no WASM call.
+    ///
+    /// FALSIFY: drop the `warm_summary_for_fan_out` call, or its early return.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fanned_out_commit_caches_its_summary_once() {
+        use crate::contract::executor::ContractExecutor;
+        use either::Either;
+
+        let (mut pool, op_manager, _notification_rx, _keep_alive) =
+            pool_with_notifications("pool-1745-warm-summary").await;
+        let contract = tokio::task::spawn_blocking(|| {
+            crate::test_utils::load_contract(
+                "test-contract-update-validates-off",
+                Parameters::from(vec![45u8]),
+            )
+        })
+        .await
+        .expect("join contract load")
+        .expect("load fixture contract");
+        let key = contract.key();
+        let wasm_calls = || {
+            op_manager
+                .ring
+                .contract_exec_metrics()
+                .snapshot()
+                .summarize_wasm_calls
+        };
+
+        // No neighbour hosts it.
+        pool.upsert_contract_state(
+            key,
+            Either::Left(WrappedState::new(vec![1u8; 4])),
+            RelatedContracts::default(),
+            Some(contract),
+        )
+        .await
+        .expect("install");
+        assert_eq!(wasm_calls(), 0);
+        assert_eq!(op_manager.cached_stored_summary(&key), None);
+
+        op_manager.neighbor_hosting.handle_message(
+            &crate::transport::TransportPublicKey::from_bytes([7u8; 32]),
+            crate::message::NeighborHostingMessage::HostingAnnounce {
+                added: vec![*key.id()],
+                removed: vec![],
+                is_response: true,
+            },
+        );
+        for (commits, tag) in [(1, 2u8), (2, 3u8)] {
+            let state = WrappedState::new(vec![tag; 4]);
+            pool.upsert_contract_state(
+                key,
+                Either::Left(state.clone()),
+                RelatedContracts::default(),
+                None,
+            )
+            .await
+            .expect("update");
+            let expected = StateSummary::from(blake3::hash(state.as_ref()).as_bytes().to_vec());
+            assert_eq!(
+                op_manager.cached_stored_summary(&key),
+                Some(expected.clone()),
+                "the legs must find the summary of the state just committed"
+            );
+            assert_eq!(
+                pool.summarize_contract_state(key).await.expect("summary"),
+                expected
+            );
+            assert_eq!(wasm_calls(), commits, "one summary per committed state");
+        }
     }
 
     /// A real pool of `size` executors for the export admission tests.
