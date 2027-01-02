@@ -1342,8 +1342,8 @@ pub(super) async fn finalize_host_subscribe(
 
 /// Host formation still owed after an admission: the network-bound announce and
 /// interest broadcast (`complete_host_formation`), carrying the contracts the
-/// admission evicted. `None` when the contract was already hosted or formation
-/// does not apply.
+/// admission evicted. `None` when the contract had already formed a host or
+/// formation does not apply.
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "a dropped PendingFormation skips the host registration and the interest removals"]
 pub(super) struct PendingFormation(Option<Vec<ContractKey>>);

@@ -3363,7 +3363,8 @@ fn note_reply_not_for_request() {
 ///    `operations::complete_host_formation` when this access newly hosts
 ///    the contract with its state held locally, whether persisted now or
 ///    already on disk with its code, and it is still hosted (`forms_host`,
-///    #5780). NOT gated on
+///    #5780), or when it brings the code a hosted contract was admitted
+///    without. NOT gated on
 ///    `is_client_requester`; legacy announces on any first-time relay
 ///    cache too (`get.rs:2278, 2370`).
 ///
@@ -10852,21 +10853,23 @@ mod tests {
             "pub(crate) async fn admit_hosted_contract_deferred(",
         ));
         let gate = concat!(
-            "letforms_host=access_result.is_new&&(state_persisted_now||rehost_has_code)",
+            "letforms_host=owes_formation",
+            "&&(stored_with_code||(access_result.is_new&&state_persisted_now))",
             "&&op_manager.ring.is_hosting_contract(&key);"
         );
         // A state-only re-host must also find the code on disk: the query
         // asks for the code and only a returned contract counts.
         let check = body
-            .split_once("letrehost_has_code=")
-            .expect("rehost_has_code")
+            .split_once("letread_back=")
+            .expect("read_back")
             .1
             .split_once("letforms_host=")
-            .expect("forms_host after rehost_has_code")
+            .expect("forms_host after read_back")
             .0;
         assert!(
             check.starts_with(concat!(
-                "ifaccess_result.is_new&&verify_code_on_rehost&&!state_persisted_now&&op_manager.ring.is_hosting_contract(&key)",
+                "ifaccess_result.is_new{verify_code_on_rehost&&!state_persisted_now}else{owes_formation};",
+                "letstored_with_code=ifread_back&&op_manager.ring.is_hosting_contract(&key)",
                 "{letquery=crate::contract::ContractHandlerEvent::GetQuery{",
                 "instance_id:*key.id(),return_contract_code:true,};"
             )) && check.contains("stored_state_and_code_match(&stored,&key)"),
@@ -10874,7 +10877,7 @@ mod tests {
         );
         assert!(
             body.contains(gate),
-            "forms_host must require is_new, held state and still hosted"
+            "forms_host must require owed formation, held state and still hosted"
         );
         // A forming host hands its formation back to the wrapper, which is the
         // only place that runs the shared host-formation helper.

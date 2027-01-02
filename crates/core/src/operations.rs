@@ -345,8 +345,9 @@ pub(crate) struct AdmitHostedOutcome {
     pub admitted: bool,
     /// True if this call newly inserted the contract into `HostingCache`.
     pub is_new: bool,
-    /// True if host formation ran (new host with state and code present on disk
-    /// and still hosted after eviction).
+    /// True if host formation ran: a new host, or one whose formation had not
+    /// run yet, with state and code present on disk and still hosted after
+    /// eviction.
     pub forms_host: bool,
 }
 
@@ -362,6 +363,8 @@ pub(crate) struct AdmitHostedOutcome {
 /// 4. When newly hosted with state and code present (checking on-disk code for
 ///    re-hosts from existing state, #5782) and still hosted, runs
 ///    [`complete_host_formation`]; otherwise broadcasts any `removed_contracts`.
+///    A contract admitted while its code was missing forms no host then, so it
+///    forms one on the first later access that finds state and code on disk.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn admit_hosted_contract(
     op_manager: &OpManager,
@@ -450,11 +453,18 @@ pub(crate) async fn admit_hosted_contract_deferred(
         reclaim_evicted_contract(op_manager, *evicted_key, *expected_generation);
     }
 
-    let rehost_has_code = if access_result.is_new
-        && verify_code_on_rehost
-        && !state_persisted_now
-        && op_manager.ring.is_hosting_contract(&key)
-    {
+    // Host formation ends by registering the host, so a hosted contract that is
+    // not registered still owes it: it was admitted while its code was missing.
+    let owes_formation =
+        access_result.is_new || !op_manager.interest_manager.is_registered_host(&key);
+    // Such a contract is known to have lacked code, so it is always read back,
+    // even after a store that says it persisted the state.
+    let read_back = if access_result.is_new {
+        verify_code_on_rehost && !state_persisted_now
+    } else {
+        owes_formation
+    };
+    let stored_with_code = if read_back && op_manager.ring.is_hosting_contract(&key) {
         let query = crate::contract::ContractHandlerEvent::GetQuery {
             instance_id: *key.id(),
             return_contract_code: true,
@@ -473,8 +483,8 @@ pub(crate) async fn admit_hosted_contract_deferred(
         false
     };
 
-    let forms_host = access_result.is_new
-        && (state_persisted_now || rehost_has_code)
+    let forms_host = owes_formation
+        && (stored_with_code || (access_result.is_new && state_persisted_now))
         && op_manager.ring.is_hosting_contract(&key);
 
     let pending = if forms_host {
