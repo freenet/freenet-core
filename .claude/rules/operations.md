@@ -111,7 +111,8 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
     (`hedge_originator_attempt`), but the client's waiter takes ONE reply, so
     a NotFound from either peer, or the second's disconnect, ends the attempt. A first hop that had not
     answered by then is "passed over": it is blamed for a `Timeout` without the
-    `hop_had_budget_share` check, excluded from later picks, and given an
+    `hop_had_budget_share` check, excluded from later picks, and (one peer per
+    GET) given an
     attempt of its own before the GET ends (`reask_passed_over_hop`), then,
     if silent again, a last one until `passed_over_patience` (the full
     attempts it could get without the hedge, at most two) after it was first

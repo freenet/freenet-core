@@ -1361,6 +1361,9 @@ struct LostRouteWait {
     /// ([`GetRetryDriver::reask_passed_over_hop`]; one peer per GET), and until
     /// when it may be asked again.
     reasked: Option<(SocketAddr, tokio::time::Instant)>,
+    /// Set once that peer has been given its last attempt, whether or not the
+    /// relay could send it, so that a GET cannot repeat it.
+    last_ask_given: bool,
     /// When the attempt in flight must be over, if it is the second one given
     /// to that peer. Cleared by every `advance`, like `first_hop_pin`.
     reask_ends_by: Option<tokio::time::Instant>,
@@ -2173,7 +2176,8 @@ impl GetRetryDriver<'_> {
             .map_or(0, |(_, asks)| *asks);
         let left = until.saturating_duration_since(tokio::time::Instant::now());
         // No ask counted means the relay could not send the last one.
-        if asks == 0
+        if self.lost_route.last_ask_given
+            || asks == 0
             || asks >= FALLBACK_MAX_ASKS_PER_PEER
             || left < LOST_ROUTE_MIN_ATTEMPT
             || self.first_hop_exclusions().contains(&addr)
@@ -2189,6 +2193,7 @@ impl GetRetryDriver<'_> {
             left_ms = left.as_millis() as u64,
             "GET: a first hop that was passed over is still silent; asking it a last time"
         );
+        self.lost_route.last_ask_given = true;
         self.lost_route.reask_ends_by = Some(until);
         self.pin_reask(peer, addr);
         true
@@ -23425,6 +23430,16 @@ mod route_attempt_driver_tests {
                 !still_silent.reask_passed_over_hop(),
                 "two attempts at most"
             );
+
+            // Nor another if the relay never sent the last one, which leaves
+            // it uncounted: on a node shutting down each would fail at once.
+            let mut unsent = driver();
+            unsent.on_hop_passed_over(&peers[1]);
+            assert!(unsent.reask_passed_over_hop());
+            unsent.on_attempt_hop(Some(&peers[1]));
+            assert!(unsent.reask_passed_over_hop());
+            unsent.on_attempt_hop(None);
+            assert!(!unsent.reask_passed_over_hop());
 
             // Not if it answered the first of them, nor with no time left.
             let mut verdict = driver();
