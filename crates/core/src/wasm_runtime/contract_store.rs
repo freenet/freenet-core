@@ -243,8 +243,9 @@ impl ContractStore {
     /// it is replaced meanwhile, or the new one, whose hash is right. Deleting
     /// by path could delete the replacement.
     ///
-    /// A blob whose version is unknown is left alone: a later release may have
-    /// written it. `blob_is_whole` refuses it.
+    /// A blob whose version is unknown is not emptied, because a later release
+    /// may have written it. `blob_is_whole` refuses it, so storing the code
+    /// still replaces it.
     fn empty_damaged_blob(path: &std::path::Path, code_hash: &CodeHash) {
         let empty = || -> std::io::Result<()> {
             let mut file = std::fs::OpenOptions::new()
@@ -253,13 +254,20 @@ impl ContractStore {
                 .open(path)?;
             let mut bytes = Vec::new();
             std::io::Read::read_to_end(&mut file, &mut bytes)?;
+            if bytes.is_empty() {
+                // Another lookup emptied it first.
+                return Ok(());
+            }
             let (code, _ver) = ContractCode::load_versioned_from_bytes(bytes)?;
             if code.hash() != code_hash {
                 file.set_len(0)?;
             }
             Ok(())
         };
-        if let Err(error) = empty() {
+        // A blob that is gone was removed meanwhile, which is as good.
+        if let Err(error) = empty()
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
             tracing::warn!(
                 path = %path.display(),
                 %error,
