@@ -192,7 +192,8 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
     `prune_connection_inner`, and `Ring::prune_unpromoted_transport`), from
     `DisconnectReason::is_peer_silence` (the
     native dark-path and stall closes, the UDP idle timeout) and read back
-    with `ConnectionManager::closed_for_silence`; a peer that closed the
+    with `ConnectionManager::closed_for_silence` (or, for a passed-over first
+    hop, `closed_for_silence_since` the GET began); a peer that closed the
     connection itself or that this node dropped is not waited for.
     `GetRetryDriver::await_lost_route` waits once, sending nothing, until
     that peer (matched by public key, so a NAT rebinding still matches) is a

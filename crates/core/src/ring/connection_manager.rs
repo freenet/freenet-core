@@ -643,13 +643,17 @@ impl JoinerSource {
     }
 }
 
-/// The most silence closes [`ConnectionManager`] remembers (#6637). Read
-/// only by a GET just woken by the close, so a few recent entries suffice.
+/// The most silence closes [`ConnectionManager`] remembers (#6637). A GET reads
+/// them when a close wakes it, or up to a few minutes later
+/// ([`ConnectionManager::closed_for_silence_since`]). If the entry has been
+/// replaced by then, the GET only does not wait for the peer.
 const SILENT_CLOSES_MAX: usize = 256;
 
-/// How long a recorded silence close counts (#6637). A GET reads it as soon
+/// How long a recorded silence close counts for
+/// [`ConnectionManager::closed_for_silence`] (#6637). A GET calls that as soon
 /// as the close orphans its attempt, so this only has to cover the event
-/// loop delivering that.
+/// loop delivering that. Older entries are kept, for
+/// [`ConnectionManager::closed_for_silence_since`].
 const SILENT_CLOSE_FRESH: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
@@ -666,8 +670,8 @@ pub(crate) struct ConnectionManager {
     /// (#6637). Read by a client GET whose first hop dropped, to tell a peer
     /// cut off for silence (worth waiting for) from one that left or that
     /// this node dropped. Bounded: at most [`SILENT_CLOSES_MAX`] entries,
-    /// oldest replaced first, and an entry older than [`SILENT_CLOSE_FRESH`]
-    /// is ignored.
+    /// oldest replaced first. Age does not remove one: see
+    /// [`SILENT_CLOSE_FRESH`].
     silent_closes: Arc<Mutex<std::collections::VecDeque<(SocketAddr, tokio::time::Instant)>>>,
     /// Addresses whose ring entry a simulation injected with no transport
     /// (`apply_preseeded_connections`, #4233), so the ghost sweep leaves them
