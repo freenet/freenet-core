@@ -100,5 +100,5 @@ will show a `dry-run: would invoke …` line. No update is actually performed.
 - **`401`** — missing/invalid signature, stale `issued_at`, or non-positive `issued_at`.
 - **`403`** — refusing to downgrade, or requested version doesn't match GitHub `latest`.
 - **`429`** — rate-limited (default: one update per 10 min per gateway).
-- **`502`** — GitHub `/releases/latest` lookup failed. Rate-limit window is NOT consumed in this case; retry once GitHub recovers.
+- **`502`** — GitHub `/releases/latest` lookup failed, both through the API and through the release page redirect. Rate-limit window is NOT consumed in this case; retry once GitHub recovers.
 - **`500`** — `sudo` rejected or the script exited non-zero within 1 second. Rate-limit window also NOT consumed. Check `journalctl -u freenet-release-agent` for the script's stderr.

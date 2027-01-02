@@ -50,7 +50,8 @@ const ANNOUNCE_MESSAGE_MAX_LEN: usize = 4 * 1024;
 ///
 /// Retries apply +/-20% jitter (matching `code-style.md` retry rules) and fail
 /// fast without retrying when `target` is not strictly greater than `latest`
-/// or when GitHub reports rate-limit exhaustion.
+/// or when GitHub reports rate-limit exhaustion and the release page redirect
+/// (the fallback inside `GitHubLatest`) gave no version either.
 #[derive(Debug, Clone, Copy)]
 pub struct LatestRetryPolicy {
     /// Total number of attempts (clamped to at least 1).
@@ -324,7 +325,8 @@ async fn update_handler(
     //    on transient lookup errors, capped by `max_elapsed` so total handler
     //    latency stays well below the workflow's 30s curl timeout. Fail fast
     //    without retrying when `latest` is not strictly older than `target`
-    //    (including build-metadata mismatches) or on GitHub rate-limit errors.
+    //    (including build-metadata mismatches) or on GitHub rate-limit errors
+    //    (returned only when the release page redirect failed too).
     let _lookup_permit = match lookup_limiter.0.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
