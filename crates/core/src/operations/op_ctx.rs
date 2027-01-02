@@ -2872,7 +2872,7 @@ mod tests {
     /// inactivity clock is already running, because it starts when
     /// `StreamProgress` is constructed, before the request is even emitted.
     /// So the attempt was killed with zero bytes ever streamed, and since
-    /// streaming PUTs get exactly one attempt
+    /// a stalled streaming PUT gets no further attempt
     /// (`MAX_PEER_ADVANCEMENTS_STREAMING = 0`) that was an immediate
     /// client-visible failure.
     ///

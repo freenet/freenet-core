@@ -324,7 +324,8 @@ fn exclude_first_hop(excluded: &mut Vec<std::net::SocketAddr>, hop: Option<&Peer
 ///
 /// A streaming PUT gets one attempt
 /// (`MAX_PEER_ADVANCEMENTS_STREAMING == 0`), plus one more for each attempt
-/// known not to have left this node (see "Known-undelivered attempts" below).
+/// known not to have left this node or refused by a busy peer (see
+/// "Known-undelivered and refused attempts" below).
 /// Giving up on a downstream reply (its stall watchdog, or the first hop
 /// leaving the code-hash request unanswered) is the way it reaches `Exhausted`
 /// with the last attempt ambiguous, and by construction (`drive_relay_put`'s Step 1) the contract is already
@@ -367,22 +368,24 @@ fn exclude_first_hop(excluded: &mut Vec<std::net::SocketAddr>, hop: Option<&Peer
 /// class of caller is more plausibly relying on has happened — they are
 /// deliberately excluded here and keep reporting the real failure.
 ///
-/// # Known-undelivered attempts
+/// # Known-undelivered and refused attempts
 ///
 /// The forward's outcome is only UNKNOWN when the attempt stalled. When the
 /// last attempt is known not to have left this node (the forward could not be
 /// dispatched), or is treated as such (the first hop's connection dropped
 /// before any reply; the hop may in fact have stored the PUT, but the
 /// originator cannot tell), "the reply was lost" is not an explanation it will
-/// accept, so `forward_undelivered` rules the local success out and the client
-/// gets the failure. Those
+/// accept, so `not_taken` rules the local success out and the client
+/// gets the failure. The same goes for a last attempt that was answered with a
+/// refusal (`is_retryable_put_cause`): a reply did arrive, and it says the PUT
+/// was not taken. Those
 /// attempts are retried on the next candidate first (`PutRetryDriver`).
 fn exhausted_attempt_is_local_success(
     is_streaming: bool,
     local_store_committed: bool,
-    forward_undelivered: bool,
+    not_taken: bool,
 ) -> bool {
-    is_streaming && local_store_committed && !forward_undelivered
+    is_streaming && local_store_committed && !not_taken
 }
 
 /// The peer to ask once more when an attempt's connection was reported lost,
@@ -459,6 +462,13 @@ fn loopback_stream_verdict(
 pub(crate) const PUT_NO_REACHABLE_PEER_CAUSE: &str = "PUT was stored locally on this node but could \
      not be propagated to any reachable peer (a re-PUT of the same version will be \
      rejected as not newer)";
+
+/// Like [`PUT_NO_REACHABLE_PEER_CAUSE`], when a peer was reached but refused the
+/// PUT. It does not say the PUT went nowhere: a refusal can come from beyond a
+/// hop that kept a copy.
+pub(crate) const PUT_NO_PEER_TOOK_IT_CAUSE: &str = "PUT was stored locally on this node but no \
+     peer asked could take it (a re-PUT of the same version will be rejected as \
+     not newer)";
 
 /// PUT driver has exactly two outcomes — no `SkipAlreadyDelivered` because
 /// PUT doesn't use `NodeEvent::LocalPutComplete` (the driver owns local
@@ -678,7 +688,7 @@ async fn drive_client_put_inner(
         /// eligible payloads (single attempt, no advancement) so the
         /// gateway's worst-case wall-clock budget for one client PUT
         /// stays at `STREAMING_ATTEMPT_TIMEOUT_CAP` (≤ 600s) instead
-        /// of `4 × cap` (≤ 40 min); known-undelivered attempts raise it, within
+        /// of `4 × cap` (≤ 40 min); undelivered and refused attempts raise it, within
         /// one shared budget (`streaming_attempt_plan`). See `MAX_PEER_ADVANCEMENTS_*`
         /// rustdoc and freenet-git#53 for the failure mode this
         /// addresses.
@@ -721,9 +731,18 @@ async fn drive_client_put_inner(
         /// attempt; read at `Exhausted`, where it rules out #5458's local
         /// success (that success is for "sent, reply lost", not "never sent").
         last_failure_undelivered: bool,
-        /// An attempt after an undelivered one finished locally because no
-        /// peer was left to forward to: the PUT never left this node.
-        isolated_after_undelivered: bool,
+        /// Attempts answered with a refusal (`ReplyClass::Overloaded`). Each
+        /// raises the advancement cap like an undelivered one. Counted apart
+        /// because the PUT did leave this node, and a refusal can come from
+        /// further along the path.
+        refused_attempts: usize,
+        /// The most recent attempt ended in a refusal. Reset for each new
+        /// attempt; rules out #5458's local success at `Exhausted`, as
+        /// `last_failure_undelivered` does: the reply was not lost.
+        last_failure_refused: bool,
+        /// An attempt after an undelivered or refused one finished locally
+        /// because no peer was left to forward to.
+        isolated_after_not_taken: bool,
         /// When the driver started, on the streaming `TimeSource` (the clock
         /// the ceiling sleep uses; `tokio::time::Instant` would not advance
         /// under VirtualTime). Streaming retries share one budget
@@ -753,18 +772,24 @@ async fn drive_client_put_inner(
     }
 
     impl PutRetryDriver<'_> {
-        /// An attempt after an undelivered one finished locally because no
-        /// peer was left to forward to: nothing but this node holds the
-        /// contract, so the PUT fails (it is stored locally, which the cause
-        /// says).
+        /// An earlier attempt was undelivered or refused, so a later one that
+        /// finishes locally did so because it ran out of peers.
+        fn had_attempt_not_taken(&self) -> bool {
+            self.undelivered_attempts > 0 || self.refused_attempts > 0
+        }
+
+        /// An attempt after an undelivered or refused one finished locally
+        /// because no peer was left to forward to: no other node is known to
+        /// hold the contract, so the PUT fails (it is stored locally, which the
+        /// cause says).
         fn isolated_terminal(&mut self) -> AttemptOutcome<<Self as RetryDriver>::Terminal> {
-            self.isolated_after_undelivered = true;
-            AttemptOutcome::Terminal((
-                Err(PutTerminalError::from_wire(
-                    PUT_NO_REACHABLE_PEER_CAUSE.to_string(),
-                )),
-                None,
-            ))
+            self.isolated_after_not_taken = true;
+            let cause = if self.refused_attempts > 0 {
+                PUT_NO_PEER_TOOK_IT_CAUSE
+            } else {
+                PUT_NO_REACHABLE_PEER_CAUSE
+            };
+            AttemptOutcome::Terminal((Err(PutTerminalError::from_wire(cause.to_string())), None))
         }
     }
 
@@ -777,6 +802,7 @@ async fn drive_client_put_inner(
 
         fn new_attempt_tx(&mut self) -> Transaction {
             self.last_failure_undelivered = false;
+            self.last_failure_refused = false;
             self.last_disconnected_hop = None;
             Transaction::new::<PutMsg>()
         }
@@ -810,9 +836,9 @@ async fn drive_client_put_inner(
                 // The loopback relay's own local finalization (no peer left to
                 // forward to) answers `Stored` with hop_count 0, which no
                 // remote storer can (the first remote hop is at depth 1). After
-                // an undelivered attempt that is the same isolation as a
-                // `LocalCompletion` echo.
-                ReplyClass::Stored { hop_count: 0 } if self.undelivered_attempts > 0 => {
+                // an undelivered or refused attempt that is the same isolation
+                // as a `LocalCompletion` echo.
+                ReplyClass::Stored { hop_count: 0 } if self.had_attempt_not_taken() => {
                     self.isolated_terminal()
                 }
                 ReplyClass::Stored { hop_count } => {
@@ -820,7 +846,7 @@ async fn drive_client_put_inner(
                 }
                 // LocalCompletion = no remote hops traversed (originator
                 // is the storer). Forward depth is exactly 0.
-                ReplyClass::LocalCompletion { .. } if self.undelivered_attempts > 0 => {
+                ReplyClass::LocalCompletion { .. } if self.had_attempt_not_taken() => {
                     self.isolated_terminal()
                 }
                 ReplyClass::LocalCompletion { key } => AttemptOutcome::Terminal((Ok(key), Some(0))),
@@ -840,8 +866,12 @@ async fn drive_client_put_inner(
                     AttemptOutcome::Retry
                 }
                 ReplyClass::TerminalError { cause } => AttemptOutcome::Terminal((Err(cause), None)),
+                // An explicit "not taken", so unlike a stall it also buys a
+                // streaming PUT another peer.
                 ReplyClass::Overloaded => {
                     self.last_reply_overloaded = true;
+                    self.refused_attempts += 1;
+                    self.last_failure_refused = true;
                     AttemptOutcome::Retry
                 }
                 // A reply for another contract is a failed attempt: try the
@@ -883,7 +913,10 @@ async fn drive_client_put_inner(
                 &self.key,
                 &mut self.tried,
                 &mut self.retries,
-                advancement_cap(self.max_advancements, self.undelivered_attempts),
+                advancement_cap(
+                    self.max_advancements,
+                    self.undelivered_attempts + self.refused_attempts,
+                ),
             )
             .map(|(next_target, _)| next_target)
             .or_else(|| {
@@ -1019,7 +1052,8 @@ async fn drive_client_put_inner(
         // contracts (the dominant streaming-PUT consumer today) are
         // content-addressed, so the WS client's outer retry handles
         // transient peer failure with no correctness loss. See
-        // freenet-git#53.
+        // freenet-git#53. An undelivered or refused attempt raises this
+        // (`advancement_cap`), within one shared 600s budget.
         MAX_PEER_ADVANCEMENTS_STREAMING
     } else {
         MAX_PEER_ADVANCEMENTS_NON_STREAMING
@@ -1073,7 +1107,9 @@ async fn drive_client_put_inner(
         reasked_live_hop: false,
         undelivered_attempts: 0,
         last_failure_undelivered: false,
-        isolated_after_undelivered: false,
+        refused_attempts: 0,
+        last_failure_refused: false,
+        isolated_after_not_taken: false,
         started,
         next_ceiling: crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP,
     };
@@ -1192,7 +1228,7 @@ async fn drive_client_put_inner(
                         .stream_progress
                         .as_ref()
                         .is_some_and(|p| p.handle().local_store_committed()),
-                    driver.isolated_after_undelivered,
+                    driver.isolated_after_not_taken,
                 );
             if locally_stored {
                 tracing::info!(
@@ -1232,7 +1268,7 @@ async fn drive_client_put_inner(
                         .stream_progress
                         .as_ref()
                         .is_some_and(|p| p.handle().local_store_committed()),
-                    driver.last_failure_undelivered,
+                    driver.last_failure_undelivered || driver.last_failure_refused,
                 );
             // Intended (#5657): the attempts' Timeout labels stand even when
             // this reports a local success. A router label says whether the
@@ -1259,10 +1295,14 @@ async fn drive_client_put_inner(
                 )
                 .await);
             }
-            // An undelivered attempt means the PUT is stored here and went no
-            // further: say so, so a client that re-PUTs the same version is
+            // After an undelivered or refused last attempt the PUT is stored
+            // here: say so, so a client that re-PUTs the same version is
             // not surprised by "version must be higher" (#3465).
-            let cause = exhausted_cause_text(cause, driver.last_failure_undelivered);
+            let cause = exhausted_cause_text(
+                cause,
+                driver.last_failure_undelivered,
+                driver.last_failure_refused,
+            );
             Ok(DriverOutcome::Publish(Err(ErrorKind::OperationError {
                 cause: cause.into(),
             }
@@ -2239,11 +2279,14 @@ pub(crate) const MAX_PEER_ADVANCEMENTS_NON_STREAMING: usize = 3;
 /// Non-streaming PUTs keep the legacy `3 advancements = 4 attempts`
 /// budget via [`MAX_PEER_ADVANCEMENTS_NON_STREAMING`].
 ///
-/// **Exception (dead first hop):** an attempt KNOWN not to have left this node (the
+/// **Exception (dead or busy first hop):** an attempt KNOWN not to have left this node (the
 /// forward could not be dispatched, or the first hop's connection dropped
 /// before a reply) raises the cap by one, up to
 /// [`MAX_PEER_ADVANCEMENTS_NON_STREAMING`], so a dead first hop does not end
-/// the PUT in a false local success. Ambiguous stalls never raise it, and
+/// the PUT in a false local success. A refusal (`is_retryable_put_cause`, such
+/// as a busy peer's) raises it the same way: it is an explicit answer that the
+/// PUT was not taken, and each retry sends the whole payload again, so the same
+/// limit applies. Ambiguous stalls never raise it, and
 /// the retries of one streaming PUT share a single wall-clock budget
 /// ([`streaming_attempt_plan`]), so
 /// the bound above still holds.
@@ -2265,7 +2308,7 @@ const MIN_STREAMING_ATTEMPT: std::time::Duration =
 
 /// Decide, from ONE reading of `elapsed` since the PUT began, whether a
 /// streaming PUT may start another attempt and with what ceiling. Streaming
-/// retries (only ever raised by a known-undelivered attempt) share the one
+/// retries (only ever allowed by an undelivered or refused attempt) share the one
 /// `STREAMING_ATTEMPT_TIMEOUT_CAP` budget a single attempt may use, so the
 /// total stays within that cap, not `4 x cap` (freenet-git#53). The ceiling is
 /// what is left of the budget; `None` when less than
@@ -2291,21 +2334,31 @@ fn replan_streaming_ceiling(
     }
 }
 
-/// Peer advancements allowed for a PUT: the base cap plus one per attempt known
-/// not to have left this node, never above the non-streaming cap.
-fn advancement_cap(max_advancements: usize, undelivered_attempts: usize) -> usize {
-    (max_advancements + undelivered_attempts).min(MAX_PEER_ADVANCEMENTS_NON_STREAMING)
+/// Peer advancements allowed for a PUT: the base cap plus one per attempt that
+/// no peer took (undelivered or refused), never above the non-streaming cap.
+fn advancement_cap(max_advancements: usize, attempts_not_taken: usize) -> usize {
+    (max_advancements + attempts_not_taken).min(MAX_PEER_ADVANCEMENTS_NON_STREAMING)
 }
 
 /// Error text for an exhausted PUT. It only claims the state was stored locally
 /// and went no further when the LAST attempt is known not to have left this
 /// node: after an earlier undelivered attempt, a later stall may have reached a
-/// peer that holds the contract.
-fn exhausted_cause_text(cause: String, last_attempt_undelivered: bool) -> String {
+/// peer that holds the contract. After a refusal it says only that the state is
+/// stored locally: the refusal can come from beyond a hop that kept a copy.
+fn exhausted_cause_text(
+    cause: String,
+    last_attempt_undelivered: bool,
+    last_attempt_refused: bool,
+) -> String {
     if last_attempt_undelivered {
         format!(
             "{cause}; the state was stored locally on this node but not \
              propagated to any other peer"
+        )
+    } else if last_attempt_refused {
+        format!(
+            "{cause}; the state was stored locally on this node, but the last \
+             peer asked could not take it"
         )
     } else {
         cause
@@ -6481,8 +6534,8 @@ where
                     );
                 }
                 // Answer the upstream, one reply per announcement, so a
-                // streaming originator (which cannot advance to another peer)
-                // fails now instead of waiting out its attempt (#5671).
+                // streaming originator tries its next peer now instead of
+                // waiting out its attempt (#5671).
                 if let Err(err) = relay_put_send_error(
                     &op_manager,
                     incoming_tx,
@@ -6633,11 +6686,11 @@ async fn run_relay_put_streaming<CB>(
     // #5671: a failure before this relay replied upstream is reported upstream
     // as `PutMsg::Error`, as `run_relay_put` does for the non-streaming relay.
     // It used to be only logged, so the upstream's waiter got nothing, and a
-    // streaming originator (which cannot advance to another peer,
-    // `MAX_PEER_ADVANCEMENTS_STREAMING` = 0) waited out its whole attempt
+    // streaming originator waited out its whole attempt
     // before its client heard anything. The originator decides what the error
-    // means for its client: after its own local store, a local success
-    // (`drive_client_put_inner`, #5458).
+    // means for its client (`drive_client_put_inner`): a refusal sends it to
+    // its next peer, any other error after its own local store is a local
+    // success (#5458).
     //
     // An error that arrives after the upstream stopped waiting is dropped
     // there: every PUT attempt runs under a fresh transaction, so it cannot
@@ -10846,6 +10899,7 @@ mod tests {
         );
         for forbidden in [
             "undelivered",
+            "refused",
             "max_advancements",
             "record_put_undelivered_attempt",
         ] {
@@ -10877,7 +10931,7 @@ mod tests {
     /// attempt, and the `Exhausted` local-success decision reads exactly that
     /// flag. Every check is bounded to the function or arm it names.
     ///
-    /// FALSIFY: pass `false` (or `driver.isolated_after_undelivered`) as the
+    /// FALSIFY: pass `false` (or `driver.isolated_after_not_taken`) as the
     /// third argument at the `Exhausted` call site; move a `= true;` setter
     /// into `on_attempt_timed_out`; drop the reset in `new_attempt_tx`.
     #[test]
@@ -10935,12 +10989,15 @@ mod tests {
         let squashed: String = exhausted.split_whitespace().collect();
         assert!(
             squashed.contains("exhausted_attempt_is_local_success(")
-                && squashed.contains("driver.last_failure_undelivered,);"),
-            "the Exhausted decision must read `last_failure_undelivered`: {exhausted}"
+                && squashed
+                    .contains("driver.last_failure_undelivered||driver.last_failure_refused,);"),
+            "the Exhausted decision must read both last-attempt flags: {exhausted}"
         );
         assert!(
-            squashed.contains("exhausted_cause_text(cause,driver.last_failure_undelivered)"),
-            "the error text must key on the LAST attempt being undelivered"
+            squashed.contains(
+                "exhausted_cause_text(cause,driver.last_failure_undelivered,driver.last_failure_refused,)"
+            ),
+            "the error text must key on how the LAST attempt ended"
         );
         let done_err = inner
             .split("RetryLoopOutcome::Done((Err(cause), _hop_count)) =>")
@@ -10949,8 +11006,8 @@ mod tests {
             .expect("the Done(Err) arm");
         let squashed: String = done_err.split_whitespace().collect();
         assert!(
-            squashed.contains("driver.isolated_after_undelivered,);"),
-            "the Done(Err) decision must read `isolated_after_undelivered`"
+            squashed.contains("driver.isolated_after_not_taken,);"),
+            "the Done(Err) decision must read `isolated_after_not_taken`"
         );
     }
 
@@ -10972,7 +11029,7 @@ mod tests {
     }
 
     /// The advancement cap: a streaming PUT starts at 0 and gains one per
-    /// undelivered attempt; every PUT is clamped to the non-streaming cap.
+    /// undelivered or refused attempt; every PUT is clamped to the non-streaming cap.
     #[test]
     fn advancement_cap_grows_with_undelivered_attempts_and_clamps() {
         assert_eq!(advancement_cap(MAX_PEER_ADVANCEMENTS_STREAMING, 0), 0);
@@ -10997,11 +11054,19 @@ mod tests {
     /// LAST attempt is known undelivered.
     #[test]
     fn exhausted_cause_text_keys_on_the_last_attempt() {
-        let plain = exhausted_cause_text("timed out".to_string(), false);
+        let plain = exhausted_cause_text("timed out".to_string(), false, false);
         assert_eq!(plain, "timed out");
-        let undelivered = exhausted_cause_text("timed out".to_string(), true);
+        let undelivered = exhausted_cause_text("timed out".to_string(), true, false);
         assert!(undelivered.starts_with("timed out; "));
         assert!(undelivered.contains("stored locally"));
+        // A refusal can come from beyond a hop that kept a copy.
+        let refused = exhausted_cause_text("timed out".to_string(), false, true);
+        assert!(refused.starts_with("timed out; "));
+        assert!(refused.contains("stored locally"));
+        assert!(!refused.contains("not propagated"));
+        for text in [undelivered, refused] {
+            assert!(!text.contains("  "), "stray spaces: {text}");
+        }
     }
 
     /// A same-peer infra retry re-plans the ceiling from the clock, and ends
@@ -18160,6 +18225,8 @@ mod overloaded_first_hop_failover_tests {
         Overloaded,
         /// The hop awaits too many streams already.
         StreamRefused,
+        /// Any other cause `is_retryable_put_cause` matches.
+        Refused(&'static str),
         Stored,
         /// The loopback relay's own report that its forward could not be
         /// dispatched (what its three dispatch-failure arms emit).
@@ -18178,7 +18245,9 @@ mod overloaded_first_hop_failover_tests {
 
     /// Play the event loop. A client attempt (a `PutMsg::Request` with no
     /// target) is handed to the real loopback relay; the relay's forward to a
-    /// first hop (a `PutMsg::Request` to a peer) is answered, on the client
+    /// first hop (a `PutMsg::Request` to a peer, or the
+    /// `PutMsg::RequestStreaming` announcement of a payload over the streaming
+    /// threshold; its stream goes to the mock bridge) is answered, on the client
     /// attempt's own waiter as the real event loop's bypass does, with what
     /// `script` says for that attempt. Returns the first hops forwarded to, in
     /// order, each with the `skip_list` its forward carried on the wire.
@@ -18198,20 +18267,36 @@ mod overloaded_first_hop_failover_tests {
             let mut waiters = std::collections::HashMap::new();
             let mut held = Vec::new();
             while let Some((reply_tx, msg, target)) = rx.recv().await {
-                let NetMessage::V1(NetMessageV1::Put(PutMsg::Request {
-                    id,
-                    contract,
-                    related_contracts,
-                    value,
-                    htl,
-                    skip_list,
-                })) = &msg
-                else {
-                    held.push(reply_tx);
-                    continue;
+                let (id, key, skip_list) = match &msg {
+                    NetMessage::V1(NetMessageV1::Put(PutMsg::Request {
+                        id,
+                        contract,
+                        skip_list,
+                        ..
+                    })) => (id, contract.key(), skip_list),
+                    NetMessage::V1(NetMessageV1::Put(PutMsg::RequestStreaming {
+                        id,
+                        contract_key,
+                        skip_list,
+                        ..
+                    })) => (id, *contract_key, skip_list),
+                    _ => {
+                        held.push(reply_tx);
+                        continue;
+                    }
                 };
                 match target {
                     None => {
+                        let NetMessage::V1(NetMessageV1::Put(PutMsg::Request {
+                            contract,
+                            related_contracts,
+                            value,
+                            htl,
+                            ..
+                        })) = &msg
+                        else {
+                            panic!("a client attempt is a PutMsg::Request");
+                        };
                         waiters.insert(*id, reply_tx);
                         let relay = start_relay_put(
                             op_manager.clone(),
@@ -18246,9 +18331,13 @@ mod overloaded_first_hop_failover_tests {
                                 id: *id,
                                 cause: STREAM_ADMISSION_REFUSED_CAUSE.to_string(),
                             }),
+                            Answer::Refused(cause) => NetMessage::from(PutMsg::Error {
+                                id: *id,
+                                cause: cause.to_string(),
+                            }),
                             Answer::Stored => NetMessage::from(PutMsg::Response {
                                 id: *id,
-                                key: contract.key(),
+                                key,
                                 hop_count: 1,
                             }),
                             Answer::Undelivered => {
@@ -18263,7 +18352,7 @@ mod overloaded_first_hop_failover_tests {
                             }
                             Answer::StoredAtOriginator => NetMessage::from(PutMsg::Response {
                                 id: *id,
-                                key: contract.key(),
+                                key,
                                 hop_count: 0,
                             }),
                             Answer::OtherKey => NetMessage::from(PutMsg::Response {
@@ -18276,7 +18365,7 @@ mod overloaded_first_hop_failover_tests {
                             }),
                             Answer::Unrelated => NetMessage::from(PutMsg::NeedCode {
                                 id: *id,
-                                code_hash: *contract.key().code_hash(),
+                                code_hash: *key.code_hash(),
                             }),
                             Answer::HopTimedOut => NetMessage::from(PutMsg::Error {
                                 id: *id,
@@ -18297,12 +18386,26 @@ mod overloaded_first_hop_failover_tests {
     }
 
     async fn client_put(op_manager: &Arc<OpManager>, label: &str) -> DriverOutcome {
+        client_put_of(op_manager, label, WrappedState::new(vec![7, 7, 7])).await
+    }
+
+    /// A client PUT the originator itself counts as streaming.
+    async fn client_streaming_put(op_manager: &Arc<OpManager>, label: &str) -> DriverOutcome {
+        let value = WrappedState::new(vec![7; op_manager.streaming_threshold + 1]);
+        client_put_of(op_manager, label, value).await
+    }
+
+    async fn client_put_of(
+        op_manager: &Arc<OpManager>,
+        label: &str,
+        value: WrappedState,
+    ) -> DriverOutcome {
         drive_client_put_inner(
             op_manager,
             Transaction::new::<PutMsg>(),
             crate::operations::test_utils::make_test_contract(label.as_bytes()),
             RelatedContracts::default(),
-            WrappedState::new(vec![7, 7, 7]),
+            value,
             3,
             false,
             false,
@@ -18356,8 +18459,8 @@ mod overloaded_first_hop_failover_tests {
     /// retried on a different first hop. A client PUT can get that answer when
     /// its own size estimate is under the streaming threshold but the relay's
     /// forward is over it. Here the script only injects the cause: the forward
-    /// is a small plain `PutMsg::Request`. A PUT the originator itself counts
-    /// as streaming still gets one attempt (`MAX_PEER_ADVANCEMENTS_STREAMING`).
+    /// is a small plain `PutMsg::Request`. PUTs the originator itself counts as
+    /// streaming: `a_refused_streaming_put_tries_another_first_hop`.
     ///
     /// FALSIFY: drop `STREAM_ADMISSION_REFUSED_CAUSE` from
     /// `is_retryable_put_cause` (the PUT fails after one attempt).
@@ -18636,6 +18739,171 @@ mod overloaded_first_hop_failover_tests {
             first_hops.lock().len(),
             1 + MAX_PEER_ADVANCEMENTS_NON_STREAMING
         );
+    }
+
+    /// A streaming PUT whose first hop cannot take it is retried on a different
+    /// first hop, whichever overload cause the hop sends. Before, it ended after
+    /// one attempt as a local success, with no peer holding the contract.
+    ///
+    /// FALSIFY: drop `self.refused_attempts += 1;` from
+    /// `PutRetryDriver::classify` (one forward).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_refused_streaming_put_tries_another_first_hop() {
+        use crate::operations::relay_admission::{
+            PUT_FORWARD_FAILED_NO_LOCAL_COPY_CAUSE, PUT_RELATED_UNAVAILABLE_CAUSE,
+        };
+        let scripts: [(&str, Script); 4] = [
+            ("put-streaming-related", |attempt| match attempt {
+                0 => Answer::Refused(PUT_RELATED_UNAVAILABLE_CAUSE),
+                _ => Answer::Stored,
+            }),
+            ("put-streaming-no-copy", |attempt| match attempt {
+                0 => Answer::Refused(PUT_FORWARD_FAILED_NO_LOCAL_COPY_CAUSE),
+                _ => Answer::Stored,
+            }),
+            ("put-streaming-refused", |attempt| match attempt {
+                0 => Answer::StreamRefused,
+                _ => Answer::Stored,
+            }),
+            ("put-streaming-overloaded", |attempt| match attempt {
+                0 => Answer::Overloaded,
+                _ => Answer::Stored,
+            }),
+        ];
+        for (label, script) in scripts {
+            let (op_manager, rx, _peers, _guards, _store) =
+                op_manager_with_peers_and_store(label, 4).await;
+            let first_hops = serve_through_loopback(op_manager.clone(), rx, script);
+            let outcome = client_streaming_put(&op_manager, label).await;
+            let hops: Vec<SocketAddr> = first_hops.lock().iter().map(|(hop, _)| *hop).collect();
+            assert!(
+                matches!(outcome, DriverOutcome::Publish(Ok(_))),
+                "{label}: the second first hop's success is the outcome: {hops:?}"
+            );
+            assert_eq!(hops.len(), 2, "{label}: one retry: {hops:?}");
+            assert_ne!(hops[0], hops[1], "{label}: not the busy peer again");
+            assert!(
+                crate::operations::route_attempt::driver_test_support::failed_addrs(&op_manager)
+                    .is_empty(),
+                "{label}: a refusal is no route failure"
+            );
+        }
+    }
+
+    /// Every first hop refuses a streaming PUT: the attempts stop at the
+    /// non-streaming cap, and the client gets an error that says where the state
+    /// is, not a success. The error must not claim that nothing was propagated:
+    /// a refusal can come from further along the path.
+    ///
+    /// FALSIFY: drop `self.last_failure_refused = true;` from
+    /// `PutRetryDriver::classify` (a success).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_streaming_put_every_peer_refuses_is_an_error() {
+        // (connected peers, expected attempts)
+        for (label, peers, attempts) in [
+            (
+                "put-streaming-all-refuse",
+                8,
+                1 + MAX_PEER_ADVANCEMENTS_NON_STREAMING,
+            ),
+            ("put-streaming-only-peer-refuses", 1, 1),
+        ] {
+            let (op_manager, rx, _peers, _guards, store) =
+                op_manager_with_peers_and_store(label, peers).await;
+            let first_hops =
+                serve_through_loopback(op_manager.clone(), rx, |_| Answer::StreamRefused);
+            let outcome = client_streaming_put(&op_manager, label).await;
+            let hops: Vec<SocketAddr> = first_hops.lock().iter().map(|(hop, _)| *hop).collect();
+            match outcome {
+                DriverOutcome::Publish(Err(err)) => {
+                    let err = err.to_string();
+                    assert!(err.contains("stored locally"), "{label}: {err}");
+                    assert!(!err.contains("not propagated"), "{label}: {err}");
+                }
+                other @ (DriverOutcome::Publish(_) | DriverOutcome::InfrastructureError(_)) => {
+                    panic!("{label}: expected a failure, got {other:?}; hops {hops:?}")
+                }
+            }
+            assert_eq!(hops.len(), attempts, "{label}: {hops:?}");
+            let distinct: HashSet<_> = hops.iter().collect();
+            assert_eq!(distinct.len(), hops.len(), "{label}: {hops:?}");
+            assert!(store.lock().is_some(), "{label}: the local copy is stored");
+            assert!(
+                crate::operations::route_attempt::driver_test_support::failed_addrs(&op_manager)
+                    .is_empty(),
+                "{label}: a refusal is no route failure"
+            );
+        }
+    }
+
+    /// #5458 stands: a silent first hop may have stored the PUT, so it gets a
+    /// streaming PUT no further attempt and ends it as a local success, with or
+    /// without a refusal before it.
+    ///
+    /// FALSIFY: count `HopTimedOut` in `refused_attempts` (more forwards), or
+    /// drop the reset of `last_failure_refused` in `new_attempt_tx` (an error
+    /// for the second script).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_silent_hop_still_ends_a_streaming_put_as_a_local_success() {
+        let scripts: [(&str, Script, usize); 2] = [
+            ("put-streaming-silent", |_| Answer::HopTimedOut, 1),
+            (
+                "put-streaming-refused-then-silent",
+                |attempt| match attempt {
+                    0 => Answer::StreamRefused,
+                    _ => Answer::HopTimedOut,
+                },
+                2,
+            ),
+        ];
+        for (label, script, attempts) in scripts {
+            let (op_manager, rx, _peers, _guards, _store) =
+                op_manager_with_peers_and_store(label, 4).await;
+            let first_hops = serve_through_loopback(op_manager.clone(), rx, script);
+            let outcome = client_streaming_put(&op_manager, label).await;
+            assert!(
+                matches!(outcome, DriverOutcome::Publish(Ok(_))),
+                "{label}: {outcome:?}"
+            );
+            assert_eq!(first_hops.lock().len(), attempts, "{label}");
+        }
+    }
+
+    /// The retry after a refusal finds no peer left and the loopback relay
+    /// finishes locally: no other peer is known to hold the contract, so the
+    /// client gets a failure, whatever the payload size.
+    ///
+    /// FALSIFY: drop `refused_attempts` from
+    /// `PutRetryDriver::had_attempt_not_taken`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_local_response_after_a_refusal_is_a_failure() {
+        for (label, streaming) in [
+            ("put-refused-then-isolated", false),
+            ("put-streaming-refused-then-isolated", true),
+        ] {
+            let (op_manager, rx, _peers, _guards, _store) =
+                op_manager_with_peers_and_store(label, 4).await;
+            let _first_hops =
+                serve_through_loopback(op_manager.clone(), rx, |attempt| match attempt {
+                    0 => Answer::StreamRefused,
+                    _ => Answer::StoredAtOriginator,
+                });
+            let outcome = if streaming {
+                client_streaming_put(&op_manager, label).await
+            } else {
+                client_put(&op_manager, label).await
+            };
+            match outcome {
+                DriverOutcome::Publish(Err(err)) => {
+                    let err = err.to_string();
+                    assert!(err.contains("stored locally"), "{label}: {err}");
+                    assert!(!err.contains("propagated"), "{label}: {err}");
+                }
+                other @ (DriverOutcome::Publish(_) | DriverOutcome::InfrastructureError(_)) => {
+                    panic!("{label}: expected a failure, got {other:?}")
+                }
+            }
+        }
     }
 
     /// `advance()` must decide from one clock reading on the stream's
