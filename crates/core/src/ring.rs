@@ -6528,13 +6528,15 @@ fn feed_peer_bandwidth_to_meter(
 ) {
     use crate::topology::meter::{AttributionSource, ResourceType};
 
-    // Bytes received and sent by each live peer since the last tick. A ring
-    // connection is live whether or not the snapshot has it.
+    // Bytes received from and sent to each live peer since the last tick. A
+    // ring connection or leaf is live whether or not the snapshot has it.
     let mut moved: BTreeMap<PeerKeyLocation, (u64, u64)> = connection_manager
         .get_connections_by_location()
         .into_values()
         .flatten()
-        .map(|conn| (conn.location, (0, 0)))
+        .map(|conn| conn.location)
+        .chain(connection_manager.served_leaves())
+        .map(|peer| (peer, (0, 0)))
         .collect();
 
     for &(addr, cum_sent, cum_recv) in snapshot {
@@ -9605,11 +9607,23 @@ mod resource_meter_bridge_tests {
     #[test_log::test]
     fn connected_peer_missing_from_snapshot_keeps_its_history() {
         let (cm, addrs) = node_with_neighbours(&[0.1, -0.1]);
+        check_history_without_snapshot(&cm, [addrs[0], addrs[1]]);
+
+        // The same for a leaf, which is no ring connection.
+        let (cm, addrs) = node_with_neighbours(&[0.1]);
+        let leaf = "[2600::1]:31337".parse().unwrap();
+        let key = TransportKeypair::new().public().clone();
+        assert!(cm.add_leaf(leaf, key).is_ok());
+        check_history_without_snapshot(&cm, [leaf, addrs[0]]);
+    }
+
+    /// `addrs[0]` is the peer that goes missing.
+    fn check_history_without_snapshot(cm: &ConnectionManager, addrs: [SocketAddr; 2]) {
         let source = AttributionSource::Peer(cm.get_peer_by_addr(addrs[0]).unwrap());
         let t0 = Instant::now();
         let mut prev = HashMap::new();
         let full = [(addrs[0], 0, 60_000), (addrs[1], 0, 60_000)];
-        feed_peer_bandwidth_to_meter(&cm, &full, &mut prev, t0);
+        feed_peer_bandwidth_to_meter(cm, &full, &mut prev, t0);
 
         let created_and_rate = |at: Instant| {
             let mut topo = cm.topology_manager.write();
@@ -9623,19 +9637,19 @@ mod resource_meter_bridge_tests {
         assert_eq!(created_and_rate(at), (Some(t0), Some(1_000.0)));
 
         // Missing, then with every other entry gone too.
-        feed_peer_bandwidth_to_meter(&cm, &[(addrs[1], 0, 60_000)], &mut prev, at);
+        feed_peer_bandwidth_to_meter(cm, &[(addrs[1], 0, 60_000)], &mut prev, at);
         assert_eq!(created_and_rate(at), (Some(t0), Some(1_000.0)));
-        feed_peer_bandwidth_to_meter(&cm, &[], &mut prev, at);
+        feed_peer_bandwidth_to_meter(cm, &[], &mut prev, at);
         assert_eq!(created_and_rate(at), (Some(t0), Some(1_000.0)));
 
         // Tracked again from zero: everything counted since then is new.
-        feed_peer_bandwidth_to_meter(&cm, &[(addrs[0], 0, 30_000)], &mut prev, at);
+        feed_peer_bandwidth_to_meter(cm, &[(addrs[0], 0, 30_000)], &mut prev, at);
         let at = t0 + Duration::from_secs(90);
         assert_eq!(created_and_rate(at), (Some(t0), Some(1_000.0)));
 
         // The history still ends with the connection.
         cm.prune_alive_connection(addrs[0]);
-        feed_peer_bandwidth_to_meter(&cm, &[], &mut prev, at);
+        feed_peer_bandwidth_to_meter(cm, &[], &mut prev, at);
         assert_eq!(created_and_rate(at).0, None);
     }
 

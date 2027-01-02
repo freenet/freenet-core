@@ -2563,6 +2563,11 @@ impl ConnectionManager {
         self.leaves.refused()
     }
 
+    /// The leaves this node serves.
+    pub(crate) fn served_leaves(&self) -> Vec<PeerKeyLocation> {
+        self.leaves.all()
+    }
+
     /// How many leaves this node serves.
     pub(crate) fn leaf_count(&self) -> usize {
         self.leaves.len()
