@@ -441,10 +441,7 @@ impl HttpClientApi {
             // Applies to the dashboard routes above only.
             .route_layer(axum::middleware::from_fn(require_trusted_host))
             // The dashboard's fonts and logo: public static files with no node
-            // data in them, so they sit outside the Host check. The connecting
-            // page (errors/assets/connecting.html) uses the logo and is served
-            // on contract requests, which can arrive on a hosted custom domain
-            // that the check would refuse.
+            // data in them, so they do not need the Host check.
             .route(
                 "/dashboard-assets/{file}",
                 axum::routing::get(home_page::dashboard_asset),
@@ -3826,8 +3823,7 @@ mod tests {
             ("..%2Fhome_page.rs", None),
         ]
         .into_iter()
-        // An untrusted Host too: the connecting page loads the logo on
-        // contract requests, which can come in on a hosted custom domain.
+        // An untrusted Host too: the route is outside the Host check.
         .flat_map(|case| [(case, "127.0.0.1:7509"), (case, "other.example:7509")])
         {
             let (_api, router) = HttpClientApi::as_router(&"127.0.0.1:0".parse().unwrap());

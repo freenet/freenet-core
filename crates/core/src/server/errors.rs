@@ -232,8 +232,27 @@ fn set_retry_headers(response: &mut Response) {
 /// framed page, or one at a custom domain's clean URL (where `/` is the app itself),
 /// asks the user to reload the tab instead. The 503 status code (set by the caller)
 /// tells programmatic clients the node is not yet ready.
+///
+/// The logo is put into the page itself. At a custom domain the path the asset
+/// refers to belongs to the app, so a request for it would not reach the node's
+/// logo.
 fn connecting_page() -> String {
-    include_str!("errors/assets/connecting.html").to_string()
+    let mut logo = include_str!("home_page/assets/static/freenet-logo.svg").to_string();
+    // `%` first, so the escapes themselves are not escaped again.
+    for (raw, escaped) in [
+        ("%", "%25"),
+        ("#", "%23"),
+        ("\"", "%22"),
+        ("<", "%3C"),
+        (">", "%3E"),
+        ("\n", "%0A"),
+    ] {
+        logo = logo.replace(raw, escaped);
+    }
+    include_str!("errors/assets/connecting.html").replace(
+        "/dashboard-assets/freenet-logo.svg",
+        &format!("data:image/svg+xml,{logo}"),
+    )
 }
 
 /// How often the retry page reloads (seconds).  Long enough for a
@@ -396,6 +415,45 @@ mod tests {
             axum::http::header::RETRY_AFTER,
         ] {
             assert!(response.headers().contains_key(&header), "{header}");
+        }
+    }
+
+    /// On a custom domain every path but a few reserved ones is the app's, so
+    /// `/dashboard-assets/freenet-logo.svg` is looked up in the app there and
+    /// the page showed a broken image. The page must bring its logo with it.
+    #[tokio::test]
+    async fn connecting_page_carries_its_logo_inline() {
+        let response = WebSocketApiError::AxumError {
+            error: ErrorKind::EmptyRing,
+        }
+        .into_response();
+        let raw = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let page = String::from_utf8(raw.to_vec()).unwrap();
+        assert!(
+            !page.contains("/dashboard-assets/"),
+            "the connecting page must not load anything from the node's own paths"
+        );
+
+        let uris: Vec<&str> = page
+            .split('"')
+            .filter_map(|attr| attr.strip_prefix("data:image/svg+xml,"))
+            .collect();
+        assert_eq!(uris.len(), 2, "the icon and the logo image");
+        for uri in uris {
+            // A URL ends at `#`, and browsers drop raw newlines from it.
+            assert!(!uri.contains(['#', '<', '>', '\n']), "{uri}");
+            let mut pieces = uri.split('%');
+            let mut svg = pieces.next().unwrap().to_string();
+            for piece in pieces {
+                svg.push(char::from(u8::from_str_radix(&piece[..2], 16).unwrap()));
+                svg.push_str(&piece[2..]);
+            }
+            assert_eq!(
+                svg,
+                include_str!("home_page/assets/static/freenet-logo.svg")
+            );
         }
     }
 
