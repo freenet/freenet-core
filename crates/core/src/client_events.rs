@@ -9,6 +9,8 @@ pub(crate) mod combinator;
 pub(crate) mod error;
 #[cfg(test)]
 mod integration_verification;
+#[cfg(feature = "websocket")]
+pub(crate) mod principal;
 pub(crate) mod proxy;
 pub(crate) mod result_router;
 pub(crate) mod session_actor;

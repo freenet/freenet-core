@@ -73,6 +73,7 @@ use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 use crate::client_events::client_peer::ClientPeer;
+use crate::client_events::principal::Principal;
 use crate::client_events::user_op_rate_limit::UserOpRateLimiter;
 use crate::contract::BundleKeyKind;
 use crate::server::{AllowedHosts, AllowedSourceCidrs, HostedMode};
@@ -83,7 +84,7 @@ use super::hosted_export::{
 };
 use super::hosted_import::{
     BUNDLE_KEY_HEADER, BUNDLE_KEY_KIND_HEADER, MAX_IMPORT_BUNDLE_BYTES, import_gate_or_reject,
-    run_import,
+    is_hosted_node, run_import,
 };
 use super::permission_prompts::{is_json_content_type, origin_is_exactly_same_origin};
 use super::{ApiVersion, OriginContractMap};
@@ -614,7 +615,7 @@ async fn pull_import_handler(req: axum::extract::Request) -> Response {
     // checks after it narrow this to the node's own origin.
     if let Err((status, reason)) = import_gate_or_reject(
         headers,
-        peer,
+        Principal::without_token(is_hosted_node(&parts.extensions), peer),
         allowed_hosts,
         allowed_source_cidrs,
         parts.uri.query(),

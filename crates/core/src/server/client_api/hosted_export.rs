@@ -23,12 +23,12 @@
 //! as the WebSocket `userToken` (the refuse-plaintext-token invariant): hosted
 //! mode ON + a loopback source + `X-Forwarded-Proto: https`. The token is read
 //! from the `X-Freenet-User-Token` HEADER (never a query param, so it cannot
-//! land in an access log or the URL). The gate primitives
-//! ([`decide_user_token`], [`ClientPeer::is_same_host`], [`derive_user_context`]) are
-//! shared verbatim with the WS middleware — this module only adds the
-//! export-specific twist that a no-token / `Local` outcome is REJECTED (an
-//! export of "no user scope" is meaningless here). The WS path likewise refuses
-//! a tokenless connection on a hosted node.
+//! land in an access log or the URL). The caller is resolved by
+//! [`resolve_principal`], the same resolver the WS middleware and the
+//! permission routes use — this module only adds the export-specific twist
+//! that an anonymous (no-token) caller is REJECTED (an export of "no user
+//! scope" is meaningless here). The WS path likewise refuses a tokenless
+//! connection on a hosted node.
 //!
 //! ## Threat model: the token is the entire secret
 //!
@@ -76,7 +76,9 @@ use axum::{
 use std::sync::{Arc, OnceLock, Weak};
 
 use crate::client_events::client_peer::ClientPeer;
-use crate::client_events::websocket::{UserTokenDecision, decide_user_token, derive_user_context};
+use crate::client_events::principal::{
+    Principal, PrincipalRefusal, ResolvedCaller, resolve_principal,
+};
 use crate::node::OpManager;
 use crate::wasm_runtime::UserSecretContext;
 
@@ -147,10 +149,10 @@ pub(super) fn routes(version: ApiVersion) -> Router {
 /// return the per-user secret context PLUS the raw token bytes (the bundle-key
 /// material).
 ///
-/// This reuses the WS gate verbatim ([`decide_user_token`] /
-/// [`ClientPeer::is_same_host`] / [`derive_user_context`]) so the export endpoint and
-/// the WebSocket `userToken` honor IDENTICAL security rules. The one
-/// difference, intrinsic to export: `Local` (no/empty token) is REJECTED here,
+/// This resolves the caller with [`resolve_principal`], as the WebSocket
+/// middleware does, so the export endpoint and the WebSocket `userToken` honor
+/// IDENTICAL security rules. The one difference, intrinsic to export: an
+/// anonymous caller (no/empty token) is REJECTED here,
 /// because exporting "no user scope" is meaningless — the user must present
 /// their token. The WS path likewise refuses a tokenless connection on a
 /// hosted node (`websocket_commands`).
@@ -183,24 +185,27 @@ pub(crate) fn export_user_context_or_reject(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("https"));
 
-    // `has_token` is a NON-EMPTY check, matching `derive_user_context`'s
-    // empty-is-absent rule (an empty header is treated as no token).
-    let has_token = token.as_deref().is_some_and(|t| !t.is_empty());
-
-    match decide_user_token(hosted_mode, has_token, peer, xfp_https) {
-        UserTokenDecision::Honor => {
-            // `derive_user_context` returns `Some` here (Honor implies hosted +
-            // non-empty token); the token is the bundle-key material.
-            let token = token.expect("Honor decision implies a non-empty token");
-            let ctx = derive_user_context(hosted_mode, Some(token.as_str()))
-                .expect("derive_user_context returns Some for a honored hosted non-empty token");
-            Ok((ctx, token.into_bytes()))
-        }
-        UserTokenDecision::RejectInsecure => Err((
+    // An empty header counts as no token, as everywhere else the token is read.
+    let caller = resolve_principal(hosted_mode, peer, token.as_deref(), xfp_https);
+    match (caller, token) {
+        // The token is the bundle-key material, so it must be present and
+        // non-empty here. A hosted user is resolved only from such a token
+        // today; if that ever changes, the caller falls to the refusal below
+        // rather than exporting under an empty key.
+        (
+            Ok(ResolvedCaller {
+                principal: Principal::User(_),
+                user_context: Some(ctx),
+            }),
+            Some(token),
+        ) if !token.is_empty() => Ok((ctx, token.into_bytes())),
+        (Err(PrincipalRefusal::InsecureToken), _) => Err((
             StatusCode::FORBIDDEN,
             "hosted user token requires a secure (TLS/loopback) connection",
         )),
-        UserTokenDecision::Local => Err((
+        // No token (or an empty one): the caller is anonymous, and there is no
+        // user scope to export.
+        (Ok(_), _) => Err((
             StatusCode::FORBIDDEN,
             "hosted export requires a user token (X-Freenet-User-Token header)",
         )),
