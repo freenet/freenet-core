@@ -15,7 +15,7 @@ pub(crate) use super::budget::HostLimits;
 use super::budget::{Denied, LimitsSource, MemoryBudget, Reservation};
 use super::caps::{self, Policy};
 use super::metrics::{CompileMetrics, Outcome};
-use super::protocol::{self, Caps, FLAG_CONSUME_FUEL, Identity};
+use super::protocol::{self, Caps, Identity};
 use super::supervisor::{self, BusyReason, Launcher, Verdict};
 use super::worker;
 use crate::config::CompileIsolationMode;
@@ -39,8 +39,9 @@ pub(crate) struct IsolationConfig {
     pub isolate_delegates: bool,
     /// Where to keep the accepted-modules file; `None` keeps it in memory only.
     pub accepted_dir: Option<PathBuf>,
-    /// Whether the node's engine consumes fuel (part of the engine identity).
-    pub consume_fuel: bool,
+    /// The protocol flags that tell the worker how to build the node's engine
+    /// (fuel, Pulley). They are part of the engine identity.
+    pub engine_flags: u8,
     /// Additional engine compat IDs whose accepted-modules `.bin` files must be
     /// preserved in `accepted_dir` on startup (for example, the delegate engine
     /// when it runs with a separate linear-memory reservation, #6690).
@@ -54,7 +55,7 @@ impl Default for IsolationConfig {
             explicit: false,
             isolate_delegates: false,
             accepted_dir: None,
-            consume_fuel: false,
+            engine_flags: 0,
             keep_engine_ids: Vec::new(),
         }
     }
@@ -436,11 +437,7 @@ impl Isolation {
             identity: Identity {
                 engine_compat_id: engine_id,
                 build_id: worker::build_id(),
-                flags: if config.consume_fuel {
-                    FLAG_CONSUME_FUEL
-                } else {
-                    0
-                },
+                flags: config.engine_flags,
             },
             caps_digest: digest,
             backoff: Mutex::new(TrackedBackoff::new(

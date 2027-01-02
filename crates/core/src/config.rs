@@ -30,11 +30,14 @@ pub(crate) mod kek;
 #[doc(hidden)]
 pub mod report_redaction;
 mod secret;
+mod wasm_backend;
 pub use kek::{
-    KEK_SIZE, KekBackend, KekBackendKind, KekError, ensure_kek_loaded, load_from_backend,
-    read_backend_marker, replace_backend_marker, resolve_first_start, write_backend_marker,
+    HostKeyStore, HostKeyStoreHandle, KEK_SIZE, KekBackend, KekBackendKind, KekError,
+    ensure_kek_loaded, load_from_backend, read_backend_marker, replace_backend_marker,
+    resolve_first_start, write_backend_marker,
 };
 pub use secret::*;
+pub use wasm_backend::WasmBackend;
 
 /// Default maximum number of connections for regular (non-gateway) peers.
 pub const DEFAULT_MAX_CONNECTIONS: usize = crate::ring::Ring::DEFAULT_MAX_CONNECTIONS;
@@ -302,6 +305,12 @@ pub struct ConfigArgs {
     #[arg(long, env = "FREENET_MODULE_CACHE_BUDGET_BYTES")]
     pub module_cache_budget_bytes: Option<usize>,
 
+    /// Wasm backend for contracts and delegates: `cranelift` compiles to native
+    /// code, `pulley` interprets. Defaults to `cranelift` where the target can
+    /// run it and to `pulley` elsewhere (iOS, 32-bit ARM and 32-bit x86).
+    #[arg(long = "wasm-backend", env = "FREENET_WASM_BACKEND", value_enum)]
+    pub wasm_backend: Option<WasmBackend>,
+
     /// Bound the CPU time and memory of compiling contract code: `off`,
     /// `dry-run` or `enforce` (default). In `dry-run` a hard-capped helper
     /// process checks a module on a thread of its own while the normal compile
@@ -462,6 +471,7 @@ impl Default for ConfigArgs {
             inactive_user_sweep_interval_secs: None,
             inactive_user_sweep_permission_file: None,
             module_cache_budget_bytes: None,
+            wasm_backend: None,
             compile_isolation: None,
             enable_event_log: None,
             shutdown_drain_secs: None,
@@ -1531,6 +1541,9 @@ impl ConfigArgs {
                 self.module_cache_budget_bytes
                     .get_or_insert(cfg.module_cache_budget_bytes);
             }
+            if let Some(backend) = cfg.wasm_backend {
+                self.wasm_backend.get_or_insert(backend);
+            }
             // A legacy `off` was read as unset (`STALE_DEFAULTS`; see
             // `file_compile_isolation`), so `cfg` no longer holds it. Noted
             // only when nothing else chose a mode: a CLI flag or environment
@@ -2249,6 +2262,7 @@ impl ConfigArgs {
                 );
                 crate::wasm_runtime::default_module_cache_budget_bytes_for_profile(profile)
             }),
+            wasm_backend: self.wasm_backend,
             compile_isolation: self.compile_isolation,
             config_format: CONFIG_FORMAT,
             shutdown_drain_secs: self
@@ -2846,6 +2860,15 @@ pub struct Config {
     )]
     pub module_cache_budget_bytes: usize,
 
+    /// The Wasm backend chosen with `--wasm-backend`. `None` means the target's
+    /// default, and stays out of `config.toml` so a later default applies.
+    /// Read it through [`Config::wasm_backend`].
+    #[serde(
+        default,
+        rename = "wasm-backend",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub wasm_backend: Option<WasmBackend>,
     /// How the node bounds the compile of contract code (`off`, `dry-run`,
     /// `enforce`), as the operator chose it. `None` means no choice was made:
     /// the node runs [`CompileIsolationMode::default`] (see
@@ -3422,6 +3445,20 @@ const RUNTIME_POOL_SIZE_ENV: &str = "FREENET_RUNTIME_POOL_SIZE";
 /// [`default_max_blocking_threads`].
 const MAX_RUNTIME_POOL_SIZE: usize = 16;
 
+/// Cap on the default pool size. On iOS each executor's Store keeps a 256 MiB
+/// address-space reservation per instance until it is replaced, and iOS limits
+/// an app's address space (a 4 GB iPhone 13 mini refused the 23rd
+/// reservation), so the default pool there is two executors; see
+/// `STORE_REFRESH_THRESHOLD`. So it is on 32-bit targets, whose whole address
+/// space is at most 4 GiB. The desktop profile, which phone nodes use, has the
+/// same cap; this one covers gateways and hosted nodes. An explicit `FREENET_RUNTIME_POOL_SIZE` still wins.
+const DEFAULT_RUNTIME_POOL_SIZE_CAP: usize =
+    if cfg!(target_os = "ios") || cfg!(target_pointer_width = "32") {
+        2
+    } else {
+        MAX_RUNTIME_POOL_SIZE
+    };
+
 /// Pure clamp math behind [`runtime_pool_size`], split out so its boundaries are
 /// unit-testable without mutating the process-global environment (which would
 /// race every other test in the binary) or depending on the test host's core
@@ -3443,7 +3480,8 @@ fn resolve_pool_size_for_profile(
     let from_cores = cores
         .unwrap_or(4)
         .saturating_sub(1)
-        .clamp(1, profile.max_runtime_pool_size());
+        .clamp(1, profile.max_runtime_pool_size())
+        .min(DEFAULT_RUNTIME_POOL_SIZE_CAP);
     let resolved = override_value
         .map(|n| n.clamp(1, MAX_RUNTIME_POOL_SIZE))
         .unwrap_or(from_cores);
@@ -7693,6 +7731,11 @@ impl Config {
         self.config_paths.wasmtime_cache_dir()
     }
 
+    /// The Wasm backend this node runs contracts and delegates on.
+    pub fn wasm_backend(&self) -> WasmBackend {
+        self.wasm_backend.unwrap_or_default()
+    }
+
     pub fn delegates_dir(&self) -> PathBuf {
         self.config_paths.delegates_dir(self.mode)
     }
@@ -10286,15 +10329,17 @@ mod tests {
         let size = |cores, over| resolve_pool_size(cores, over).get();
 
         // One core is reserved for the event loop and OS scheduling.
-        assert_eq!(size(Some(20), None), 16, "capped at MAX");
-        assert_eq!(size(Some(17), None), 16, "exactly at MAX after the reserve");
-        assert_eq!(size(Some(8), None), 7);
+        // iOS and 32-bit targets cap the default lower.
+        let capped = |n: usize| n.min(DEFAULT_RUNTIME_POOL_SIZE_CAP);
+        assert_eq!(size(Some(20), None), capped(16), "capped at MAX");
+        assert_eq!(size(Some(17), None), capped(16), "MAX after the reserve");
+        assert_eq!(size(Some(8), None), capped(7));
         assert_eq!(size(Some(2), None), 1, "vega's shape: 2 cores -> 1 worker");
         // Never zero, however few cores are reported.
         assert_eq!(size(Some(1), None), 1);
         assert_eq!(size(Some(0), None), 1);
         // Unknown parallelism falls back to a 4-core assumption.
-        assert_eq!(size(None, None), 3);
+        assert_eq!(size(None, None), capped(3));
 
         // The override wins, and is clamped the same way — a hostile or fat-
         // fingered value must not multiply the per-worker budgets past MAX.
@@ -15497,6 +15542,7 @@ shutdown-drain-secs = 42
             inactive_user_sweep_interval_secs: None,
             inactive_user_sweep_permission_file: None,
             module_cache_budget_bytes: None,
+            wasm_backend: None,
             compile_isolation: None,
             enable_event_log: None,
             shutdown_drain_secs: None,
@@ -15667,6 +15713,9 @@ shutdown-drain-secs = 42
             inactive_user_sweep_interval_secs: 7_200,
             inactive_user_sweep_permission_file: Some("/run/example/may-delete".into()),
             module_cache_budget_bytes: 987_654_321,
+            // Explicit on purpose: `None` never reaches config.toml, so only a
+            // chosen backend proves the merge keeps it.
+            wasm_backend: Some(WasmBackend::Pulley),
             // `off` written in the current format: the one value that must
             // survive here and is dropped from a legacy file.
             compile_isolation: Some(CompileIsolationMode::Off),
@@ -15861,6 +15910,7 @@ shutdown-drain-secs = 42
             inactive_user_sweep_interval_secs,
             inactive_user_sweep_permission_file,
             module_cache_budget_bytes,
+            wasm_backend,
             compile_isolation,
             config_format,
             enable_event_log,
@@ -15921,6 +15971,7 @@ shutdown-drain-secs = 42
             module_cache_budget_bytes, seed.module_cache_budget_bytes,
             "module_cache_budget_bytes"
         );
+        assert_eq!(wasm_backend, seed.wasm_backend, "wasm_backend");
         assert_eq!(
             compile_isolation, seed.compile_isolation,
             "compile_isolation"

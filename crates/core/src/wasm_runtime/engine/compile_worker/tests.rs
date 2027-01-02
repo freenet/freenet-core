@@ -386,7 +386,7 @@ mod process {
                 explicit: true,
                 isolate_delegates: hosted,
                 accepted_dir: None,
-                consume_fuel: false,
+                engine_flags: 0,
                 keep_engine_ids: Vec::new(),
             },
             engine_id(),
@@ -1646,6 +1646,29 @@ mod process {
         );
     }
 
+    /// The worker has to build the node's engine on the node's backend. If it
+    /// used its own default, the startup probe would fail and the node would
+    /// compile contract code without the worker's limits.
+    #[test]
+    fn isolation_works_on_every_wasm_backend() {
+        use crate::config::WasmBackend;
+        for backend in WasmBackend::ALL.into_iter().filter(|b| b.is_available()) {
+            let cfg = crate::wasm_runtime::RuntimeConfig {
+                wasm_backend: backend,
+                compile_isolation: CompileIsolationMode::Enforce,
+                compile_isolation_explicit: true,
+                compile_worker_test: Some((Launcher::for_tests(None), Policy::default())),
+                ..crate::wasm_runtime::RuntimeConfig::default()
+            };
+            // A failing probe sets the process-wide degraded flag.
+            let _flag = STATUS_FLAG.lock().unwrap_or_else(|e| e.into_inner());
+            let time = Arc::new(crate::util::time_source::InstantTimeSrc::new());
+            let node = WasmtimeEngine::create_backend_engine(&cfg, time).expect("node engine");
+            assert_eq!(node.engine().is_pulley(), backend == WasmBackend::Pulley);
+            assert!(!node.isolation_is_degraded_for_tests(), "{backend}");
+        }
+    }
+
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn worker_accepts_delegate_large_reservation_flag_and_rejects_mismatched_identity() {
@@ -1800,7 +1823,7 @@ mod process {
                 explicit: true,
                 isolate_delegates: true,
                 accepted_dir: Some(accepted_dir.clone()),
-                consume_fuel: false,
+                engine_flags: 0,
                 keep_engine_ids: vec![delegate_id],
             },
             contract_id,
@@ -1861,7 +1884,7 @@ mod process {
                 explicit: true,
                 isolate_delegates: true,
                 accepted_dir: Some(accepted_dir.clone()),
-                consume_fuel: false,
+                engine_flags: 0,
                 keep_engine_ids: vec![delegate_id],
             },
             contract_id,
@@ -1908,7 +1931,7 @@ mod process {
                 explicit: false,
                 isolate_delegates: false,
                 accepted_dir: Some(accepted_dir.clone()),
-                consume_fuel: false,
+                engine_flags: 0,
                 keep_engine_ids: Vec::new(),
             },
             contract_id,
@@ -1975,7 +1998,7 @@ mod process {
                 explicit: true,
                 isolate_delegates: true,
                 accepted_dir: Some(accepted_dir.clone()),
-                consume_fuel: false,
+                engine_flags: 0,
                 keep_engine_ids: Vec::new(),
             },
             contract_id,
@@ -2020,7 +2043,7 @@ mod process {
                 explicit: true,
                 isolate_delegates: true,
                 accepted_dir: None,
-                consume_fuel: false,
+                engine_flags: 0,
                 keep_engine_ids: Vec::new(),
             },
             contract_id,
@@ -2119,7 +2142,7 @@ mod process {
                 explicit: true,
                 isolate_delegates: false,
                 accepted_dir: Some(accepted_dir.clone()),
-                consume_fuel: false,
+                engine_flags: 0,
                 keep_engine_ids: vec![delegate_id],
             },
             contract_id,

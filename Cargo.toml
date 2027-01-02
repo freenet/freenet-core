@@ -135,7 +135,7 @@ console-subscriber = "0.5.0"
 # `compile_limits::accepted_features` bit-for-bit.
 wasmtime = { version = "48", default-features = false, features = [
     "anyhow", "backtrace", "cache", "cranelift",
-    "parallel-compilation", "runtime", "std",
+    "parallel-compilation", "pulley", "runtime", "std",
 ] }
 # Lightweight WASM section parser used to reject debug-compiled contracts at
 # PUT time (crates/core/src/client_events.rs::contains_debug_sections) and to

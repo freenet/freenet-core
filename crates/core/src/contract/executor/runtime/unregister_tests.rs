@@ -766,6 +766,29 @@ async fn the_local_mode_constructor_reads_hosted_mode_from_the_config() {
     }
 }
 
+/// The other setting that constructor has to pass on. The pool's own is pinned
+/// by `the_pool_runs_the_configured_wasm_backend`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_local_mode_constructor_runs_the_configured_wasm_backend() {
+    use crate::config::WasmBackend;
+    for backend in WasmBackend::ALL.into_iter().filter(|b| b.is_available()) {
+        let config_args = crate::config::ConfigArgs {
+            id: Some(format!("local-wasm-backend-{backend}")),
+            mode: Some(crate::contract::OperationMode::Local),
+            wasm_backend: Some(backend),
+            ..Default::default()
+        };
+        let config = config_args.build().await.expect("build Config");
+        let executor = Executor::from_config_local(std::sync::Arc::new(config))
+            .await
+            .expect("build the local-mode executor");
+        assert_eq!(
+            executor.runtime.clone_backend_engine().engine().is_pulley(),
+            backend == WasmBackend::Pulley
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn register_delegate_deduplicates_delegate_origin_ids() {
     let mut f = fixture().await;

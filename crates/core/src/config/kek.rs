@@ -37,6 +37,15 @@
 //! act of running the CLI is the consent capture. On Linux this
 //! backend refuses to construct entirely (see `KeyringKek::new`).
 //!
+//! ### Embedded nodes: the app's key store
+//!
+//! An app that embeds the node (iOS, Android) can keep the KEK itself, in the
+//! Keychain or behind the Android Keystore, by setting
+//! `Secrets::host_key_store`. The marker then reads `host`, and only that app
+//! can open the node's secrets. `KeyringKek` does not fit there: its iOS item
+//! can move to another device in a backup, and on Android the `keyring` crate
+//! falls back to an in-memory mock. See `wasm_runtime/secrets_store/host_key.rs`.
+//!
 //! The resolver runs only on first start with no `kek_backend` recorded
 //! in the node config. Once chosen, the backend is persisted (see
 //! `KekBackendKind`) and subsequent starts use it exclusively — a
@@ -67,7 +76,7 @@ pub(crate) const NODE_KEK_FILENAME: &str = "node_kek";
 
 /// Filename (relative to `secrets_dir`) of the marker recording which
 /// backend currently holds the node KEK. Plain UTF-8, one line, one of:
-/// `keyring`, `systemd`, `file`. Persisting the choice prevents a
+/// `keyring`, `systemd`, `file`, `host`. Persisting the choice prevents a
 /// transient keyring-daemon outage from silently demoting the node to
 /// a weaker backend on next start — the recorded backend MUST load
 /// successfully or the node fails to boot. Operators move between
@@ -106,6 +115,8 @@ pub enum KekBackendKind {
     Keyring,
     Systemd,
     File,
+    /// The app that embeds this node holds the KEK ([`HostKeyStore`]).
+    Host,
 }
 
 impl KekBackendKind {
@@ -114,6 +125,7 @@ impl KekBackendKind {
             KekBackendKind::Keyring => "keyring",
             KekBackendKind::Systemd => "systemd",
             KekBackendKind::File => "file",
+            KekBackendKind::Host => "host",
         }
     }
 }
@@ -138,7 +150,42 @@ pub enum KekError {
     AlreadyExists,
     #[error("No KEK backend available — keyring/systemd/file all failed")]
     NoBackend,
+    #[error("the app's key store: {0}")]
+    Host(String),
 }
+
+/// Where an app that embeds the node keeps the KEK. The app must give every
+/// secrets directory its own entry: with a shared one, the second node adopts
+/// the first one's key or refuses to start.
+pub trait HostKeyStore: Send + Sync {
+    /// The stored KEK, or `None` when there is none. Any other outcome,
+    /// such as a locked device, must be an error: `None` can lead to a new
+    /// key being generated. Called whenever a store is opened, not only when
+    /// the node starts.
+    fn load(&self) -> Result<Option<Zeroizing<[u8; KEK_SIZE]>>, KekError>;
+    /// Store the KEK. Must fail when one is already stored, and must return
+    /// only once the key would survive a power loss: `node_kek` is removed
+    /// next.
+    fn save(&self, kek: &[u8; KEK_SIZE]) -> Result<(), KekError>;
+}
+
+/// The [`HostKeyStore`] a node was given, as carried by `Secrets`.
+#[derive(Clone)]
+pub struct HostKeyStoreHandle(pub std::sync::Arc<dyn HostKeyStore>);
+
+impl std::fmt::Debug for HostKeyStoreHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HostKeyStoreHandle")
+    }
+}
+
+impl PartialEq for HostKeyStoreHandle {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for HostKeyStoreHandle {}
 
 /// Behavior every KEK backend MUST implement. `load` returns `Ok(None)`
 /// when no KEK exists yet (first start); the resolver then calls
@@ -527,11 +574,12 @@ pub fn read_backend_marker(secrets_dir: &Path) -> Result<Option<KekBackendKind>,
             "keyring" => Ok(Some(KekBackendKind::Keyring)),
             "systemd" => Ok(Some(KekBackendKind::Systemd)),
             "file" => Ok(Some(KekBackendKind::File)),
+            "host" => Ok(Some(KekBackendKind::Host)),
             other => Err(KekError::Io(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
                     "{KEK_BACKEND_MARKER_FILENAME} contains unrecognized backend `{other}`; \
-                     expected one of: keyring, systemd, file"
+                     expected one of: keyring, systemd, file, host"
                 ),
             ))),
         },
@@ -679,6 +727,11 @@ pub fn build_backend_for(
                 })
         }
         KekBackendKind::File => Ok(Box::new(FileKek::new(secrets_dir))),
+        KekBackendKind::Host => Err(KekError::Host(
+            "the KEK is held by the app that embeds this node, so only that app can open its \
+             secrets"
+                .to_string(),
+        )),
     }
 }
 
@@ -766,6 +819,7 @@ mod tests {
             KekBackendKind::Keyring | KekBackendKind::Systemd => {
                 // Acceptable — backend was writable in the test environment.
             }
+            KekBackendKind::Host => panic!("the resolver never picks the app's key store"),
         }
     }
 

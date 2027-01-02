@@ -419,7 +419,9 @@ async fn kek_init(args: KekInitArgs) -> Result<()> {
             );
             Ok(())
         }
-        KekBackendKind::Keyring | KekBackendKind::File => {
+        // `Host` is not reachable from the command line (`parse_backend_kind`),
+        // and `build_backend_for` refuses it.
+        KekBackendKind::Keyring | KekBackendKind::File | KekBackendKind::Host => {
             let backend = build_backend_for(target, &args.secrets_dir).with_context(|| {
                 format!(
                     "failed to construct `{target}` backend handle (is it available on this \

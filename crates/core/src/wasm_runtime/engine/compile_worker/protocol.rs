@@ -26,9 +26,13 @@ pub(crate) const FLAG_CONSUME_FUEL: u8 = 1;
 /// reservation + 32 MiB guard region for bounds-check elision (#6690).
 /// Changes the engine identity and Cranelift codegen.
 pub(crate) const FLAG_LARGE_MEMORY_RESERVATION: u8 = 2;
+/// Request flag: the node's engine compiles to Pulley bytecode instead of the
+/// host's machine code (it changes the engine identity).
+pub(crate) const FLAG_PULLEY: u8 = 4;
 /// Mask of all recognized `Identity::flags` bits; any unknown bit yields
 /// `Status::VersionMismatch`.
-pub(crate) const KNOWN_FLAGS_MASK: u8 = FLAG_CONSUME_FUEL | FLAG_LARGE_MEMORY_RESERVATION;
+pub(crate) const KNOWN_FLAGS_MASK: u8 =
+    FLAG_CONSUME_FUEL | FLAG_LARGE_MEMORY_RESERVATION | FLAG_PULLEY;
 
 /// What the worker found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
