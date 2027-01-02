@@ -6473,8 +6473,9 @@ fn evaluate_topology(
 ///
 /// `TRANSPORT_METRICS.per_peer_snapshot()` exposes *cumulative* sent/received
 /// byte counts per peer socket address. The topology meter, by contrast,
-/// accumulates each reported sample into a sliding-window sum and divides by
-/// the elapsed wall-time (`now − oldest_sample`) to produce a rate. We diff
+/// sums the samples of the last five minutes and divides by the elapsed
+/// wall-time (`now − oldest_sample`, at most the five minutes) to produce a
+/// rate. We diff
 /// the current snapshot against the previous tick's counts (`prev`) to recover
 /// the bytes transferred *during the interval*, and feed that delta as one
 /// sample per direction:
@@ -8896,10 +8897,10 @@ mod resource_meter_bridge_tests {
     ///      `SOURCE_RAMP_UP_DURATION` before `q`, or `extrapolated_usage`
     ///      treats the source as ramping up and substitutes the network P50.
     ///   2. The samples must extend up to just before `q`, because the meter's
-    ///      rate is `sum(retained samples) / (q − oldest_retained_sample)`.
-    ///      A window that ends far in the past inflates the denominator and
-    ///      dilutes the rate toward zero. The meter retains only the most
-    ///      recent `RUNNING_AVERAGE_WINDOW` (100) samples.
+    ///      rate is `sum(retained samples) / (q − oldest_retained_sample)`,
+    ///      over the last five minutes at most. Samples that end earlier
+    ///      dilute the rate, and older ones do not count. The meter retains
+    ///      only the most recent 100 samples.
     fn drive_bridge(
         cm: &ConnectionManager,
         addrs: &[SocketAddr],
@@ -9404,6 +9405,117 @@ mod resource_meter_bridge_tests {
             }
             assert!(swaps > 0, "no swap with busy peers {busy:?}");
         }
+    }
+
+    // ---- How quickly shedding follows the traffic ----
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    /// Runs one maintenance tick per minute, `per_sec(minute, peer)` being the
+    /// bytes per second received from each peer. Returns which peer, if any,
+    /// each tick would drop. Nothing is really dropped, so the load stays what
+    /// `per_sec` says.
+    fn victims_per_minute(
+        cm: &ConnectionManager,
+        addrs: &[SocketAddr],
+        minutes: u32,
+        per_sec: impl Fn(u32, usize) -> u64,
+    ) -> Vec<Option<SocketAddr>> {
+        let base = Instant::now();
+        let idle = mark_busy(&[]);
+        let mut prev = HashMap::new();
+        let mut snapshot: Vec<_> = addrs.iter().map(|&addr| (addr, 0, 0)).collect();
+        (0..minutes)
+            .map(|minute| {
+                for (i, (_, _, received)) in snapshot.iter_mut().enumerate() {
+                    *received += per_sec(minute, i) * MINUTE.as_secs();
+                }
+                let start = base + MINUTE * minute;
+                feed_peer_bandwidth_to_meter(cm, &snapshot, &mut prev, start);
+                match decide(cm, &idle, start + MINUTE) {
+                    drop @ TopologyAdjustment::RemoveConnections(_) => Some(removed(drop)),
+                    TopologyAdjustment::AddConnections(_)
+                    | TopologyAdjustment::SwapConnection { .. }
+                    | TopologyAdjustment::NoChange => None,
+                }
+            })
+            .collect()
+    }
+
+    const SIX_NEIGHBOURS: [f64; 6] = [0.1, 0.101, 0.102, 0.103, 0.104, 0.105];
+
+    /// A node must stop dropping peers soon after an overload ends, however
+    /// long and heavy it was. The rate used to be a mean over the last 100
+    /// samples, about 100 minutes, so a node went on dropping a peer a minute
+    /// for up to that long with its traffic back to normal.
+    #[test_log::test]
+    fn shedding_stops_soon_after_a_long_overload_ends() {
+        const OVERLOADED: u32 = 100;
+        // 1.2 and 12 times the 1_000_000 B/s limit, then little or no traffic.
+        for overload in [200_000, 2_000_000] {
+            for quiet in [0, 1_000] {
+                let (cm, addrs) = node_with_neighbours(&SIX_NEIGHBOURS);
+                let victims = victims_per_minute(&cm, &addrs, OVERLOADED + 120, |minute, _| {
+                    if minute < OVERLOADED { overload } else { quiet }
+                });
+                let (during, after) = victims.split_at(OVERLOADED as usize);
+                assert!(during[99].is_some(), "an overloaded node sheds");
+                let last = after.iter().rposition(Option::is_some).map_or(0, |i| i + 1);
+                assert!(
+                    last < 5,
+                    "still dropping peers {last} minutes after an overload of \
+                     {overload} B/s per peer fell to {quiet} B/s"
+                );
+            }
+        }
+    }
+
+    /// The other side of the same lag: a long quiet time must not hide a new
+    /// overload.
+    #[test_log::test]
+    fn new_overload_is_noticed_after_a_long_quiet_time() {
+        const QUIET: u32 = 100;
+        let (cm, addrs) = node_with_neighbours(&SIX_NEIGHBOURS);
+        let victims = victims_per_minute(&cm, &addrs, QUIET + 60, |minute, _| {
+            if minute < QUIET { 1_000 } else { 200_000 }
+        });
+        let first = victims.iter().position(Option::is_some);
+        assert!(
+            first.is_some_and(|minute| (100..105).contains(&minute)),
+            "first drop at minute {first:?}, overloaded from minute {QUIET}"
+        );
+    }
+
+    /// A burst of a minute or two over the limit is no reason to drop peers.
+    #[test_log::test]
+    fn short_burst_does_not_shed() {
+        for before in [0, 1_000] {
+            let (cm, addrs) = node_with_neighbours(&SIX_NEIGHBOURS);
+            let victims = victims_per_minute(&cm, &addrs, 60, |minute, _| match minute {
+                0 => 1_000, // past the ramp-up when the burst comes
+                30..32 => 200_000,
+                _ => before,
+            });
+            assert_eq!(victims, vec![None; 60], "{before} B/s before the burst");
+        }
+    }
+
+    /// Dropping a peer that has sent nothing lately sheds no load, so an
+    /// overloaded node must not pick it, even if it is the least useful one.
+    #[test_log::test]
+    fn overload_does_not_drop_a_silent_peer() {
+        let (cm, addrs) = node_with_neighbours(&SIX_NEIGHBOURS);
+        // In the middle of the cluster, so no gap in distances protects it.
+        const SILENT: usize = 3;
+        let mut loaded = addrs.clone();
+        let silent = loaded.remove(SILENT);
+        route_through(&cm, &loaded);
+        let victims = victims_per_minute(&cm, &addrs, 30, |minute, peer| match peer {
+            SILENT if minute > 0 => 0,
+            _ => 400_000,
+        });
+        let victim = victims[29].expect("an overloaded node sheds");
+        assert_ne!(victim, silent);
     }
 
     // ---- Bandwidth history of connected peers missing from the snapshot ----
@@ -11685,7 +11797,7 @@ pub(crate) mod lattice_probe_timing {
 /// `#[cfg(test)]` modules:
 ///   * `gateway_version_probe_predicate_tests` (6 sites) — constructs inputs
 ///     for the pure `should_probe_gateway` predicate (no production time read).
-///   * `resource_meter_bridge_tests` (13 sites) — drives the #3453 bandwidth
+///   * `resource_meter_bridge_tests` (14 sites) — drives the #3453 bandwidth
 ///     bridge directly with synthetic timestamps; `feed_peer_bandwidth_to_meter`
 ///     itself takes the time as a parameter, and the production caller in
 ///     `connection_maintenance` supplies `self.time_source.now()`.
@@ -12635,7 +12747,7 @@ mod instant_now_pin_test {
     /// 6 in `gateway_version_probe_predicate_tests` + 13 in
     /// `resource_meter_bridge_tests` (#3453) + 4 in `renewal_capacity_tests`
     /// (#5564).
-    const EXPECTED_BARE_INSTANT_NOW: usize = 23;
+    const EXPECTED_BARE_INSTANT_NOW: usize = 24;
 
     #[test]
     fn no_unexpected_bare_instant_now_call_sites() {

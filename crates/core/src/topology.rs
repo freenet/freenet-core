@@ -41,6 +41,8 @@
 //! - Above `max_connections` → remove connections
 //! - Whenever not removing and not resource-constrained → consider topology swap
 //!
+//! Resource usage is the mean over the last 5 minutes (`RATE_WINDOW`).
+//!
 //! ## Topology Swaps
 //!
 //! When at steady state (resource usage 50-90%), the manager checks whether
@@ -1840,8 +1842,8 @@ mod tests {
         let peers = generate_random_peers(6);
         // Total bw usage will be way higher than the limit of 1000
         let bw_usage_by_peer = vec![1000, 1100, 1200, 2000, 1600, 1300];
-        // Report usage from outside the ramp-up time window so it isn't ignored
-        let report_time = Instant::now() - SOURCE_RAMP_UP_DURATION - Duration::from_secs(30);
+        // Usage from before the ramp-up until now, so that it is measured and current
+        let report_time = Instant::now();
         report_resource_usage(
             &mut resource_manager,
             &peers,
@@ -1887,8 +1889,8 @@ mod tests {
         // Total bw usage will be way lower than MINIMUM_DESIRED_RESOURCE_USAGE_PROPORTION, triggering
         // the TopologyManager to add a connection
         let bw_usage_by_peer = vec![10, 20, 30, 25, 30];
-        // Report usage from outside the ramp-up time window so it isn't ignored
-        let report_time = Instant::now() - SOURCE_RAMP_UP_DURATION - Duration::from_secs(30);
+        // Usage from before the ramp-up until now, so that it is measured and current
+        let report_time = Instant::now();
         report_resource_usage(
             &mut resource_manager,
             &peers,
@@ -1930,8 +1932,8 @@ mod tests {
         let peers = generate_random_peers(5);
         // Total bw usage 750/1000 = 75%, within the 50-90% "no change" band
         let bw_usage_by_peer = vec![150, 200, 100, 100, 200];
-        // Report usage from outside the ramp-up time window so it isn't ignored
-        let report_time = Instant::now() - SOURCE_RAMP_UP_DURATION - Duration::from_secs(30);
+        // Usage from before the ramp-up until now, so that it is measured and current
+        let report_time = Instant::now();
         report_resource_usage(
             &mut resource_manager,
             &peers,
@@ -1980,7 +1982,7 @@ mod tests {
         let peers = generate_random_peers(5);
         // Very high bandwidth usage (way above the 90% threshold)
         let bw_usage_by_peer = vec![2000, 2000, 2000, 2000, 2000];
-        let report_time = Instant::now() - SOURCE_RAMP_UP_DURATION - Duration::from_secs(30);
+        let report_time = Instant::now();
         report_resource_usage(
             &mut resource_manager,
             &peers,
@@ -2083,7 +2085,7 @@ mod tests {
         let peers: Vec<PeerKeyLocation> = generate_random_peers(6);
         // Low bandwidth to trigger "add connections" path
         let bw_usage_by_peer = vec![5, 5, 5, 5, 5, 5];
-        let report_time = Instant::now() - SOURCE_RAMP_UP_DURATION - Duration::from_secs(30);
+        let report_time = Instant::now();
         report_resource_usage(
             &mut resource_manager,
             &peers,
@@ -2799,7 +2801,7 @@ mod tests {
         }
 
         // Give all peers high bandwidth usage
-        let report_time = Instant::now() - SOURCE_RAMP_UP_DURATION - Duration::from_secs(30);
+        let report_time = Instant::now();
         let bw_usage = vec![2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000];
         report_resource_usage(&mut resource_manager, &peers, &bw_usage, report_time);
 
@@ -3325,7 +3327,7 @@ mod tests {
         let peers = generate_random_peers(20);
         // Very low bandwidth — below 50% threshold
         let bw_usage_by_peer: Vec<usize> = vec![5; 20];
-        let report_time = Instant::now() - SOURCE_RAMP_UP_DURATION - Duration::from_secs(30);
+        let report_time = Instant::now();
         report_resource_usage(
             &mut resource_manager,
             &peers,
