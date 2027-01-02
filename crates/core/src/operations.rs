@@ -2834,7 +2834,7 @@ mod routing_dataset_call_site_pins {
             UPDATE,
             "Update",
             &[
-                site("drive_client_update", 1, 0, 1, &[]),
+                site("client_update_target", 1, 0, 1, &[]),
                 site("drive_relay_request_update", 2, 0, 2, &[]),
             ],
         );

@@ -102,16 +102,16 @@ const TOP_K: usize = 8;
 /// capacity, rather than letting a key churn grow the map without bound.
 /// 4096 is comfortably above the active-contract count of a busy gateway.
 /// Each entry is at most [`MAX_COUNTERS_SIZE`] plus its key (pinned by
-/// `a_tracked_contract_stays_within_its_memory_bound`), about 2.2 MB of
+/// `a_tracked_contract_stays_within_its_memory_bound`), about 2.4 MB of
 /// entries at the cap. A hash table holds 4096 entries in 8192 buckets
 /// (hashbrown's 7/8 load factor rounds up to the next power of two), so the
-/// map is about 4.5 MB at the cap.
+/// map is about 4.7 MB at the cap.
 const MAX_TRACKED_CONTRACTS: usize = 4096;
 
 /// Upper bound on `size_of::<ContractCounters>()` and
 /// `size_of::<ContractSummary>()`, for the memory estimate above.
 #[cfg(test)]
-const MAX_COUNTERS_SIZE: usize = 512;
+const MAX_COUNTERS_SIZE: usize = 544;
 
 /// One countable thing that happened to an UPDATE's propagation for a
 /// contract, other than the fan-out target resolution `record_broadcast`
@@ -297,12 +297,25 @@ pub(crate) enum PropagationEvent {
     RxDigestMismatch,
     /// Receiver: a mismatch for which the sender was asked for its summary.
     RxDigestAsked,
+    /// Originator: a client's write was sent to one peer at once as a
+    /// `RequestUpdate`, which carries the whole state.
+    ClientRequestSent,
+    /// Originator: that request was held back until `verify_soon` has checked
+    /// the fan-out. Counted per write; one late request covers every write its
+    /// check covers.
+    ClientRequestDeferred,
+    /// Originator: a held-back request was sent, because its target did not
+    /// confirm the write.
+    ClientRequestSentLate,
+    /// Originator: the target did not confirm the write, and the held-back
+    /// request could not be sent (no peer, or the state could not be read).
+    ClientRequestLateFailed,
 }
 
 impl PropagationEvent {
     /// Every event, in reporting order. Kept in lockstep with
     /// [`Self::index`] by `propagation_events_are_densely_indexed`.
-    pub(crate) const ALL: [PropagationEvent; 54] = [
+    pub(crate) const ALL: [PropagationEvent; 58] = [
         PropagationEvent::ClientOriginated,
         PropagationEvent::SentDelta,
         PropagationEvent::SentFull,
@@ -357,6 +370,10 @@ impl PropagationEvent {
         PropagationEvent::RxDigestMatch,
         PropagationEvent::RxDigestMismatch,
         PropagationEvent::RxDigestAsked,
+        PropagationEvent::ClientRequestSent,
+        PropagationEvent::ClientRequestDeferred,
+        PropagationEvent::ClientRequestSentLate,
+        PropagationEvent::ClientRequestLateFailed,
     ];
 
     pub(crate) const COUNT: usize = Self::ALL.len();
@@ -417,6 +434,10 @@ impl PropagationEvent {
             PropagationEvent::RxDigestMatch => 51,
             PropagationEvent::RxDigestMismatch => 52,
             PropagationEvent::RxDigestAsked => 53,
+            PropagationEvent::ClientRequestSent => 54,
+            PropagationEvent::ClientRequestDeferred => 55,
+            PropagationEvent::ClientRequestSentLate => 56,
+            PropagationEvent::ClientRequestLateFailed => 57,
         }
     }
 
@@ -510,6 +531,10 @@ impl PropagationEvent {
             PropagationEvent::RxDigestMatch => "rx_digest_match",
             PropagationEvent::RxDigestMismatch => "rx_digest_mismatch",
             PropagationEvent::RxDigestAsked => "rx_digest_asked",
+            PropagationEvent::ClientRequestSent => "client_request_sent",
+            PropagationEvent::ClientRequestDeferred => "client_request_deferred",
+            PropagationEvent::ClientRequestSentLate => "client_request_sent_late",
+            PropagationEvent::ClientRequestLateFailed => "client_request_late_failed",
         }
     }
 }
@@ -1023,6 +1048,10 @@ impl UpdatePropagationStats {
             PropagationEvent::VerifyNotForcedSlot,
             PropagationEvent::VerifyForcedDelivered,
             PropagationEvent::VerifyNotForcedPeerFailed,
+            PropagationEvent::ClientRequestSent,
+            PropagationEvent::ClientRequestDeferred,
+            PropagationEvent::ClientRequestSentLate,
+            PropagationEvent::ClientRequestLateFailed,
         ];
         if verify_events.iter().any(|ev| e.get(*ev) > 0) {
             tracing::info!(
@@ -1045,6 +1074,10 @@ impl UpdatePropagationStats {
                 verify_not_forced_slot = e.get(PropagationEvent::VerifyNotForcedSlot),
                 verify_forced_delivered = e.get(PropagationEvent::VerifyForcedDelivered),
                 verify_not_forced_peer_failed = e.get(PropagationEvent::VerifyNotForcedPeerFailed),
+                client_request_sent = e.get(PropagationEvent::ClientRequestSent),
+                client_request_deferred = e.get(PropagationEvent::ClientRequestDeferred),
+                client_request_sent_late = e.get(PropagationEvent::ClientRequestSentLate),
+                client_request_late_failed = e.get(PropagationEvent::ClientRequestLateFailed),
                 window_s = SUMMARY_WINDOW.as_secs(),
                 phase = "summary_verify",
                 "update_propagation_summary verify"
@@ -2084,6 +2117,13 @@ mod tests {
         assert!(text.contains("skip_summary_equal: 3"), "{text}");
         assert!(text.contains("client_originated: 1"), "{text}");
         assert!(text.contains("sent_delta: 0"), "{text}");
+
+        // A write that only sent its request still reports it.
+        stats.record_event(c, PropagationEvent::ClientRequestSent);
+        stats.drain_and_log();
+        let text = plain(&logger);
+        assert!(text.contains("client_request_sent: 1"), "{text}");
+        assert!(text.contains("client_request_deferred: 0"), "{text}");
     }
 
     /// Pin: the simulation fan-out (`broadcast_state_to_peers`, the only

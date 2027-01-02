@@ -5581,20 +5581,7 @@ fn test_subscription_broadcast_propagation() {
 
     // Extract peer states from logs for this specific contract
     let peer_states: std::collections::BTreeMap<std::net::SocketAddr, String> =
-        rt.block_on(async {
-            let logs = logs_handle.lock().await;
-            let mut states = std::collections::BTreeMap::new();
-            for log in logs.iter() {
-                if let Some(key) = log.kind.contract_key() {
-                    if format!("{:?}", key) == contract_key_str {
-                        if let Some(hash) = log.kind.stored_state_hash() {
-                            states.insert(log.peer_id.socket_addr(), hash.to_string());
-                        }
-                    }
-                }
-            }
-            states
-        });
+        final_stored_states(&rt, &logs_handle, &final_states, contract_key);
 
     tracing::info!(
         "Contract {} has state on {} peers: {:?}",
@@ -5730,6 +5717,7 @@ fn test_subscription_relay_propagation() {
         ),
     ];
 
+    let final_states = sim.final_state_handle();
     let result = sim.run_controlled_simulation(
         SEED,
         operations,
@@ -5747,20 +5735,7 @@ fn test_subscription_relay_propagation() {
 
     // Extract per-peer states for this contract from logs
     let peer_states: std::collections::BTreeMap<std::net::SocketAddr, String> =
-        rt.block_on(async {
-            let logs = logs_handle.lock().await;
-            let mut states = std::collections::BTreeMap::new();
-            for log in logs.iter() {
-                if let Some(key) = log.kind.contract_key() {
-                    if format!("{:?}", key) == contract_key_str {
-                        if let Some(hash) = log.kind.stored_state_hash() {
-                            states.insert(log.peer_id.socket_addr(), hash.to_string());
-                        }
-                    }
-                }
-            }
-            states
-        });
+        final_stored_states(&rt, &logs_handle, &final_states, contract_key);
 
     tracing::info!(
         "Relay subscription test: contract {} has state on {} peers: {:?}",
@@ -7226,31 +7201,42 @@ fn test_anti_starvation_exercised() {
 // Contract Lifecycle Synthetic Tests (Stage 3, #3151)
 // =============================================================================
 
+/// The state each peer holds for `contract_key` at the end of the run, for the
+/// peers that logged storing it. Read from the stores, not the log: a node that
+/// originates a write logs no hash for its own copy (see `FinalStateHandle`).
+fn final_stored_states(
+    rt: &tokio::runtime::Runtime,
+    logs_handle: &Arc<Mutex<Vec<freenet::tracing::NetLogMessage>>>,
+    final_states: &freenet::dev_tool::FinalStateHandle,
+    contract_key: freenet_stdlib::prelude::ContractKey,
+) -> BTreeMap<SocketAddr, String> {
+    let logs = rt.block_on(logs_handle.lock());
+    let stored_at: std::collections::BTreeSet<SocketAddr> = logs
+        .iter()
+        .filter(|log| {
+            log.kind.contract_key() == Some(contract_key) && log.kind.stored_state_hash().is_some()
+        })
+        .map(|log| log.peer_id.socket_addr())
+        .collect();
+    stored_at
+        .into_iter()
+        .filter_map(|addr| Some((addr, final_states.state_hash(&addr, &contract_key)?)))
+        .collect()
+}
+
 /// Helper: extract per-peer state from logs for a contract and verify propagation.
 ///
 /// Returns the peer states map for further inspection.
 fn verify_contract_propagation(
     rt: &tokio::runtime::Runtime,
     logs_handle: &Arc<Mutex<Vec<freenet::tracing::NetLogMessage>>>,
+    final_states: &freenet::dev_tool::FinalStateHandle,
     contract_key: freenet_stdlib::prelude::ContractKey,
     min_peers: usize,
 ) -> BTreeMap<SocketAddr, String> {
     let contract_key_str = format!("{:?}", contract_key);
 
-    let peer_states: BTreeMap<SocketAddr, String> = rt.block_on(async {
-        let logs = logs_handle.lock().await;
-        let mut states = BTreeMap::new();
-        for log in logs.iter() {
-            if let Some(key) = log.kind.contract_key() {
-                if format!("{:?}", key) == contract_key_str {
-                    if let Some(hash) = log.kind.stored_state_hash() {
-                        states.insert(log.peer_id.socket_addr(), hash.to_string());
-                    }
-                }
-            }
-        }
-        states
-    });
+    let peer_states = final_stored_states(rt, logs_handle, final_states, contract_key);
 
     tracing::info!(
         "Contract {} has state on {} peers (need {}): {:?}",
@@ -7380,6 +7366,7 @@ fn test_six_peer_contract_lifecycle() {
         }
     }
 
+    let final_states = sim.final_state_handle();
     let result = sim.run_controlled_simulation(
         SEED,
         operations,
@@ -7394,8 +7381,8 @@ fn test_six_peer_contract_lifecycle() {
     );
 
     // Verify both contracts propagated to at least 4 of 6 peers
-    let states_a = verify_contract_propagation(&rt, &logs_handle, contract_a_key, 4);
-    let states_b = verify_contract_propagation(&rt, &logs_handle, contract_b_key, 4);
+    let states_a = verify_contract_propagation(&rt, &logs_handle, &final_states, contract_a_key, 4);
+    let states_b = verify_contract_propagation(&rt, &logs_handle, &final_states, contract_b_key, 4);
 
     tracing::info!(
         "test_six_peer_contract_lifecycle PASSED: contract_a on {} peers, contract_b on {} peers",
@@ -7464,6 +7451,7 @@ fn test_six_peer_lifecycle_mock_wasm() {
         ));
     }
 
+    let final_states = sim.final_state_handle();
     let result = sim.run_controlled_simulation(
         SEED,
         operations,
@@ -7477,7 +7465,7 @@ fn test_six_peer_lifecycle_mock_wasm() {
         result.turmoil_result.err()
     );
 
-    verify_contract_propagation(&rt, &logs_handle, contract_key, 4);
+    verify_contract_propagation(&rt, &logs_handle, &final_states, contract_key, 4);
 
     tracing::info!("test_six_peer_lifecycle_mock_wasm PASSED");
 }
@@ -7567,6 +7555,7 @@ fn test_late_joiner_receives_current_state() {
         ),
     ];
 
+    let final_states = sim.final_state_handle();
     let result = sim.run_controlled_simulation(
         SEED,
         operations,
@@ -7581,7 +7570,8 @@ fn test_late_joiner_receives_current_state() {
     );
 
     // All 4 peers (gateway + 3 nodes) should converge
-    let peer_states = verify_contract_propagation(&rt, &logs_handle, contract_key, 3);
+    let peer_states =
+        verify_contract_propagation(&rt, &logs_handle, &final_states, contract_key, 3);
 
     // Specifically verify node 3 (the late joiner) has the contract state
     // via the shared storage handle, not just log inference.
@@ -15358,11 +15348,16 @@ fn run_link_scenario(
     // and after the update?
     let logs = rt.block_on(async { logs.lock().await.clone() });
     let about_key = |kind: &EventKind| kind.contract_key() == Some(key);
+    // The updater's write leaves it as a routed request, as fan-out legs of the
+    // new state, or as both. (Its earlier PUT can fan out the old state.)
+    let new_state =
+        freenet::tracing::state_hash_short(&freenet_stdlib::prelude::WrappedState::new(state(42)));
     let updated_at = logs.iter().position(|l| {
         l.peer_id.socket_addr() == updater
             && about_key(&l.kind)
-            // `UpdateEvent` is private, so match the client request by name.
-            && format!("{:?}", l.kind).starts_with("Update(Request")
+            && (l.kind.is_update_request()
+                || (l.kind.is_update_broadcast_emitted()
+                    && l.kind.state_hash() == Some(new_state.as_str())))
     });
     let subscribed_at = logs.iter().position(|l| {
         l.peer_id.socket_addr() == unlinked
@@ -28725,6 +28720,8 @@ struct VerifyOutcome {
     swallowed: usize,
     /// Broadcast streams the seam refused.
     streams_failed: usize,
+    /// Full-state `RequestUpdate`s node 1 sent or relayed.
+    originator_requests: usize,
     obs: freenet::dev_tool::stale_peer_heal_observations::Observations,
 }
 
@@ -28891,8 +28888,19 @@ fn run_verify_scenario(scenario: VerifyScenario) -> VerifyOutcome {
         post_wait -= Duration::from_secs(3);
     }
 
+    let logs_handle = sim.event_logs_handle();
     let result =
         sim.run_controlled_simulation(seed, operations, Duration::from_secs(400), post_wait);
+    let originator_requests = rt.block_on(async {
+        logs_handle
+            .lock()
+            .await
+            .iter()
+            .filter(|log| {
+                log.kind.is_update_request() && log.peer_id.socket_addr() == originator_addr
+            })
+            .count()
+    });
     let swallowed = inline_leg_fault_injection::swallowed(&contract_key);
     let streams_failed = inline_leg_fault_injection::streams_failed(&contract_key);
     inline_leg_fault_injection::clear(&contract_key);
@@ -28928,6 +28936,7 @@ fn run_verify_scenario(scenario: VerifyScenario) -> VerifyOutcome {
             .collect(),
         swallowed,
         streams_failed,
+        originator_requests,
         obs,
     };
     tracing::info!(
@@ -28984,14 +28993,33 @@ fn test_verify_soon_healthy_update_costs_one_request_per_cohost() {
     assert_eq!(o.obs.verify_rounds_timed_out, 0, "{:?}", o.obs);
 }
 
+/// A write to a contract the neighbours are known to host leaves as fan-out
+/// legs only: no `RequestUpdate` carries the whole state beside them, and every
+/// host still gets every write.
+#[test_log::test]
+fn test_update_to_known_hosts_sends_no_full_state_request() {
+    let o = run_verify_scenario(VerifyScenario {
+        updates: 4,
+        ..VerifyScenario::new("no-full-request", 0xEF, InlineFault::None)
+    });
+    assert!(o.all_converged(), "versions: {:?}", o.versions());
+    assert_eq!(
+        o.originator_requests, 0,
+        "the fan-out already carries each write to the request's target"
+    );
+}
+
 /// (b) Legs lost, fault lifted before the check: the delta heal repairs every
-/// host within the bound, with no forced stream.
+/// host within the bound, with no forced stream. The target does not confirm the
+/// write, so the held-back `RequestUpdate` goes out, once.
 #[test_log::test]
 fn test_verify_soon_heals_lost_legs_with_a_delta() {
     let o = run_verify_scenario(VerifyScenario::new("vs-lifted", 0xE2, InlineFault::Lifted));
     assert!(o.swallowed > 0, "the fault seam never fired");
     assert!(o.obs.verify_stale >= 1, "{:?}", o.obs);
     assert_eq!(o.obs.verify_forced, 0, "{:?}", o.obs);
+    assert!(o.obs.heals_emitted >= 1, "{:?}", o.obs);
+    assert_eq!(o.originator_requests, 1, "{:?}", o.obs);
     assert!(
         o.all_converged(),
         "every host must converge within {VERIFY_BOUND:?}: {:?} {:?}",

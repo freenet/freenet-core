@@ -46,6 +46,19 @@
 //!   completion wait: at least 270 s, about 24 min for the largest state,
 //!   plus the permit waits (see `SLOT_MAX_HOLD`).
 //!
+//! The check also decides whether a client's write needs a `RequestUpdate`, the
+//! message that carries the whole state to one peer, its target. The client
+//! driver holds it back when a `First` round is due within `CHECK_DELAY`
+//! (`owe_request`). The target found converged in that round drops it. Another
+//! co-host that has the write does not: each leg names the other targets as
+//! covered, so that co-host does not pass the write on to the target. If the
+//! round resolves without the target's confirmation, `run_verify_soon` sends the
+//! request with the state stored then. So the request goes out about
+//! `CHECK_DELAY + REPLY_TIMEOUT` after the write at the latest (later only while
+//! the request bucket is empty or the contract handler is slow), whatever held
+//! the target's leg back: a byte budget here, a merge backoff at the target, or
+//! a target that no longer holds the contract.
+//!
 //! The summary may have changed between the two rounds: other writers keep a
 //! shared contract moving, and what matters is that this node's state is still
 //! missing at the peer. The floor, the cooldown and the summary they compare
@@ -134,6 +147,15 @@
 //! round) before it is asked.
 //!
 //! Residuals:
+//! - a held-back request is lost with the node (a stop or crash within about
+//!   10 s of the write), or if the contract is evicted here in that time. The
+//!   late send is also tried once: it fails if the contract handler refuses the
+//!   read, no peer is connected, or the event loop refuses the message. The
+//!   write then left only by its fan-out legs, and the check's heals and
+//!   anti-entropy are what remains;
+//! - a contract whose summary does not change with its state looks converged
+//!   everywhere, so its request is dropped too. An empty summary is not taken
+//!   as a confirmation, which covers the contracts that do not summarize;
 //! - a peer that never replies costs one request per round and then nothing;
 //!   anti-entropy remains its only repair;
 //! - a reply carrying no summary is not a two-sided comparison, so it never
@@ -161,7 +183,9 @@
 //!   still reach it;
 //! - `Summaries` carries no request id, so any two-sided `Summaries` from an
 //!   awaited peer answers its round, including a `Notification` the peer sent
-//!   for a state change before our request reached it;
+//!   for a state change before our request reached it. A handler that compared
+//!   just before a write committed can, if the round fires before it resumes,
+//!   confirm that write wrongly;
 //! - the backstop can free the slot of a leg still in flight when its permit
 //!   waits ran long (see `SLOT_MAX_HOLD`); two forced streams can then be on
 //!   the wire at once.
@@ -175,6 +199,7 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
+use crate::config::GlobalExecutor;
 use crate::ring::PeerKey;
 
 /// Delay from an originated write to its check. Well above the per-pair
@@ -305,6 +330,9 @@ struct Check {
     rewritten: bool,
     /// Retry `Confirm` rounds this check has run.
     retries: u8,
+    /// A `RequestUpdate` to this peer is held back until the `First` round
+    /// resolves, and the peer has not confirmed the write yet.
+    owed: Option<PeerKey>,
 }
 
 impl Check {
@@ -316,6 +344,7 @@ impl Check {
             stale: Default::default(),
             rewritten: false,
             retries: 0,
+            owed: None,
         }
     }
 }
@@ -373,6 +402,8 @@ pub(crate) struct Due {
     /// Contracts whose check ended with a write it had not covered and so
     /// scheduled a fresh `First` round for it, since the last `take_due`.
     pub restarted: Vec<ContractKey>,
+    /// Contracts whose held-back `RequestUpdate` must be sent now.
+    pub unconfirmed: Vec<ContractKey>,
 }
 
 /// What resolving a round did to its check.
@@ -475,6 +506,9 @@ struct Inner {
     /// for the next `take_due` to report. At most one entry per check between
     /// two `take_due` calls: a restarted check waits for the driver.
     restarted: Vec<ContractKey>,
+    /// Contracts whose `First` round resolved with a request still owed, and
+    /// when, for the next `take_due` to report. Bounded like `restarted`.
+    unconfirmed: Vec<(ContractKey, Instant)>,
 }
 
 type PendingLegProbe = Box<dyn Fn(&ContractKey, &PeerKey) -> bool + Send + Sync>;
@@ -536,6 +570,41 @@ impl VerifySoon {
         Originated::Scheduled
     }
 
+    /// Hold back the `RequestUpdate` to `target` for a write to `key` that has
+    /// committed here, if a `First` round that covers the write starts within
+    /// `CHECK_DELAY`. `true` means the driver sends the request unless `target`
+    /// confirms the write in that round; `false` means the caller must send it
+    /// now. (A restarted check can wait minutes for a held peer: too long.)
+    pub(crate) fn owe_request(&self, key: &ContractKey, target: PeerKey, now: Instant) -> bool {
+        let mut inner = self.inner.lock();
+        match inner.checks.get_mut(key) {
+            Some(check)
+                if check.round == Round::First
+                    && matches!(check.phase, Phase::Scheduled { due } if due <= now + CHECK_DELAY) =>
+            {
+                check.owed = Some(target);
+                true
+            }
+            Some(_) | None => false,
+        }
+    }
+
+    /// `peer` answered the round in flight for `key` and has this node's state:
+    /// drop the request owed to it. Called before [`Self::on_comparison`], which
+    /// may resolve the round.
+    fn confirm_owed(&self, key: &ContractKey, peer: &PeerKey) {
+        let mut inner = self.inner.lock();
+        let Some(check) = inner.checks.get_mut(key) else {
+            return;
+        };
+        if check.owed.as_ref() == Some(peer)
+            && matches!(check.phase, Phase::Sent { .. })
+            && check.awaiting.contains(peer)
+        {
+            check.owed = None;
+        }
+    }
+
     /// The earliest time something is due, if anything is tracked.
     pub(crate) fn next_wake(&self) -> Option<Instant> {
         let inner = self.inner.lock();
@@ -545,7 +614,8 @@ impl VerifySoon {
         });
         let armed = inner.armed.values().map(|(at, _)| *at + FORCE_COOLDOWN);
         let mark = inner.slot.as_ref().and_then(|s| s.mark_until);
-        checks.chain(armed).chain(mark).min()
+        let unconfirmed = inner.unconfirmed.iter().map(|(_, at)| *at);
+        checks.chain(armed).chain(mark).chain(unconfirmed).min()
     }
 
     /// Resolve every round whose deadline passed, forget expired pairs, free
@@ -560,13 +630,18 @@ impl VerifySoon {
             ..Due::default()
         };
         let mut ended = Vec::new();
-        for (key, check) in inner.checks.iter_mut() {
+        let Inner {
+            checks,
+            unconfirmed,
+            ..
+        } = &mut *inner;
+        for (key, check) in checks.iter_mut() {
             if let Phase::Sent { deadline } = check.phase {
                 if deadline <= now {
                     if !check.awaiting.is_empty() {
                         due.timed_out.push(*key);
                     }
-                    match resolve(check, now) {
+                    match resolve(key, check, unconfirmed, now) {
                         Resolved::Ended => {
                             ended.push(*key);
                             continue;
@@ -591,8 +666,9 @@ impl VerifySoon {
             }
         }
         for key in ended {
-            inner.checks.remove(&key);
+            checks.remove(&key);
         }
+        due.unconfirmed = unconfirmed.drain(..).map(|(key, _)| key).collect();
         due
     }
 
@@ -615,7 +691,10 @@ impl VerifySoon {
     ) {
         let mut inner = self.inner.lock();
         let Inner {
-            checks, restarted, ..
+            checks,
+            restarted,
+            unconfirmed,
+            ..
         } = &mut *inner;
         let Some(check) = checks.get_mut(key) else {
             return;
@@ -639,7 +718,7 @@ impl VerifySoon {
         };
         // Nobody to ask: resolve now rather than wait out the deadline.
         if check.awaiting.is_empty() {
-            match resolve(check, now) {
+            match resolve(key, check, unconfirmed, now) {
                 Resolved::Ended => {
                     checks.remove(key);
                 }
@@ -673,6 +752,7 @@ impl VerifySoon {
             barred,
             slot,
             restarted,
+            unconfirmed,
         } = &mut *inner;
         let Some(check) = checks.get_mut(key) else {
             return Verdict::Ignored;
@@ -748,10 +828,11 @@ impl VerifySoon {
         // The driver sleeps until this round's deadline. A last reply that
         // resolves the round early may schedule the next one sooner (a
         // `CONFIRM_DELAY` shorter than `REPLY_TIMEOUT`); only then is it woken,
-        // so a reply leaves no permit otherwise.
+        // so a reply leaves no permit otherwise. It is also woken to send a
+        // request that is still owed.
         let mut sooner = false;
         if check.awaiting.is_empty() {
-            let resolved = resolve(check, now);
+            let resolved = resolve(key, check, unconfirmed, now);
             match resolved {
                 Resolved::Ended => {
                     checks.remove(key);
@@ -763,6 +844,7 @@ impl VerifySoon {
                     sooner = matches!(check.phase, Phase::Scheduled { due } if due < deadline);
                 }
             }
+            sooner |= !unconfirmed.is_empty();
         }
         drop(inner);
         if sooner {
@@ -977,8 +1059,18 @@ fn select_targets<T>(mut candidates: Vec<T>) -> (Vec<T>, Vec<T>) {
     (candidates, left_out)
 }
 
-/// Move a resolved round on.
-fn resolve(check: &mut Check, now: Instant) -> Resolved {
+/// Move a resolved round on. A request still owed goes to `unconfirmed`, here
+/// rather than where a check ends: only the `First` round can owe one, and a
+/// stale peer must not delay it through the `Confirm` rounds.
+fn resolve(
+    key: &ContractKey,
+    check: &mut Check,
+    unconfirmed: &mut Vec<(ContractKey, Instant)>,
+    now: Instant,
+) -> Resolved {
+    if check.owed.take().is_some() {
+        unconfirmed.push((*key, now));
+    }
     // A peer that did not answer this round is not asked again.
     for peer in check.awaiting.drain() {
         check.stale.remove(&peer);
@@ -1122,6 +1214,9 @@ pub(crate) fn on_summary_comparison(
 ) {
     use super::propagation_stats::{PropagationEvent, record_propagation_event};
     let now = op_manager.ring.time_source.now();
+    if !stale && !their_summary.is_empty() {
+        op_manager.verify_soon.confirm_owed(key, peer);
+    }
     let verdict = op_manager.verify_soon.on_comparison(
         key,
         peer,
@@ -1374,6 +1469,14 @@ pub(crate) async fn run_verify_soon(ring: std::sync::Arc<crate::ring::Ring>) {
             record_propagation_event(&op_manager, key.id(), PropagationEvent::VerifyRoundTimedOut);
             #[cfg(any(test, feature = "testing"))]
             crate::node::stale_peer_heal_observations::record_verify_timeout(key);
+        }
+        if !due.unconfirmed.is_empty() {
+            // Spawned, not awaited: it reads states from the contract handler,
+            // and the rounds below must not wait for that.
+            GlobalExecutor::spawn(super::op_ctx_task::send_owed_requests(
+                op_manager.clone(),
+                due.unconfirmed,
+            ));
         }
         let deferred = drain_due(
             due.rounds,
@@ -2141,39 +2244,73 @@ mod tests {
         assert_eq!(due[0].peers, vec![a.clone()], "and asks only the held peer");
     }
 
-    #[tokio::test]
-    async fn retries_are_bounded_and_the_last_waits_for_the_latest_holder() {
-        let _seed = crate::config::GlobalRng::seed_guard(0x6143);
-        let vs = VerifySoon::new();
-        let (a, b) = (peer(), peer());
+    /// A check out of retries, its final `Confirm` round due at the returned
+    /// time: `a`'s floor clears then, and `b` was busy in every round.
+    fn run_to_final_round(vs: &VerifySoon, a: &PeerKey, b: &PeerKey) -> Instant {
         let t0 = Instant::now();
         // a was forced (delivered) at `sent`: its floor clears at sent + 60 s.
-        let sent = force_and_report(&vs, key(1), &a, t0, &[1], true);
+        let sent = force_and_report(vs, key(1), a, t0, &[1], true);
         // A new write: a is floor-held, b is busy every round.
         let t1 = sent + Duration::from_secs(1);
         vs.note_originated(key(1), t1);
         let mut t = t1 + CHECK_DELAY;
-        answer_round(&vs, key(1), t, &[(&a, false, &[2]), (&b, false, &[2])]);
+        answer_round(vs, key(1), t, &[(a, false, &[2]), (b, false, &[2])]);
         t += CONFIRM_DELAY;
-        let v = answer_round(&vs, key(1), t, &[(&a, false, &[2]), (&b, true, &[2])]);
+        let v = answer_round(vs, key(1), t, &[(a, false, &[2]), (b, true, &[2])]);
         assert_eq!(
             v,
             vec![Verdict::Held(Hold::Floor), Verdict::Held(Hold::Busy)]
         );
         // Each retry waits for the EARLIEST holder (b, busy): CONFIRM_DELAY.
         for _ in 0..MAX_RETRIES_PER_CHECK {
-            t = retry_time(&vs, t + CONFIRM_DELAY, CONFIRM_DELAY);
-            let v = answer_round(&vs, key(1), t, &[(&a, false, &[2]), (&b, true, &[2])]);
+            t = retry_time(vs, t + CONFIRM_DELAY, CONFIRM_DELAY);
+            let v = answer_round(vs, key(1), t, &[(a, false, &[2]), (b, true, &[2])]);
             assert_eq!(
                 v,
                 vec![Verdict::Held(Hold::Floor), Verdict::Held(Hold::Busy)]
             );
         }
         // Out of retries: one final round when a's floor clears, not before.
-        let last = retry_time(&vs, sent + FORCE_FLOOR, sent + FORCE_FLOOR - t);
+        retry_time(vs, sent + FORCE_FLOOR, sent + FORCE_FLOOR - t)
+    }
+
+    #[tokio::test]
+    async fn retries_are_bounded_and_the_last_waits_for_the_latest_holder() {
+        let _seed = crate::config::GlobalRng::seed_guard(0x6143);
+        let vs = VerifySoon::new();
+        let (a, b) = (peer(), peer());
+        let last = run_to_final_round(&vs, &a, &b);
         let v = answer_round(&vs, key(1), last, &[(&a, false, &[2]), (&b, true, &[2])]);
         assert_eq!(v, vec![Verdict::Escalate, Verdict::Held(Hold::Busy)]);
         assert_eq!(vs.tracked(), 0, "nothing after the final round");
+    }
+
+    /// A check that restarts for a later write waits until its held peer can be
+    /// asked again. A request is not held back for that long.
+    #[tokio::test]
+    async fn a_request_is_not_held_back_for_a_first_round_far_ahead() {
+        let _seed = crate::config::GlobalRng::seed_guard(0x6143);
+        let vs = VerifySoon::new();
+        let (a, b) = (peer(), peer());
+        let last = run_to_final_round(&vs, &a, &b);
+        vs.note_originated(key(1), last);
+        // b took a forced stream just now: its floor clears in 60 s.
+        let pair = (key(1), b.clone());
+        vs.inner.lock().armed.insert(pair, (last, 0));
+        let v = answer_round(&vs, key(1), last, &[(&b, false, &[2]), (&a, false, &[2])]);
+        assert_eq!(v[0], Verdict::Held(Hold::Floor));
+        assert_eq!(vs.tracked(), 1, "restarted for the write at `last`");
+
+        let first = last + FORCE_FLOOR;
+        assert!(
+            vs.take_due(first - Duration::from_millis(1))
+                .rounds
+                .is_empty()
+        );
+        let early = first - CHECK_DELAY - Duration::from_millis(1);
+        assert!(!vs.owe_request(&key(1), b.clone(), last + Duration::from_secs(1)));
+        assert!(!vs.owe_request(&key(1), b.clone(), early));
+        assert!(vs.owe_request(&key(1), b, first - CHECK_DELAY));
     }
 
     #[tokio::test]
