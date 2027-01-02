@@ -175,6 +175,8 @@ pub(crate) fn record_outbound(class: OutboundClass, bytes: usize) {
         OutboundClass::Bulk => &OUTBOUND.bulk_bytes,
     };
     counter.fetch_add(bytes as u64, Ordering::Relaxed);
+    #[cfg(test)]
+    record_outbound_on_this_thread(class, bytes);
 }
 
 /// Snapshot of the cumulative class counters at one instant.
@@ -193,15 +195,32 @@ fn snapshot_outbound() -> OutboundSnapshot {
     }
 }
 
-/// Test-only accessor for the process-global class counters, returned as
-/// `(must_flow, short, bulk)` cumulative byte totals. Used by the
-/// send-path integration tests in `peer_connection.rs` to assert the
-/// hot-path hooks feed the right counter. Callers use delta assertions to
-/// stay robust against other tests touching these monotonic statics.
 #[cfg(test)]
-pub(crate) fn outbound_counters_snapshot() -> (u64, u64, u64) {
-    let s = snapshot_outbound();
-    (s.must_flow_bytes, s.short_bytes, s.bulk_bytes)
+thread_local! {
+    /// `(must_flow, short, bulk)` bytes that `record_outbound` was given on
+    /// this thread.
+    static OUTBOUND_ON_THIS_THREAD: std::cell::Cell<(u64, u64, u64)> =
+        const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+#[cfg(test)]
+fn record_outbound_on_this_thread(class: OutboundClass, bytes: usize) {
+    let (mut must_flow, mut short, mut bulk) = OUTBOUND_ON_THIS_THREAD.get();
+    match class {
+        OutboundClass::MustFlow => must_flow += bytes as u64,
+        OutboundClass::Short => short += bytes as u64,
+        OutboundClass::Bulk => bulk += bytes as u64,
+    }
+    OUTBOUND_ON_THIS_THREAD.set((must_flow, short, bulk));
+}
+
+/// Test-only: the `(must_flow, short, bulk)` bytes recorded on the calling
+/// thread. Unlike the process-global counters, these cannot be changed by
+/// tests running on other threads, so a test can compare them exactly. The
+/// send under test must run on the calling thread (a current-thread runtime).
+#[cfg(test)]
+pub(crate) fn outbound_recorded_on_this_thread() -> (u64, u64, u64) {
+    OUTBOUND_ON_THIS_THREAD.get()
 }
 
 /// Bytes accumulated in each class between two snapshots.

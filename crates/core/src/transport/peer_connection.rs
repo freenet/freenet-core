@@ -5142,15 +5142,15 @@ mod tests {
     /// Phase 1.6 (#4074): the hot-path instrumentation must feed the
     /// classified byte counters, and only on a successful send. A
     /// `ShortMessage` advances `short`, a `StreamFragment` advances `bulk`,
-    /// and a failing send records nothing. The class counters are
-    /// process-global and monotonic, so the success assertions are framed
-    /// as lower bounds (delta ≥ payload) and the failure assertion as an
-    /// upper bound well below the payload size — both robust under
-    /// shared-process (`cargo test`) execution where another test might
-    /// also touch the same statics.
+    /// and a failing send records nothing. Reads the per-thread tally, not
+    /// the process-global counters, which other tests in the same process
+    /// also advance. The success assertions are lower bounds because the
+    /// recorded size is the whole packet, not only its payload.
     #[test]
     fn packet_sending_feeds_classified_counters_on_success_only() {
-        use crate::transport::shadow_demand::outbound_counters_snapshot;
+        use crate::transport::shadow_demand::{
+            OutboundClass, outbound_recorded_on_this_thread, record_outbound,
+        };
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -5175,7 +5175,7 @@ mod tests {
             let (tx, _rx) = mpsc::channel(16);
             let socket = Arc::new(FailableTestSocket::new(tx, ok_flag));
 
-            let (_, short_before, bulk_before) = outbound_counters_snapshot();
+            let before = outbound_recorded_on_this_thread();
             packet_sending(
                 remote_addr,
                 &socket,
@@ -5193,11 +5193,16 @@ mod tests {
             )
             .await
             .expect("short send should succeed");
-            let (_, short_after, _) = outbound_counters_snapshot();
+            let after_short = outbound_recorded_on_this_thread();
             assert!(
-                short_after - short_before >= 200,
+                after_short.1 - before.1 >= 200,
                 "ShortMessage send must add >= its 200-byte payload to `short` (delta {})",
-                short_after - short_before
+                after_short.1 - before.1
+            );
+            assert_eq!(
+                (after_short.0, after_short.2),
+                (before.0, before.2),
+                "ShortMessage send must advance only `short`"
             );
 
             // ---- success: StreamFragment advances `bulk` ----
@@ -5223,18 +5228,22 @@ mod tests {
             )
             .await
             .expect("stream fragment send should succeed");
-            let (_, _, bulk_after) = outbound_counters_snapshot();
+            let after_bulk = outbound_recorded_on_this_thread();
             assert!(
-                bulk_after - bulk_before >= 300,
+                after_bulk.2 - after_short.2 >= 300,
                 "StreamFragment send must add >= its 300-byte payload to `bulk` (delta {})",
-                bulk_after - bulk_before
+                after_bulk.2 - after_short.2
+            );
+            assert_eq!(
+                (after_bulk.0, after_bulk.1),
+                (after_short.0, after_short.1),
+                "StreamFragment send must advance only `bulk`"
             );
 
             // ---- failure: a failing send records nothing ----
             let fail_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
             let (tx2, _rx2) = mpsc::channel(16);
             let failing = Arc::new(FailableTestSocket::new(tx2, fail_flag));
-            let (_, short_pre_fail, _) = outbound_counters_snapshot();
             let res = packet_sending(
                 remote_addr,
                 &failing,
@@ -5252,14 +5261,15 @@ mod tests {
             )
             .await;
             assert!(res.is_err(), "failing socket must return Err");
-            let (_, short_post_fail, _) = outbound_counters_snapshot();
-            // A wrongly-recorded error path would jump `short` by >= 600;
-            // concurrent unit tests only add tiny amounts, so a delta well
-            // under 600 proves nothing was recorded on the failure path.
-            assert!(
-                short_post_fail - short_pre_fail < 600,
-                "failing send must not record its 600-byte payload (delta {})",
-                short_post_fail - short_pre_fail
+            // Stand in for another test that sends at this moment: it must not
+            // show up in what this test reads.
+            std::thread::spawn(|| record_outbound(OutboundClass::Short, 1000))
+                .join()
+                .unwrap();
+            assert_eq!(
+                outbound_recorded_on_this_thread(),
+                after_bulk,
+                "a failing send must record nothing"
             );
         });
     }
