@@ -613,6 +613,8 @@ pub(crate) enum UncapturedReason {
     /// A GET or SUBSCRIBE relay consulting an advertised host off the routing
     /// path after a downstream NotFound.
     TerminalConsult,
+    /// A GET sent to a second peer because the first stayed silent.
+    Hedge,
     /// No decision: the captured selection fell out of the suppression table,
     /// so a later decision for it could no longer be detected.
     Expired,

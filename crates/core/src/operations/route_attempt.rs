@@ -528,6 +528,9 @@ struct AttemptSlot {
     /// The peer the loopback relay forwarded the attempt to, and when its
     /// local dispatch returned (`None` until it has).
     hop: Option<(PeerKeyLocation, Option<tokio::time::Instant>)>,
+    /// The hop recorded before `hop`, once the loopback relay has sent the
+    /// attempt to a second peer because this one stayed silent.
+    passed_over: Option<(PeerKeyLocation, Option<tokio::time::Instant>)>,
     /// Peers the loopback relay must not pick as the attempt's first hop.
     /// Local to this node: never put in the forwarded request's visited bloom.
     first_hop_exclusions: Vec<std::net::SocketAddr>,
@@ -560,6 +563,7 @@ impl AttemptHopRegistry {
             tx,
             AttemptSlot {
                 hop: None,
+                passed_over: None,
                 first_hop_exclusions,
                 first_hop_pin,
             },
@@ -601,6 +605,30 @@ impl AttemptHopRegistry {
     pub(crate) fn record_hop(&self, tx: &Transaction, peer: &PeerKeyLocation) {
         if let Some(mut slot) = self.slots.get_mut(tx) {
             slot.hop = Some((peer.clone(), None));
+        }
+    }
+
+    /// Called by the originator-loopback relay immediately before it sends the
+    /// attempt to a second peer. Returns `false`, and records nothing, when the
+    /// attempt is over or has no first hop: then nothing may be sent.
+    pub(crate) fn record_second_hop(&self, tx: &Transaction, peer: &PeerKeyLocation) -> bool {
+        let Some(mut slot) = self.slots.get_mut(tx) else {
+            return false;
+        };
+        if slot.hop.is_none() || slot.passed_over.is_some() {
+            return false;
+        }
+        slot.passed_over = slot.hop.replace((peer.clone(), None));
+        true
+    }
+
+    /// Undo [`record_second_hop`](Self::record_second_hop) when that dispatch
+    /// failed locally.
+    pub(crate) fn clear_second_hop(&self, tx: &Transaction) {
+        if let Some(mut slot) = self.slots.get_mut(tx)
+            && let Some(first) = slot.passed_over.take()
+        {
+            slot.hop = Some(first);
         }
     }
 
@@ -648,13 +676,40 @@ impl AttemptHopGuard {
         self.hop_record().map(|(hop, _)| hop)
     }
 
-    /// The peer the attempt was forwarded to, if the loopback relay recorded
-    /// one, and when its local dispatch returned (`None` while it has not).
+    /// The latest recorded hop, and when its local dispatch returned.
+    #[cfg(test)]
     pub(crate) fn hop_record(&self) -> Option<(PeerKeyLocation, Option<tokio::time::Instant>)> {
-        self.registry
-            .slots
-            .get(&self.tx)
-            .and_then(|slot| slot.hop.clone())
+        self.settle(None).0
+    }
+
+    /// The peer the attempt's outcome belongs to, if the loopback relay
+    /// recorded one, and when its local dispatch returned (`None` while it has
+    /// not). `answered_by` is the peer that ended the attempt, by a reply or a
+    /// dropped connection, if known.
+    ///
+    /// For an attempt sent to two peers that is the first one only if it ended
+    /// the attempt; otherwise it is the second, and the first is returned too,
+    /// as the peer that was passed over for its silence.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn settle(
+        &self,
+        answered_by: Option<std::net::SocketAddr>,
+    ) -> (
+        Option<(PeerKeyLocation, Option<tokio::time::Instant>)>,
+        Option<PeerKeyLocation>,
+    ) {
+        let Some(slot) = self.registry.slots.get(&self.tx) else {
+            return (None, None);
+        };
+        match &slot.passed_over {
+            Some(first) if answered_by.is_some() && first.0.socket_addr() == answered_by => {
+                (Some(first.clone()), None)
+            }
+            first => (
+                slot.hop.clone(),
+                first.as_ref().map(|(peer, _)| peer.clone()),
+            ),
+        }
     }
 }
 

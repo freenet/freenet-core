@@ -95,6 +95,19 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
     the streamed body it piped or assembled is unusable (undecodable, for
     another contract, or failing verification); its other failures after the
     claim label nothing, as before #5657.
+  → A GET whose first peer is silent for `hedge_delay` (3 s, plus 0.5 s per
+    remaining hop, at most half the relay's budget) also goes to a second
+    peer, on the SAME transaction and waiter; the first reply that is not a
+    NotFound wins. The originator's loopback relay does this for a client
+    attempt (`hedge_originator_attempt`), a relay for its own forward
+    (`await_either_peer`). Attribute by the reply's sender
+    (`WaiterReply::ReplyFrom`, `OpCtx::reply_source`,
+    `AttemptHopGuard::settle`), never by "the peer last sent to". At most one
+    second peer per forward, and only within the node's `HedgeAllowance` (a
+    tenth of its forwards): without that bound, slow relays would multiply a
+    request by 2^HTL. Pinned first hops and terminal consults are not hedged.
+    A client GET gives a passed-over first hop one whole attempt before it
+    ends (`reask_passed_over_hop`).
   → A relay that fully assembled a piped GET stream records a TIMED
     `Success` for the downstream peer (`relay_stream_route_outcome`, #6643)
     when the stream has at least `RELAY_SAMPLE_MIN_PAYLOAD` bytes and a
@@ -831,7 +844,7 @@ channel reads `None`, so the driver deterministically observes
 registry and no record-before-release ordering to get wrong.
 
 ```
-The waiter channel item is `WaiterReply` (Reply | PeerDisconnected),
+The waiter channel item is `WaiterReply` (Reply | ReplyFrom | PeerDisconnected),
   NOT a bare NetMessage. Every recv site MUST handle PeerDisconnected
   — the type system enforces this. Funnel through
   OpCtx::recv_waiter_reply (used by send_and_await, send_to_and_await,

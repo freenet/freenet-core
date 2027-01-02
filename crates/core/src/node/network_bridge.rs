@@ -14,7 +14,7 @@ use either::Either;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{self, Receiver, Sender};
 
-use crate::message::{NetMessage, NodeEvent};
+use crate::message::{MessageStats, NetMessage, NodeEvent};
 
 pub(crate) mod broadcast_budget;
 pub(crate) mod broadcast_payload_mix;
@@ -296,6 +296,14 @@ pub(crate) fn event_loop_notification_channel_with_capacity(
 pub(crate) enum WaiterReply {
     /// A terminal op reply routed back to the parked driver.
     Reply(NetMessage),
+    /// As `Reply`, naming the peer it came from. Sent to GET drivers only: a
+    /// GET may have the same request outstanding at two peers
+    /// (`get::op_ctx_task::hedge_delay`), and must know which one answered to
+    /// claim the stream from it and to credit or blame it.
+    ReplyFrom {
+        reply: NetMessage,
+        source: SocketAddr,
+    },
     /// The peer this op was awaiting was pruned before it replied; the
     /// driver should advance to another route.
     PeerDisconnected { peer: SocketAddr },
@@ -305,6 +313,30 @@ pub(crate) enum WaiterReply {
     /// the joiner's side learns that an acceptor failed, so only this one
     /// counts against the acceptor.
     UpstreamConnectFailed { failed_acceptor: SocketAddr },
+}
+
+impl From<NetMessage> for WaiterReply {
+    fn from(reply: NetMessage) -> Self {
+        Self::Reply(reply)
+    }
+}
+
+impl WaiterReply {
+    /// A reply from `source`, or one this node produced itself (`None`).
+    pub(crate) fn from_peer(reply: NetMessage, source: Option<SocketAddr>) -> Self {
+        match source {
+            Some(source) => Self::ReplyFrom { reply, source },
+            None => Self::Reply(reply),
+        }
+    }
+
+    /// The transaction of the reply this carries, if it carries one.
+    pub(crate) fn reply_tx(&self) -> Option<crate::message::Transaction> {
+        match self {
+            Self::Reply(reply) | Self::ReplyFrom { reply, .. } => Some(*reply.id()),
+            Self::PeerDisconnected { .. } | Self::UpstreamConnectFailed { .. } => None,
+        }
+    }
 }
 
 pub(crate) type OpExecutionPayload = (Sender<WaiterReply>, NetMessage, Option<SocketAddr>);

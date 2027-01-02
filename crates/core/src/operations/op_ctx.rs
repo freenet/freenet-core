@@ -21,6 +21,8 @@ use crate::operations::OpError;
 pub(crate) struct OpCtx {
     tx: Transaction,
     op_execution_sender: mpsc::Sender<OpExecutionPayload>,
+    /// See [`Self::reply_source`].
+    reply_source: Option<SocketAddr>,
 }
 
 impl OpCtx {
@@ -35,7 +37,14 @@ impl OpCtx {
         Self {
             tx,
             op_execution_sender,
+            reply_source: None,
         }
+    }
+
+    /// The peer that sent the reply last received through this context, if
+    /// the event loop named it ([`WaiterReply::ReplyFrom`]: GET only).
+    pub(crate) fn reply_source(&self) -> Option<SocketAddr> {
+        self.reply_source
     }
 
     /// The transaction this context is bound to.
@@ -372,11 +381,16 @@ impl OpCtx {
     /// advance to another route; a bare channel close with no terminal
     /// item is a genuine teardown and falls back to `NotificationError`.
     pub(crate) async fn recv_waiter_reply(
-        &self,
+        &mut self,
         receiver: &mut mpsc::Receiver<WaiterReply>,
     ) -> Result<NetMessage, OpError> {
-        match receiver.recv().await {
-            Some(WaiterReply::Reply(reply)) => {
+        self.reply_source = None;
+        let item = receiver.recv().await;
+        if let Some(WaiterReply::ReplyFrom { source, .. }) = &item {
+            self.reply_source = Some(*source);
+        }
+        match item {
+            Some(WaiterReply::Reply(reply) | WaiterReply::ReplyFrom { reply, .. }) => {
                 // A mismatched reply tx would be a bug in the bypass
                 // layer; catch it in debug builds.
                 debug_assert_eq!(
@@ -612,6 +626,13 @@ pub(crate) trait RetryDriver {
     /// dropped on this node, retried on the same peer without spending the
     /// retry budget): no verdict came from the peer. Default: ignore.
     fn on_attempt_hop(&mut self, _hop: Option<&crate::ring::PeerKeyLocation>) {}
+
+    /// Called before [`Self::on_attempt_hop`] with the peer an attempt went to
+    /// first, when that peer was silent for so long that the loopback relay
+    /// also asked another, and was still silent when the attempt ended. It did
+    /// not have a full attempt, so this is not a verdict on what it holds.
+    /// Only GET attempts are hedged. Default: ignore.
+    fn on_hop_passed_over(&mut self, _hop: &crate::ring::PeerKeyLocation) {}
 
     /// Called when the connection to the peer the attempt was forwarded to
     /// dropped before any reply (`OpError::PeerDisconnected` for that hop),
@@ -963,7 +984,14 @@ pub(crate) async fn drive_retry_loop<D: RetryDriver>(
         // otherwise be blamed for a timeout that fired before the relay
         // forwarded the request.
         let attempt_resolved = tokio::time::Instant::now();
-        let hop_record = hop_slot.hop_record();
+        // A GET attempt may have gone to a second peer (`get::hedge_delay`):
+        // `hop_record` is then the one that answered, or the later one if none
+        // did, and `passed_over` a first one that stayed silent.
+        let answered_by = match &round_trip {
+            Ok(Err(OpError::PeerDisconnected { peer })) => Some(*peer),
+            _ => ctx.reply_source(),
+        };
+        let (hop_record, passed_over) = hop_slot.settle(answered_by);
         let attempt_hop = hop_record.as_ref().map(|(hop, _)| hop.clone());
         // A local callback drop within the infra-retry budget is retried on
         // the same peer below. It got no verdict from that peer, so the driver
@@ -972,6 +1000,14 @@ pub(crate) async fn drive_retry_loop<D: RetryDriver>(
             && infra_retries < MAX_INFRA_RETRIES;
         // Nor does an attempt the driver itself gave up on.
         if !infra_retry && !given_up {
+            if let Some(hop) = passed_over {
+                driver.on_hop_passed_over(&hop);
+                record_attempt_failure(
+                    driver,
+                    Some(hop),
+                    crate::operations::route_attempt::AttemptFailure::Timeout,
+                );
+            }
             driver.on_attempt_hop(attempt_hop.as_ref());
         }
 
@@ -1205,7 +1241,7 @@ mod tests {
             "pub(crate) async fn drive_retry_loop<D: RetryDriver>(",
         );
         let read = body
-            .find("let hop_record = hop_slot.hop_record();")
+            .find("let (hop_record, passed_over) = hop_slot.settle(answered_by);")
             .expect("the hop must be read once, into hop_record");
         let release = body
             .find("op_manager.release_pending_op_slot(attempt_tx).await;")
@@ -1215,7 +1251,7 @@ mod tests {
             "the hop must be read before the release await"
         );
         assert!(
-            !body[release..].contains("hop_slot.hop"),
+            !body[release..].contains("hop_slot."),
             "no hop read may follow the release await"
         );
     }
@@ -1345,7 +1381,7 @@ mod tests {
     /// other variants (not expected on the happy path).
     fn expect_reply(item: WaiterReply) -> NetMessage {
         match item {
-            WaiterReply::Reply(msg) => msg,
+            WaiterReply::Reply(msg) | WaiterReply::ReplyFrom { reply: msg, .. } => msg,
             other @ (WaiterReply::PeerDisconnected { .. }
             | WaiterReply::UpstreamConnectFailed { .. }) => {
                 panic!("expected WaiterReply::Reply, got: {other:?}")
@@ -2488,7 +2524,7 @@ mod tests {
     async fn recv_waiter_reply_returns_reply_on_reply_item() {
         let (_receiver, sender) = event_loop_notification_channel();
         let tx = Transaction::new::<ConnectMsg>();
-        let ctx = OpCtx::new(tx, sender.op_execution_sender.clone());
+        let mut ctx = OpCtx::new(tx, sender.op_execution_sender.clone());
 
         let (waiter_sender, mut rx) = mpsc::channel::<WaiterReply>(1);
         waiter_sender
@@ -2510,7 +2546,7 @@ mod tests {
     async fn recv_waiter_reply_returns_peer_disconnected_signal() {
         let (_receiver, sender) = event_loop_notification_channel();
         let tx = Transaction::new::<ConnectMsg>();
-        let ctx = OpCtx::new(tx, sender.op_execution_sender.clone());
+        let mut ctx = OpCtx::new(tx, sender.op_execution_sender.clone());
         let peer: SocketAddr = "1.2.3.4:5678"
             .parse()
             .expect("test peer addr must be valid");
@@ -2539,7 +2575,7 @@ mod tests {
     async fn recv_waiter_reply_falls_back_to_notification_error_on_bare_close() {
         let (_receiver, sender) = event_loop_notification_channel();
         let tx = Transaction::new::<ConnectMsg>();
-        let ctx = OpCtx::new(tx, sender.op_execution_sender.clone());
+        let mut ctx = OpCtx::new(tx, sender.op_execution_sender.clone());
 
         let (waiter_sender, mut rx) = mpsc::channel::<WaiterReply>(1);
         drop(waiter_sender);
@@ -2566,7 +2602,7 @@ mod tests {
 
         for _ in 0..2_000 {
             let tx = Transaction::new::<ConnectMsg>();
-            let ctx = OpCtx::new(tx, sender.op_execution_sender.clone());
+            let mut ctx = OpCtx::new(tx, sender.op_execution_sender.clone());
             let (waiter_sender, mut rx) = mpsc::channel::<WaiterReply>(1);
 
             let driver = tokio::spawn(async move { ctx.recv_waiter_reply(&mut rx).await });
