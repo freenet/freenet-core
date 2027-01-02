@@ -230,6 +230,9 @@ pub(crate) async fn start_client_get(
     return_contract_code: bool,
     subscribe: bool,
     blocking_subscribe: bool,
+    // The client's claim on the listener it registered for `subscribe`, settled
+    // with the GET's outcome. Dropped, so removed, if the GET is not started.
+    subscribe_attempt: Option<crate::client_events::subscribe_attempt::ClientSubscribeAttempt>,
 ) -> Result<Transaction, OpError> {
     // Phase 7 egress self-block (#4300): refuse to originate a GET for
     // a contract this node has banned, BEFORE spawning the driver.
@@ -283,6 +286,7 @@ pub(crate) async fn start_client_get(
                     return_contract_code,
                     subscribe,
                     blocking_subscribe,
+                    subscribe_attempt,
                 ),
             ),
         )
@@ -299,6 +303,7 @@ async fn run_client_get(
     return_contract_code: bool,
     subscribe: bool,
     blocking_subscribe: bool,
+    subscribe_attempt: Option<crate::client_events::subscribe_attempt::ClientSubscribeAttempt>,
 ) {
     // RAII guard: clears the ops.get entry that the originator
     // loopback pushes via legacy process_message::GetMsg::Request
@@ -317,6 +322,9 @@ async fn run_client_get(
         blocking_subscribe,
     )
     .await;
+    if let Some(attempt) = subscribe_attempt {
+        attempt.settle(outcome.found_the_contract()).await;
+    }
     deliver_outcome(&op_manager, client_tx, outcome);
 }
 
@@ -341,6 +349,19 @@ enum DriverOutcome {
     Publish(HostResult),
     /// A genuine infrastructure failure escaped the driver loop.
     InfrastructureError(OpError),
+}
+
+impl DriverOutcome {
+    /// Whether the client gets the contract. An exhausted search is published
+    /// as `Ok(NotFound)`, so `Publish(Ok(_))` alone does not say so.
+    fn found_the_contract(&self) -> bool {
+        matches!(
+            self,
+            Self::Publish(Ok(HostResponse::ContractResponse(
+                freenet_stdlib::client_api::ContractResponse::GetResponse { .. }
+            )))
+        )
+    }
 }
 
 impl std::fmt::Debug for DriverOutcome {

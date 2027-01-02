@@ -800,6 +800,12 @@ Concrete cases in this crate:
   `teardown_evicted_in_use_contract`, which clears the hold with the clients).
   The take records the hold even when `add_local_client` returns false (the
   node was already interested): the refcount was still counted.
+- A client request registers its listener before it runs, and holds a
+  `ClientSubscribeAttempt` (`client_events/subscribe_attempt.rs`) until its
+  outcome is known. Settle it before publishing the result; dropping it counts
+  as a failure. The last failed attempt removes the subscription and frees its
+  slots, unless a request has established it. A new path that registers a
+  client's listener must settle its attempt, or the subscription is removed.
 
 Audit grep when adding a new method that touches multiple DashMaps:
 - Identify the primary map whose presence is the source of truth for

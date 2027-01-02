@@ -7063,7 +7063,7 @@ pub async fn subscribe(
     instance_id: ContractInstanceId,
     client_id: Option<ClientId>,
 ) -> Result<Transaction, OpError> {
-    subscribe_with_id(op_manager, instance_id, client_id, None).await
+    subscribe_with_id(op_manager, instance_id, client_id, None, None).await
 }
 
 /// Subscribe to a contract with a specific transaction ID (for
@@ -7085,11 +7085,15 @@ pub async fn subscribe(
 /// - `transaction_id`: Client-visible tx id. If `None`, a fresh one is
 ///   allocated — currently only the dead-code wrapper `subscribe()`
 ///   does this.
-pub async fn subscribe_with_id(
+/// - `subscribe_attempt`: The client's claim on the listener it registered,
+///   settled with the outcome. If the subscribe cannot be started it is
+///   dropped, which removes the registration.
+pub(crate) async fn subscribe_with_id(
     op_manager: Arc<OpManager>,
     instance_id: ContractInstanceId,
     client_id: Option<ClientId>,
     transaction_id: Option<Transaction>,
+    subscribe_attempt: Option<crate::client_events::subscribe_attempt::ClientSubscribeAttempt>,
 ) -> Result<Transaction, OpError> {
     let client_tx = match transaction_id {
         Some(id) => id,
@@ -7115,7 +7119,7 @@ pub async fn subscribe_with_id(
     // Spawn the driver and return the client-visible tx immediately.
     // The driver owns retries, peer selection, local completion, and
     // result delivery via `result_router_tx`.
-    subscribe::start_client_subscribe(op_manager, instance_id, client_tx).await
+    subscribe::start_client_subscribe(op_manager, instance_id, client_tx, subscribe_attempt).await
 }
 
 /// The identifier of a peer in the network: a known public key and socket address.

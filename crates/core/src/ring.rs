@@ -24,6 +24,7 @@ use freenet_stdlib::prelude::{ContractInstanceId, ContractKey};
 use parking_lot::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
+pub(crate) use hosting::SubscribeAttemptId;
 #[cfg(test)]
 pub(crate) use hosting::new_code_charge;
 pub use hosting::{
@@ -5969,6 +5970,48 @@ impl Ring {
         // need to gate on `is_new_for_client` for scoring purposes.
         self.hosting_manager
             .add_client_subscription(instance_id, client_id)
+    }
+
+    /// See [`hosting::HostingManager::is_client_subscribed`].
+    pub(crate) fn is_client_subscribed(
+        &self,
+        instance_id: &ContractInstanceId,
+        client_id: crate::client_events::ClientId,
+    ) -> bool {
+        self.hosting_manager
+            .is_client_subscribed(instance_id, client_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_client_subscription_tentative(
+        &self,
+        instance_id: &ContractInstanceId,
+        client_id: crate::client_events::ClientId,
+    ) -> bool {
+        self.hosting_manager
+            .is_client_subscription_tentative(instance_id, client_id)
+    }
+
+    /// See [`hosting::HostingManager::establish_client_subscription`].
+    pub(crate) fn establish_client_subscription(
+        &self,
+        instance_id: &ContractInstanceId,
+        client_id: crate::client_events::ClientId,
+        attempt: SubscribeAttemptId,
+    ) {
+        self.hosting_manager
+            .establish_client_subscription(instance_id, client_id, attempt)
+    }
+
+    /// See [`hosting::HostingManager::abandon_subscribe_attempt`].
+    pub(crate) fn abandon_subscribe_attempt(
+        &self,
+        instance_id: &ContractInstanceId,
+        client_id: crate::client_events::ClientId,
+        attempt: SubscribeAttemptId,
+    ) -> bool {
+        self.hosting_manager
+            .abandon_subscribe_attempt(instance_id, client_id, attempt)
     }
 
     /// Register a delegate's subscription to `contract` as local demand (#4669).

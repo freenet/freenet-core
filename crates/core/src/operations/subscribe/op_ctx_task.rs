@@ -68,11 +68,14 @@ const TERMINAL_CONSULT_HOSTS: usize = 1;
 /// result to `result_router_tx` keyed by `client_tx`.
 ///
 /// Returns `Ok(client_tx)` once the task has been spawned. The spawned task
-/// owns the rest of the subscribe lifetime.
+/// owns the rest of the subscribe lifetime. It settles `subscribe_attempt`, the
+/// client's claim on the listener it registered, with the outcome; if the task
+/// is not spawned, dropping the attempt removes the registration.
 pub(crate) async fn start_client_subscribe(
     op_manager: Arc<OpManager>,
     instance_id: ContractInstanceId,
     client_tx: Transaction,
+    subscribe_attempt: Option<crate::client_events::subscribe_attempt::ClientSubscribeAttempt>,
 ) -> Result<Transaction, OpError> {
     // Phase 7 egress self-block (#4300): refuse to originate a
     // SUBSCRIBE for a contract this node has banned, BEFORE spawning
@@ -141,7 +144,7 @@ pub(crate) async fn start_client_subscribe(
     };
     GlobalExecutor::spawn(async move {
         let _inflight_guard = inflight_guard;
-        run_client_subscribe(op_manager, instance_id, client_tx).await;
+        drive_and_deliver(op_manager, instance_id, client_tx, subscribe_attempt).await;
     });
 
     Ok(client_tx)
@@ -160,6 +163,18 @@ pub(crate) async fn run_client_subscribe(
     instance_id: ContractInstanceId,
     client_tx: Transaction,
 ) {
+    // No attempt to settle: a GET's or PUT's child does not decide whether its
+    // client stays subscribed. The client is told its GET or PUT succeeded, so
+    // it keeps its subscription, and renewal re-establishes the upstream.
+    drive_and_deliver(op_manager, instance_id, client_tx, None).await;
+}
+
+async fn drive_and_deliver(
+    op_manager: Arc<OpManager>,
+    instance_id: ContractInstanceId,
+    client_tx: Transaction,
+    subscribe_attempt: Option<crate::client_events::subscribe_attempt::ClientSubscribeAttempt>,
+) {
     // `is_renewal=false` here is hard-wired: every caller of this entry
     // point is a fresh client-style subscribe (WS, sub-op fallback) that
     // needs the responder to send state. Renewals call
@@ -176,6 +191,11 @@ pub(crate) async fn run_client_subscribe(
         /* first_hop */ None,
     )
     .await;
+    if let Some(attempt) = subscribe_attempt {
+        attempt
+            .settle(classify_subscribe_outcome_for_op_stats(&outcome))
+            .await;
+    }
     deliver_outcome(&op_manager, client_tx, instance_id, outcome);
 }
 
@@ -10607,6 +10627,7 @@ mod not_found_backoff_driver_tests {
             10,
             false,
             false,
+            None,
             None,
         )
         .await
