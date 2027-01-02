@@ -1233,6 +1233,14 @@ const LOST_ROUTE_WAIT_BUDGET: std::time::Duration =
 /// latest, so that attempt has at least this long.
 const LOST_ROUTE_ATTEMPT_RESERVE: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// How long a GET keeps trying a first hop it passed over for its silence,
+/// counted from when it first asked it: as long as the
+/// [`FALLBACK_MAX_ASKS_PER_PEER`] full attempts that peer got before GETs were
+/// hedged. Hedging spends the other attempts early, so one attempt at the end
+/// could be over while a contract's only host was still coming back.
+const PASSED_OVER_PATIENCE: std::time::Duration =
+    OPERATION_TTL.saturating_mul(FALLBACK_MAX_ASKS_PER_PEER as u32);
+
 /// The least time an attempt after the wait may have: once less than this is
 /// left before the deadline, `advance` ends the GET rather than send an
 /// attempt that would be cut off before a reply could come back (#6637).
@@ -1344,11 +1352,17 @@ struct LostRouteWait {
     /// [`RetryDriver::attempt_timeout`].
     attempts_end_by: Option<tokio::time::Instant>,
     /// First hops that were passed over for their silence and have not had an
-    /// attempt of their own since. Kept for sub-op GETs too.
-    passed_over: Vec<PeerKeyLocation>,
-    /// Set once one of them has been given such an attempt
-    /// ([`GetRetryDriver::reask_passed_over_hop`]), which happens once per GET.
-    reasked: bool,
+    /// attempt of their own since, and when each was first asked. Kept for
+    /// sub-op GETs too.
+    passed_over: Vec<(PeerKeyLocation, tokio::time::Instant)>,
+    /// The one of them that was given such an attempt
+    /// ([`GetRetryDriver::reask_passed_over_hop`]; one peer per GET), and until
+    /// when it may be asked again: [`PASSED_OVER_PATIENCE`] after it was first
+    /// asked.
+    reasked: Option<(SocketAddr, tokio::time::Instant)>,
+    /// When the attempt in flight must be over, if it is the second one given
+    /// to that peer. Cleared by every `advance`, like `first_hop_pin`.
+    reask_ends_by: Option<tokio::time::Instant>,
     /// Whether the attempt in flight, or the last one, ended with an answer of
     /// the second peer it was sent to. The time since the attempt began then
     /// includes the first one's silence.
@@ -1858,6 +1872,7 @@ impl RetryDriver for GetRetryDriver<'_> {
     fn advance(&mut self) -> AdvanceOutcome {
         // A pin is chosen for one attempt: the one this call sets up.
         self.first_hop_pin = None;
+        self.lost_route.reask_ends_by = None;
         // After a lost-route wait (#6637) the GET ends by its deadline: no
         // attempt that could not get a reply back before it.
         if let Some(end) = self.lost_route.attempts_end_by
@@ -1979,7 +1994,11 @@ impl RetryDriver for GetRetryDriver<'_> {
     }
 
     fn attempt_timeout(&self) -> std::time::Duration {
-        match self.lost_route.attempts_end_by {
+        let ends = [
+            self.lost_route.attempts_end_by,
+            self.lost_route.reask_ends_by,
+        ];
+        match ends.into_iter().flatten().min() {
             Some(end) => {
                 OPERATION_TTL.min(end.saturating_duration_since(tokio::time::Instant::now()))
             }
@@ -2021,9 +2040,12 @@ impl RetryDriver for GetRetryDriver<'_> {
             .lost_route
             .passed_over
             .iter()
-            .any(|known| known.pub_key() == hop.pub_key())
+            .any(|(known, _)| known.pub_key() == hop.pub_key())
         {
-            self.lost_route.passed_over.push(hop.clone());
+            let asked_at = self
+                .request_sent_at
+                .unwrap_or_else(tokio::time::Instant::now);
+            self.lost_route.passed_over.push((hop.clone(), asked_at));
         }
     }
 
@@ -2055,7 +2077,7 @@ impl RetryDriver for GetRetryDriver<'_> {
             .lost_route
             .passed_over
             .iter()
-            .filter_map(|hop| hop.socket_addr())
+            .filter_map(|(hop, _)| hop.socket_addr())
         {
             if self.first_hop_pin != Some(addr) && !exclusions.contains(&addr) {
                 exclusions.push(addr);
@@ -2078,18 +2100,22 @@ impl RetryDriver for GetRetryDriver<'_> {
 
 impl GetRetryDriver<'_> {
     /// Called once the retry loop has exhausted: give a peer that was passed
-    /// over for its silence one full attempt of its own before the GET ends,
-    /// once per GET. It may be the only route to the contract, and hedging
-    /// must not make a GET give up on it sooner than waiting for it did. The
-    /// attempt is pinned, so it is not hedged.
+    /// over for its silence a full attempt of its own before the GET ends. It
+    /// may be the only route to the contract, and hedging must not make a GET
+    /// give up on it sooner than waiting for it did, so if it is silent again
+    /// it is asked a last time for what is left of [`PASSED_OVER_PATIENCE`].
+    /// One peer per GET. Both attempts are pinned, so they are not hedged.
     ///
     /// If its connection was closed for silence meanwhile, it is a lost route
     /// instead, for [`Self::await_lost_route`] to wait for (#6637).
     fn reask_passed_over_hop(&mut self) -> bool {
-        if self.lost_route.reasked || self.not_connected || self.pinned_only {
+        if self.not_connected || self.pinned_only {
             return false;
         }
-        for hop in std::mem::take(&mut self.lost_route.passed_over) {
+        if let Some((addr, until)) = self.lost_route.reasked {
+            return self.reask_silent_hop_again(addr, until);
+        }
+        for (hop, asked_at) in std::mem::take(&mut self.lost_route.passed_over) {
             let Some(addr) = hop.socket_addr() else {
                 continue;
             };
@@ -2105,11 +2131,8 @@ impl GetRetryDriver<'_> {
                     instance_id = %self.instance_id,
                     "GET: asking a first hop that was passed over for its silence once more"
                 );
-                self.lost_route.reasked = true;
-                self.current_target = peer;
-                self.first_hop_pin = Some(addr);
-                self.guesses_exhausted = true;
-                self.exhaustion_reason = None;
+                self.lost_route.reasked = Some((addr, asked_at + PASSED_OVER_PATIENCE));
+                self.pin_reask(peer, addr);
                 return true;
             }
             // `deadline` is `None` for a sub-op GET, which never waits.
@@ -2127,6 +2150,44 @@ impl GetRetryDriver<'_> {
             }
         }
         false
+    }
+
+    /// The last attempt [`Self::reask_passed_over_hop`] gives a peer: only if
+    /// the one before it ended without an answer, and only until `until`.
+    fn reask_silent_hop_again(&mut self, addr: SocketAddr, until: tokio::time::Instant) -> bool {
+        let asks = self
+            .asked_hops
+            .iter()
+            .find(|(asked, _)| *asked == addr)
+            .map_or(0, |(_, asks)| *asks);
+        let left = until.saturating_duration_since(tokio::time::Instant::now());
+        // No ask counted means the relay could not send the last one.
+        if asks == 0
+            || asks >= FALLBACK_MAX_ASKS_PER_PEER
+            || left < LOST_ROUTE_MIN_ATTEMPT
+            || self.first_hop_exclusions().contains(&addr)
+        {
+            return false;
+        }
+        let Some(peer) = first_hop_candidate(self.op_manager, &self.instance_id, addr) else {
+            return false;
+        };
+        tracing::debug!(
+            %addr,
+            instance_id = %self.instance_id,
+            left_ms = left.as_millis() as u64,
+            "GET: a first hop that was passed over is still silent; asking it a last time"
+        );
+        self.lost_route.reask_ends_by = Some(until);
+        self.pin_reask(peer, addr);
+        true
+    }
+
+    fn pin_reask(&mut self, peer: PeerKeyLocation, addr: SocketAddr) {
+        self.current_target = peer;
+        self.first_hop_pin = Some(addr);
+        self.guesses_exhausted = true;
+        self.exhaustion_reason = None;
     }
 
     /// Called once the retry loop has exhausted (#6637). Returns `true` to run
@@ -23219,7 +23280,54 @@ mod route_attempt_driver_tests {
             );
         }
 
-        /// A passed-over hop is asked again once per GET, and not if it has
+        /// A contract's only host is silent for 80 s, then answers what it was
+        /// sent meanwhile (the transport retransmits). Before hedging its second
+        /// attempt ran from 60 s to 120 s. Hedging spends the other attempts
+        /// within seconds, so one more 60 s attempt ends before the host is
+        /// back: it must be asked again
+        /// (`test_get_retry_reaches_single_host_after_one_timeout` is the
+        /// whole-network case).
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn client_get_keeps_asking_the_passed_over_hop_as_long_as_unhedged() {
+            for back_after in [Some(SECOND * 80), None] {
+                let (op_manager, rx, peers, _guards) =
+                    op_manager_with_peers("get-hedge-client-patience", 8).await;
+                let id = coded_id();
+                let client_tx = clean_client_tx(&op_manager);
+                let holder = first_pick(&op_manager, client_tx);
+                let started = tokio::time::Instant::now();
+                let seen = network(&op_manager, rx, move |peer, msg| {
+                    if peer != holder {
+                        vec![(Duration::from_millis(100), not_found(msg, id))]
+                    } else if let Some(back) = back_after {
+                        let wait = back.saturating_sub(started.elapsed());
+                        vec![(wait + SECOND, found_with_code(msg, id))]
+                    } else {
+                        vec![]
+                    }
+                });
+                let mut driver = client_driver(&op_manager, client_tx, id, peers[0].clone());
+                let (outcome, _) = run(&op_manager, client_tx, &mut driver).await;
+                let asked = seen.lock().asked();
+                let asks = asked.iter().filter(|peer| **peer == holder).count();
+                assert_eq!(asks, 3, "{asked:?}");
+                if back_after.is_some() {
+                    assert!(matches!(
+                        outcome,
+                        RetryLoopOutcome::Done(Terminal::InlineFound { .. })
+                    ));
+                } else {
+                    assert!(matches!(outcome, RetryLoopOutcome::Exhausted(_)));
+                    assert!(
+                        about(started.elapsed(), PASSED_OVER_PATIENCE),
+                        "no longer than before either: {:?}",
+                        started.elapsed()
+                    );
+                }
+            }
+        }
+
+        /// Only one passed-over hop is asked again per GET, and not if it has
         /// answered NotFound since.
         #[tokio::test(flavor = "current_thread", start_paused = true)]
         async fn passed_over_hop_is_reasked_once_and_only_without_a_verdict() {
@@ -23237,7 +23345,37 @@ mod route_attempt_driver_tests {
             assert_eq!(silent.first_hop_pin(), Some(hop));
             assert!(!silent.first_hop_exclusions().contains(&hop));
             silent.on_hop_passed_over(&peers[2]);
-            assert!(!silent.reask_passed_over_hop(), "once per GET");
+            assert!(!silent.reask_passed_over_hop(), "one peer per GET");
+
+            // Silent again: one last attempt, for the time it has left.
+            let mut still_silent = driver();
+            still_silent.on_hop_passed_over(&peers[1]);
+            assert!(still_silent.reask_passed_over_hop());
+            assert_eq!(still_silent.attempt_timeout(), OPERATION_TTL);
+            still_silent.on_attempt_hop(Some(&peers[1]));
+            tokio::time::sleep(OPERATION_TTL + SECOND * 20).await;
+            assert!(still_silent.reask_passed_over_hop());
+            assert_eq!(still_silent.first_hop_pin(), Some(hop));
+            assert_eq!(still_silent.attempt_timeout(), SECOND * 40);
+            still_silent.on_attempt_hop(Some(&peers[1]));
+            assert!(
+                !still_silent.reask_passed_over_hop(),
+                "two attempts at most"
+            );
+
+            // Not if it answered the first of them, nor with no time left.
+            let mut verdict = driver();
+            verdict.on_hop_passed_over(&peers[1]);
+            assert!(verdict.reask_passed_over_hop());
+            verdict.on_attempt_hop(Some(&peers[1]));
+            verdict.on_not_found_hop(Some(&peers[1]));
+            assert!(!verdict.reask_passed_over_hop());
+            let mut late = driver();
+            late.on_hop_passed_over(&peers[1]);
+            assert!(late.reask_passed_over_hop());
+            late.on_attempt_hop(Some(&peers[1]));
+            tokio::time::sleep(PASSED_OVER_PATIENCE - SECOND).await;
+            assert!(!late.reask_passed_over_hop());
 
             let mut answered = driver();
             answered.on_hop_passed_over(&peers[1]);
