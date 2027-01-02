@@ -6484,7 +6484,7 @@ fn evaluate_topology(
 ///
 /// `interval_start` MUST be the time of the *previous* maintenance tick, not
 /// the current one. The meter divides the windowed byte sum by
-/// `query_time − oldest_sample_time` with a 1-second floor
+/// `query_time − oldest_sample_time`, between 1 second and 5 minutes
 /// (`RunningAverage::get_rate_at_time`). `adjust_topology` queries the meter at
 /// the current tick time immediately after this call, so timestamping the
 /// interval's whole byte delta at the interval START makes the very first
@@ -6493,6 +6493,11 @@ fn evaluate_topology(
 /// as if they were transferred in a single second, overstating the rate by up
 /// to the tick interval (~60×) and triggering spurious connection removals
 /// under ordinary traffic (#3453 review).
+///
+/// A peer that moved no bytes gets a zero sample, for each direction. So the
+/// meter knows that it was quiet, and averages a later transfer over that time
+/// too, and does not expire it while it is connected
+/// (`ATTRIBUTION_SOURCE_TTL`).
 ///
 /// Only deltas with a resolvable `PeerKeyLocation` are reported: an address
 /// that doesn't (yet) map to a ring peer — e.g. a transient handshake
@@ -6512,7 +6517,7 @@ fn evaluate_topology(
 ///     alone does not say who is connected: its table is bounded and shared
 ///     with addresses that are not ring peers, so it can lack a connected peer.
 ///
-/// This takes the topology manager's write lock once per reported delta plus
+/// This takes the topology manager's write lock once per resolved peer plus
 /// once for the retain. It performs no channel sends and no `.await`, so it is
 /// safe to call inline on the `connection_maintenance` tick
 /// (cf. `.claude/rules/channel-safety.md`).
@@ -6552,27 +6557,13 @@ fn feed_peer_bandwidth_to_meter(
         // idle peer's accumulated samples.
         live_peers.insert(peer.clone());
 
-        if sent_delta == 0 && recv_delta == 0 {
-            continue;
-        }
-
         let source = AttributionSource::Peer(peer);
         let mut topo = connection_manager.topology_manager.write();
-        if recv_delta > 0 {
-            topo.report_resource_usage(
-                &source,
-                ResourceType::InboundBandwidthBytes,
-                recv_delta as f64,
-                interval_start,
-            );
-        }
-        if sent_delta > 0 {
-            topo.report_resource_usage(
-                &source,
-                ResourceType::OutboundBandwidthBytes,
-                sent_delta as f64,
-                interval_start,
-            );
+        for (resource, delta) in [
+            (ResourceType::InboundBandwidthBytes, recv_delta),
+            (ResourceType::OutboundBandwidthBytes, sent_delta),
+        ] {
+            topo.report_resource_usage(&source, resource, delta as f64, interval_start);
         }
     }
 
@@ -9108,16 +9099,16 @@ mod resource_meter_bridge_tests {
 
         // Feed enormous traffic for the unknown address across a full window.
         let now = Instant::now();
-        let window_end = now - SOURCE_RAMP_UP_DURATION - Duration::from_secs(30);
+        let ticks = SOURCE_RAMP_UP_DURATION.as_secs() + 30;
         let mut prev = HashMap::new();
         let mut cum = 0u64;
-        for t in 0..120u64 {
+        for t in 0..ticks {
             cum += 10_000_000; // far above any limit, IF it were attributed
             feed_peer_bandwidth_to_meter(
                 &cm,
                 &[(unknown, 0, cum)],
                 &mut prev,
-                window_end - Duration::from_secs(120 - t),
+                now - Duration::from_secs(ticks - t),
             );
         }
 
@@ -9421,18 +9412,42 @@ mod resource_meter_bridge_tests {
         minutes: u32,
         per_sec: impl Fn(u32, usize) -> u64,
     ) -> Vec<Option<SocketAddr>> {
+        let connections = cm.connection_count();
+        victims_with(cm, addrs, connections, minutes, |minute, peer| {
+            (0, per_sec(minute, peer))
+        })
+    }
+
+    /// [`victims_per_minute`] for a node that counts `connections` connections,
+    /// with `per_sec` giving the bytes sent and received.
+    fn victims_with(
+        cm: &ConnectionManager,
+        addrs: &[SocketAddr],
+        connections: usize,
+        minutes: u32,
+        per_sec: impl Fn(u32, usize) -> (u64, u64),
+    ) -> Vec<Option<SocketAddr>> {
         let base = Instant::now();
         let idle = mark_busy(&[]);
         let mut prev = HashMap::new();
         let mut snapshot: Vec<_> = addrs.iter().map(|&addr| (addr, 0, 0)).collect();
         (0..minutes)
             .map(|minute| {
-                for (i, (_, _, received)) in snapshot.iter_mut().enumerate() {
-                    *received += per_sec(minute, i) * MINUTE.as_secs();
+                for (i, (_, sent, received)) in snapshot.iter_mut().enumerate() {
+                    let (up, down) = per_sec(minute, i);
+                    *sent += up * MINUTE.as_secs();
+                    *received += down * MINUTE.as_secs();
                 }
                 let start = base + MINUTE * minute;
-                feed_peer_bandwidth_to_meter(cm, &snapshot, &mut prev, start);
-                match decide(cm, &idle, start + MINUTE) {
+                // The transport lists a peer from its first byte on.
+                let listed: Vec<_> = snapshot
+                    .iter()
+                    .copied()
+                    .filter(|&(_, sent, received)| sent + received > 0)
+                    .collect();
+                feed_peer_bandwidth_to_meter(cm, &listed, &mut prev, start);
+                let neighbors = cm.get_connections_by_location();
+                match evaluate_topology(cm, &idle, &neighbors, connections, start + MINUTE) {
                     drop @ TopologyAdjustment::RemoveConnections(_) => Some(removed(drop)),
                     TopologyAdjustment::AddConnections(_)
                     | TopologyAdjustment::SwapConnection { .. }
@@ -9486,18 +9501,63 @@ mod resource_meter_bridge_tests {
         );
     }
 
-    /// A burst of a minute or two over the limit is no reason to drop peers.
+    /// A short burst over the limit drops peers only if its bytes exceed what
+    /// five minutes at 90% of the 1_000_000 B/s limit would carry: 270 MB.
+    /// That holds whatever the peers did before it, also if they had only ever
+    /// received from us.
     #[test_log::test]
-    fn short_burst_does_not_shed() {
-        for before in [0, 1_000] {
-            let (cm, addrs) = node_with_neighbours(&SIX_NEIGHBOURS);
-            let victims = victims_per_minute(&cm, &addrs, 60, |minute, _| match minute {
-                0 => 1_000, // past the ramp-up when the burst comes
-                30..32 => 200_000,
-                _ => before,
-            });
-            assert_eq!(victims, vec![None; 60], "{before} B/s before the burst");
+    fn burst_sheds_only_above_five_minutes_worth_of_bytes() {
+        // (bytes per second per peer, minutes, sheds): 144, 252 and 288 MB.
+        for (burst, minutes, sheds) in
+            [(200_000, 2, false), (700_000, 1, false), (800_000, 1, true)]
+        {
+            for (first, before) in [((0, 1_000), 0), ((0, 1_000), 1_000), ((1_000, 0), 0)] {
+                let (cm, addrs) = node_with_neighbours(&SIX_NEIGHBOURS);
+                let victims = victims_with(&cm, &addrs, 6, 60, |minute, _| match minute {
+                    0 => first, // past the ramp-up when the burst comes
+                    _ if (30..30 + minutes).contains(&minute) => (0, burst),
+                    _ => (0, before),
+                });
+                assert_eq!(
+                    victims.iter().any(Option::is_some),
+                    sheds,
+                    "{burst} B/s for {minutes} min, before it {first:?} and {before}"
+                );
+            }
         }
+    }
+
+    /// Silent peers count as using nothing when the use of a new peer is
+    /// guessed. Guessing from the one busy peer alone would make a node at half
+    /// its limit look overloaded as soon as a peer joins.
+    #[test_log::test]
+    fn new_peer_among_silent_ones_is_not_taken_for_a_busy_one() {
+        let (cm, addrs) = node_with_neighbours(&SIX_NEIGHBOURS);
+        let victims = victims_per_minute(&cm, &addrs, 40, |minute, peer| match (peer, minute) {
+            (0, _) => 500_000,
+            (1, 0..30) => 0, // joins at minute 30
+            (1, _) => 100,
+            (_, 0) => 1_000,
+            _ => 0,
+        });
+        assert_eq!(victims, vec![None; 40]);
+    }
+
+    /// With too many connections but little traffic, a silent peer goes before
+    /// one that is in use.
+    #[test_log::test]
+    fn over_max_drops_a_silent_peer_before_a_used_one() {
+        let (cm, addrs) = node_with_neighbours(&SIX_NEIGHBOURS);
+        let used = addrs[3];
+        route_through(&cm, &[used]);
+        let over_max = cm.max_connections + 1;
+        let victims = victims_with(&cm, &addrs, over_max, 30, |minute, peer| match peer {
+            3 => (0, 1_000),
+            _ if minute == 0 => (0, 1_000),
+            _ => (0, 0),
+        });
+        let victim = victims[29].expect("a node over its maximum drops a peer");
+        assert_ne!(victim, used);
     }
 
     /// Dropping a peer that has sent nothing lately sheds no load, so an
@@ -12744,7 +12804,7 @@ mod lattice_probe_state_machine_tests {
 mod instant_now_pin_test {
     /// Number of bare `Instant::now()` call sites expected in this file, all
     /// in test code. Production code must use `self.time_source.now()`.
-    /// 6 in `gateway_version_probe_predicate_tests` + 13 in
+    /// 6 in `gateway_version_probe_predicate_tests` + 14 in
     /// `resource_meter_bridge_tests` (#3453) + 4 in `renewal_capacity_tests`
     /// (#5564).
     const EXPECTED_BARE_INSTANT_NOW: usize = 24;

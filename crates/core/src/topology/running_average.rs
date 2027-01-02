@@ -248,8 +248,8 @@ impl RunningAverage {
     }
 
     /// Mean rate over the last [`RATE_WINDOW`], or since the oldest retained
-    /// sample if that is more recent. `None` if nothing was reported for that
-    /// time.
+    /// sample if that is more recent: zero for a source that was silent all that
+    /// time, `None` only for one that never reported.
     ///
     /// A sample stands for the time from its timestamp to the next sample, at
     /// most [`RATE_SAMPLE_MAX_SPAN`]. One that began before the window counts
@@ -258,7 +258,7 @@ impl RunningAverage {
     pub(crate) fn get_rate_at_time(&self, now: Instant) -> Option<Rate> {
         const MINIMUM_TIME_WINDOW: Duration = Duration::from_secs(1);
         let (oldest, _) = self.samples.front()?;
-        let mut sum = None;
+        let mut sum = 0.0;
         let mut samples = self.samples.iter().peekable();
         while let Some((at, value)) = samples.next() {
             let before_window = now
@@ -276,12 +276,12 @@ impl RunningAverage {
                 }
                 1.0 - before_window.as_secs_f64() / span.as_secs_f64()
             };
-            *sum.get_or_insert(0.0) += value * share;
+            sum += value * share;
         }
         let divisor = now
             .saturating_duration_since(*oldest)
             .clamp(MINIMUM_TIME_WINDOW, RATE_WINDOW);
-        sum.map(|sum| Rate::new(sum, divisor))
+        Some(Rate::new(sum, divisor))
     }
 
     /// Cost-axis rate read for the cost-pressure eviction trigger
@@ -926,8 +926,8 @@ mod tests {
         assert_eq!(rate(&avg, 60), Some(500.0));
         assert_eq!(rate(&avg, window), Some(100.0));
         assert_eq!(rate(&avg, window + 15), Some(75.0));
-        assert_eq!(rate(&avg, window + 60), None);
-        assert_eq!(rate(&avg, 100 * window), None);
+        assert_eq!(rate(&avg, window + 60), Some(0.0));
+        assert_eq!(rate(&avg, 100 * window), Some(0.0));
 
         // The next sample ends it sooner.
         avg.insert_with_time(t0 + Duration::from_secs(20), 0.0);

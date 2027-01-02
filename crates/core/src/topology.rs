@@ -651,6 +651,7 @@ impl TopologyManager {
             RateProportion::new(MAXIMUM_DESIRED_RESOURCE_USAGE_PROPORTION);
 
         let (resource_type, usage_proportion) = self.calculate_usage_proportion(at_time);
+        let overloaded = usage_proportion > decrease_usage_if_above;
 
         // Track whether we should suppress topology swaps. Swaps should NOT
         // fire when resource usage is high and we're pinned at min_connections
@@ -666,7 +667,13 @@ impl TopologyManager {
                 "Above max connections, removing"
             );
             self.update_connection_acquisition_strategy(ConnectionAcquisitionStrategy::Slow);
-            Ok(self.select_connections_to_remove(&resource_type, at_time, my_location, neighbors))
+            Ok(self.select_connections_to_remove(
+                &resource_type,
+                overloaded,
+                at_time,
+                my_location,
+                neighbors,
+            ))
         } else if usage_proportion < increase_usage_if_below {
             // Cap growth: low bandwidth above this threshold likely reflects low
             // demand (few contract operations), not insufficient connections.
@@ -692,7 +699,7 @@ impl TopologyManager {
                 let locations = Self::sample_targets(my_location, idle_neighbors, 1);
                 Ok(TopologyAdjustment::AddConnections(locations))
             }
-        } else if usage_proportion > decrease_usage_if_above {
+        } else if overloaded {
             if current_connections <= self.limits.min_connections {
                 debug!(
                     current_connections,
@@ -709,6 +716,7 @@ impl TopologyManager {
                 );
                 Ok(self.select_connections_to_remove(
                     &resource_type,
+                    overloaded,
                     at_time,
                     my_location,
                     neighbors,
@@ -843,9 +851,14 @@ impl TopologyManager {
         self.connection_acquisition_strategy = new_strategy;
     }
 
+    /// The peer to drop, judged by its use of `resource_type`. `overloaded` says
+    /// that the node uses too much of it. A peer that uses none is then no
+    /// candidate, since dropping it would relieve nothing. When there are only
+    /// too many connections, such a peer is a good one to drop.
     fn select_connections_to_remove(
         &mut self,
-        exceeded_usage_for_resource_type: &ResourceType,
+        resource_type: &ResourceType,
+        overloaded: bool,
         at_time: Instant,
         my_location: &Option<Location>,
         neighbor_locations: &BTreeMap<Location, Vec<Connection>>,
@@ -907,10 +920,10 @@ impl TopologyManager {
         }
         let mut candidates = Vec::new();
 
-        for (source, source_usage) in self
-            .meter
-            .get_usage_rates(exceeded_usage_for_resource_type, at_time)
-        {
+        for (source, source_usage) in self.meter.get_usage_rates(resource_type, at_time) {
+            if overloaded && source_usage.per_second() <= 0.0 {
+                continue;
+            }
             if let Some(times) = self.source_creation_times.get(&source) {
                 if at_time.duration_since(times.created) <= SOURCE_RAMP_UP_DURATION {
                     continue;
@@ -3249,7 +3262,7 @@ mod tests {
         // Report inbound-bandwidth usage: protected edges get tiny usage (most
         // prunable by routing_value), the farther peers get large usage.
         let at_time = Instant::now();
-        let report_time = at_time - SOURCE_RAMP_UP_DURATION - Duration::from_secs(30);
+        let created = at_time - SOURCE_RAMP_UP_DURATION - Duration::from_secs(30);
         for (peer, amount) in [
             (&succ_near_peer, 1.0_f64),
             (&pred_near_peer, 1.0),
@@ -3259,13 +3272,13 @@ mod tests {
         ] {
             let src = AttributionSource::Peer(peer.clone());
             for seconds in 1..600u64 {
-                let t = report_time - Duration::from_secs(600 - seconds);
+                let t = at_time - Duration::from_secs(600 - seconds);
                 tm.meter
                     .report(&src, ResourceType::InboundBandwidthBytes, amount, t);
             }
             // Backdate the source creation time out of the ramp-up window.
             tm.source_creation_times
-                .insert(src, SourceTimes::new(report_time));
+                .insert(src, SourceTimes::new(created));
         }
         // Give the protected peers essentially no routing usefulness and the
         // far peers plenty, so the composite score ranks the protected edges as
@@ -3280,6 +3293,7 @@ mod tests {
 
         let adj = tm.select_connections_to_remove(
             &ResourceType::InboundBandwidthBytes,
+            true,
             at_time,
             &Some(my_location),
             &nb,
@@ -3590,21 +3604,22 @@ mod tests {
             let mut tm = loss_manager(5, 200);
             tm.set_link_quality(quality.clone());
             tm.set_lossy_peers(lossy);
-            let report_time = at_time - SOURCE_RAMP_UP_DURATION - Duration::from_secs(30);
+            let created = at_time - SOURCE_RAMP_UP_DURATION - Duration::from_secs(30);
             for (i, (_, peer)) in peers.iter().enumerate() {
                 let src = AttributionSource::Peer(peer.clone());
                 // Distinct usage, so the choice without loss is well defined.
                 let amount = 1000.0 * (i + 1) as f64;
                 for seconds in 1..600u64 {
-                    let t = report_time - Duration::from_secs(600 - seconds);
+                    let t = at_time - Duration::from_secs(600 - seconds);
                     tm.meter
                         .report(&src, ResourceType::InboundBandwidthBytes, amount, t);
                 }
                 tm.source_creation_times
-                    .insert(src, SourceTimes::new(report_time));
+                    .insert(src, SourceTimes::new(created));
             }
             let adj = tm.select_connections_to_remove(
                 &ResourceType::InboundBandwidthBytes,
+                true,
                 at_time,
                 &Some(my_loc),
                 &nb,
