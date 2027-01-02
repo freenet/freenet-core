@@ -422,9 +422,9 @@ impl Drop for StreamProgressGuard {
 /// confirm, and freenet/freenet-core#5458 for the still-open question of
 /// making the downstream reply itself reliable.
 ///
-/// **Dead first hop:** a stall is still ONE attempt, but an attempt known
+/// **Dead or busy first hop:** a stall is still ONE attempt, but an attempt known
 /// not to have left this node (dispatch failure, first-hop disconnect before a
-/// reply) may be retried on another peer, within one shared
+/// reply) or answered with a refusal (`is_retryable_put_cause`) may be retried on another peer, within one shared
 /// `STREAMING_ATTEMPT_TIMEOUT_CAP` budget for the whole PUT. If every candidate
 /// then fails the client gets the failure, not the #5458 local success.
 ///

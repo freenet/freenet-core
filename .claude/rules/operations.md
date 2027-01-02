@@ -460,9 +460,10 @@ with `OpError::HostingFull`, answered as `PUT_RELAY_OVERLOADED_CAUSE`.
 A relay that refuses a streaming PUT's announcement, or evicts the driver
 waiting for its stream (`put::stream_admission`), answers
 `STREAM_ADMISSION_REFUSED_CAUSE`, which `is_retryable_put_cause` also matches.
-Both also abandon the claim (a refusal through `cancel_refused_stream`), so the
-payload, which the originator sends again to its next peer, is cancelled rather
-than received.
+A refusal does not stop the payload, which its sender has already begun to send:
+until that ends, its fragments also count as progress for the PUT's next attempt
+(one `StreamProgress` per PUT), so a stall there can be noticed late, though
+never past the shared budget.
 A new "this peer cannot take it now" cause belongs in that predicate too.
 The node's own PUT whose client-lane store is refused fails at once with
 `ContractQueueFull`. No path reports success without a stored copy.

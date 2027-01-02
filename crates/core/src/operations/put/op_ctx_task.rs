@@ -463,6 +463,13 @@ pub(crate) const PUT_NO_REACHABLE_PEER_CAUSE: &str = "PUT was stored locally on 
      not be propagated to any reachable peer (a re-PUT of the same version will be \
      rejected as not newer)";
 
+/// Like [`PUT_NO_REACHABLE_PEER_CAUSE`], when a peer was reached but refused the
+/// PUT. It does not say the PUT went nowhere: a refusal can come from beyond a
+/// hop that kept a copy.
+pub(crate) const PUT_NO_PEER_TOOK_IT_CAUSE: &str = "PUT was stored locally on this node but no \
+     peer asked could take it (a re-PUT of the same version will be rejected as \
+     not newer)";
+
 /// PUT driver has exactly two outcomes — no `SkipAlreadyDelivered` because
 /// PUT doesn't use `NodeEvent::LocalPutComplete` (the driver owns local
 /// completion delivery directly).
@@ -735,7 +742,7 @@ async fn drive_client_put_inner(
         last_failure_refused: bool,
         /// An attempt after an undelivered or refused one finished locally
         /// because no peer was left to forward to.
-        isolated_after_undelivered: bool,
+        isolated_after_not_taken: bool,
         /// When the driver started, on the streaming `TimeSource` (the clock
         /// the ceiling sleep uses; `tokio::time::Instant` would not advance
         /// under VirtualTime). Streaming retries share one budget
@@ -776,13 +783,13 @@ async fn drive_client_put_inner(
         /// hold the contract, so the PUT fails (it is stored locally, which the
         /// cause says).
         fn isolated_terminal(&mut self) -> AttemptOutcome<<Self as RetryDriver>::Terminal> {
-            self.isolated_after_undelivered = true;
-            AttemptOutcome::Terminal((
-                Err(PutTerminalError::from_wire(
-                    PUT_NO_REACHABLE_PEER_CAUSE.to_string(),
-                )),
-                None,
-            ))
+            self.isolated_after_not_taken = true;
+            let cause = if self.refused_attempts > 0 {
+                PUT_NO_PEER_TOOK_IT_CAUSE
+            } else {
+                PUT_NO_REACHABLE_PEER_CAUSE
+            };
+            AttemptOutcome::Terminal((Err(PutTerminalError::from_wire(cause.to_string())), None))
         }
     }
 
@@ -1045,7 +1052,8 @@ async fn drive_client_put_inner(
         // contracts (the dominant streaming-PUT consumer today) are
         // content-addressed, so the WS client's outer retry handles
         // transient peer failure with no correctness loss. See
-        // freenet-git#53.
+        // freenet-git#53. An undelivered or refused attempt raises this
+        // (`advancement_cap`), within one shared 600s budget.
         MAX_PEER_ADVANCEMENTS_STREAMING
     } else {
         MAX_PEER_ADVANCEMENTS_NON_STREAMING
@@ -1101,7 +1109,7 @@ async fn drive_client_put_inner(
         last_failure_undelivered: false,
         refused_attempts: 0,
         last_failure_refused: false,
-        isolated_after_undelivered: false,
+        isolated_after_not_taken: false,
         started,
         next_ceiling: crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP,
     };
@@ -1220,7 +1228,7 @@ async fn drive_client_put_inner(
                         .stream_progress
                         .as_ref()
                         .is_some_and(|p| p.handle().local_store_committed()),
-                    driver.isolated_after_undelivered,
+                    driver.isolated_after_not_taken,
                 );
             if locally_stored {
                 tracing::info!(
@@ -3240,17 +3248,6 @@ fn relay_put_error_cause(err: &OpError) -> String {
     } else {
         bound_cause(err.to_string())
     }
-}
-
-/// Cancel the payload of a streaming PUT this relay refused. Nobody here will
-/// claim it, and the originator sends it again to its next peer, so without this
-/// the node would receive all of it and park it until the orphan GC. Call it
-/// after the reply, so the sender normally learns of the refusal before its
-/// stream ends.
-fn cancel_refused_stream(op_manager: &OpManager, upstream_addr: SocketAddr, stream_id: StreamId) {
-    op_manager
-        .orphan_stream_registry()
-        .abandon_claim(upstream_addr, stream_id);
 }
 
 /// RAII guard that decrements `RELAY_PUT_INFLIGHT`, bumps
@@ -6489,7 +6486,6 @@ where
                         "PUT streaming relay: could not report the refusal upstream"
                     );
                 }
-                cancel_refused_stream(&op_manager, upstream_addr, stream_id);
                 return Ok(());
             }
         }
@@ -6556,7 +6552,6 @@ where
                         "PUT streaming relay: could not report the refusal upstream"
                     );
                 }
-                cancel_refused_stream(&op_manager, upstream_addr, stream_id);
                 return Ok(());
             }
         }
@@ -10936,7 +10931,7 @@ mod tests {
     /// attempt, and the `Exhausted` local-success decision reads exactly that
     /// flag. Every check is bounded to the function or arm it names.
     ///
-    /// FALSIFY: pass `false` (or `driver.isolated_after_undelivered`) as the
+    /// FALSIFY: pass `false` (or `driver.isolated_after_not_taken`) as the
     /// third argument at the `Exhausted` call site; move a `= true;` setter
     /// into `on_attempt_timed_out`; drop the reset in `new_attempt_tx`.
     #[test]
@@ -11011,8 +11006,8 @@ mod tests {
             .expect("the Done(Err) arm");
         let squashed: String = done_err.split_whitespace().collect();
         assert!(
-            squashed.contains("driver.isolated_after_undelivered,);"),
-            "the Done(Err) decision must read `isolated_after_undelivered`"
+            squashed.contains("driver.isolated_after_not_taken,);"),
+            "the Done(Err) decision must read `isolated_after_not_taken`"
         );
     }
 
@@ -16359,59 +16354,6 @@ mod relay_sender_bound_tests {
         }
     }
 
-    /// A refused announcement's payload is cancelled, whether it arrived before
-    /// the refusal or comes after it, and whichever cap refused it. The
-    /// originator sends it again to another peer, so receiving it is waste.
-    ///
-    /// FALSIFY: drop `cancel_refused_stream` at either refusal site.
-    #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn a_refused_announcement_cancels_its_stream() {
-        let label = "relay-put-streaming-refusal-cancels";
-        let (op_manager, rx, _peers, _guards, _store) =
-            op_manager_with_peers_and_store(label, 3).await;
-        let sent = record_sends(rx);
-        let key = crate::operations::test_utils::make_test_contract(label.as_bytes()).key();
-
-        let stream_capped = SocketAddr::new([198, 51, 100, 1].into(), 1000);
-        let mut stream_permits = Vec::new();
-        while let Ok(permit) = op_manager
-            .relay_put_stream_admission
-            .try_admit(stream_capped)
-        {
-            stream_permits.push(permit);
-        }
-        let driver_capped = SocketAddr::new([198, 51, 100, 2].into(), 1000);
-        let mut driver_permits = Vec::new();
-        while let Ok(permit) = op_manager
-            .relay_driver_admission
-            .try_admit_logged(driver_capped, "test")
-        {
-            driver_permits.push(permit);
-        }
-
-        let registry = op_manager.orphan_stream_registry();
-        for (what, from) in [("stream cap", stream_capped), ("driver cap", driver_capped)] {
-            for arrives_first in [true, false] {
-                let stream_id = StreamId::next();
-                let handle = StreamHandle::new(stream_id, 64);
-                if arrives_first {
-                    registry.register_test_orphan(from, stream_id, handle.clone());
-                }
-                let tx = Transaction::new::<PutMsg>();
-                announce(&op_manager, tx, stream_id, key, from).await;
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                assert_eq!(errors_to(&sent, tx, from), 1, "{what}: refused");
-                if !arrives_first {
-                    registry.register_test_orphan(from, stream_id, handle.clone());
-                }
-                assert!(
-                    handle.is_cancelled(),
-                    "{what}, arrives_first={arrives_first}: the payload must be cancelled"
-                );
-            }
-        }
-    }
-
     /// The permit covers only the unclaimed phase: once the stream is claimed
     /// the slot is free, while the driver goes on assembling and forwarding.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -18283,6 +18225,8 @@ mod overloaded_first_hop_failover_tests {
         Overloaded,
         /// The hop awaits too many streams already.
         StreamRefused,
+        /// Any other cause `is_retryable_put_cause` matches.
+        Refused(&'static str),
         Stored,
         /// The loopback relay's own report that its forward could not be
         /// dispatched (what its three dispatch-failure arms emit).
@@ -18386,6 +18330,10 @@ mod overloaded_first_hop_failover_tests {
                             Answer::StreamRefused => NetMessage::from(PutMsg::Error {
                                 id: *id,
                                 cause: STREAM_ADMISSION_REFUSED_CAUSE.to_string(),
+                            }),
+                            Answer::Refused(cause) => NetMessage::from(PutMsg::Error {
+                                id: *id,
+                                cause: cause.to_string(),
                             }),
                             Answer::Stored => NetMessage::from(PutMsg::Response {
                                 id: *id,
@@ -18801,7 +18749,18 @@ mod overloaded_first_hop_failover_tests {
     /// `PutRetryDriver::classify` (one forward).
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn a_refused_streaming_put_tries_another_first_hop() {
-        let scripts: [(&str, Script); 2] = [
+        use crate::operations::relay_admission::{
+            PUT_FORWARD_FAILED_NO_LOCAL_COPY_CAUSE, PUT_RELATED_UNAVAILABLE_CAUSE,
+        };
+        let scripts: [(&str, Script); 4] = [
+            ("put-streaming-related", |attempt| match attempt {
+                0 => Answer::Refused(PUT_RELATED_UNAVAILABLE_CAUSE),
+                _ => Answer::Stored,
+            }),
+            ("put-streaming-no-copy", |attempt| match attempt {
+                0 => Answer::Refused(PUT_FORWARD_FAILED_NO_LOCAL_COPY_CAUSE),
+                _ => Answer::Stored,
+            }),
             ("put-streaming-refused", |attempt| match attempt {
                 0 => Answer::StreamRefused,
                 _ => Answer::Stored,
@@ -18823,6 +18782,11 @@ mod overloaded_first_hop_failover_tests {
             );
             assert_eq!(hops.len(), 2, "{label}: one retry: {hops:?}");
             assert_ne!(hops[0], hops[1], "{label}: not the busy peer again");
+            assert!(
+                crate::operations::route_attempt::driver_test_support::failed_addrs(&op_manager)
+                    .is_empty(),
+                "{label}: a refusal is no route failure"
+            );
         }
     }
 
@@ -18864,6 +18828,11 @@ mod overloaded_first_hop_failover_tests {
             let distinct: HashSet<_> = hops.iter().collect();
             assert_eq!(distinct.len(), hops.len(), "{label}: {hops:?}");
             assert!(store.lock().is_some(), "{label}: the local copy is stored");
+            assert!(
+                crate::operations::route_attempt::driver_test_support::failed_addrs(&op_manager)
+                    .is_empty(),
+                "{label}: a refusal is no route failure"
+            );
         }
     }
 
@@ -18926,7 +18895,9 @@ mod overloaded_first_hop_failover_tests {
             };
             match outcome {
                 DriverOutcome::Publish(Err(err)) => {
-                    assert!(err.to_string().contains("stored locally"), "{label}: {err}")
+                    let err = err.to_string();
+                    assert!(err.contains("stored locally"), "{label}: {err}");
+                    assert!(!err.contains("propagated"), "{label}: {err}");
                 }
                 other @ (DriverOutcome::Publish(_) | DriverOutcome::InfrastructureError(_)) => {
                     panic!("{label}: expected a failure, got {other:?}")
