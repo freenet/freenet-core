@@ -1965,6 +1965,11 @@ async fn list_release_assets_at(download_prefix: &str, tag: &str) -> Result<Rele
     .with_context(|| format!("Failed to fetch {MANIFEST_ASSET} of release {tag}"))?
     .ok_or_else(|| anyhow::anyhow!("Release {tag} does not publish {MANIFEST_ASSET}"))?;
     let checksums = Checksums::parse(&String::from_utf8_lossy(&manifest));
+    // Such as the login page of a captive portal.
+    anyhow::ensure!(
+        !checksums.entries.is_empty(),
+        "{MANIFEST_ASSET} of release {tag} lists no files"
+    );
 
     // The manifest cannot list its own signature. Naming it always means a
     // release without one is refused when the signature is downloaded.
@@ -7386,10 +7391,14 @@ done
         // not count itself.
         let needle = concat!("https://", "api.github.com");
         for (name, src) in [
+            ("auto_update.rs", include_str!("auto_update.rs")),
             ("update.rs", include_str!("update.rs")),
             ("update/staged.rs", include_str!("update/staged.rs")),
         ] {
-            let hits = strip_line_comments_for_pin(src).matches(needle).count();
+            let code = strip_line_comments_for_pin(src);
+            // Comment stripping must leave URLs alone, or this passes on nothing.
+            assert!(code.contains("http://127.0.0.1"), "{name}: URLs were lost");
+            let hits = code.matches(needle).count();
             assert_eq!(hits, 0, "{name} must not request {needle}");
         }
     }
@@ -7478,10 +7487,6 @@ done
             names(listed.unwrap()),
             [MANIFEST_ASSET, SIGSET_ASSET, &freenet]
         );
-        // A captive portal's page names nothing installable.
-        let (_, listed) =
-            list_assets_from(status_code(200).body("<html>Please log in</html>")).await;
-        assert_eq!(names(listed.unwrap()), [MANIFEST_ASSET, SIGSET_ASSET]);
     }
 
     /// A rate limit must stay typed: `fetch_release_assets` holds the release
@@ -7503,8 +7508,14 @@ done
                 Some(std::time::Duration::from_secs(120))
             );
         }
-        for (status, reason) in [(404, "does not publish"), (502, "502")] {
-            let (_, listed) = list_assets_from(status_code(status)).await;
+        // The 200 is a captive portal's login page.
+        for (status, reason) in [
+            (404, "does not publish"),
+            (502, "502"),
+            (200, "lists no files"),
+        ] {
+            let page = "<html>Please log in</html>";
+            let (_, listed) = list_assets_from(status_code(status).body(page)).await;
             let err = listed.unwrap_err();
             assert!(err.downcast_ref::<GithubRateLimitedError>().is_none());
             assert!(!is_release_verification_failure(&err));
@@ -7810,9 +7821,9 @@ done
 
     #[test]
     fn version_verification_binds_freenet_and_bundle_installs() {
-        // Method-bounded structural pins covering the
-        // Linux/Windows binary install path, and the cfg(target_os = "macos")
-        // bundle-swap path (not compiled on Linux CI).
+        // Method-bounded structural pins covering the Linux/Windows binary install
+        // path and the cfg(target_os = "macos") bundle-swap path (not compiled on
+        // Linux CI).
         let src = strip_line_comments_for_pin(include_str!("update.rs"));
         let production = src
             .split_once(concat!("#[cfg(test)]\n", "mod tests {"))

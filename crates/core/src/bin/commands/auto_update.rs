@@ -1833,7 +1833,7 @@ pub(crate) fn clear_update_failures_at(dir: &std::path::Path) {
 //
 // Issue #4073 aggregate-load bounding: every GitHub release poll is gated by an
 // on-disk token bucket so that no combination of restarts, peer signals, or
-// repeated failed installs can make one node hammer the GitHub REST API. The
+// repeated failed installs can make one node hammer GitHub. The
 // buckets are persisted in `state_dir()` (not in memory) precisely so the fresh,
 // short-lived `freenet update` process honours the limit across restarts: an
 // in-memory limiter would reset to full on every relaunch and not bound a
@@ -1872,7 +1872,7 @@ pub(crate) fn clear_update_failures_at(dir: &std::path::Path) {
 pub(crate) const GITHUB_POLL_BUCKET_CAPACITY: f64 = 8.0;
 
 /// Refill interval: one token returns every ~10 minutes, so the sustained poll
-/// rate of any loop is capped at ~6 GitHub REST calls/hour/node per path.
+/// rate of any loop is capped at ~6 GitHub calls/hour/node per path.
 pub(crate) const GITHUB_POLL_REFILL_SECS: f64 = 600.0;
 
 /// On-disk bucket file for the in-process node poll path (`get_latest_version`).
