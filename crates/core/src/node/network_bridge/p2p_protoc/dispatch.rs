@@ -372,6 +372,7 @@ impl P2pConnManager {
                 outbound_stream_id,
                 inbound_handle,
                 metadata,
+                progress,
                 stream_kind,
             }) => EventResult::Event(
                 ConnEvent::PipeStream {
@@ -379,6 +380,7 @@ impl P2pConnManager {
                     outbound_stream_id,
                     inbound_handle,
                     metadata,
+                    progress,
                     stream_kind,
                 }
                 .into(),

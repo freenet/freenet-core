@@ -70,10 +70,11 @@ pub(crate) trait NetworkBridge: Send + Sync {
     /// Like [`Self::send_stream`] but attaches an optional stream-progress
     /// liveness handle (#4001) so the transport records a tick per dispatched
     /// fragment, and an optional `completion_tx` the transport answers with
-    /// how the transfer ended. Used ONLY by the originator-loopback PUT relay:
-    /// the progress handle lets the retry-loop task apply a true
-    /// stream-inactivity timeout, and the completion tells it promptly when the
-    /// transport gave the transfer up (#6592). The default delegates to
+    /// how the transfer ended. Used by PUT relays. At the originator the progress
+    /// handle lets the retry-loop task apply a true stream-inactivity timeout,
+    /// and the completion tells it promptly when the transport gave the transfer
+    /// up (#6592); at a later hop the handle times the wait for the next hop's
+    /// answer (#5446). The default delegates to
     /// [`Self::send_stream`] (handle and `completion_tx` dropped, so a waiter
     /// sees the channel close and learns nothing), keeping mock and
     /// non-streaming bridges unchanged.
@@ -106,6 +107,28 @@ pub(crate) trait NetworkBridge: Send + Sync {
         metadata: Option<bytes::Bytes>,
         stream_kind: outbound_message_mix::OutboundStreamKind,
     ) -> impl Future<Output = ConnResult<()>> + Send;
+
+    /// Like [`Self::pipe_stream`], but the transport records a tick on
+    /// `progress` for each fragment it sends. A PUT relay uses it to tell a next
+    /// hop that is still being sent the payload from one that has it and stays
+    /// silent (#5446). The default drops the handle.
+    fn pipe_stream_with_progress(
+        &self,
+        target_addr: SocketAddr,
+        outbound_stream_id: crate::transport::StreamId,
+        inbound_handle: crate::transport::IncomingStream,
+        metadata: Option<bytes::Bytes>,
+        _progress: Option<crate::operations::stream_progress::StreamProgressHandle>,
+        stream_kind: outbound_message_mix::OutboundStreamKind,
+    ) -> impl Future<Output = ConnResult<()>> + Send {
+        self.pipe_stream(
+            target_addr,
+            outbound_stream_id,
+            inbound_handle,
+            metadata,
+            stream_kind,
+        )
+    }
 }
 
 #[derive(Debug, thiserror::Error, Serialize, Deserialize)]

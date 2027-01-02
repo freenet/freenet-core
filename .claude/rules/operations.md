@@ -215,6 +215,15 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
   → NOT YET MIGRATED: PUT relay's downstream forwarding still labels its own
     send/timeout failures with `record_relay_route_event` (router-only too),
     outside the recorder. Those failures are not in the per-cause counters.
+  → PUT relay whose next hop does not answer (#5446): a streamed payload's
+    wait (`await_streamed_put_reply`) starts again with each fragment that
+    leaves, ends while the upstream still listens, and is
+    `RELAY_PUT_HOP_STAGGER` shorter at each hop, so a hop gives up on a
+    silent one before its own upstream gives up on it. Any new wait for a
+    relayed PUT's answer needs the same order. The hop is labelled only if it
+    had the payload for its whole wait. The relay then answers success if it
+    holds the contract: a PUT `Response` says that a node holds it, not that
+    the whole path confirmed it.
   → Kill switch: `FREENET_ROUTING_LEGACY_LABELS=1` restores the pre-#5657
     labels exactly (`route_attempt::label_mode()`). Any label site outside
     the recorder must branch on `recorder.mode()`.
@@ -426,7 +435,7 @@ connection up, and on a one-peer node that hop is the only retry. A dispatch
 failure clears the hop, so it is never re-asked.
 A code-hash forward (#5707) waits on a transaction of its own, so once the
 loopback relay's wait for it (`relay_put_reply_wait`: grows with the payload,
-capped a minute below the originator's stall watchdog) elapses nothing can answer the
+capped a minute below the originator's stall watchdog, shorter at later hops) elapses nothing can answer the
 attempt: the relay reports `PUT_HOP_TIMED_OUT_CAUSE` and the driver treats it
 as an ambiguous timeout (#3465). A relay path that stops listening for an
 attempt's reply should likewise end the attempt, not leave it to the stall
