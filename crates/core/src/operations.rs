@@ -3031,4 +3031,53 @@ mod admit_hosted_contract_tests {
         );
         assert!(op_manager.ring.is_hosting_contract(&uncond_key));
     }
+
+    /// A hosted contract whose host formation never ran (its code was missing
+    /// when it was admitted) forms a host on the first later access that finds
+    /// state and code on disk, and a formed host never does so again. Here the
+    /// later access is a PUT, which says its state was persisted.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_hosted_contract_forms_a_host_once_when_its_code_arrives() {
+        let node_id = "admit-late-code";
+        let (op_manager, _rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store(node_id, 1).await;
+        let code = crate::operations::test_utils::make_test_contract(b"admit-late-code");
+        let key = code.key();
+        *store.lock() = Some((
+            key,
+            freenet_stdlib::prelude::WrappedState::new(vec![1u8; 8]),
+        ));
+        let access = async |access_type, persisted: bool| {
+            admit_hosted_contract(
+                &op_manager,
+                key,
+                8,
+                access_type,
+                crate::ring::HostingCause::Other,
+                crate::ring::DemandOrigin::Other,
+                crate::ring::AdmissionPolicy::Unconditional,
+                false,
+                persisted,
+                !persisted,
+                false,
+            )
+            .await
+        };
+        let advertised = || op_manager.neighbor_hosting.is_hosted_locally(&key);
+
+        let first = access(crate::ring::AccessType::Get, false).await;
+        assert!(first.is_new && !first.forms_host);
+        let codeless = access(crate::ring::AccessType::Put, true).await;
+        assert!(!codeless.is_new && !codeless.forms_host);
+        assert!(!advertised(), "a host without code is not advertised");
+
+        set_stored_contract(node_id, Some(code));
+        let restored = access(crate::ring::AccessType::Put, true).await;
+        assert!(!restored.is_new && restored.forms_host);
+        assert!(advertised());
+        assert!(op_manager.interest_manager.is_registered_host(&key));
+
+        let refresh = access(crate::ring::AccessType::Get, false).await;
+        assert!(refresh.admitted && !refresh.forms_host, "formed only once");
+    }
 }

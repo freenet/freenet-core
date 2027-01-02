@@ -22696,7 +22696,7 @@ mod outbound_budget_relay_tests {
 mod reply_hosting_gate_tests {
     use super::*;
     use crate::operations::route_attempt::driver_test_support::{
-        lose_stores, op_manager_with_peers_and_store, put_origins, reject_stores,
+        accept_stores, lose_stores, op_manager_with_peers_and_store, put_origins, reject_stores,
         set_put_state_changed, set_stored_contract,
     };
     use crate::operations::test_utils::make_contract_key;
@@ -23039,6 +23039,65 @@ mod reply_hosting_gate_tests {
             // True only if host formation had not registered it already.
             let was_unregistered = op_manager.interest_manager.register_local_hosting(&key);
             assert_eq!(was_unregistered, !code_kept, "{label}");
+        }
+    }
+
+    /// Whether host formation ran for `key`: it is advertised to neighbours and
+    /// registered as hosted for anti-entropy. Asserts that the two agree.
+    fn formed(op_manager: &OpManager, key: &ContractKey) -> bool {
+        let advertised = op_manager.neighbor_hosting.is_hosted_locally(key);
+        assert_eq!(
+            advertised,
+            op_manager.interest_manager.has_local_interest(key)
+        );
+        advertised
+    }
+
+    /// A contract that started being hosted while its code was missing is
+    /// advertised as soon as a later reply brings the code, whether that reply
+    /// carries the held state or a newer one, and not before.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_contract_hosted_without_code_is_advertised_when_the_code_arrives() {
+        let held = || WrappedState::new(vec![5; 8]);
+        let newer = || WrappedState::new(vec![6; 9]);
+        for (label, first_has_code, later_state, code_kept) in [
+            ("gate-late-code-refused", true, held(), true),
+            ("gate-late-code-absent", false, held(), true),
+            ("gate-late-code-newer", true, newer(), true),
+            ("gate-late-code-lost", true, held(), false),
+            ("gate-late-code-newer-lost", true, newer(), false),
+        ] {
+            let (code, key) = contract(27);
+            let (op_manager, _rx, _peers, _guards, store) =
+                op_manager_with_peers_and_store(label, 1).await;
+            *store.lock() = Some((key, held()));
+            let deliver = async |state: WrappedState, code: Option<ContractContainer>| {
+                cache_contract_locally(
+                    &op_manager,
+                    key.id(),
+                    key,
+                    state,
+                    code,
+                    false,
+                    crate::ring::HostingCause::Other,
+                    false,
+                    crate::ring::DemandOrigin::Other,
+                    crate::contract::PutOrigin::GetCacheWrite,
+                )
+                .await
+            };
+
+            reject_stores(label);
+            deliver(held(), first_has_code.then(|| code.clone())).await;
+            assert!(op_manager.ring.is_hosting_contract(&key), "{label}");
+            assert!(!formed(&op_manager, &key), "{label}: no code yet");
+
+            accept_stores(label);
+            if !code_kept {
+                lose_stores(label);
+            }
+            deliver(later_state, Some(code)).await;
+            assert_eq!(formed(&op_manager, &key), code_kept, "{label}");
         }
     }
 
