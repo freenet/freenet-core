@@ -833,6 +833,12 @@ impl ConnectForwardEstimator {
             .map(|p| p.clamp(0.0, 1.0))
     }
 
+    /// The outcomes in the window recorded for the peer at `addr`, oldest first.
+    #[cfg(test)]
+    fn results_for(&self, addr: SocketAddr) -> Vec<f64> {
+        self.estimator.results_for(addr)
+    }
+
     /// Return the sampled PAV curve, data range, event count, and peer adjustment count.
     #[allow(clippy::type_complexity)]
     pub(crate) fn snapshot(&self) -> (Vec<(f64, f64)>, (f64, f64), usize, usize) {
@@ -1641,9 +1647,22 @@ impl<'a> RelayEnv<'a> {
 ///
 /// Only a report from the joiner's side uses an answer up
 /// (`WaiterReply::UpstreamConnectFailed`), since that side made the punch.
+///
+/// Each answer is kept with the hop that supplied it, so that the report counts
+/// against that hop even if the relay has moved on to another one since.
 #[derive(Debug, Default)]
 pub(crate) struct RelayedAcceptors {
-    addrs: Vec<SocketAddr>,
+    answers: Vec<RelayedAnswer>,
+}
+
+/// One acceptor answer a relay passed upstream.
+#[derive(Debug, PartialEq)]
+pub(crate) struct RelayedAnswer {
+    acceptor: SocketAddr,
+    /// The hop the relay was forwarding to when the answer came. A reply does
+    /// not say which hop sent it, so a late one from an earlier hop is taken
+    /// for the current hop's. `None` if the relay had no hop then.
+    pub(crate) hop: Option<PeerKeyLocation>,
 }
 
 impl RelayedAcceptors {
@@ -1651,25 +1670,23 @@ impl RelayedAcceptors {
     /// sending more cannot grow this.
     const MAX: usize = 64;
 
-    /// Record an acceptor answer relayed upstream.
-    pub(crate) fn relayed(&mut self, acceptor: Option<SocketAddr>) {
-        if let Some(addr) = acceptor {
-            if self.addrs.len() < Self::MAX && !self.addrs.contains(&addr) {
-                self.addrs.push(addr);
+    /// Record an acceptor answer from `hop` relayed upstream. An acceptor that
+    /// is already recorded stays with the hop that named it first.
+    pub(crate) fn relayed(&mut self, acceptor: Option<SocketAddr>, hop: Option<PeerKeyLocation>) {
+        if let Some(acceptor) = acceptor {
+            if self.answers.len() < Self::MAX
+                && !self.answers.iter().any(|a| a.acceptor == acceptor)
+            {
+                self.answers.push(RelayedAnswer { acceptor, hop });
             }
         }
     }
 
-    /// Whether a report of `failed` is backed by a relayed answer, consuming
-    /// that answer so it backs no other report.
-    pub(crate) fn take_backing(&mut self, failed: SocketAddr) -> bool {
-        match self.addrs.iter().position(|a| *a == failed) {
-            Some(i) => {
-                self.addrs.swap_remove(i);
-                true
-            }
-            None => false,
-        }
+    /// The relayed answer that backs a report of `failed`, if there is one. It
+    /// is removed, so it backs no other report.
+    pub(crate) fn take_backing(&mut self, failed: SocketAddr) -> Option<RelayedAnswer> {
+        let i = self.answers.iter().position(|a| a.acceptor == failed)?;
+        Some(self.answers.swap_remove(i))
     }
 }
 
@@ -5706,19 +5723,37 @@ mod tests {
         let b: SocketAddr = "198.51.100.31:5000".parse().unwrap();
         let never: SocketAddr = "198.51.100.32:5000".parse().unwrap();
         let mut relayed = RelayedAcceptors::default();
-        assert!(!relayed.take_backing(a), "nothing relayed yet");
-        relayed.relayed(Some(a));
-        relayed.relayed(Some(a));
-        relayed.relayed(None);
-        relayed.relayed(Some(b));
-        assert!(!relayed.take_backing(never));
-        assert!(relayed.take_backing(a));
-        assert!(
-            !relayed.take_backing(a),
+        assert_eq!(relayed.take_backing(a), None, "nothing relayed yet");
+        relayed.relayed(Some(a), None);
+        relayed.relayed(Some(a), None);
+        relayed.relayed(None, None);
+        relayed.relayed(Some(b), None);
+        assert_eq!(relayed.take_backing(never), None);
+        assert!(relayed.take_backing(a).is_some());
+        assert_eq!(
+            relayed.take_backing(a),
+            None,
             "one answer must not back a second (echoed) report"
         );
-        assert!(relayed.take_backing(b));
-        assert!(!relayed.take_backing(b));
+        assert!(relayed.take_backing(b).is_some());
+        assert_eq!(relayed.take_backing(b), None);
+    }
+
+    /// An answer is returned with the hop that supplied it: the first one to name
+    /// the acceptor, until a report has used that answer up.
+    #[test]
+    fn relayed_acceptors_keep_the_hop_that_answered_first() {
+        let a: SocketAddr = "198.51.100.30:5000".parse().unwrap();
+        let b: SocketAddr = "198.51.100.31:5000".parse().unwrap();
+        let (first, second) = (make_peer(5101), make_peer(5102));
+        let mut relayed = RelayedAcceptors::default();
+        relayed.relayed(Some(a), Some(first.clone()));
+        relayed.relayed(Some(b), Some(second.clone()));
+        relayed.relayed(Some(a), Some(second.clone()));
+        assert_eq!(relayed.take_backing(a).unwrap().hop, Some(first));
+        assert_eq!(relayed.take_backing(b).unwrap().hop, Some(second.clone()));
+        relayed.relayed(Some(a), Some(second.clone()));
+        assert_eq!(relayed.take_backing(a).unwrap().hop, Some(second));
     }
 
     /// A downstream peer sending many answers cannot grow the record
@@ -5727,9 +5762,9 @@ mod tests {
     fn relayed_acceptors_stay_bounded() {
         let mut relayed = RelayedAcceptors::default();
         for port in 0..(RelayedAcceptors::MAX as u16 + 10) {
-            relayed.relayed(Some(SocketAddr::from(([198, 51, 100, 40], port))));
+            relayed.relayed(Some(SocketAddr::from(([198, 51, 100, 40], port))), None);
         }
-        assert_eq!(relayed.addrs.len(), RelayedAcceptors::MAX);
+        assert_eq!(relayed.answers.len(), RelayedAcceptors::MAX);
     }
 
     fn run_relay(state: &mut RelayState, ctx: &TestRelayContext) -> RelayActions {
