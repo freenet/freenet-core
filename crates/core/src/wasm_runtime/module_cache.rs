@@ -158,8 +158,8 @@ const MAX_IDLE_EVICTIONS_PER_SWEEP: usize = 64;
 /// One cached value with what eviction needs to know about it.
 struct CacheEntry<V> {
     value: V,
-    /// Captured at insert time so eviction accounting never re-measures
-    /// (re-measuring a `Module` would require an expensive `serialize()`).
+    /// Captured at insert time, so eviction subtracts exactly what insertion
+    /// added.
     size_bytes: usize,
     /// Last insert or hit, by the cache's `clock`. Every update also moves the
     /// entry to the MRU end, so LRU order is also `last_used` order.
@@ -1361,7 +1361,7 @@ pub(crate) fn read_own_rss_bytes() -> Option<usize> {
     #[cfg(target_os = "linux")]
     {
         let status = std::fs::read_to_string("/proc/self/status").ok()?;
-        parse_status_vmrss_bytes(&status)
+        parse_status_kib_field(&status, "VmRSS:")
     }
     #[cfg(windows)]
     {
@@ -1377,11 +1377,26 @@ pub(crate) fn read_own_rss_bytes() -> Option<usize> {
     }
 }
 
-/// Pure parse of `VmRSS` (KiB) from `/proc/self/status` contents into bytes.
+/// The anonymous part of this process's resident set (`RssAnon`): heap, thread
+/// stacks and WASM memories, without file-backed pages. Linux only.
+pub(crate) fn read_own_anon_rss_bytes() -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        parse_status_kib_field(&status, "RssAnon:")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Pure parse of one KiB field (`name` includes the colon) from
+/// `/proc/self/status` contents into bytes.
 #[cfg(target_os = "linux")]
-fn parse_status_vmrss_bytes(status: &str) -> Option<usize> {
+fn parse_status_kib_field(status: &str, name: &str) -> Option<usize> {
     for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
+        if let Some(rest) = line.strip_prefix(name) {
             let kib: usize = rest.split_whitespace().next()?.parse().ok()?;
             return kib.checked_mul(1024);
         }
@@ -1881,8 +1896,15 @@ mod tests {
     #[test]
     fn parse_status_vmrss_reads_kib_as_bytes() {
         let sample = "Name:\tfreenet\nVmPeak:\t 123456 kB\nVmRSS:\t   654321 kB\nThreads:\t8\n";
-        assert_eq!(parse_status_vmrss_bytes(sample), Some(654321 * 1024));
-        assert_eq!(parse_status_vmrss_bytes("VmPeak:\t 123 kB\n"), None);
+        assert_eq!(
+            parse_status_kib_field(sample, "VmRSS:"),
+            Some(654321 * 1024)
+        );
+        assert_eq!(parse_status_kib_field("VmPeak:\t 123 kB\n", "VmRSS:"), None);
+        assert_eq!(
+            parse_status_kib_field("VmRSS:\t 9 kB\nRssAnon:\t 7 kB\n", "RssAnon:"),
+            Some(7 * 1024)
+        );
     }
 
     /// #5329 review: `GlobalMemoryStatusEx`'s `(BOOL, DWORDLONG)` -> RAM-bytes

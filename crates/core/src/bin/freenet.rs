@@ -3205,6 +3205,26 @@ fn disable_transparent_huge_pages() {
     };
 }
 
+/// The statistics of this binary's global allocator, for `router_snapshot`.
+///
+/// There is no musl version, because a release build of mimalloc has nothing
+/// usable to report: it does not count live allocations (`MI_STAT=0`), and its
+/// committed-bytes counter keeps counting pages it has returned to the OS.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn allocator_stats() -> freenet::AllocatorStats {
+    use tikv_jemalloc_ctl::{epoch, stats};
+    // jemalloc serves these from a snapshot that only `epoch` refreshes.
+    if epoch::advance().is_err() {
+        return freenet::AllocatorStats::default();
+    }
+    let bytes = |read: tikv_jemalloc_ctl::Result<usize>| read.ok().map(|n| n as u64);
+    freenet::AllocatorStats {
+        allocated_bytes: bytes(stats::allocated::read()),
+        active_bytes: bytes(stats::active::read()),
+        resident_bytes: bytes(stats::resident::read()),
+    }
+}
+
 /// Log the umask override at INFO once the tracing subscriber is up.
 /// Operators who configured a non-default umask via systemd `UMask=`,
 /// a wrapper script, or a login shell see the override in normal logs
@@ -3246,6 +3266,10 @@ fn main() {
     // `PR_SET_THP_DISABLE` blocks kernel-driven promotion as well).
     #[cfg(all(target_os = "linux", target_env = "musl"))]
     disable_transparent_huge_pages();
+
+    // See `allocator_stats` for why only jemalloc builds have one.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    freenet::set_allocator_stats_source(allocator_stats);
 
     use commands::auto_update::{
         EXIT_CODE_UPDATE_NEEDED, EXIT_CODE_UPDATE_TASK_ENDED, SupervisorStatus, UpdateNeededError,
@@ -7396,6 +7420,49 @@ mod tests {
                 "jemalloc did not apply opt.max_background_threads=1"
             );
         }
+    }
+
+    /// The gauges must follow the heap: a large live buffer shows up, and goes
+    /// away from the live count once freed. Uses 256 MiB so that other tests
+    /// allocating in parallel do not hide it.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn allocator_stats_follow_a_large_allocation() {
+        const BUF: u64 = 256 * 1024 * 1024;
+        const SEEN: u64 = BUF / 2;
+        let read = || {
+            let stats = super::allocator_stats();
+            (
+                stats.allocated_bytes.expect("jemalloc allocated"),
+                stats.active_bytes.expect("jemalloc active"),
+                stats.resident_bytes.expect("jemalloc resident"),
+            )
+        };
+        let (before, ..) = read();
+        let buf = std::hint::black_box(vec![0x5Au8; BUF as usize]);
+        let (allocated, active, resident) = read();
+        drop(buf);
+        let (after, ..) = read();
+
+        assert!(allocated >= before + SEEN);
+        assert!(allocated <= active && active <= resident);
+        assert!(after + SEEN <= allocated);
+    }
+
+    /// Pin: without the registration, or with it after the node has run, the
+    /// gauges are silently absent.
+    #[test]
+    fn main_registers_the_allocator_stats_source_before_the_node_runs() {
+        let main = fn_body(include_str!("freenet.rs"), "fn main() {");
+        let line = |statement: &str| {
+            main.lines()
+                .position(|l| l.trim() == statement)
+                .unwrap_or_else(|| panic!("main has no line `{statement}`"))
+        };
+        assert!(
+            line("freenet::set_allocator_stats_source(allocator_stats);")
+                < line("match freenet_main() {")
+        );
     }
 
     #[cfg(all(target_os = "linux", target_env = "musl"))]

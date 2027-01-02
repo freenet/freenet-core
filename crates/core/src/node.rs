@@ -150,6 +150,8 @@ pub(crate) mod outbound_budget;
 mod p2p_impl;
 mod request_router;
 pub(crate) mod resource_metrics;
+#[doc(hidden)]
+pub use resource_metrics::{AllocatorStats, set_allocator_stats_source};
 pub(crate) mod testing_impl;
 
 #[doc(hidden)]

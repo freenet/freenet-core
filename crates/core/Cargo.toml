@@ -280,7 +280,8 @@ libc = { workspace = true }  # For sendmmsg syscall batching on Linux
 # Only for linux-gnu targets (jemalloc does not build on musl).
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 tikv-jemallocator = { workspace = true }
-tikv-jemalloc-ctl = { workspace = true, optional = true }
+# Read by the `freenet` binary for the allocator gauges in `router_snapshot`.
+tikv-jemalloc-ctl = { workspace = true }
 
 # mimalloc replaces musl's mallocng on Linux musl builds, avoiding
 # mallocng's multi-threaded lock contention while purging freed pages back to
@@ -421,7 +422,7 @@ simulation_tests = ["testing", "dep:turmoil", "tokio/test-util"]
 nightly_tests = []
 # jemalloc heap profiling (unix only). Adds profiling support on top of the always-enabled jemalloc allocator.
 # Enable with MALLOC_CONF="prof:true,lg_prof_sample:19" and send SIGUSR1 to dump heap profiles.
-jemalloc-prof = ["tikv-jemallocator/profiling", "dep:tikv-jemalloc-ctl"]
+jemalloc-prof = ["tikv-jemallocator/profiling"]
 # WASM runtime backend
 wasmtime-backend = ["dep:wasmtime", "dep:rayon"]
 # Test builds only, never a release: `FREENET_TEST_QUIC_PANIC` injects a panic

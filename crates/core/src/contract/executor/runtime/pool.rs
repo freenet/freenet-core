@@ -290,7 +290,8 @@ struct ExecutorFactory {
     /// executor 0's ever filled. Pool-owned so a replacement executor inherits
     /// the warm cache instead of starting cold.
     shared_summary_cache: super::SharedSummaryCache,
-    /// Delta twin of `shared_summary_cache`.
+    /// Delta twin of `shared_summary_cache`, whose size stops growing with the
+    /// pool at a fixed cap (`pool_delta_budget_for`).
     shared_delta_cache: super::SharedDeltaCache,
     /// Sender for delegate notifications (cloned into each executor and replacements).
     delegate_notification_tx: super::DelegateNotificationSender,
@@ -887,8 +888,8 @@ impl RuntimePool {
 
         // One summary cache and one delta cache for the whole pool (#5795),
         // each sized to the aggregate the node already declares for them
-        // (`pool_size × per-executor budget`, see `declared_cache_ceiling`). The
-        // declared ceiling is unchanged, but resident memory can now approach it
+        // (`pool_size × per-executor budget`, for deltas up to a fixed cap; see
+        // `declared_cache_ceiling`). Resident memory can approach that budget
         // (with per-executor caches only executor 0's slice ever filled). A
         // single entry is still capped at ONE executor's budget, so a large
         // contract-controlled summary/delta cannot be admitted just because the
@@ -3135,8 +3136,9 @@ mod tests {
             delta_budget,
             super::super::pool_delta_budget_for(effective_ram, POOL)
         );
-        // The aggregate is exactly POOL per-executor budgets, and a single entry
-        // is capped at ONE of them.
+        // The aggregate is exactly POOL per-executor budgets (this POOL is too
+        // small for the delta cap to bind), and a single entry is capped at ONE
+        // of them.
         let per_exec_summary = super::super::summary_budget_for(effective_ram, POOL);
         let per_exec_delta = super::super::delta_budget_for(effective_ram, POOL);
         assert_eq!(summary_budget, POOL * per_exec_summary);

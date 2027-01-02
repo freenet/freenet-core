@@ -91,6 +91,72 @@ impl ResourceUtilization {
     }
 }
 
+/// What the process's global allocator says about its own memory.
+///
+/// Only the program knows which allocator it installed, so the `freenet` binary
+/// supplies the reader ([`set_allocator_stats_source`]); a field its allocator
+/// cannot report is `None`, never 0.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AllocatorStats {
+    /// Bytes in live allocations (jemalloc `stats.allocated`).
+    pub allocated_bytes: Option<u64>,
+    /// Bytes in pages that hold at least one live allocation (jemalloc
+    /// `stats.active`). The excess over `allocated_bytes` is fragmentation.
+    pub active_bytes: Option<u64>,
+    /// Bytes the allocator keeps physically resident (jemalloc
+    /// `stats.resident`). The excess over `active_bytes` is mostly freed pages
+    /// not yet returned to the OS, plus the allocator's metadata.
+    pub resident_bytes: Option<u64>,
+}
+
+type AllocatorStatsSource = std::sync::OnceLock<fn() -> AllocatorStats>;
+
+static ALLOCATOR_STATS_SOURCE: AllocatorStatsSource = AllocatorStatsSource::new();
+
+/// Tell the library how to read the global allocator's statistics, for the
+/// `allocator_*` gauges of `router_snapshot`. Without a source they stay
+/// absent. The first call wins.
+pub fn set_allocator_stats_source(source: fn() -> AllocatorStats) {
+    if ALLOCATOR_STATS_SOURCE.set(source).is_err() {
+        tracing::debug!("allocator stats source was already set");
+    }
+}
+
+/// Fill the allocator and anonymous-memory gauges of a router snapshot.
+///
+/// Anonymous memory the allocator does not account for (thread stacks, WASM
+/// memories, compiled modules) is about `process_anon_rss_bytes` minus the
+/// allocator's resident bytes, so both are read at the same moment. Swapped-out
+/// pages count in the latter only.
+pub(crate) fn fill_router_snapshot(snapshot: &mut crate::router::RouterSnapshotInfo) {
+    fill_memory_gauges(
+        snapshot,
+        read_allocator_stats(&ALLOCATOR_STATS_SOURCE),
+        crate::wasm_runtime::read_own_anon_rss_bytes(),
+    );
+}
+
+/// The all-absent default when the program registered no source.
+fn read_allocator_stats(source: &AllocatorStatsSource) -> AllocatorStats {
+    source.get().map(|read| read()).unwrap_or_default()
+}
+
+fn fill_memory_gauges(
+    snapshot: &mut crate::router::RouterSnapshotInfo,
+    allocator: AllocatorStats,
+    anon_rss: Option<usize>,
+) {
+    let AllocatorStats {
+        allocated_bytes,
+        active_bytes,
+        resident_bytes,
+    } = allocator;
+    snapshot.allocator_allocated_bytes = allocated_bytes;
+    snapshot.allocator_active_bytes = active_bytes;
+    snapshot.allocator_resident_bytes = resident_bytes;
+    snapshot.process_anon_rss_bytes = anon_rss.map(|bytes| bytes as u64);
+}
+
 /// Sample the node's current resource utilization from cheap local sources.
 ///
 /// Reads RSS via [`crate::wasm_runtime::read_own_rss_bytes`], `/proc/self/stat` (CPU time),
@@ -209,6 +275,79 @@ mod tests {
                 sample.cpu_time_seconds
             );
         }
+    }
+
+    /// Each memory gauge lands in its own snapshot field.
+    #[test]
+    fn memory_gauges_fill_the_router_snapshot() {
+        let mut snapshot = crate::router::Router::new(&[]).snapshot();
+        let stats = AllocatorStats {
+            allocated_bytes: Some(1),
+            active_bytes: Some(2),
+            resident_bytes: Some(3),
+        };
+        fill_memory_gauges(&mut snapshot, stats, Some(4));
+        assert_eq!(snapshot.allocator_allocated_bytes, Some(1));
+        assert_eq!(snapshot.allocator_active_bytes, Some(2));
+        assert_eq!(snapshot.allocator_resident_bytes, Some(3));
+        assert_eq!(snapshot.process_anon_rss_bytes, Some(4));
+    }
+
+    /// A program that registered no source reports the gauges absent, not 0.
+    /// Uses its own source, since the process-wide one is shared with other
+    /// tests.
+    #[test]
+    fn allocator_stats_come_from_the_registered_source() {
+        let source = AllocatorStatsSource::new();
+        assert_eq!(read_allocator_stats(&source), AllocatorStats::default());
+
+        let stats = || AllocatorStats {
+            allocated_bytes: Some(11),
+            ..Default::default()
+        };
+        source.set(stats).expect("first registration");
+        assert_eq!(read_allocator_stats(&source), stats());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn router_snapshot_reports_anonymous_memory() {
+        let mut snapshot = crate::router::Router::new(&[]).snapshot();
+        fill_router_snapshot(&mut snapshot);
+        assert!(snapshot.process_anon_rss_bytes.is_some_and(|b| b > 0));
+    }
+
+    /// Pin: the snapshot task fills the gauges before it logs and emits them,
+    /// and its log line prints them. Operators read the log on nodes that do
+    /// not send telemetry. Lines are matched whole, so a commented-out one does
+    /// not count.
+    #[test]
+    fn router_snapshot_task_reports_the_memory_gauges() {
+        let ring = include_str!("../ring.rs");
+        let start = ring
+            .find("\n    async fn emit_router_snapshot_telemetry(")
+            .expect("snapshot task");
+        let task = &ring[start + 1..];
+        let task = &task[..task.find("\n    }\n").expect("end of the snapshot task")];
+        let line = |want: &str| {
+            task.lines()
+                .position(|l| l.trim() == want)
+                .unwrap_or_else(|| panic!("the snapshot task has no line `{want}`"))
+        };
+        let fill = line("crate::node::resource_metrics::fill_router_snapshot(&mut snapshot);");
+        let log_end = line("\"router_snapshot\"");
+        for field in [
+            "allocator_allocated_bytes",
+            "allocator_active_bytes",
+            "allocator_resident_bytes",
+            "process_anon_rss_bytes",
+        ] {
+            let logged = line(&format!("{field} = ?snapshot.{field},"));
+            assert!(fill < logged && logged < log_end, "{field}");
+        }
+        assert!(
+            fill < line("if let Some(event) = NetEventLog::router_snapshot(&ring, snapshot) {")
+        );
     }
 
     /// Secret read failures reach the `resource_utilization` event payload.

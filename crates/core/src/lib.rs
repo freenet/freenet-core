@@ -28,6 +28,8 @@ mod message;
 mod node;
 #[doc(hidden)]
 pub use node::QUIC_RESTART_EXIT_CODE;
+#[doc(hidden)]
+pub use node::{AllocatorStats, set_allocator_stats_source};
 pub use node::{
     EventLoopExitReason, Node, ShutdownHandle, enable_abort_on_fatal_listener_exit,
     enable_abort_on_redb_poison, enable_fast_crash_exit_code, listener_exit_is_graceful,

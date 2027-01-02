@@ -1707,6 +1707,26 @@ pub(crate) struct RouterSnapshotInfo {
     pub contract_lane_refused_control_total: Option<u64>,
     #[serde(default)]
     pub contract_control_lane_peak: Option<u64>,
+    /// Bytes in live heap allocations, as the global allocator counts them
+    /// (jemalloc builds only). See `node::resource_metrics::AllocatorStats` for
+    /// what the three `allocator_*` gauges separate. Appended last with
+    /// `serde(default)`.
+    #[serde(default)]
+    pub allocator_allocated_bytes: Option<u64>,
+    /// Bytes in allocator pages holding at least one live allocation (jemalloc
+    /// builds only). Appended last with `serde(default)`.
+    #[serde(default)]
+    pub allocator_active_bytes: Option<u64>,
+    /// Bytes the allocator keeps resident, including freed pages it has not
+    /// returned to the OS (jemalloc builds only). Appended last with
+    /// `serde(default)`.
+    #[serde(default)]
+    pub allocator_resident_bytes: Option<u64>,
+    /// Anonymous resident memory of the whole process (`RssAnon`, Linux only),
+    /// read together with the allocator gauges. Appended last with
+    /// `serde(default)`.
+    #[serde(default)]
+    pub process_anon_rss_bytes: Option<u64>,
 }
 
 /// Plain-data lognormality check for one hierarchical log stage (#4485).
@@ -4672,6 +4692,10 @@ impl Router {
             client_response_queue_peak: None,
             contract_lane_refused_control_total: None,
             contract_control_lane_peak: None,
+            allocator_allocated_bytes: None,
+            allocator_active_bytes: None,
+            allocator_resident_bytes: None,
+            process_anon_rss_bytes: None,
         }
     }
 
