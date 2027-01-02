@@ -1115,7 +1115,7 @@ Token reservation:
 - **`setup::join_native` is the client whatever the key order and never punches**; `NativeDial::join` selects it in `QuicUpgrades::run_native_setup`. Its ends are counted as `gateway_native_join_*` by the driver, never as `connect_native_setup_*` (the peer-to-peer comparison reads only that).
 - **A gateway hands a completed native join to the node** (`QuicUpgrades::hand_off_join`, `try_send` onto the listener's `native_joins` queue; full or no node: closed, `quic_gateway_admission_handoff_full`; finished after its stack was replaced by an endpoint rebuild: closed, `stack_gone`). Every stack the listener builds, the first and each rebuilt one, gets the same hand-off (`start_quic_stack`'s `join_handoff`). The connection holds the joiner's charge until the node promotes it under the proven key (`set_peer_identity` calls `JoinerCharge::promote`), and drops it with the connection. Do not mark a gateway in the index before it runs a release with this hand-off: an older gateway closes a completed join after the Hello, and a joiner whose setup succeeded has no fallback.
 - The zombie sweep keeps an unpromoted transport its remote still uses (a request within 90 s), up to `link_use_exempt_global_cap` = `max_connections / 2` across all remotes and 2 per IP. A transport whose remote sent a ConnectRequest in the last 120 s (`CONNECT_REQUEST_PROTECTION`) is spared from the global cap, bounded to half the cap so links in use keep the rest. The cap applies to every node, not only gateways. A cap eviction closes a native transport with CONNECTION_CLOSE; a legacy UDP transport has no close message.
-- **The node binds a native join to its proven key without promoting it** (`connection_lifecycle::accept_native_join`): the connect op promotes it at ConnectPeer, as for a legacy join, and a ConnectRequest naming another key closes it. A proven native join skips the UDP survivor rule: a newer native join for the same key at the address replaces the older entry, and one beside a UDP entry for its key is held (`hold_native`). A native join that sends no request within `NATIVE_JOIN_REQUEST_WITHIN` (5 s, a one-shot timer; the zombie sweep's 30 s tick is too coarse) is closed. Never pass a native join to `handle_successful_connection` with `Some(peer)`: on a gateway that promotes it into the ring at once, before CONNECT accepts it.
+- **The node binds a native join to its proven key without promoting it** (`connection_lifecycle::accept_native_join`): the connect op promotes it at ConnectPeer, as for a legacy join, and a ConnectRequest naming another key closes it. A proven native join skips the UDP survivor rule: a newer native join for the same key at the address replaces the older entry, and one beside a UDP entry for its key is held (`hold_native`). A native join that sends no request within `NATIVE_JOIN_REQUEST_WITHIN` (5 s, a one-shot timer; the zombie sweep's 30 s tick is too coarse) is closed, unless this node promoted it (it had dialled the peer, so no request is due). Never pass a native join to `handle_successful_connection` with `Some(peer)`: on a gateway that promotes it into the ring at once, before CONNECT accepts it.
 
 ## Socket Abstraction Rules
 
@@ -2574,6 +2574,17 @@ Fallback: a failed native setup is followed by today's UDP dial to the same
   outcome answers only its own transport's callbacks, except that a kept
   connection answers both dials' requesters, since all asked for a
   connection to that peer (never answered Ok without a kept connection).
+  It is promoted first if ANY of them needs a ring connection (ConnectPeer
+  with transient = false: EventListenerState::awaiting_promote,
+  BesideUdpDial::promote), and they get Err if the ring refuses it
+  (answer_with_open_connection). If a connection at another address holds
+  the peer's key, that one is promoted and is the answer. An inbound
+  connection with no peer_id (unexpected, or a native join) does not settle
+  a pending dial; the dial's own outcome does, with that connection if the
+  peer has since been bound to the dialled key. (If the transient budget
+  closes that connection, the dials waiting at its address are failed with
+  it.) Dials are merged by address alone: two keys dialled at one address
+  share one outcome.
   SURVIVOR RULE (design note 10.2 item 18): when a node holds, or is handed,
   a native and a UDP connection to one peer key, it keeps the native one,
   whichever came first and whether the UDP one was dialled or arrived
@@ -2633,9 +2644,9 @@ Fallback: a failed native setup is followed by today's UDP dial to the same
   each failure is followed by a UDP dial from that node to that peer).
   The server waits longer than its client, so the client's fallback can
   connect the pair before the server's setup ends; a native failure for an
-  address that is already connected is only reported (it has no
-  waiting requester, and its failure must not be recorded against the
-  live peer). A UDP dial that fails for an address with a live transport
+  address that is already connected is only reported (its failure must not
+  be recorded against the live peer), and a requester still waiting gets
+  that connection if it is the dialled peer's, else the failure. A UDP dial that fails for an address with a live transport
   (any key; the ring entry and the failed-address marks are address-keyed)
   leaves the ring entry in place and releases only the pending reservation,
   with no failed-address mark, gateway-failure record or backoff (#6227).

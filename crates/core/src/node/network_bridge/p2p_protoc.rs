@@ -3976,6 +3976,17 @@ async fn fail_awaiting_connection(
 /// ([`EventListenerState::udp_beside_native`]): its transaction and callback.
 type BesideUdpRequester = (Transaction, Box<dyn ConnectResultSender>);
 
+/// A UDP dial running beside a native dial to the same address.
+#[derive(Default)]
+struct BesideUdpDial {
+    requesters: Vec<BesideUdpRequester>,
+    /// Whether one of `requesters` needs a ring connection (a ConnectPeer with
+    /// `transient = false`). Kept apart from
+    /// [`EventListenerState::awaiting_promote`], which the native dial's
+    /// failure clears while this dial is still running.
+    promote: bool,
+}
+
 /// Maximum distinct transactions or contracts tracked in client waiter maps.
 const MAX_CLIENT_WAITER_ENTRIES: usize = 4096;
 
@@ -3998,9 +4009,10 @@ struct EventListenerState {
     /// exclusively by `probe_gateway_version` and has not been joined by any
     /// other caller (#6703).
     probe_only_dials: HashSet<SocketAddr>,
-    /// Addresses whose in-flight `transient = true` dial in `awaiting_connection`
-    /// has been joined by a non-transient (`transient = false`) requester, so
-    /// `handle_successful_connection` must promote the connection into the ring
+    /// Addresses whose in-flight dial in `awaiting_connection` has a requester
+    /// that needs a ring connection (`transient = false`), whether it started
+    /// the dial or joined it, so the connection that answers the dial must be
+    /// promoted into the ring, whichever transport or side it came from
     /// (#6703).
     awaiting_promote: HashSet<SocketAddr>,
     /// Connections (`addr -> connection_id`) opened exclusively by a gateway
@@ -4028,7 +4040,7 @@ struct EventListenerState {
     /// earlier (the native dial connected first), leaving it empty until the
     /// outcome arrives. Requesters are this node's own CONNECT ops, never a
     /// remote peer's, so the bound is the dial's.
-    udp_beside_native: HashMap<SocketAddr, Vec<BesideUdpRequester>>,
+    udp_beside_native: HashMap<SocketAddr, BesideUdpDial>,
     /// Addresses whose UDP dial beside a still-pending native dial connected
     /// first. If the native dial then connects too, it is swapped in for the
     /// UDP connection (the survivor rule keeps native) and counted as
