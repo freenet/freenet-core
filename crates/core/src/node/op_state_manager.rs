@@ -2261,12 +2261,10 @@ impl OpManager {
     /// Look up our cached summary for `(key, state)` without blocking on the
     /// contract loop or invoking WASM.
     ///
-    /// Narrow cache-warmth scope: this hits only when the executor's shared
-    /// summary cache ALREADY holds an entry matching `state_hash(state)` (for
-    /// example, from an earlier summarize call for the same state during a
-    /// re-broadcast, retry, re-emit, or earlier leg). On a brand-new mutation
-    /// whose summary has not yet been computed, this misses cleanly and returns
-    /// `None` so callers fall back conservatively without invoking WASM.
+    /// Hits only when the executor's shared summary cache already holds an entry
+    /// matching `state_hash(state)`, which a commit that fans out puts there
+    /// (`Executor::warm_summary_for_fan_out`). Otherwise `None`, so callers fall
+    /// back conservatively without invoking WASM.
     ///
     /// Also `None` unless `state` is the state now stored. Broadcast events are
     /// best-effort, so `state` can be an older commit whose successor's event
@@ -2275,8 +2273,8 @@ impl OpManager {
     /// queued leg would have read and sent.
     ///
     /// Event-loop bounds:
-    /// - Reads the stored-state hash first, so a state that was just written and
-    ///   not yet summarized is never hashed here.
+    /// - Reads the stored-state hash first, so a state not summarized since it
+    ///   was written is never hashed here.
     /// - Refuses states larger than `ASYNC_HASH_OFFLOAD_THRESHOLD` so hashing
     ///   never stalls the caller.
     /// - Hashes `state` BEFORE acquiring the shared summary-cache mutex, and
@@ -2304,6 +2302,24 @@ impl OpManager {
             return None;
         }
         Some(summary.clone())
+    }
+
+    /// The `state_hash` of the state now stored for `key` and its summary, if the
+    /// executor's shared cache holds it. Never waits for the contract loop or runs WASM.
+    ///
+    /// This is the contract loop's own fast path
+    /// (`bridged_summarize_contract_state`) read from outside it: the
+    /// stored-state hash is absent after a write until that state is
+    /// summarized, so a match proves the summary describes the stored state.
+    pub(crate) fn cached_stored_summary(
+        &self,
+        key: &ContractKey,
+    ) -> Option<(u64, freenet_stdlib::prelude::StateSummary<'static>)> {
+        let (cache, stored) = self.summary_cache.get()?;
+        let stored_hash = stored.get(key)?;
+        let guard = crate::contract::executor::lock_fast_path_cache(cache);
+        let (cached_hash, summary) = guard.peek(key)?;
+        (*cached_hash == stored_hash).then(|| (stored_hash, summary.clone()))
     }
 
     /// Record the on-disk `contracts/` directory owned by `RuntimePool` so

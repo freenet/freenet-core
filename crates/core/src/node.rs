@@ -5020,7 +5020,8 @@ async fn handle_interest_sync_message(
                                                 .peer_summary_has_pending_state(
                                                     op_manager, &contract, theirs, ours,
                                                 )
-                                                .await;
+                                                .await
+                                                .ok();
                                             if verdict.is_none() {
                                                 // The probe ran and produced no
                                                 // answer (delta error, timeout,

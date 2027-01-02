@@ -1511,8 +1511,9 @@ pub fn is_delta_efficient(summary_size: usize, state_size: usize) -> bool {
 /// Typed rather than a bare `String` so callers can tell the two cases apart:
 /// they have different remedies, and the fan-out's payload-mix telemetry
 /// ([`crate::node::network_bridge::broadcast_payload_mix`]) reports them as
-/// separate arms. Every caller falls back to sending FULL STATE, which is
-/// never smaller than the delta that was declined — see #3335.
+/// separate arms. A fan-out leg falls back to sending FULL STATE, which is
+/// never smaller than the delta that was declined (see #3335), except that it
+/// sends nothing for a large state on [`Self::HandlerBusy`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeltaUnavailable {
     /// The delta WAS computed (or found cached) but is not smaller than our
@@ -1530,9 +1531,23 @@ pub enum DeltaUnavailable {
         summary_size: usize,
         state_size: usize,
     },
-    /// A delta was attempted and the contract handler failed — WASM error,
-    /// timeout, or an unexpected response.
+    /// A delta was attempted and the contract handler failed: a WASM error or
+    /// an unexpected response.
     ComputeFailed(String),
+    /// The contract handler did not get to the request: it refused it
+    /// (`ExecutorError::is_handler_busy`), or did not answer within
+    /// [`BROADCAST_CH_TIMEOUT`]. Says
+    /// nothing about the contract, only that this node is overloaded.
+    HandlerBusy(String),
+}
+
+/// Why [`InterestManager::try_get_contract_summary`] returned no summary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SummaryUnavailable {
+    /// As [`DeltaUnavailable::HandlerBusy`].
+    HandlerBusy,
+    /// The contract handler answered, without a summary.
+    Failed,
 }
 
 impl std::fmt::Display for DeltaUnavailable {
@@ -1548,7 +1563,9 @@ impl std::fmt::Display for DeltaUnavailable {
                 "Delta not efficient for this contract (summary {summary_size} B, \
                  state {state_size} B)"
             ),
-            DeltaUnavailable::ComputeFailed(msg) => write!(f, "{msg}"),
+            DeltaUnavailable::ComputeFailed(msg) | DeltaUnavailable::HandlerBusy(msg) => {
+                write!(f, "{msg}")
+            }
         }
     }
 }
@@ -5616,15 +5633,31 @@ impl<T: TimeSource + Sync> InterestManager<T> {
 
     /// Get the current state summary for a contract.
     ///
-    /// Uses the contract handler to compute the summary via the contract's
-    /// `summarize_state` method.
+    /// [`Self::try_get_contract_summary`] for callers that treat every failure
+    /// alike.
     pub async fn get_contract_summary(
         &self,
         op_manager: &crate::node::OpManager,
         key: &ContractKey,
     ) -> Option<StateSummary<'static>> {
+        self.try_get_contract_summary(op_manager, key).await.ok()
+    }
+
+    /// Get the current state summary for a contract, and say why not on failure.
+    ///
+    /// Served from the executor's shared summary cache when it holds the summary
+    /// of the stored state, which a commit that fans out puts there. Otherwise
+    /// the contract handler computes it with the contract's `summarize_state`.
+    pub(crate) async fn try_get_contract_summary(
+        &self,
+        op_manager: &crate::node::OpManager,
+        key: &ContractKey,
+    ) -> Result<StateSummary<'static>, SummaryUnavailable> {
         use crate::contract::ContractHandlerEvent;
 
+        if let Some((_, summary)) = op_manager.cached_stored_summary(key) {
+            return Ok(summary);
+        }
         match op_manager
             .notify_contract_handler_with_timeout(
                 ContractHandlerEvent::GetSummaryQuery { key: *key },
@@ -5632,7 +5665,7 @@ impl<T: TimeSource + Sync> InterestManager<T> {
             )
             .await
         {
-            Ok(ContractHandlerEvent::GetSummaryResponse { summary: Ok(s), .. }) => Some(s),
+            Ok(ContractHandlerEvent::GetSummaryResponse { summary: Ok(s), .. }) => Ok(s),
             Ok(ContractHandlerEvent::GetSummaryResponse {
                 summary: Err(e), ..
             }) => {
@@ -5641,7 +5674,11 @@ impl<T: TimeSource + Sync> InterestManager<T> {
                     error = %e,
                     "Failed to get contract summary"
                 );
-                None
+                Err(if e.is_handler_busy() {
+                    SummaryUnavailable::HandlerBusy
+                } else {
+                    SummaryUnavailable::Failed
+                })
             }
             Ok(other) => {
                 tracing::warn!(
@@ -5649,7 +5686,7 @@ impl<T: TimeSource + Sync> InterestManager<T> {
                     response = %other,
                     "Unexpected response to GetSummaryQuery"
                 );
-                None
+                Err(SummaryUnavailable::Failed)
             }
             Err(e) => {
                 tracing::debug!(
@@ -5657,7 +5694,7 @@ impl<T: TimeSource + Sync> InterestManager<T> {
                     error = %e,
                     "Error getting contract summary"
                 );
-                None
+                Err(SummaryUnavailable::HandlerBusy)
             }
         }
     }
@@ -5828,13 +5865,17 @@ impl<T: TimeSource + Sync> InterestManager<T> {
                     Self::gate_delta_size(d, their_summary_bytes.len(), our_state_size)
                 }
             }
-            Ok(ContractHandlerEvent::GetDeltaResponse { delta: Err(e), .. }) => Err(
-                DeltaUnavailable::ComputeFailed(format!("Delta computation failed: {}", e)),
-            ),
+            Ok(ContractHandlerEvent::GetDeltaResponse { delta: Err(e), .. }) => {
+                Err(if e.is_handler_busy() {
+                    DeltaUnavailable::HandlerBusy(format!("Delta computation refused: {e}"))
+                } else {
+                    DeltaUnavailable::ComputeFailed(format!("Delta computation failed: {e}"))
+                })
+            }
             Ok(other) => Err(DeltaUnavailable::ComputeFailed(format!(
                 "Unexpected response to GetDeltaQuery: {other}"
             ))),
-            Err(e) => Err(DeltaUnavailable::ComputeFailed(format!(
+            Err(e) => Err(DeltaUnavailable::HandlerBusy(format!(
                 "Error computing delta: {}",
                 e
             ))),
@@ -5915,12 +5956,12 @@ impl<T: TimeSource + Sync> InterestManager<T> {
     /// lacks — the semantic form of "is this peer stale?" used by the
     /// InterestSync heartbeat in place of a raw summary byte comparison.
     ///
-    /// Returns `Some(true)` when the contract's `get_state_delta` yields a
-    /// non-empty delta (genuine divergence), `Some(false)` when it is empty
+    /// Returns `Ok(true)` when the contract's `get_state_delta` yields a
+    /// non-empty delta (genuine divergence), `Ok(false)` when it is empty
     /// (converged despite differing summary bytes — the non-deterministic
-    /// serialization case that drove the #4857 summarize storm), or `None`
-    /// when the delta could not be computed (caller falls back to the byte
-    /// comparison via [`summary_indicates_stale_peer`]).
+    /// serialization case that drove the #4857 summarize storm), or an error
+    /// when the delta could not be computed (the heartbeat then falls back to
+    /// the byte comparison via [`summary_indicates_stale_peer`]).
     ///
     /// Unlike [`compute_delta`](Self::compute_delta) this deliberately does NOT
     /// apply the post-compute wire-efficiency gate: staleness detection wants
@@ -5948,7 +5989,7 @@ impl<T: TimeSource + Sync> InterestManager<T> {
     /// cold-cache worst case. Net: a converged pair costs at most one WASM
     /// `get_state_delta` per state change, not one per heartbeat.
     ///
-    /// Convergence caveat: the `Some(false)` "converged" verdict is only as
+    /// Convergence caveat: the `Ok(false)` "converged" verdict is only as
     /// correct as the contract's `get_state_delta` being a correct semilattice
     /// diff (empty delta iff our state adds nothing over their summary). A
     /// contract with a buggy diff could under-report divergence here exactly as
@@ -5960,7 +6001,7 @@ impl<T: TimeSource + Sync> InterestManager<T> {
         key: &ContractKey,
         their_summary: &StateSummary<'static>,
         our_summary: &StateSummary<'static>,
-    ) -> Option<bool> {
+    ) -> Result<bool, DeltaUnavailable> {
         use crate::contract::ContractHandlerEvent;
 
         let their_bytes = their_summary.as_ref();
@@ -5968,7 +6009,7 @@ impl<T: TimeSource + Sync> InterestManager<T> {
 
         // Fast path: shared in-memory delta cache, no contract round-trip.
         if let Some(verdict) = self.cached_staleness_verdict(key, their_bytes, our_bytes) {
-            return Some(verdict);
+            return Ok(verdict);
         }
 
         // Slow path: ask the contract for the delta of our state against their
@@ -5998,15 +6039,19 @@ impl<T: TimeSource + Sync> InterestManager<T> {
             Ok(ContractHandlerEvent::GetDeltaResponse { delta: Ok(d), .. }) => {
                 let has_change = !d.as_ref().is_empty();
                 self.cache_delta(key, their_bytes, our_bytes, d);
-                Some(has_change)
+                Ok(has_change)
             }
             Ok(ContractHandlerEvent::GetDeltaResponse { delta: Err(e), .. }) => {
                 tracing::debug!(
                     contract = %key,
                     error = %e,
-                    "Staleness delta probe failed — falling back to summary byte comparison"
+                    "Staleness delta probe failed"
                 );
-                None
+                Err(if e.is_handler_busy() {
+                    DeltaUnavailable::HandlerBusy(e.to_string())
+                } else {
+                    DeltaUnavailable::ComputeFailed(e.to_string())
+                })
             }
             Ok(other) => {
                 tracing::warn!(
@@ -6014,15 +6059,15 @@ impl<T: TimeSource + Sync> InterestManager<T> {
                     response = %other,
                     "Unexpected response to GetDeltaQuery (staleness probe)"
                 );
-                None
+                Err(DeltaUnavailable::ComputeFailed(other.to_string()))
             }
             Err(e) => {
                 tracing::debug!(
                     contract = %key,
                     error = %e,
-                    "Error computing staleness delta probe — falling back to byte comparison"
+                    "Error computing staleness delta probe"
                 );
-                None
+                Err(DeltaUnavailable::HandlerBusy(e.to_string()))
             }
         }
     }

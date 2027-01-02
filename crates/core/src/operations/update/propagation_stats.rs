@@ -310,12 +310,16 @@ pub(crate) enum PropagationEvent {
     /// Originator: the target did not confirm the write, and the held-back
     /// request could not be sent (no peer, or the state could not be read).
     ClientRequestLateFailed,
+    /// Skipped: the contract handler was too busy to summarize or diff, and the
+    /// state is too large to send whole instead
+    /// (`full_state_allowed_when_handler_busy`).
+    SkipHandlerBusy,
 }
 
 impl PropagationEvent {
     /// Every event, in reporting order. Kept in lockstep with
     /// [`Self::index`] by `propagation_events_are_densely_indexed`.
-    pub(crate) const ALL: [PropagationEvent; 58] = [
+    pub(crate) const ALL: [PropagationEvent; 59] = [
         PropagationEvent::ClientOriginated,
         PropagationEvent::SentDelta,
         PropagationEvent::SentFull,
@@ -374,6 +378,7 @@ impl PropagationEvent {
         PropagationEvent::ClientRequestDeferred,
         PropagationEvent::ClientRequestSentLate,
         PropagationEvent::ClientRequestLateFailed,
+        PropagationEvent::SkipHandlerBusy,
     ];
 
     pub(crate) const COUNT: usize = Self::ALL.len();
@@ -438,6 +443,7 @@ impl PropagationEvent {
             PropagationEvent::ClientRequestDeferred => 55,
             PropagationEvent::ClientRequestSentLate => 56,
             PropagationEvent::ClientRequestLateFailed => 57,
+            PropagationEvent::SkipHandlerBusy => 58,
         }
     }
 
@@ -535,6 +541,7 @@ impl PropagationEvent {
             PropagationEvent::ClientRequestDeferred => "client_request_deferred",
             PropagationEvent::ClientRequestSentLate => "client_request_sent_late",
             PropagationEvent::ClientRequestLateFailed => "client_request_late_failed",
+            PropagationEvent::SkipHandlerBusy => "skip_handler_busy",
         }
     }
 }
@@ -1124,10 +1131,15 @@ impl UpdatePropagationStats {
         let skip_pre_enqueue_converged = e.get(PropagationEvent::SkipPreEnqueueConverged);
         let suppressed_fresh_install_broadcast =
             e.get(PropagationEvent::SuppressedFreshInstallBroadcast);
-        if skip_pre_enqueue_converged > 0 || suppressed_fresh_install_broadcast > 0 {
+        let skip_handler_busy = e.get(PropagationEvent::SkipHandlerBusy);
+        if skip_pre_enqueue_converged > 0
+            || suppressed_fresh_install_broadcast > 0
+            || skip_handler_busy > 0
+        {
             tracing::info!(
                 skip_pre_enqueue_converged,
                 suppressed_fresh_install_broadcast,
+                skip_handler_busy,
                 window_s = SUMMARY_WINDOW.as_secs(),
                 phase = "summary_broadcast_filter",
                 "update_propagation_summary broadcast_filter"
@@ -1173,11 +1185,13 @@ impl UpdatePropagationStats {
             );
             let c_skip_pre_enqueue = e.get(PropagationEvent::SkipPreEnqueueConverged);
             let c_suppressed_fresh = e.get(PropagationEvent::SuppressedFreshInstallBroadcast);
-            if c_skip_pre_enqueue > 0 || c_suppressed_fresh > 0 {
+            let c_handler_busy = e.get(PropagationEvent::SkipHandlerBusy);
+            if c_skip_pre_enqueue > 0 || c_suppressed_fresh > 0 || c_handler_busy > 0 {
                 tracing::info!(
                     contract = %format!("{:.8}", c.contract),
                     skip_pre_enqueue_converged = c_skip_pre_enqueue,
                     suppressed_fresh_install_broadcast = c_suppressed_fresh,
+                    skip_handler_busy = c_handler_busy,
                     phase = "summary_contract_broadcast_filter",
                     "update_propagation_summary contract broadcast_filter"
                 );
@@ -2260,6 +2274,14 @@ mod tests {
                 "`{needle}` must end its leg"
             );
         }
+        // Counted where the summary, the delta and the snapshot got no answer.
+        let busy = "count(PropagationEvent::SkipHandlerBusy);";
+        assert_eq!(calls(busy), 3, "`{busy}`");
+        assert_eq!(
+            per_leg.matches(&format!("{busy}continue;")).count(),
+            3,
+            "`{busy}` must end its leg"
+        );
         let failed = "count(PropagationEvent::SendFailed);";
         assert_eq!(calls(failed), 2, "`{failed}`");
         assert_eq!(per_leg.matches(failed).count(), 2, "`{failed}` per leg");

@@ -935,8 +935,8 @@ The fields: `client_originated` (a client apply that changed
 state); `sent_delta` / `sent_full` (handed to the bridge); the skips
 `skip_summary_equal`, `skip_cached_converged`, `skip_probe_converged`,
 `skip_empty_delta`, `skip_not_hosted`, `skip_no_address`, `skip_superseded`,
-`skip_evicted`, `skip_pre_enqueue_converged`; `suppressed_fresh_install_broadcast`
-(logged alongside `skip_pre_enqueue_converged` on `summary_broadcast_filter` and
+`skip_evicted`, `skip_pre_enqueue_converged`, `skip_handler_busy`;
+`suppressed_fresh_install_broadcast` (the last three are logged on `summary_broadcast_filter` and
 per-contract `summary_contract_broadcast_filter` lines when non-zero);
 `budget_deferred` (first deferral of a #5057 per-contract byte
 budget pacing episode) and `budget_idle_send` (a leg of a contract in debt sent
@@ -964,7 +964,12 @@ drains before shutdown).
 same (contract, peer) pair: its update rides on the newer leg. It also counts
 a lazy offer whose async state hash finished after a newer write was handled
 for that peer. `skip_evicted` is a leg the full broadcast queue dropped to make room (`evict_oldest`),
-counted against its own contract. `heal_target` counts a heal's leg apart
+counted against its own contract. While deltas are not suppressed
+for the contract, a peer found converged by its contract counts as
+`skip_empty_delta`, not `skip_probe_converged`. `skip_handler_busy` is a leg whose
+summary, delta, probe or snapshot query the contract handler refused or did not answer in time, for a state
+too large to send whole instead (`full_state_allowed_when_handler_busy`): the
+peer is still behind, and its cached summary still says so. `heal_target` counts a heal's leg apart
 from a fan-out's resolved targets.
 
 **There is no stall WARN.** A rule that WARNed when every leg of a client
