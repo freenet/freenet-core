@@ -16165,6 +16165,34 @@ mod shrink_pacing_tests {
             "runtime batch drop must never shrink an existing higher startup hold when cache.len() > installed"
         );
     }
+    /// When a client leaves, by unsubscribing or by its contract's eviction,
+    /// its requests in flight lose their say: they neither establish nor remove
+    /// what it subscribes to next, even while another subscriber keeps the
+    /// contract's entry alive.
+    #[test]
+    fn requests_of_a_client_that_left_do_not_affect_its_next_subscription() {
+        for evicted in [false, true] {
+            let manager = HostingManager::new(10_000_000);
+            let key = key(778);
+            let id = key.id();
+            let client = crate::client_events::ClientId::next();
+            manager.add_delegate_subscription(&key);
+            let old = manager.add_client_subscription(id, client).attempt.unwrap();
+            if evicted {
+                manager.teardown_evicted_in_use_contract(&key);
+            } else {
+                manager.remove_client_from_contract(id, client);
+            }
+            assert!(!manager.is_client_subscription_tentative(id, client));
+
+            let new = manager.add_client_subscription(id, client).attempt.unwrap();
+            manager.establish_client_subscription(id, client, old);
+            assert!(manager.is_client_subscription_tentative(id, client));
+            assert!(!manager.abandon_subscribe_attempt(id, client, old));
+            assert!(manager.abandon_subscribe_attempt(id, client, new));
+        }
+    }
+
     #[test]
     fn concurrent_subscription_transitions_keep_tier0_was_subscribed_in_sync() {
         let manager = HostingManager::new(10_000_000);

@@ -27320,10 +27320,32 @@ mod code_hash_first_get_tests {
         reject: bool,
         streamed: bool,
     ) -> (DriverOutcome, ContractContainer) {
+        let (op_manager, contract, _guards) =
+            node_that_loses_a_fetched_contract(label, reject, streamed).await;
+        let outcome = drive_client_get_inner(
+            &op_manager,
+            Transaction::new::<GetMsg>(),
+            *contract.key().id(),
+            return_code,
+            false,
+            false,
+        )
+        .await
+        .expect("driver returns an outcome");
+        (outcome, contract)
+    }
+
+    /// The node [`client_get_of_a_lost_contract`] runs on, the contract its one
+    /// peer serves, and guards to hold while using it.
+    async fn node_that_loses_a_fetched_contract(
+        label: &str,
+        reject: bool,
+        streamed: bool,
+    ) -> (Arc<OpManager>, ContractContainer, impl Sized + use<>) {
         use crate::operations::route_attempt::driver_test_support::{
             Answer, Step, lose_stores, reject_stores, serve_attempts,
         };
-        let (op_manager, rx, peers, _guards, _store) =
+        let (op_manager, rx, peers, guards, store) =
             op_manager_with_peers_and_store(label, 1).await;
         if reject {
             reject_stores(label);
@@ -27391,17 +27413,76 @@ mod code_hash_first_get_tests {
                 }
             },
         );
-        let outcome = drive_client_get_inner(
-            &op_manager,
+        (op_manager, contract, (guards, store))
+    }
+
+    /// A client GET that finds the contract establishes the subscription its
+    /// client registered for it. Otherwise the client would get the state and
+    /// then, silently, no updates.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_successful_client_get_establishes_its_subscription() {
+        let (op_manager, contract, _guards) =
+            node_that_loses_a_fetched_contract("get-establishes", false, false).await;
+        let id = *contract.key().id();
+        let client = crate::client_events::ClientId::next();
+        let registered = op_manager.ring.add_client_subscription(&id, client);
+        let attempt = crate::client_events::subscribe_attempt::ClientSubscribeAttempt::new(
+            op_manager.clone(),
+            id,
+            client,
+            registered.attempt,
+        );
+        assert!(
+            op_manager
+                .ring
+                .is_client_subscription_tentative(&id, client)
+        );
+
+        run_client_get(
+            op_manager.clone(),
             Transaction::new::<GetMsg>(),
-            *key.id(),
-            return_code,
+            id,
+            true,
             false,
             false,
+            Some(attempt),
         )
-        .await
-        .expect("driver returns an outcome");
-        (outcome, contract)
+        .await;
+
+        assert!(op_manager.ring.is_client_subscribed(&id, client));
+        assert!(
+            !op_manager
+                .ring
+                .is_client_subscription_tentative(&id, client),
+            "the GET succeeded, so its subscription must be established"
+        );
+    }
+
+    /// An exhausted search is published as `Ok(NotFound)`, and is a failure for
+    /// the client's subscription.
+    #[test]
+    fn only_a_get_response_counts_as_finding_the_contract() {
+        let (contract, key, _code) = clean_contract(102);
+        let publish =
+            |response| DriverOutcome::Publish(Ok(HostResponse::ContractResponse(response)));
+        assert!(
+            publish(ContractResponse::GetResponse {
+                key,
+                contract: Some(contract),
+                state: WrappedState::new(vec![1]),
+            })
+            .found_the_contract()
+        );
+        assert!(
+            !publish(ContractResponse::NotFound {
+                instance_id: *key.id()
+            })
+            .found_the_contract()
+        );
+        assert!(!DriverOutcome::Publish(Err(ErrorKind::EmptyRing.into())).found_the_contract());
+        assert!(
+            !DriverOutcome::InfrastructureError(OpError::UnexpectedOpState).found_the_contract()
+        );
     }
 
     /// A contract evicted between its fetch and the read-back still reaches the

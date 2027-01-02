@@ -337,7 +337,8 @@ pub(crate) async fn run_renewal_subscribe(
         if op_manager.ring.contract_in_use(&key) {
             op_manager.ring.subscribe(key);
             // As any completed renewal does: a client registered without the
-            // clients' refcount (its own subscribe failed) gets it here.
+            // clients' refcount (its GET or PUT succeeded but the subscribe
+            // child failed) gets it here.
             // Idempotent, and a no-op with no client registered.
             super::take_subscribe_interest(&op_manager, key, InterestOwner::Clients, true).await;
         }

@@ -81,7 +81,8 @@ static STARTED_WITH_SUBSCRIBE: std::sync::Mutex<Vec<(ClientId, bool)>> =
 
 /// Per-(client, contract) locks serialising a client's subscription
 /// registration (listener, then ring entry) against its `Unsubscribe`
-/// (listener, then ring entry) for the same contract (#6685). The Subscribe
+/// (listener, then ring entry) for the same contract (#6685), and against the
+/// removal that follows a failed request (`subscribe_attempt`). The Subscribe
 /// arm holds it to the end of the arm, which also covers starting the op;
 /// GET and PUT hold it only across the registration.
 ///
@@ -3670,6 +3671,8 @@ mod disconnect_and_refusal_tests {
         go: Arc<tokio::sync::Semaphore>,
         /// Whether the handler finds the contract's state and code.
         has_contract: Arc<std::sync::atomic::AtomicBool>,
+        /// Whether the handler also holds unregistrations for a permit.
+        hold_unregister: Arc<std::sync::atomic::AtomicBool>,
         /// The node events the code under test emits (`ChangeInterests`).
         notifications: crate::node::EventLoopNotificationsReceiver,
         /// Results published to clients through the result router.
@@ -3740,6 +3743,8 @@ mod disconnect_and_refusal_tests {
         let handler_go = go.clone();
         let has_contract = Arc::new(std::sync::atomic::AtomicBool::new(has_contract));
         let handler_has_contract = has_contract.clone();
+        let hold_unregister = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handler_hold_unregister = hold_unregister.clone();
         tokio::spawn(async move {
             // Listeners registered so far, so an unregister can report whether
             // there was one, as the executor does.
@@ -3751,6 +3756,9 @@ mod disconnect_and_refusal_tests {
                     continue;
                 }
                 if let ContractHandlerEvent::UnregisterSubscriberListener { key, client_id } = ev {
+                    if handler_hold_unregister.load(std::sync::atomic::Ordering::SeqCst) {
+                        handler_go.acquire().await.expect("semaphore open").forget();
+                    }
                     let was_subscribed = listeners.remove(&(key, client_id));
                     ch_channel
                         .send_to_sender(
@@ -3833,6 +3841,7 @@ mod disconnect_and_refusal_tests {
             handler_disconnects,
             go,
             has_contract,
+            hold_unregister,
             result_rx: result_router_rx,
             notifications: notification_rx,
             _guards: Box::new(task_monitor),
@@ -4780,6 +4789,14 @@ mod disconnect_and_refusal_tests {
         }
     }
 
+    /// The client has just been told that its request failed.
+    fn assert_already_unsubscribed(h: &Harness, client: ClientId, contract: ContractInstanceId) {
+        assert!(
+            !h.op_manager.ring.is_client_subscribed(&contract, client),
+            "the client was told before its slot was free"
+        );
+    }
+
     /// A request that cannot be started removes its registration in a spawned
     /// task; wait for it.
     async fn wait_until_unsubscribed(h: &Harness, client: ClientId, contract: ContractInstanceId) {
@@ -4820,6 +4837,7 @@ mod disconnect_and_refusal_tests {
         let mut h = harness("failed-subscribe", false, true, true).await;
         let client = ClientId::next();
         fail_a_subscribe(&mut h, client).await;
+        assert_already_unsubscribed(&h, client, *contract_key().id());
         assert!(!holds_slot(&h, client, *contract_key().id()).await);
     }
 
@@ -4840,6 +4858,7 @@ mod disconnect_and_refusal_tests {
             ),
             "the GET finds nothing"
         );
+        assert_already_unsubscribed(&h, client, *contract_key().id());
         assert!(!holds_slot(&h, client, *contract_key().id()).await);
     }
 
@@ -4851,6 +4870,7 @@ mod disconnect_and_refusal_tests {
         let client = ClientId::next();
         send(&h, client, subscribing_put()).await.expect("started");
         assert!(next_result(&mut h).await.is_err(), "the PUT fails");
+        assert_already_unsubscribed(&h, client, *test_contract().key().id());
         assert!(!holds_slot(&h, client, *test_contract().key().id()).await);
     }
 
@@ -4938,6 +4958,37 @@ mod disconnect_and_refusal_tests {
         .expect("client is connected")
     }
 
+    /// A failed request waits for its slot to be free before its client is told,
+    /// but not for long if the handler is busy, and the removal then still
+    /// happens.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_failure_waits_briefly_for_its_removal() {
+        let h = harness("waits-for-removal", false, false, false).await;
+        h.hold_unregister
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let contract = *contract_key().id();
+
+        let client = ClientId::next();
+        let mut settling = Box::pin(attempt(&h, client).await.settle(false));
+        let second = std::time::Duration::from_secs(1);
+        assert!(
+            tokio::time::timeout(second, &mut settling).await.is_err(),
+            "settled before the slot was free"
+        );
+        h.go.add_permits(1);
+        settling.await;
+        assert!(!h.op_manager.ring.is_client_subscribed(&contract, client));
+
+        let client = ClientId::next();
+        let failing = attempt(&h, client).await;
+        tokio::time::timeout(10 * second, failing.settle(false))
+            .await
+            .expect("a busy handler must not hold up the error");
+        assert!(h.op_manager.ring.is_client_subscribed(&contract, client));
+        h.go.add_permits(1);
+        wait_until_unsubscribed(&h, client, contract).await;
+    }
+
     /// Of several requests in flight, the subscription stays while one is still
     /// trying and goes with the last failure; one success keeps it.
     #[tokio::test(flavor = "current_thread")]
@@ -4975,17 +5026,77 @@ mod disconnect_and_refusal_tests {
         assert!(holds_slot(&h, client, *contract_key().id()).await);
     }
 
+    /// Whether the handler, not the ring, has a listener for `client`. Removes
+    /// it, so ask once.
+    async fn handler_has_listener(
+        h: &Harness,
+        client: ClientId,
+        contract: ContractInstanceId,
+    ) -> bool {
+        match h
+            .op_manager
+            .notify_contract_handler_prioritized(
+                ContractHandlerEvent::UnregisterSubscriberListener {
+                    key: contract,
+                    client_id: client,
+                },
+                crate::contract::Priority::ClientLocal,
+            )
+            .await
+        {
+            Ok(ContractHandlerEvent::UnregisterSubscriberListenerResponse { was_subscribed }) => {
+                was_subscribed
+            }
+            other => panic!("unexpected unregister outcome: {other:?}"),
+        }
+    }
+
     /// A registration the handler carries out only after the node stopped
     /// waiting for it leaves no listener behind.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn unanswered_registration_leaves_no_listener() {
-        let h = harness("unanswered-registration", false, true, true).await;
+        for (label, request, contract, has_contract) in [
+            (
+                "unanswered-subscribe",
+                subscribe_request(),
+                *contract_key().id(),
+                true,
+            ),
+            (
+                "unanswered-get",
+                subscribing_get(),
+                *contract_key().id(),
+                false,
+            ),
+            (
+                "unanswered-put",
+                subscribing_put(),
+                *test_contract().key().id(),
+                false,
+            ),
+        ] {
+            let h = harness(label, false, true, has_contract).await;
+            let client = ClientId::next();
+            send(&h, client, request)
+                .await
+                .expect_err("no answer in time");
+            h.go.add_permits(1);
+            assert!(!handler_has_listener(&h, client, contract).await, "{label}");
+        }
+    }
+
+    /// An unanswered repeat leaves the subscription the client already had.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn unanswered_repeat_registration_keeps_the_subscription() {
+        let h = harness("unanswered-repeat", false, true, true).await;
         let client = ClientId::next();
+        h.go.add_permits(1);
+        let _listener = register(&h, client).await;
         send(&h, client, subscribe_request())
             .await
             .expect_err("no answer in time");
         h.go.add_permits(1);
-        assert!(!holds_slot(&h, client, *contract_key().id()).await);
+        assert!(handler_has_listener(&h, client, *contract_key().id()).await);
     }
 
     async fn request_during_disconnect(

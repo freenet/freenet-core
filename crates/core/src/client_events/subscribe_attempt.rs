@@ -39,7 +39,7 @@ pub(crate) struct ClientSubscribeAttempt {
 }
 
 impl ClientSubscribeAttempt {
-    pub(super) fn new(
+    pub(crate) fn new(
         op_manager: Arc<OpManager>,
         contract: ContractInstanceId,
         client_id: ClientId,
