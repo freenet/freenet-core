@@ -1030,6 +1030,29 @@ pub(crate) fn use_system_mode(system_flag: bool) -> bool {
     )
 }
 
+/// [`use_system_mode`] for an uninstall. It leaves a runit service that the
+/// user wrote alone, so without root, which that service would need, it cleans
+/// up after the user who runs it, as if there were no service.
+#[cfg(target_os = "linux")]
+fn uninstall_system_mode(system_flag: bool) -> bool {
+    uninstall_system_mode_from(
+        system_flag,
+        use_system_mode(system_flag),
+        runit_host().is_some_and(|layout| layout.is_foreign()),
+        is_root(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn uninstall_system_mode_from(
+    system_flag: bool,
+    detected: bool,
+    foreign_runit_service: bool,
+    is_root: bool,
+) -> bool {
+    system_flag || (detected && (is_root || !foreign_runit_service))
+}
+
 /// [`use_system_mode`]'s decision. Only an installed runit or OpenRC service
 /// counts: such a host without one (a node run by hand) keeps the per-user
 /// cleanup.
@@ -2638,7 +2661,7 @@ pub(crate) fn resolve_and_remove_service(
     refuse_another_users_home(system, keep_data, deletes_program)?;
     resolve_and_remove_service_with(
         system,
-        use_system_mode,
+        uninstall_system_mode,
         system_service_user_account,
         stop_and_remove_service,
     )
@@ -3219,6 +3242,20 @@ mod tests {
         unit_memory_max,
     };
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn uninstall_without_root_ignores_a_hand_written_runit_service() {
+        use super::uninstall_system_mode_from as mode;
+
+        // (system_flag, detected, foreign_runit_service, is_root)
+        assert!(!mode(false, true, true, false));
+        // With sudo, it cleans up after the user who ran sudo.
+        assert!(mode(false, true, true, true));
+        assert!(mode(true, true, true, false));
+        // Without such a service, detection decides.
+        assert!(mode(false, true, false, false));
+        assert!(!mode(false, false, false, true));
+    }
 
     /// Regression: `sudo freenet uninstall --purge` (and `sudo freenet service
     /// uninstall --purge`) without `--system`, on a system-service install,
