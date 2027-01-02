@@ -2898,6 +2898,20 @@ impl ConnectionManager {
             .any(|(seen, at)| *seen == addr && at.elapsed() <= SILENT_CLOSE_FRESH)
     }
 
+    /// Whether the connection to `addr` was closed for silence at or after
+    /// `since`, however long ago. For a GET that asked the peer then and only
+    /// now learns that it is gone.
+    pub(crate) fn closed_for_silence_since(
+        &self,
+        addr: SocketAddr,
+        since: tokio::time::Instant,
+    ) -> bool {
+        self.silent_closes
+            .lock()
+            .iter()
+            .any(|(seen, at)| *seen == addr && *at >= since)
+    }
+
     /// Drops a transient connection and returns its metadata, if it existed.
     /// Also decrements the transient budget counter.
     pub fn drop_transient(&self, addr: SocketAddr) -> Option<TransientEntry> {

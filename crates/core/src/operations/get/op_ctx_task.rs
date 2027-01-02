@@ -1356,6 +1356,16 @@ struct LostRouteWait {
 }
 
 impl LostRouteWait {
+    fn add(&mut self, hop: &PeerKeyLocation) {
+        if !self
+            .peers
+            .iter()
+            .any(|lost| lost.pub_key() == hop.pub_key())
+        {
+            self.peers.push(hop.clone());
+        }
+    }
+
     fn for_client_get() -> Self {
         Self {
             deadline: Some(tokio::time::Instant::now() + LOST_ROUTE_WAIT_BUDGET),
@@ -1946,13 +1956,8 @@ impl RetryDriver for GetRetryDriver<'_> {
             .ring
             .connection_manager
             .closed_for_silence(addr)
-            && !self
-                .lost_route
-                .peers
-                .iter()
-                .any(|lost| lost.pub_key() == hop.pub_key())
         {
-            self.lost_route.peers.push(hop.clone());
+            self.lost_route.add(hop);
         }
     }
 
@@ -2107,7 +2112,19 @@ impl GetRetryDriver<'_> {
                 self.exhaustion_reason = None;
                 return true;
             }
-            self.on_attempt_peer_disconnected(&hop);
+            // `deadline` is `None` for a sub-op GET, which never waits.
+            let asked_since = self
+                .lost_route
+                .deadline
+                .and_then(|deadline| deadline.checked_sub(LOST_ROUTE_WAIT_BUDGET));
+            if asked_since.is_some_and(|since| {
+                self.op_manager
+                    .ring
+                    .connection_manager
+                    .closed_for_silence_since(addr, since)
+            }) {
+                self.lost_route.add(&hop);
+            }
         }
         false
     }
@@ -10459,6 +10476,15 @@ mod tests {
              Emitting SuccessUntimed instead leaves the router's response-time \
              and transfer-rate estimators with zero observations forever \
              (Failure-Probability-only peer-dashboard regression)."
+        );
+        // But not for a hedged attempt that the second peer answered: the time
+        // since the request includes the first peer's silence.
+        let normalized: String = inner_body.split_whitespace().collect();
+        assert!(
+            normalized.contains(
+                "outcome:ifdriver.lost_route.second_hop_answered{RouteOutcome::SuccessUntimed}else"
+            ),
+            "the second peer's router credit must be untimed"
         );
         // SuccessUntimed remains as a fallback when timing was not captured
         // (e.g., Request-echo / LocalCompletion paths).
@@ -22862,6 +22888,27 @@ mod route_attempt_driver_tests {
             assert_eq!(failed_addrs(&op_manager), vec![first]);
         }
 
+        /// However late the first peer answers, a second one that stayed silent
+        /// is not blamed: it may have dropped the request as a duplicate.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn relay_does_not_blame_a_silent_second_peer_when_the_first_answers() {
+            let (op_manager, rx, _store, upstream, greedy, _host, _guards) =
+                relay_fixture("get-hedge-relay-duplicate", false).await;
+            let id = coded_id();
+            let slow = addr(&greedy);
+            let seen = network(&op_manager, rx, move |peer, msg| {
+                if peer == slow {
+                    let after = relay_hedge_after() * 2 + SECOND;
+                    vec![(after, found_with_code(msg, id))]
+                } else {
+                    vec![]
+                }
+            });
+            run_relay(&op_manager, &upstream).await;
+            assert_eq!(seen.lock().requests.len(), 2, "premise: it was hedged");
+            assert!(failed_addrs(&op_manager).is_empty());
+        }
+
         /// A streamed reply from the first peer, arriving after the second was
         /// asked, is claimed from the first: the stream is registered under
         /// the peer that sends it.
@@ -23196,6 +23243,23 @@ mod route_attempt_driver_tests {
             answered.on_hop_passed_over(&peers[1]);
             answered.on_not_found_hop(Some(&peers[1]));
             assert!(!answered.reask_passed_over_hop());
+
+            // One whose connection was closed for silence since the GET began
+            // is a lost route (#6637), however long ago that was.
+            let connections = &op_manager.ring.connection_manager;
+            let (before, since) = (test_gateway(39_998), test_gateway(39_999));
+            connections.record_close(addr(&before), true);
+            tokio::time::sleep(SECOND).await;
+            let mut closed = driver();
+            closed.lost_route = LostRouteWait::for_client_get();
+            tokio::time::sleep(SECOND).await;
+            connections.record_close(addr(&since), true);
+            tokio::time::sleep(SECOND * 30).await;
+            closed.on_hop_passed_over(&before);
+            closed.on_hop_passed_over(&since);
+            assert!(!closed.reask_passed_over_hop());
+            let lost: Vec<_> = closed.lost_route.peers.iter().map(addr).collect();
+            assert_eq!(lost, vec![addr(&since)]);
         }
 
         /// An attempt that neither of its two peers answered had its whole time

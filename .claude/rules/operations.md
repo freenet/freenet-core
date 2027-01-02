@@ -99,7 +99,8 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
     remaining hop, at most half its budget) also asks a second peer, on the
     SAME transaction and waiter (`await_either_peer`). The first reply that is
     not a NotFound wins; a NotFound or disconnect of one peer only shortens
-    the wait for the other. Attribute by the reply's sender
+    the wait for the other (the event loop reports only the second peer's
+    disconnect, so a first one that drops later just looks silent). Attribute by the reply's sender
     (`WaiterReply::ReplyFrom`, `OpCtx::reply_source`), never by "the peer last
     sent to". At most one second peer per forward, and only within the node's
     `HedgeAllowance` (a tenth of its forwards): without that bound, slow
@@ -108,7 +109,7 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
     it may have dropped the request as a duplicate.
   → A GET originator's loopback relay hedges a client attempt the same way
     (`hedge_originator_attempt`), but the client's waiter takes ONE reply, so
-    a NotFound from either peer ends the attempt. A first hop that had not
+    a NotFound from either peer, or the second's disconnect, ends the attempt. A first hop that had not
     answered by then is "passed over": it is blamed for a `Timeout` without the
     `hop_had_budget_share` check, excluded from later picks, and given one
     attempt of its own before the GET ends (`reask_passed_over_hop`), so that
@@ -858,7 +859,9 @@ The waiter channel item is `WaiterReply` (Reply | ReplyFrom | PeerDisconnected),
 
 The TransactionOrphaned handler MUST send PeerDisconnected on the
   sender it removes from pending_op_results BEFORE that sender drops
-  (send-before-drop). Dropping without sending re-opens the #4313
+  (send-before-drop). Exception: the waiter of a relayed GET (more than one
+  reply slot) stays registered, because a second peer may still answer;
+  its driver releases it. Dropping without sending re-opens the #4313
   race (driver wakes on close with no cause → FORBIDDEN_MARKER).
 
 PeerDisconnected routes to the generic advance arm in
