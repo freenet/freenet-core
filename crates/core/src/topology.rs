@@ -854,7 +854,8 @@ impl TopologyManager {
     /// The peer to drop, judged by its use of `resource_type`. `overloaded` says
     /// that the node uses too much of it. A peer that uses none is then no
     /// candidate, since dropping it would relieve nothing. When there are only
-    /// too many connections, such a peer is a good one to drop.
+    /// too many connections, such a peer is a good one to drop, but a leaf,
+    /// which has traffic without being one of `neighbor_locations`, is not.
     fn select_connections_to_remove(
         &mut self,
         resource_type: &ResourceType,
@@ -933,6 +934,10 @@ impl TopologyManager {
             }
 
             if let AttributionSource::Peer(peer) = source {
+                let is_neighbor = my_location.is_none() || peer_to_loc_info.contains_key(&peer);
+                if !overloaded && !is_neighbor {
+                    continue;
+                }
                 let request_count = self.outbound_request_counter.get_request_count(&peer) as f64;
                 let per_sec = source_usage.per_second();
                 // Guard against NaN/Inf when bandwidth is zero.

@@ -6494,10 +6494,10 @@ fn evaluate_topology(
 /// to the tick interval (~60×) and triggering spurious connection removals
 /// under ordinary traffic (#3453 review).
 ///
-/// A peer that moved no bytes gets a zero sample, for each direction. So the
-/// meter knows that it was quiet, and averages a later transfer over that time
-/// too, and does not expire it while it is connected
-/// (`ATTRIBUTION_SOURCE_TTL`).
+/// A connected peer that moved no bytes, or that `snapshot` lacks, gets a zero
+/// sample for each direction. So the meter knows that it was quiet, averages a
+/// later transfer over that time too, and does not expire it while it is
+/// connected (`ATTRIBUTION_SOURCE_TTL`).
 ///
 /// Only deltas with a resolvable `PeerKeyLocation` are reported: an address
 /// that doesn't (yet) map to a ring peer — e.g. a transient handshake
@@ -6517,8 +6517,7 @@ fn evaluate_topology(
 ///     alone does not say who is connected: its table is bounded and shared
 ///     with addresses that are not ring peers, so it can lack a connected peer.
 ///
-/// This takes the topology manager's write lock once per resolved peer plus
-/// once for the retain. It performs no channel sends and no `.await`, so it is
+/// This takes the topology manager's write lock once. It performs no channel sends and no `.await`, so it is
 /// safe to call inline on the `connection_maintenance` tick
 /// (cf. `.claude/rules/channel-safety.md`).
 fn feed_peer_bandwidth_to_meter(
@@ -6529,10 +6528,14 @@ fn feed_peer_bandwidth_to_meter(
 ) {
     use crate::topology::meter::{AttributionSource, ResourceType};
 
-    // Peers resolved to a ring `PeerKeyLocation` this tick. Used to bound the
-    // meter / source_creation_times to the live connection set below.
-    let mut live_peers: std::collections::HashSet<PeerKeyLocation> =
-        std::collections::HashSet::new();
+    // Bytes received and sent by each live peer since the last tick. A ring
+    // connection is live whether or not the snapshot has it.
+    let mut moved: BTreeMap<PeerKeyLocation, (u64, u64)> = connection_manager
+        .get_connections_by_location()
+        .into_values()
+        .flatten()
+        .map(|conn| (conn.location, (0, 0)))
+        .collect();
 
     for &(addr, cum_sent, cum_recv) in snapshot {
         // Cumulative counters only ever increase, but use saturating
@@ -6552,37 +6555,27 @@ fn feed_peer_bandwidth_to_meter(
             // or just-torn-down). Skip rather than attribute to a phantom.
             continue;
         };
-        // Track every resolvable peer (even with a zero delta this tick) as
-        // live so retain below doesn't evict a currently-connected, currently
-        // idle peer's accumulated samples.
-        live_peers.insert(peer.clone());
-
-        let source = AttributionSource::Peer(peer);
-        let mut topo = connection_manager.topology_manager.write();
-        for (resource, delta) in [
-            (ResourceType::InboundBandwidthBytes, recv_delta),
-            (ResourceType::OutboundBandwidthBytes, sent_delta),
-        ] {
-            topo.report_resource_usage(&source, resource, delta as f64, interval_start);
-        }
+        let (received, sent) = moved.entry(peer).or_default();
+        *received += recv_delta;
+        *sent += sent_delta;
     }
 
-    // A ring connection is live whether or not the snapshot has it.
-    live_peers.extend(
-        connection_manager
-            .get_connections_by_location()
-            .into_values()
-            .flatten()
-            .map(|conn| conn.location),
-    );
+    let mut topo = connection_manager.topology_manager.write();
+    for (peer, (received, sent)) in &moved {
+        let source = AttributionSource::Peer(peer.clone());
+        for (resource, bytes) in [
+            (ResourceType::InboundBandwidthBytes, *received),
+            (ResourceType::OutboundBandwidthBytes, *sent),
+        ] {
+            topo.report_resource_usage(&source, resource, bytes as f64, interval_start);
+        }
+    }
 
     // Bound the meter / source_creation_times to the live peer set so they
     // don't accumulate departed peers forever (#3453 review). Non-Peer
     // (Contract/Delegate) sources are retained by `retain_peer_sources`.
-    connection_manager
-        .topology_manager
-        .write()
-        .retain_peer_sources(&live_peers);
+    topo.retain_peer_sources(&moved.into_keys().collect());
+    drop(topo);
 
     // Drop prior-tick entries for peers that vanished from the snapshot so
     // `prev` stays bounded as peers churn (#3453). After the loop above,
@@ -9164,7 +9157,7 @@ mod resource_meter_bridge_tests {
             .unwrap()
             .per_second();
         // Only the first tick's 1_000_000 sample is present; the reset tick
-        // contributed a 0 delta (no sample). Sum=1_000_000 over a ~2s window.
+        // contributed a 0 delta. Sum=1_000_000 over a ~2s window.
         assert!(
             rate > 0.0 && rate.is_finite(),
             "counter reset must clamp to a finite, non-underflowed rate, got {rate}"
@@ -9532,12 +9525,18 @@ mod resource_meter_bridge_tests {
     /// its limit look overloaded as soon as a peer joins.
     #[test_log::test]
     fn new_peer_among_silent_ones_is_not_taken_for_a_busy_one() {
-        let (cm, addrs) = node_with_neighbours(&SIX_NEIGHBOURS);
-        let victims = victims_per_minute(&cm, &addrs, 40, |minute, peer| match (peer, minute) {
-            (0, _) => 500_000,
-            (1, 0..30) => 0, // joins at minute 30
-            (1, _) => 100,
-            (_, 0) => 1_000,
+        const NEW: usize = SIX_NEIGHBOURS.len();
+        let (cm, mut addrs) = node_with_neighbours(&SIX_NEIGHBOURS);
+        addrs.push("127.0.0.1:9200".parse().unwrap());
+        let victims = victims_per_minute(&cm, &addrs, 40, |minute, peer| match peer {
+            0 => 500_000,
+            NEW if minute >= 30 => {
+                if minute == 30 {
+                    let key = TransportKeypair::new().public().clone();
+                    assert!(cm.add_connection(Location::new(0.3), addrs[NEW], key, false));
+                }
+                100
+            }
             _ => 0,
         });
         assert_eq!(victims, vec![None; 40]);
@@ -9551,13 +9550,33 @@ mod resource_meter_bridge_tests {
         let used = addrs[3];
         route_through(&cm, &[used]);
         let over_max = cm.max_connections + 1;
-        let victims = victims_with(&cm, &addrs, over_max, 30, |minute, peer| match peer {
-            3 => (0, 1_000),
-            _ if minute == 0 => (0, 1_000),
-            _ => (0, 0),
+        let victims = victims_with(&cm, &addrs, over_max, 30, |_, peer| {
+            if peer == 3 { (0, 1_000) } else { (0, 0) }
         });
         let victim = victims[29].expect("a node over its maximum drops a peer");
         assert_ne!(victim, used);
+    }
+
+    /// Leaves do not count towards the connection limit, so dropping one would
+    /// not bring a node back under it.
+    #[test_log::test]
+    fn over_max_never_drops_a_leaf() {
+        let leaf: SocketAddr = "[2600::1]:31337".parse().unwrap();
+        for per_sec in [0, 1_000] {
+            let (cm, mut addrs) = node_with_neighbours(&SIX_NEIGHBOURS);
+            let key = TransportKeypair::new().public().clone();
+            assert!(cm.add_leaf(leaf, key).is_ok());
+            addrs.push(leaf);
+            // The first choice, if it were one.
+            cm.topology_manager.write().set_lossy_peers(vec![leaf]);
+            let over_max = cm.max_connections + 1;
+            let victims = victims_with(&cm, &addrs, over_max, 30, |minute, _| match minute {
+                0 => (1_000, 1_000), // listed by the transport
+                _ => (per_sec, per_sec),
+            });
+            let victim = victims[29].expect("a node over its maximum drops a peer");
+            assert_ne!(victim, leaf, "{per_sec} B/s per peer");
+        }
     }
 
     /// Dropping a peer that has sent nothing lately sheds no load, so an
